@@ -176,15 +176,23 @@ supervise() {
     # The shell is fed through a private PTY. Some UML kernels leave a
     # foreground wait running on Ctrl-C and hangup. Use a line-oriented stop
     # request and never execute the contents of a control line.
-    if [ -t 0 ]; then trap 'exit 1' CHLD; fi
+    if [ -t 0 ]; then
+        # The Android watchdog renews every 2 s. Revoke locally after 15 s
+        # of silence even when both the final frame and PTY hangup are lost.
+        # These settings only affect the private control PTY.
+        stty -echo -icanon min 0 time 150 || refuse service
+        trap 'exit 1' CHLD
+    fi
     "$sshd" -D -e -f "$dir/config" </dev/null &
     child=$!
     printf '\nORCHSSH:HOST:%s\n' "$fp"
     if [ -t 0 ]; then
         while IFS= read -r control; do
-            [ -n "$control" ] || continue
-            [ "$control" = ORCHSSH:STOP ] && exit 0
-            exit 1
+            case "$control" in
+                ''|ORCHSSH:ALIVE) continue ;;
+                ORCHSSH:STOP) exit 0 ;;
+                *) exit 1 ;;
+            esac
         done
         exit 1
     fi

@@ -115,6 +115,8 @@ public class LanSshGuestTest {
         receive(encodeDataFrame(id, "ORCHSSH:HOST:" + HOST + "\r\n"));
         var guest = pending.get(3, TimeUnit.SECONDS);
         assertTrue(guest.alive());
+        assertTrue(guest.renew());
+        assertEquals("ORCHSSH:ALIVE\n", next(FRAME_TYPE_DATA).payloadAsString());
         assertEquals(HOST, guest.fingerprint());
         assertEquals(PortForwardingRule.LOOPBACK_ADDRESS, engine.added.bindAddress());
         assertEquals(guest.localPort(), engine.added.hostPort());
@@ -126,6 +128,7 @@ public class LanSshGuestTest {
         stopping.get(3, TimeUnit.SECONDS);
         guest.close();
         assertFalse(guest.alive());
+        assertFalse(guest.renew());
         assertNull(engine.added);
         assertEquals(1, engine.removals);
         assertEquals(1, disconnected.getCount());

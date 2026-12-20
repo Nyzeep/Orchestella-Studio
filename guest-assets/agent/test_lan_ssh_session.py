@@ -41,6 +41,7 @@ class LanSshSessionScriptTests(unittest.TestCase):
         fail_all_sshd_t: bool = False,
         privsep_symlink: bool = False,
         pty_stop: bool = False,
+        lose_stop: bool = False,
     ) -> tuple[int, str, str, str, list[str], int | None]:
         with tempfile.TemporaryDirectory(prefix="lan-ssh-test-") as td:
             root = Path(td)
@@ -126,6 +127,8 @@ class LanSshSessionScriptTests(unittest.TestCase):
                 .replace("/run/sshd", str(privsep_dir))
             )
             isolated_script = root / "lan-ssh-session.sh"
+            if lose_stop:
+                isolated = isolated.replace("min 0 time 150", "min 0 time 6")
             isolated_script.write_text(isolated, encoding="utf-8", newline="\n")
 
             if pty_stop:
@@ -145,7 +148,13 @@ class LanSshSessionScriptTests(unittest.TestCase):
                             while not captured_cfg.exists() and time.monotonic() < deadline:
                                 time.sleep(0.01)
                             self.assertTrue(captured_cfg.exists())
-                            os.write(master, b"ORCHSSH:STOP\n")
+                            if lose_stop:
+                                for _ in range(4):
+                                    time.sleep(0.25)
+                                    os.write(master, b"ORCHSSH:ALIVE\n")
+                                    self.assertIsNone(child.poll())
+                            else:
+                                os.write(master, b"ORCHSSH:STOP\n")
                             out, err = child.communicate(timeout=3)
                             res = subprocess.CompletedProcess(child.args, child.returncode, out, err)
                         finally:
@@ -174,6 +183,12 @@ class LanSshSessionScriptTests(unittest.TestCase):
         rc, _, err, _, leftovers, _ = self._run_harness(
             ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER], pty_stop=True)
         self.assertEqual(0, rc, err)
+        self.assertEqual([], leftovers)
+
+    def test_lost_stop_expires_after_last_heartbeat_with_pty_still_open(self) -> None:
+        rc, _, err, _, leftovers, _ = self._run_harness(
+            ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER], pty_stop=True, lose_stop=True)
+        self.assertEqual(1, rc, err)
         self.assertEqual([], leftovers)
 
     def test_modern_openssh_enables_channel_timeout_and_unused_connection_timeout(self) -> None:

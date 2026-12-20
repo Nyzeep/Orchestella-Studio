@@ -198,6 +198,16 @@ final class LanSshGuest implements Closeable {
     int localPort() { return rule.hostPort(); }
     String fingerprint() { return hostFingerprint; }
 
+    boolean renew() {
+        if (closed.get() || exited.getCount() == 0) return false;
+        try {
+            send("ORCHSSH:ALIVE\n");
+            return true;
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
     boolean alive() {
         return !closed.get() && exited.getCount() != 0 && owned
                 && engine.isRunning() && engine.isApplied(rule);

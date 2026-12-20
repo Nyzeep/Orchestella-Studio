@@ -140,6 +140,7 @@ internal object LanSshServer {
         val marker: String
         fun fingerprint(): String?
         fun alive(): Boolean
+        fun renew(): Boolean = alive()
     }
 
     interface RuntimeSnapshot {
@@ -236,6 +237,7 @@ internal object LanSshServer {
                 override val marker: String get() = guest.marker
                 override fun fingerprint(): String? = guest.fingerprint()
                 override fun alive(): Boolean = guest.alive()
+                override fun renew(): Boolean = guest.renew()
                 override fun close() = guest.close()
             }
         }
@@ -465,7 +467,7 @@ internal object LanSshServer {
                 // EOF and network callbacks normally close immediately. This also
                 // covers orderly stop intent, replacement of the QEMU gateway, and missed link polls.
                 watchdog = scheduler.scheduleWithFixedDelay({
-                    if (!instanceValid()) {
+                    if (!instanceValid() || !service.renew()) {
                         revoke("实例或网络已变化，局域网接入已关闭", intentional = false, guestExited = true)
                         return@scheduleWithFixedDelay
                     }
