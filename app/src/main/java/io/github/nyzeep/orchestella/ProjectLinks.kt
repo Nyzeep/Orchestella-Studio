@@ -1,0 +1,84 @@
+package io.github.nyzeep.orchestella
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import org.json.JSONObject
+import java.io.IOException
+
+internal data class ProjectLink(val uri: Uri, val name: String, val digest: String)
+
+/** Only the SAF grant, folder leaf and last common digest survive a session.
+ * Do not revoke another instance's grant when it shares the same tree. */
+internal class ProjectLinks(context: Context) {
+    private val prefs = context.getSharedPreferences("project_directories_v1", Context.MODE_PRIVATE)
+    private val resolver = context.contentResolver
+
+    private fun decode(value: String?): ProjectLink? = try {
+        if (value == null) null else {
+            val item = JSONObject(value)
+            val name = item.getString("name")
+            ProjectRules.checkRoot(name)
+            ProjectLink(Uri.parse(item.getString("uri")), name, item.getString("digest"))
+        }
+    } catch (_: Exception) { null }
+
+    fun get(target: ProjectTarget) = decode(prefs.getString("link." + target.bindingKey, null))
+    fun last(target: ProjectTarget) = prefs.getString("last." + target.bindingKey, null)
+
+    fun remember(target: ProjectTarget, name: String) {
+        prefs.edit().putString("last." + target.bindingKey, name).apply()
+    }
+
+    fun writable(uri: Uri) = resolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
+
+    fun set(target: ProjectTarget, value: ProjectLink?) = synchronized(lock) {
+        if (!target.current()) throw IOException()
+        val old = get(target)
+        val data = value?.let { JSONObject().put("uri", it.uri.toString()).put("name", it.name)
+            .put("digest", it.digest).toString() }
+        val editor = prefs.edit().putString("link." + target.bindingKey, data)
+        if (value != null) editor.putString("last." + target.bindingKey, value.name)
+        if (!editor.commit()) throw IOException()
+        if (old != null && old.uri != value?.uri) releaseUnused(old.uri)
+    }
+
+    fun withGrant(uri: Uri, flags: Int, operation: () -> Unit) {
+        val modes = flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        synchronized(lock) {
+            if (modes and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) throw PhoneDocuments.AccessDenied()
+            val previous = resolver.persistedUriPermissions.firstOrNull { it.uri == uri }
+            resolver.takePersistableUriPermission(uri, modes)
+            if (previous == null) prefs.edit().putInt("owned.$uri", modes).apply()
+            else if (prefs.contains("owned.$uri")) prefs.edit().putInt("owned.$uri", prefs.getInt("owned.$uri", 0) or modes).apply()
+            inFlight[uri] = (inFlight[uri] ?: 0) + 1
+        }
+        try {
+            operation()
+        } finally {
+            synchronized(lock) {
+                val remaining = inFlight.getValue(uri) - 1
+                if (remaining > 0) inFlight[uri] = remaining else inFlight.remove(uri)
+                releaseUnused(uri)
+            }
+        }
+    }
+
+    private fun releaseUnused(uri: Uri) {
+        val modes = prefs.getInt("owned.$uri", 0)
+        if (modes == 0 || inFlight.containsKey(uri) || prefs.all.any { (key, data) ->
+                key.startsWith("link.") && decode(data as? String)?.uri == uri
+            }) return
+        try {
+            resolver.releasePersistableUriPermission(uri, modes)
+        } catch (_: SecurityException) {
+            // A provider can revoke the grant before the user unlinks it.
+        }
+        prefs.edit().remove("owned.$uri").apply()
+    }
+
+    private companion object {
+        val lock = Any()
+        val inFlight = mutableMapOf<Uri, Int>()
+    }
+}
