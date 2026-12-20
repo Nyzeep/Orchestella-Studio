@@ -1,0 +1,151 @@
+package io.github.nyzeep.orchestella
+
+import android.content.ContentResolver
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import java.io.IOException
+
+/** Never convert a tree URI into a filesystem path. All child identifiers remain
+ * scoped to the selected grant. Provider metadata and directory order are untrusted. */
+internal class AndroidProjectTree(
+    private val resolver: ContentResolver,
+    private val tree: Uri,
+    private val valid: () -> Unit,
+) {
+    private val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+    private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
+        Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE)
+
+    private data class Node(val uri: Uri, val name: String, val directory: Boolean, val length: Long?)
+    private data class Scan(val files: ProjectFiles, val nodes: Map<String, Uri>)
+
+    private fun rows(parent: Uri, children: Boolean): List<Node> {
+        valid()
+        val id = DocumentsContract.getDocumentId(parent)
+        val query = if (children) DocumentsContract.buildChildDocumentsUriUsingTree(tree, id) else parent
+        val cursor = resolver.query(query, columns, null, null, null)
+            ?: throw ProjectProblem("无法读取目录，请检查存储设备和授权。")
+        return cursor.use {
+            val index = columns.map(it::getColumnIndexOrThrow)
+            val result = mutableListOf<Node>()
+            while (it.moveToNext()) {
+                valid()
+                if (result.size >= if (children) ProjectRules.COUNT else 1) {
+                    throw ProjectProblem("文件夹条目过多。请选用单独的小项目目录。")
+                }
+                val child = it.getString(index[0]) ?: throw IOException()
+                if (child.isEmpty() || child.length > 4096 || (!children && id != child)) throw IOException()
+                result += Node(
+                    DocumentsContract.buildDocumentUriUsingTree(tree, child),
+                    it.getString(index[1]) ?: throw IOException(),
+                    it.getString(index[2]) == Document.MIME_TYPE_DIR,
+                    if (it.isNull(index[3])) null else it.getLong(index[3]).takeIf { length -> length >= 0 },
+                )
+            }
+            if (it.extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+                it.extras.containsKey(DocumentsContract.EXTRA_ERROR)) {
+                throw ProjectProblem("文件提供方尚未完整列出目录，请稍后重试。")
+            }
+            result
+        }
+    }
+
+    fun folderName(): String = rows(root, false).single().also {
+        if (!it.directory) throw IOException()
+    }.name
+
+    private fun read(node: Node, max: Int): ByteArray {
+        valid()
+        if (node.length != null && node.length > max) throw PhoneDocuments.TooLarge()
+        return resolver.openInputStream(node.uri)?.use { PhoneDocuments.boundedBytes(it, max, node.length) }
+            ?: throw IOException()
+    }
+
+    fun snapshot(): ProjectFiles = scan(root).files
+
+    private fun scan(directory: Uri): Scan {
+        val files = linkedMapOf<String, ByteArray?>()
+        val nodes = mutableMapOf("" to directory)
+        val seen = mutableSetOf(directory)
+        var remaining = ProjectRules.TOTAL
+        fun visit(parent: Uri, prefix: String, level: Int) {
+            for (entry in rows(parent, true)) {
+                if (entry.name in setOf(".git", ".ssh", ".env") || entry.name.startsWith(".env.")) continue
+                if (level > ProjectRules.DEPTH || files.size >= ProjectRules.COUNT) {
+                    throw ProjectProblem("请选择最多 6 层、64 项的小项目。")
+                }
+                ProjectRules.checkName(entry.name)
+                val key = prefix + entry.name
+                if (key in nodes || !seen.add(entry.uri)) throw ProjectProblem("检测到重名项或循环引用。")
+                nodes[key] = entry.uri
+                if (entry.directory) {
+                    files[key] = null
+                    visit(entry.uri, "$key/", level + 1)
+                } else {
+                    if (remaining == 0 && entry.length != 0L) throw PhoneDocuments.TooLarge()
+                    val bytes = read(entry, minOf(remaining.coerceAtLeast(1), ProjectRules.EACH))
+                    remaining -= bytes.size
+                    files[key] = bytes
+                }
+            }
+        }
+        visit(directory, "", 1)
+        ProjectRules.check(files)
+        return Scan(files, nodes)
+    }
+
+    private fun create(parent: Uri, leaf: String, directory: Boolean, known: Collection<Uri>): Uri {
+        valid()
+        val raw = DocumentsContract.createDocument(
+            resolver, parent, if (directory) Document.MIME_TYPE_DIR else "application/octet-stream", leaf,
+        ) ?: throw IOException()
+        if (raw.scheme != tree.scheme || raw.authority != tree.authority) throw IOException()
+        val child = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getDocumentId(raw))
+        if (child in known) throw ProjectProblem("文件提供方返回了已有路径，已停止写入。")
+        val info = rows(child, false).single()
+        if (info.name != leaf || info.directory != directory || (!directory && (info.length ?: 0) > 0)) {
+            throw ProjectProblem("目标名称已占用或被系统更改，请检查目标文件夹。")
+        }
+        return child
+    }
+
+    private fun populate(directory: Uri, old: Scan, entries: ProjectFiles) {
+        val changes = ProjectRules.changes(old.files, entries)
+        val paths = old.nodes.toMutableMap()
+        for (path in changes) {
+            valid()
+            val bytes = entries[path]
+            val parent = paths.getValue(path.substringBeforeLast('/', ""))
+            val leaf = path.substringAfterLast('/')
+            val uri = paths[path]?.also {
+                val node = rows(it, false).single()
+                if (node.name != leaf || node.directory || !read(node, ProjectRules.EACH).contentEquals(old.files[path])) {
+                    throw ProjectProblem("手机文件在保存时已变化。请检查已写入的项目和备份。")
+                }
+            } ?: create(parent, leaf, bytes == null, paths.values).also { paths[path] = it }
+            if (bytes != null) {
+                valid()
+                (resolver.openOutputStream(uri, "wt") ?: throw IOException()).use { it.write(bytes) }
+                if (!read(rows(uri, false).single(), ProjectRules.EACH).contentEquals(bytes)) throw IOException()
+            }
+        }
+        if (ProjectRules.digest(scan(directory).files) != ProjectRules.digest(entries)) {
+            throw ProjectProblem("目录复核失败。请检查目标位置，保留原件后再试。")
+        }
+    }
+
+    fun export(name: String, files: ProjectFiles) {
+        ProjectRules.checkRoot(name)
+        ProjectRules.check(files)
+        if (rows(root, true).any { it.name.equals(name, ignoreCase = true) }) throw PhoneDocuments.Occupied()
+        val directory = create(root, name, true, listOf(root))
+        populate(directory, Scan(emptyMap(), mapOf("" to directory)), files)
+    }
+
+    fun update(expected: String, entries: ProjectFiles) {
+        val before = scan(root)
+        if (ProjectRules.digest(before.files) != expected) throw ProjectProblem("手机目录已变化，请重新比较。")
+        populate(root, before, entries)
+    }
+}
