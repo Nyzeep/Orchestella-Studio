@@ -147,17 +147,32 @@ public final class DesktopSessionCoordinator {
     }
 
     boolean hasConfirmedPresentation() {
-        return currentProof(presented);
+        Presented receipt = presented;
+        return currentProof(receipt) && receipt.client().isReady();
+    }
+
+    /** Each pumped STATUS starts with HELLO/PING. During that exchange the SAME authenticated
+     * bridge is briefly unavailable for commands. It has not retired the pixels on screen. */
+    private static boolean retainsDisplayBinding(DesktopControlClient client) {
+        BridgeClient raw = client.raw();
+        if (raw == null) return client.isReady();
+        String state = raw.readinessState();
+        return "ready".equals(state) || "reauthenticating".equals(state);
     }
 
     private boolean currentProof(Presented p) {
         boolean valid = p != null && p.link() != null && p.link() == session.displayChannel() && p.link().isConnected()
                 && (!session.requiresVerifiedCaptureGeneration() || p.transportEpoch() > 0)
                 && session.desktopTransportEpoch() == p.transportEpoch() && streamRevision.get() == p.revision()
-                && p.client().isReady() && isCurrentDisplay(session, p.client(), p.lifecycle());
+                && retainsDisplayBinding(p.client()) && isCurrentDisplay(session, p.client(), p.lifecycle());
         if (!valid && p != null) {
-            if (presented == p) presented = null;
-            if (locallyPresented == p) locallyPresented = null;
+            // A control bridge can be replaced without a display-channel callback. The
+            // already-confirmed gate will issue no second ticket for this capture. Require
+            // the same READY + fresh pixel check as for an explicit stream transition.
+            if ((presented == p || locallyPresented == p) && displayForeground
+                    && p.lifecycle() == displayGeneration && p.revision() == streamRevision.get()) {
+                onStreamDiscontinuity();
+            }
             HudStream stream = hudStream;
             if (stream != null && stream.scope() == p) hudStream = null;
             HudObservation o = observation;
@@ -173,7 +188,7 @@ public final class DesktopSessionCoordinator {
     long currentStreamRevision() { return streamRevision.get(); }
 
     /** Local display evidence for the control pill (not an input or runtime authorization). */
-    boolean hasCurrentPresentationEvidence() { return hasConfirmedPresentation() || currentProof(locallyPresented); }
+    boolean hasCurrentPresentationEvidence() { return currentProof(presented) || currentProof(locallyPresented); }
 
     /** AHB frames have no capture tag. Only count swaps after this stream's verified STATUS. */
     boolean isCurrentComposite(long timestampNs) {
