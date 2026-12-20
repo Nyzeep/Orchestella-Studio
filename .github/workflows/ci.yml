@@ -312,7 +312,7 @@ jobs:
           python3 -B - "$RUNNER_TEMP/standard-debug.apk" "$audit/target.apk" <<'PY'
           import sys
           import zipfile
-          binaries = {f"lib/arm64-v8a/liborchestella_{tool}.so" for tool in ("compat", "wc", "lua")}
+          binaries = {f"lib/arm64-v8a/liborchestella_{tool}.so" for tool in ("compat", "wc", "lua", "vkplot")}
           for path, expected in zip(sys.argv[1:], (set(), binaries)):
               with zipfile.ZipFile(path) as apk:
                   if binaries.intersection(apk.namelist()) != expected:

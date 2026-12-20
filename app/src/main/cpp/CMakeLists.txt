@@ -95,5 +95,6 @@ if(ORCHESTELLA_COMPAT_LAB AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND ANDROID_ABI 
         )
     endforeach()
     include(../../debug/cpp/userland.cmake)
+    include(../../debug/cpp/vulkan/plot.cmake)
 endif()
 

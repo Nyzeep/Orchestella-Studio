@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Bundle;
@@ -27,6 +28,8 @@ import androidx.test.uiautomator.UiObject2;
 import androidx.test.uiautomator.Until;
 import io.github.nyzeep.orchestella.audio.LowLatencyAudioPlayer;
 import io.github.nyzeep.orchestella.clipboard.ClipboardBridgeManager;
+import io.github.nyzeep.orchestella.compat.VulkanPlot;
+import io.github.nyzeep.orchestella.compat.VulkanSeries;
 import io.github.nyzeep.orchestella.runtime.contract.AudioStreamContract;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
@@ -190,6 +193,33 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         }
     }
 
+    // Readback only in the physical QA probe. The application presents the
+    // hardware bitmap itself and never maps the image into a CPU buffer.
+    private static boolean verifyPlot(String samples) throws ProbeFailure {
+        var data = VulkanSeries.Companion.parse(samples, false);
+        require(data != null && data.getValues().length == 3, "compat_plot_series");
+        var plot = VulkanPlot.INSTANCE;
+        require(plot.render(data, 0, 128, 2f, -1, 0) == null, "compat_plot_bounds");
+        Bitmap image = plot.render(data, 256, 128, 3f, 0xff00ff00, 0xff000000);
+        if (image == null) return false;
+        try {
+            require(image.getConfig() == Bitmap.Config.HARDWARE, "compat_plot_buffer");
+            Bitmap pixels = image.copy(Bitmap.Config.ARGB_8888, false);
+            require(pixels != null, "compat_plot_read");
+            try {
+                int peak = pixels.getPixel(128, 12);
+                int empty = pixels.getPixel(8, 12);
+                require(android.graphics.Color.green(peak) > 200
+                        && android.graphics.Color.green(empty) < 16, "compat_plot_pixels");
+                return true;
+            } finally {
+                pixels.recycle();
+            }
+        } finally {
+            image.recycle();
+        }
+    }
+
     private void executePipeline(JSONObject results) throws Exception {
         if ("compat".equals(phase)) {
             stage = "compat";
@@ -203,6 +233,11 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 require(lua.getExitCode() == 0 && lua.getOutput().contains("Lua 5.4.9"), "compat_lua");
                 var pipe = lab.execute("lua -e 'for i=1,5 do print(i) end' | wc -l");
                 require(pipe.getExitCode() == 0 && "5".equals(pipe.getOutput()), "compat_pipe");
+                var series = lab.execute("lua -e 'print(1, 9, 1)'");
+                require(series.getExitCode() == 0, "compat_plot_lua");
+                boolean hardwarePlot = verifyPlot(series.getOutput());
+                var filters = lab.execute("lua -e 'print(2) print(1) print(1)' | sort | uniq | head -n 1");
+                require(filters.getExitCode() == 0 && "1".equals(filters.getOutput()), "compat_filters");
                 var data = lab.execute("lua -e 'print(#input())' < /etc/os-release");
                 require(data.getExitCode() == 0 && "102".equals(data.getOutput()), "compat_stdin");
                 var limited = lab.execute("lua -e 'while true do end'");
@@ -216,6 +251,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 results.put("compat", new JSONObject().put("start_us", start.getElapsedUs())
                         .put("wc_us", wc.getElapsedUs()).put("bench_us", bench.getElapsedUs())
                         .put("path_rejected", true).put("lua_us", lua.getElapsedUs())
+                        .put("linux_filters", true).put("vulkan_plot_pixels", hardwarePlot)
                         .put("pipe_us", pipe.getElapsedUs()).put("input_bytes", 102)
                         .put("execution_limited", true).put("session_reusable", true));
             }
