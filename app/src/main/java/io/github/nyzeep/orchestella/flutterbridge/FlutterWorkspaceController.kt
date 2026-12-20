@@ -1280,7 +1280,7 @@ class FlutterWorkspaceController(
         snapshot
     }
 
-    private fun buildThemeTokens(capabilities: HostCapabilities): ThemeTokens {
+    internal fun buildThemeTokens(capabilities: HostCapabilities): ThemeTokens {
         val systemDark = hostPort.isSystemDark()
         val appTheme = themeStore.resolveForMode(systemDark)
         val pureBlack = appTheme.isDark && themeStore.uiPureBlack()
