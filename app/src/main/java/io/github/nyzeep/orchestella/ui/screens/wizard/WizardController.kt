@@ -242,6 +242,10 @@ class WizardController internal constructor(
     // 渲染
     // ------------------------------------------------------------------
 
+    // A Flutter host has no Compose recomposer. Notify it after the complete projection,
+    // including background preflight and deployment updates, reaches the main thread.
+    internal var onProjectionChanged: (() -> Unit)? = null
+
     /** 模型 + 事实 → 投影。所有命令路径的收尾都走这里。 */
     private fun render(suggestRam: Boolean = false) {
         val facts = currentFacts()
@@ -252,6 +256,7 @@ class WizardController internal constructor(
         } else {
             _state.value = projected
         }
+        onProjectionChanged?.invoke()
     }
 
     private fun currentFacts(): WizardFacts = WizardFacts(
