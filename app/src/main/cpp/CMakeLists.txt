@@ -81,7 +81,7 @@ target_link_libraries(orchestella_uml_shm
 
 # Opt-in debug experiment. These are standalone, position-independent Linux
 # executables packaged as native libraries for installation in nativeLibraryDir.
-# They have no dynamic loader, so all references must be resolved at link time.
+# They have no dynamic loader. musl's rcrt1 handles Lua's relative relocations.
 if(ORCHESTELLA_COMPAT_LAB AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND ANDROID_ABI STREQUAL "arm64-v8a")
     foreach(tool IN ITEMS compat wc)
         add_library(orchestella_${tool} SHARED ../../debug/cpp/${tool}.c)
@@ -94,5 +94,6 @@ if(ORCHESTELLA_COMPAT_LAB AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND ANDROID_ABI 
             -nostdlib -Wl,-e,_start,--as-needed,-z,defs,-z,max-page-size=16384
         )
     endforeach()
+    include(../../debug/cpp/userland.cmake)
 endif()
 

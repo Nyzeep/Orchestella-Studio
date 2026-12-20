@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.compat
 
 import android.app.Application
 import android.os.Bundle
+import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
@@ -54,20 +55,70 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     var cwd by mutableStateOf("/home")
         private set
     val history = mutableStateListOf<Pair<String, CompatResult>>()
+    var editing by mutableStateOf(false)
+        private set
+    var draft by mutableStateOf(CompatScript.EXAMPLE)
+    private var lastLoaded: String? = null
 
     init { submit(null) }
 
+    fun edit() {
+        if (busy || disconnected) return
+        if (lastLoaded != null && draft != lastLoaded) {
+            editing = true
+            return
+        }
+        busy = true
+        viewModelScope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) { session.execute("cat ${CompatScript.PATH}") }
+                draft = if (file.exitCode == 0) file.output else CompatScript.EXAMPLE
+                lastLoaded = draft
+                editing = true
+            } catch (_: IOException) {
+                session.close()
+                disconnected = true
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun leaveEditor() { editing = false }
+
+    fun runDraft() {
+        val write = CompatScript.writeCommand(draft) ?: return
+        if (busy || disconnected) return
+        editing = false
+        perform("lua ${CompatScript.PATH}", write)
+    }
+
     fun submit(command: String?) {
         if (busy || command != null && (disconnected || command.isBlank())) return
+        perform(command, null)
+    }
+
+    private fun perform(command: String?, write: String?) {
         busy = true
         if (disconnected) session = CompatSession(getApplication())
         disconnected = false
         viewModelScope.launch {
             try {
+                var saved = false
                 val result = withContext(Dispatchers.IO) {
+                    if (write != null) {
+                        val receipt = session.execute(write)
+                        if (receipt.exitCode != 0) return@withContext receipt
+                        saved = true
+                    }
                     if (command == null) session.start() else session.execute(command)
                 }
-                val prompt = if (command == null) "Linux ARM64" else "$cwd $ $command"
+                val prompt = when {
+                    command == null -> "Linux ARM64"
+                    write != null && !saved -> "无法保存 ${CompatScript.PATH}"
+                    else -> "$cwd $ $command"
+                }
+                if (saved) lastLoaded = draft
                 history.add(prompt to result)
                 while (history.size > 64) history.removeAt(0)
                 cwd = result.cwd
@@ -100,11 +151,16 @@ private fun Console(model: CompatConsoleModel, onBack: () -> Unit) {
         }
     }
     Column(Modifier.safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
+        if (model.editing) {
+            ScriptEditor(model)
+            return@Column
+        }
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text("轻量 Linux", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            TextButton(onClick = model::edit, enabled = ready) { Text("Lua 脚本") }
             TextButton(onClick = onBack) { Text("关闭会话") }
         }
-        Text("实验版 · 共享 Android 内核，仅支持内置命令和随包程序。文件保存在应用内。",
+        Text("实验版 · 共享 Android 内核。可运行随包工具和自己的 Lua 脚本，文件保存在应用内。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list,
             contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -124,7 +180,7 @@ private fun Console(model: CompatConsoleModel, onBack: () -> Unit) {
             Button(onClick = { model.submit(null) }) { Text("重新启动") }
         } else {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (sample in listOf("help", "uname -a", "ls /", "wc /etc/os-release", "bench")) {
+                for (sample in listOf("help", "lua -v", "ls /", "cat /etc/os-release | wc -w", "bench")) {
                     AssistChip(onClick = { model.submit(sample) }, enabled = ready,
                         label = { Text(sample, fontFamily = FontFamily.Monospace) })
                 }
@@ -144,4 +200,32 @@ private fun Console(model: CompatConsoleModel, onBack: () -> Unit) {
             }
         }
     }
+}
+
+@Composable
+private fun ColumnScope.ScriptEditor(model: CompatConsoleModel) {
+    BackHandler(onBack = model::leaveEditor)
+    val size = model.draft.toByteArray(Charsets.UTF_8).size
+    val valid = CompatScript.writeCommand(model.draft) != null
+    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        TextButton(onClick = model::leaveEditor) { Text("返回终端") }
+        Spacer(Modifier.weight(1f))
+        Button(onClick = model::runDraft, enabled = valid) { Text("保存并运行") }
+    }
+    OutlinedTextField(
+        value = model.draft,
+        onValueChange = { if (it.length <= 65536) model.draft = it },
+        label = { Text(CompatScript.PATH) },
+        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+        isError = !valid && model.draft.isNotEmpty(),
+        modifier = Modifier.fillMaxWidth().weight(1f),
+    )
+    Text(
+        "$size / ${CompatScript.MAX_BYTES} 字节 · 保存会覆盖此文件。仅运行可信脚本。",
+        style = MaterialTheme.typography.bodySmall,
+        color = if (size > CompatScript.MAX_BYTES) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(vertical = 8.dp),
+    )
 }

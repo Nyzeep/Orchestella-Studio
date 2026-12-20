@@ -168,8 +168,6 @@ final class W04ServerForwarding {
                 .bindAddress(PortForwardingRule.LAN_EXPOSED_ADDRESS).allowLanExposure(true).build();
         var udp = PortForwardingRule.builder().protocol(Protocol.UDP).hostPort(host).guestPort(ports[1])
                 .bindAddress(PortForwardingRule.LAN_EXPOSED_ADDRESS).allowLanExposure(true).build();
-        Path ready = cache.resolve("w04-lan-" + token);
-        Path ack = cache.resolve("w04-ack-" + token);
         engine.addRule(tcp);
         try {
             engine.addRule(udp);
@@ -177,19 +175,30 @@ final class W04ServerForwarding {
                 if (engine.boundAddress(tcp) == null || !engine.boundAddress(tcp).equals(engine.boundAddress(udp))) {
                     throw new IOException("lan_binding_unavailable");
                 }
-                // Only the USB test harness can acknowledge both byte-exact replies.
-                Files.write(ready, Integer.toString(host).getBytes(StandardCharsets.US_ASCII),
-                        java.nio.file.StandardOpenOption.CREATE_NEW);
-                for (int i = 0; i < 200 && !Files.isRegularFile(ack); ++i) Thread.sleep(100);
-                if (!Files.isRegularFile(ack)) throw new IOException("lan_client_timeout");
+                waitForHost(cache, token, host);
             } finally {
                 engine.removeRule(udp);
             }
         } finally {
             engine.removeRule(tcp);
+        }
+        if (engine.isApplied(tcp) || engine.isApplied(udp)) throw new IOException("lan_listener_still_active");
+    }
+
+    static void waitForHost(Path cache, String token, int host) throws Exception {
+        Path ready = cache.resolve("w04-lan-" + token);
+        Path ack = cache.resolve("w04-ack-" + token);
+        Path pending = cache.resolve("w04-pending-" + token);
+        try {
+            Files.write(pending, Integer.toString(host).getBytes(StandardCharsets.US_ASCII),
+                    java.nio.file.StandardOpenOption.CREATE_NEW);
+            Files.move(pending, ready, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            for (int i = 0; i < 200 && !Files.isRegularFile(ack); ++i) Thread.sleep(100);
+            if (!Files.isRegularFile(ack)) throw new IOException("lan_client_timeout");
+        } finally {
+            Files.deleteIfExists(pending);
             Files.deleteIfExists(ready);
             Files.deleteIfExists(ack);
         }
-        if (engine.isApplied(tcp) || engine.isApplied(udp)) throw new IOException("lan_listener_still_active");
     }
 }

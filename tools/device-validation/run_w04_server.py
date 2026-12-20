@@ -2,15 +2,22 @@
 
 The default tests local forwarding and Docker. --verify-lan additionally opens
 one random high port on the phone's private Wi-Fi for up to 20 seconds. Use a
-trusted network shared with the host. The only guest service is a one-shot echo.
+trusted network shared with the host. The guest responds only to the QA echo
+or serves a static per-run HTTP body when --service-reboot is selected.
 
 Requires a matching W04 debug APK + instrumentation APK and a disposable,
 provisioned Debian 13 full UML instance. The probe upgrades managed guest
 scripts, installs Docker if needed, tests and stops it, then shuts down the
 instance. --forward-only skips Docker checks but a minimal guest without
 Python still needs the packaged feature bootstrap.
+
+Use --service-reboot after the managed Docker check. It needs a previously
+validated Alpine image or cached rootfs and an enabled docker.service. It
+exercises a read-only HTTP container while the app is in the background,
+shuts the guest down, and checks automatic recovery with no second docker run.
 """
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -41,7 +48,7 @@ def verified_peer(adb):
     return str(peer.ip)
 
 
-def exchange(adb, peer, token, process):
+def exchange(adb, peer, token, process, service_reboot=False):
     deadline = time.monotonic() + 600
     while process.poll() is None and time.monotonic() < deadline:
         ready = subprocess.run([*adb, "shell", f"run-as {PACKAGE} cat cache/w04-lan-{token}"],
@@ -53,21 +60,52 @@ def exchange(adb, peer, token, process):
         if not 49152 <= port <= 65535:
             raise RuntimeError("Invalid QA listener")
         endpoint = peer, port
-        nonce = str(uuid.uuid4()).encode("ascii")
-        with socket.create_connection(endpoint, timeout=5) as stream:
-            stream.sendall(nonce)
-            with stream.makefile("rb") as reply:
-                if reply.read(40) != b"TCP:" + nonce:
-                    raise RuntimeError("Unexpected TCP reply")
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
-            datagram.settimeout(5)
-            datagram.connect(endpoint)
-            datagram.send(nonce)
-            if datagram.recv(64) != b"UDP:" + nonce:
-                raise RuntimeError("Unexpected UDP reply")
+        if service_reboot:
+            client = http.client.HTTPConnection(*endpoint, timeout=5)
+            try:
+                client.request("GET", "/")
+                response = client.getresponse()
+                if response.status != 200 or response.read(37) != ("w04-" + token).encode("ascii"):
+                    raise RuntimeError("Unexpected service response")
+            finally:
+                client.close()
+        else:
+            nonce = str(uuid.uuid4()).encode("ascii")
+            with socket.create_connection(endpoint, timeout=5) as stream:
+                stream.sendall(nonce)
+                with stream.makefile("rb") as reply:
+                    if reply.read(40) != b"TCP:" + nonce:
+                        raise RuntimeError("Unexpected TCP reply")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as datagram:
+                datagram.settimeout(5)
+                datagram.connect(endpoint)
+                datagram.send(nonce)
+                if datagram.recv(64) != b"UDP:" + nonce:
+                    raise RuntimeError("Unexpected UDP reply")
         subprocess.run([*adb, "shell", f"run-as {PACKAGE} touch cache/w04-ack-{token}"], check=True, timeout=5)
         return True
     return False
+
+
+def valid_receipt(phases, service_reboot, verify_lan, forward_only):
+    def stopped(name):
+        receipt = phases.get(name, {})
+        return receipt.get("stopped") is True and receipt.get("forced") is False
+
+    if not stopped("stop"):
+        return False
+    if service_reboot:
+        service = phases.get("service", {})
+        return (stopped("first_stop")
+                and all(service.get(k) is True for k in ("initial_http", "new_kernel", "same_container",
+                                                         "same_volume", "recovered_http", "cleaned"))
+                and service.get("background_checks") == 6 and service.get("background_ms", 0) >= 15000
+                and (not verify_lan or (service.get("lan_http") is True and service.get("lan_stayed_closed") is True)))
+    forwarding = phases.get("forwarding", {})
+    return (all(forwarding.get(k) is True for k in ("tcp_round_trip", "udp_round_trip",
+                                                    "same_host_port", "listeners_revoked"))
+            and (not verify_lan or forwarding.get("lan_tcp_udp") is True)
+            and (forward_only or phases.get("docker", {}).get("container_port") is True))
 
 
 def main():
@@ -75,7 +113,9 @@ def main():
     parser.add_argument("--adb", default=os.environ.get("ADB", "adb"))
     parser.add_argument("--instance-id", type=uuid.UUID, required=True)
     parser.add_argument("--verify-lan", action="store_true")
-    parser.add_argument("--forward-only", action="store_true")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--forward-only", action="store_true")
+    scope.add_argument("--service-reboot", action="store_true")
     args = parser.parse_args()
     adb = [args.adb, "-d"]
     peer = verified_peer(adb) if args.verify_lan else None
@@ -83,10 +123,11 @@ def main():
     command = [*adb, "shell", "am", "instrument", "-w", "-r", "-e", "phase", "server",
                "-e", "run_token", token, "-e", "instance_id", str(args.instance_id),
                "-e", "verify_lan", str(args.verify_lan).lower(),
-               "-e", "forward_only", str(args.forward_only).lower(), RUNNER]
+               "-e", "forward_only", str(args.forward_only).lower(),
+               "-e", "service_reboot", str(args.service_reboot).lower(), RUNNER]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
         try:
-            lan_ok = not peer or exchange(adb, peer, token, process)
+            lan_ok = not peer or exchange(adb, peer, token, process, args.service_reboot)
             output, _ = process.communicate(timeout=2400)
         except BaseException:
             process.kill()
@@ -96,12 +137,8 @@ def main():
     if result.get("run_token") != token or result.get("phase") != "server":
         raise RuntimeError("Missing or stale W04 receipt")
     phases = result.get("phases", {})
-    forwarding = phases.get("forwarding", {})
     valid = (process.returncode == 0 and result.get("status") == "ok" and lan_ok
-             and all(forwarding.get(k) is True for k in ("tcp_round_trip", "udp_round_trip", "listeners_revoked"))
-             and (not peer or forwarding.get("lan_tcp_udp") is True)
-             and (args.forward_only or phases.get("docker", {}).get("container_port") is True)
-             and phases.get("stop", {}).get("stopped") is True and not phases["stop"].get("forced"))
+             and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only))
     print(json.dumps({"passed": valid, "phases": phases, "stage": result.get("failed_stage"),
                       "error": result.get("error")}, ensure_ascii=True))
     return 0 if valid else 1

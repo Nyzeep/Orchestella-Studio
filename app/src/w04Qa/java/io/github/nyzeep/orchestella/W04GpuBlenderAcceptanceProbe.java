@@ -104,7 +104,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     private static final Set<String> VALID_PHASES = Set.of(
             "all", "driver_truth", "paired_bench", "blender", "stress_fault",
-            "host_present", "host_composite_ab", "host_composite_soak", "host_composite_scene");
+            "host_present", "host_composite_ab", "host_composite_soak", "host_composite_scene",
+            "host_composite_window");
 
     private static final String[] UML_PROC_MARKERS = {
         "libuml_kernel", "libuml_stub", "libuml_net", "libuml_passt"
@@ -263,6 +264,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 runHostPresent(results);
             } else if ("host_composite_scene".equals(phase)) {
                 results.put(phase, runHostCompositeScene());
+            } else if ("host_composite_window".equals(phase)) {
+                results.put(phase, runHostCompositeWindow());
             } else if ("host_composite_ab".equals(phase)) {
                 runHostCompositeAb(results, payload);
             } else if ("host_composite_soak".equals(phase)) {
@@ -891,6 +894,105 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     private static String sceneFailureCode(String text) {
         Matcher error = Pattern.compile("GFX_FAIL_([a-zA-Z0-9_]+)").matcher(text);
         return error.find() ? error.group(1) : "timeout";
+    }
+
+    private void stageWindowArtifact(String dir, String name) throws Exception {
+        String digest = arguments.getString("window_" + name + "_sha256", "");
+        Path cache = target.getCacheDir().toPath().resolve("gfx-window-" + name + ".gz");
+        require(digest.matches("[0-9a-f]{64}") && Files.isRegularFile(cache)
+                && !Files.isSymbolicLink(cache) && Files.size(cache) <= 131072, "window_" + name);
+        byte[] bytes = Files.readAllBytes(cache);
+        require(W04ProcSampler.sha256Hex(bytes).equals(digest), "window_digest_" + name);
+        stageGuestBinaryFile(dir + "/" + name + ".gz", bytes, "0644", digest);
+    }
+
+    /** One unmodified application. labwc supplies the fullscreen configure and focus changes.
+     * Only this launch sees the temporary driver. The installed guest ICD is left untouched. */
+    private JSONObject runHostCompositeWindow() throws Exception {
+        stage = "window_preflight";
+        long daemon = session.getGpuDaemonPid();
+        HostCompositorBridge bridge = session.hostCompositorBridge();
+        require(daemon > 0 && bridge != null && bridge.isSocketListening(), "window_gpu");
+        require(session.displayChannel() instanceof UmlDisplaySession, "window_display");
+        UmlDisplaySession display = (UmlDisplaySession) session.displayChannel();
+        require(display.isShmActive() && !display.wasShmFallbackTriggered(), "window_requires_shm");
+        DesktopActivity owner = activities.desktop;
+        WaylandSurfaceView view = owner.surfaceControllerForQa().view();
+        DoubleBufferedRenderer renderer = view.getController().getRenderer();
+        ViewportAspectCalculator.ViewportMapping mapping = onUi(() ->
+                renderer.presentedViewport(view.getWidth(), view.getHeight()));
+        require(mapping != null, "window_viewport");
+        int w = mapping.contentWidth(), h = mapping.contentHeight();
+        String dir = "/run/orchestella/w04-window-" + runToken;
+        String output = "$XDG_RUNTIME_DIR/orchestella/w04-window-" + runToken + ".log";
+        W04GuestShell.CommandResult check = guestShell.run(
+                "grep -q 'ORCHESTELLA/LAYERS 1' /usr/local/lib/orchestella/display-relay.py "
+                        + "&& command -v foot && command -v gzip && command -v python3 "
+                        + "&& (command -v vkcube-wayland || command -v vkcube) "
+                        + "&& mkdir -m 0755 " + dir, 5000);
+        require(check.completed() && check.exitCode() == 0, "window_dependencies");
+        String cube = check.output().contains("vkcube-wayland") ? "vkcube-wayland" : "vkcube --wsi wayland";
+        try {
+            stage = "window_stage";
+            stageWindowArtifact(dir, "icd");
+            stageWindowArtifact(dir, "launcher");
+            String json = "{\"file_format_version\":\"1.0.0\",\"ICD\":{\"library_path\":\""
+                    + dir + "/icd.so\",\"api_version\":\"1.3.0\"}}";
+            W04GuestShell.CommandResult unpack = guestShell.run(
+                    "(cd " + dir + " && umask 022 && ulimit -f 512 && gzip -dc icd.gz > icd.so "
+                            + "&& gzip -dc launcher.gz > window.py && printf '%s' '" + json + "' > icd.json)",
+                    10_000);
+            require(unpack.completed() && unpack.exitCode() == 0, "window_unpack");
+            stage = "window_launch";
+            HostCompositorBridge.Stats before = bridge.getStats();
+            require(before.activeLayers() == 0, "window_existing_layers");
+            String launch = "umask 077; export VK_ICD_FILENAMES=" + dir + "/icd.json "
+                    + "VK_DRIVER_FILES=" + dir + "/icd.json; "
+                    + "setsid -f timeout -k 3 45 python3 -IB " + dir + "/window.py --exercise "
+                    + w + " " + h + " " + cube + " --width " + w + " --height " + h
+                    + " </dev/null >" + output + " 2>&1; "
+                    + "i=0; while [ $i -lt 100 ]; do grep -q '^GFX_READY' " + output + " && exit 0; "
+                    + "grep -q '^GFX_FAIL' " + output + " && break; i=$((i+1)); sleep .1; done; "
+                    + "tail -c 256 " + output + "; exit 1";
+            W04GuestShell.CommandResult started = guestShell.run(asDesktopUserWithGfx(false, launch), 20_000);
+            require(started.completed() && started.exitCode() == 0,
+                    "window_start_" + sceneFailureCode(started.output()));
+            stage = "window_map";
+            display.reconnectSceneLayers();
+            int changes = new W04WindowSamples(view, mapping).observe(bridge, before.compositeFrames());
+            stage = "window_revoke";
+            W04GuestShell.CommandResult done = guestShell.run(W04GuestShell.asDesktopUser(
+                    "i=0; while [ $i -lt 120 ]; do grep -Eq '^GFX_(WINDOW_OK|FAIL)' " + output
+                            + " && break; i=$((i+1)); sleep .1; done; tail -c 512 " + output), 18_000);
+            Matcher active = Pattern.compile("GFX_ACTIVE (\\d+) (\\d+) (\\d+)").matcher(done.output());
+            Matcher ok = Pattern.compile("GFX_REVOKED\\s+GFX_WINDOW_OK (\\d+)").matcher(done.output());
+            require(done.completed() && active.find(), "window_map_" + sceneFailureCode(done.output()));
+            require(Integer.parseInt(active.group(1)) == w && Integer.parseInt(active.group(2)) == h
+                    && Integer.parseInt(active.group(3)) > 0, "window_extent");
+            require(ok.find() && Integer.parseInt(ok.group(1)) >= 3,
+                    "window_revoke_" + sceneFailureCode(done.output()));
+            await(() -> bridge.getStats().activeLayers() == 0, 5000, "window_stale_layer");
+            HostCompositorBridge.Stats after = bridge.getStats();
+            require(session.getGpuDaemonPid() == daemon && activities.desktop == owner
+                    && session.hostCompositorBridge() == bridge && !activities.desktopPaused
+                    && display.isShmActive() && !display.wasShmFallbackTriggered(), "window_generation");
+            require(after.ahbErrors() == before.ahbErrors() && after.ahbCacheHits() > before.ahbCacheHits()
+                    && after.compositeFrames() >= before.compositeFrames() + 4, "window_ahb");
+            require(changes >= 2, "window_pixels");
+            return new JSONObject().put("scene_source", "labwc_xdg_fullscreen").put("client", cube)
+                    .put("width", w).put("height", h).put("pixel_changes", changes)
+                    .put("initial_shm_commits", Integer.parseInt(active.group(3)))
+                    .put("unfocused_shm_commits", Integer.parseInt(ok.group(1)))
+                    .put("final_layers", after.activeLayers())
+                    .put("composite_frames", after.compositeFrames() - before.compositeFrames())
+                    .put("ahb_cache_hits", after.ahbCacheHits() - before.ahbCacheHits())
+                    .put("ahb_errors", after.ahbErrors() - before.ahbErrors());
+        } finally {
+            bridge.clearSceneLayers();
+            guestShell.run("rm -f " + dir + "/icd.gz " + dir + "/launcher.gz " + dir + "/icd.so "
+                    + dir + "/window.py " + dir + "/icd.json; rmdir " + dir + "; "
+                    + W04GuestShell.asDesktopUser("rm -f " + output), 5000);
+        }
     }
 
     /**

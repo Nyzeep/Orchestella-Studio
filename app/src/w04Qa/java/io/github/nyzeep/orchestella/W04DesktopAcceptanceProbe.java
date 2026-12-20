@@ -167,7 +167,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             result.putString("w04_desktop_result", payload.toString());
             finish(Activity.RESULT_OK, result);
         } catch (Exception failure) {
-            String errorLabel = failure instanceof ProbeFailure
+            String errorLabel = failure instanceof ProbeFailure || failure instanceof W04ServiceContinuity.Failure
                     ? failure.getMessage()
                     : failure.getClass().getSimpleName();
             Log.w(TAG, "probe failed stage=" + stage + " error=" + errorLabel);
@@ -199,11 +199,25 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 var wc = lab.execute("wc /etc/os-release");
                 require(wc.getExitCode() == 0 && wc.getOutput().trim().matches("3\\s+7\\s+102(\\s+.*)?"), "compat_wc");
                 require(lab.execute("cat /../../proc/self/status").getExitCode() != 0, "compat_path");
+                var lua = lab.execute("lua -v");
+                require(lua.getExitCode() == 0 && lua.getOutput().contains("Lua 5.4.9"), "compat_lua");
+                var pipe = lab.execute("lua -e 'for i=1,5 do print(i) end' | wc -l");
+                require(pipe.getExitCode() == 0 && "5".equals(pipe.getOutput()), "compat_pipe");
+                var data = lab.execute("lua -e 'print(#input())' < /etc/os-release");
+                require(data.getExitCode() == 0 && "102".equals(data.getOutput()), "compat_stdin");
+                var limited = lab.execute("lua -e 'while true do end'");
+                require(limited.getExitCode() == 124, "compat_execution_limit");
+                require(lab.execute("lua -e 'assert(os == nil and io == nil and package == nil)'")
+                        .getExitCode() == 0, "compat_no_os");
+                require(lab.execute("lua -e 'print(6*7)' > /etc/os-release").getExitCode() != 0,
+                        "compat_readonly");
                 var bench = lab.execute("bench");
                 require(bench.getExitCode() == 0, "compat_bench");
                 results.put("compat", new JSONObject().put("start_us", start.getElapsedUs())
                         .put("wc_us", wc.getElapsedUs()).put("bench_us", bench.getElapsedUs())
-                        .put("path_rejected", true));
+                        .put("path_rejected", true).put("lua_us", lua.getElapsedUs())
+                        .put("pipe_us", pipe.getElapsedUs()).put("input_bytes", 102)
+                        .put("execution_limited", true).put("session_reusable", true));
             }
             return;
         }
@@ -231,9 +245,19 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             }
             if ("server".equals(phase)) {
                 require(!requestedInstanceId.isEmpty(), "explicit_server_instance_required");
+                boolean reboot = Boolean.parseBoolean(arguments.getString("service_reboot", "false"));
+                boolean verifyLan = Boolean.parseBoolean(arguments.getString("verify_lan", "false"));
+                if (reboot) {
+                    require(!skipStop && !Boolean.parseBoolean(arguments.getString("forward_only", "false")),
+                            "service_reboot_incompatible_options");
+                }
                 results.put("boot", ensureDesktopReady());
                 stage = "server_relay";
                 results.put("legacy_relay_refreshed", W04ServerForwarding.refreshLegacyRelay(guestShell));
+                if (reboot) {
+                    verifyServiceReboot(results, verifyLan);
+                    return;
+                }
                 // A minimal Debian root may not have Python until the managed
                 // feature bootstrap completes. Do not install a second stack.
                 var python = guestShell.run("command -v python3", 5_000L);
@@ -242,7 +266,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 JSONObject forwarding = new JSONObject();
                 results.put("forwarding", forwarding);
                 W04ServerForwarding.verify(session, guestShell, forwarding);
-                if (Boolean.parseBoolean(arguments.getString("verify_lan", "false"))) {
+                if (verifyLan) {
                     stage = "server_lan";
                     W04ServerForwarding.verifyLan(session, guestShell, target.getCacheDir().toPath(), runToken);
                     forwarding.put("lan_tcp_udp", true);
@@ -1875,6 +1899,49 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     }
 
     // ------------------------------------------------------------------ Helpers
+
+    private void verifyServiceReboot(JSONObject results, boolean verifyLan) throws Exception {
+        Path files = target.getFilesDir().toPath();
+        var store = new InstanceLifecycle.FileStore(files.resolve("instances"));
+        Path root = store.load(instanceId).rootVolume();
+        var status = new JSONObject();
+        results.put("service", status);
+        try (var service = new W04ServiceContinuity(instanceId, files, runToken, status)) {
+            stage = "service_deploy";
+            service.deploy(session, guestShell);
+            if (verifyLan) {
+                stage = "service_lan";
+                service.verifyLan(target.getCacheDir().toPath(), runToken);
+            }
+            stage = "service_background";
+            require(device.pressHome(), "home_failed");
+            await(() -> !target.getPackageName().equals(device.getCurrentPackageName()), UI_TIMEOUT_MS,
+                    "did_not_background");
+            service.backgroundChecks();
+            var previous = session;
+            var stopped = stopInstanceCleanly();
+            results.put("first_stop", stopped);
+            require(!stopped.getBoolean("forced"), "service_forced_stop");
+            stage = "service_release";
+            await(() -> {
+                try {
+                    return store.load(instanceId).state() == InstanceLifecycle.State.STOPPED
+                            && !previous.isRuntimeAlive() && !InstanceLaunchGuard.isInFlight(instanceId)
+                            && UmlInstanceLauncher.areLeasesReleased(instanceId, root);
+                } catch (IOException transientError) {
+                    return false;
+                }
+            }, 30_000L, "service_release_timeout");
+            session = null;
+            holder = null;
+            guestShell = null;
+            results.put("second_boot", ensureDesktopReady());
+            stage = "service_recovery";
+            require(session != previous, "same_runtime");
+            service.verifyColdBoot(session, guestShell);
+            stage = "service_cleanup";
+        }
+    }
 
     private void prepareDocker() throws Exception {
         BridgeClient bridge = session.bridgeClient();

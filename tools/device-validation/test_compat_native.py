@@ -1,6 +1,6 @@
-"""Exercise both debug ELF targets as a regular user on Linux arm64.
+"""Exercise the debug ELF targets as a regular user on Linux arm64.
 
-After building the two targets, point ORCHESTELLA_COMPAT_BIN_DIR at their
+After building all three targets, point ORCHESTELLA_COMPAT_BIN_DIR at their
 trusted CMake output directory. An x86 Linux host with arm64 binfmt support
 can also check behavior. Timings on an emulator are not device evidence.
 """
@@ -27,6 +27,7 @@ class CompatNativeTest(unittest.TestCase):
         self.bin = Path(BIN_DIR).resolve()
         self.shell = self.bin / "liborchestella_compat.so"
         self.wc = self.bin / "liborchestella_wc.so"
+        self.lua = self.bin / "liborchestella_lua.so"
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.base = Path(self.tmp.name)
@@ -56,7 +57,7 @@ class CompatNativeTest(unittest.TestCase):
         return replies
 
     def test_arm64_elfs_have_no_interpreter_and_support_16k_pages(self):
-        for program in (self.shell, self.wc):
+        for program in (self.shell, self.wc, self.lua):
             elf = program.read_bytes()
             self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
             self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))  # ET_DYN, EM_AARCH64
@@ -70,9 +71,83 @@ class CompatNativeTest(unittest.TestCase):
                     self.assertGreaterEqual(segment[7], 16384)
                     self.assertNotEqual(segment[1] & 3, 3)  # never writable + executable
                 if segment[0] == 2:  # PT_DYNAMIC
-                    tags = {tag for tag, _ in struct.iter_unpack(
+                    tags = {tag: val for tag, val in struct.iter_unpack(
                         "<QQ", elf[segment[2]:segment[2] + segment[5]])}
-                    self.assertFalse(tags & {1, 7, 17, 23, 36})  # NEEDED, RELA, REL, JMPREL, RELR
+                    self.assertFalse(tags.keys() & {1, 17, 22, 23, 36})  # NEEDED, REL, TEXTREL, JMPREL, RELR
+                    if program != self.lua:
+                        self.assertNotIn(7, tags)  # No RELA in freestanding programs
+                        continue
+                    # musl rcrt1 handles only local relative relocations here.
+                    self.assertEqual(tags[9], 24)
+                    self.assertEqual(tags[8], tags[0x6ffffff9] * 24)
+                    for _, info, _ in struct.iter_unpack("<QQq", elf[tags[7]:tags[7] + tags[8]]):
+                        self.assertEqual(info, 1027)  # R_AARCH64_RELATIVE
+
+    def test_lua_standalone_and_notices(self):
+        self.assertIn(b"Lua 5.4.9", self.run_binary(self.lua, "-v"))
+        notices = self.run_binary(self.lua, "--license")
+        for phrase in (b"Lua.org, PUC-Rio", b"Rich Felker", b"Arm Limited", b"Sun Microsystems"):
+            self.assertIn(phrase, notices)
+        self.assertEqual(self.run_binary(self.lua, "-e", "print(6*7)"), b"42\n")
+        self.assertEqual(self.run_binary(self.lua, "-", data=b"print(_VERSION)"), b"Lua 5.4\n")
+
+    def test_lua_text_files_arguments_redirects_and_pipe(self):
+        script = 'local n=0\nfor i=1,tonumber(arg[1]) do n=n+i end\nprint("和="..n)\n'
+        guest_home = self.session("pwd")[0][1]
+        results = self.session(
+            f"writehex {guest_home}/sum.lua " + script.encode().hex(),
+            "lua sum.lua 10", f"lua {guest_home}/sum.lua 100 > /tmp/total", "cat /tmp/total",
+            "echo 'hello world' > 'my file'",
+            "lua -e 'print(input():upper())' < 'my file' | wc -w > count",
+            "cat count", "lua -e 'for i=1,5 do print(i) end' | wc -l",
+            "echo 'print(#input())' > size.lua", "lua size.lua < 'my file'",
+            "cat 'my file' | wc -c", "echo 'a | b > c' | wc -w", "pwd",
+        )
+        self.assertEqual([r[0] for r in results], [0] * len(results), results)
+        self.assertEqual([r[2] for r in results],
+                         [b"", "和=55\n".encode(), b"", "和=5050\n".encode(), b"",
+                          b"", b"2\n", b"5\n", b"", b"12\n", b"12\n", b"5\n", b"/home"])
+        self.assertEqual(self.session("lua sum.lua 2")[0][2], "和=3\n".encode())
+
+    def test_lua_limits_preserve_session_and_output_file(self):
+        results = self.session(
+            "echo preserve > out",
+            "lua -e 'while true do end' > out",
+            "lua -e 'print(string.rep(\"x\", 16 * 1024 * 1024))' > out",
+            "lua -e 'print(string.rep(\"x\",65536))' > out",
+            "lua -e 'print(string.rep(\"x\",65535))' | wc -c",
+            "lua -e 'not valid Lua' > out", "cat out", "pwd",
+        )
+        self.assertEqual([r[0] for r in results], [0, 124, 1, 1, 0, 1, 0, 0])
+        self.assertEqual(results[4][2], b"65536\n")
+        self.assertIn(b"script", results[5][2])
+        self.assertEqual(results[6][2], b"preserve\n")
+        self.assertEqual(results[7][2], b"/home")
+
+    def test_lua_has_no_shell_modules_file_api_or_binary_loading(self):
+        self.session()
+        home = self.root / "home"
+        (home / "bytecode").write_bytes(b"\x1bLua\x54\x00")
+        (home / "oversize").write_bytes(b" " * 65537)
+        results = self.session(
+            "lua -e 'assert(not io and not os and not package and not load and not require); "
+            "assert(not dofile and not loadfile and not string.dump and not debug); print(\"ok\")'",
+            "lua bytecode", "lua oversize", "lua -e 'print(1)' < oversize",
+            "lua -e 'os.execute(\"id\")'", "lua -e 'print(1)' | sh",
+            "lua -e 'print(1)' | wc -x", "lua --input", "lua /etc/os-release", "pwd",
+        )
+        self.assertEqual([r[0] for r in results], [0, 1, 1, 1, 1, 2, 2, 2, 1, 0])
+        self.assertEqual(results[0][2], b"ok\n")
+        self.assertIn(b"binary", results[1][2])
+
+    def test_editor_rejects_invalid_hex_before_opening_file(self):
+        commands = ["writehex keep '" + payload + "'" for payload in
+                    ("", "1", "gg", "ff00", "41" * 1901)]
+        results = self.session("echo initial > keep", *commands, "cat keep",
+                               "writehex valid " + "4A" * 1900, "wc -c valid")
+        self.assertEqual([r[0] for r in results], [0, 2, 2, 2, 2, 2, 0, 0, 0])
+        self.assertEqual(results[-3][2], b"initial\n")
+        self.assertEqual(results[-1][2], b"1900\n")
 
     def test_wc_without_shell_or_android(self):
         # A word spans two reads. Count bytes (not Unicode code points).
@@ -108,6 +183,9 @@ class CompatNativeTest(unittest.TestCase):
             "cat link", "cat dir/outside", "wc hardlink", "echo change > link",
             "echo change > dir/outside", "echo change > hardlink", "cd ../../",
             "cat /../outside", "echo change > /etc/os-release", "mkdir /other",
+            "lua link", "lua hardlink", "lua dir/outside", "lua -e 'print(input())' < link",
+            "lua -e 'print(1)' > hardlink", "writehex dir/outside 41",
+            "lua -e 'print(1)' | wc -l > link", "lua -e 'print(1)' > /etc/os-release",
         )
         for status, cwd, _ in results:
             self.assertNotEqual(status, 0)
@@ -121,13 +199,13 @@ class CompatNativeTest(unittest.TestCase):
         self.run_binary(self.shell, rc=1)
         self.assertEqual(list(outside.iterdir()), [])
 
-    def test_missing_wc_never_falls_back_to_host(self):
-        # Start the trusted test shell under an alias with no sibling wc.
+    def test_missing_tool_never_falls_back_to_host(self):
+        # Start the trusted test shell under an alias with no sibling tools.
         alias = self.base / self.shell.name
         alias.symlink_to(self.shell)
         self.shell = alias
-        results = self.session("wc /etc/os-release", "pwd")
-        self.assertEqual([r[0] for r in results], [126, 0])
+        results = self.session("wc /etc/os-release", "lua -v", "echo hi | wc -c", "pwd")
+        self.assertEqual([r[0] for r in results], [126, 126, 126, 0])
 
     def test_owner_and_path_limits(self):
         results = self.session(

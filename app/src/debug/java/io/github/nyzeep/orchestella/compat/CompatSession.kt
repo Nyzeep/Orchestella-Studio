@@ -37,7 +37,8 @@ class CompatSession(context: Context) : Closeable {
         val dir = app.applicationInfo.nativeLibraryDir ?: throw IOException("No native library directory")
         val shell = File(dir, "liborchestella_compat.so")
         val wc = File(dir, "liborchestella_wc.so")
-        if (!shell.isAbsolute || !shell.canExecute() || !wc.canExecute()) {
+        val lua = File(dir, "liborchestella_lua.so")
+        if (!shell.isAbsolute || !shell.canExecute() || !wc.canExecute() || !lua.canExecute()) {
             throw IOException("Packaged arm64 Linux commands are unavailable")
         }
         // Only executables installed with this APK. No host shell, PATH lookup,

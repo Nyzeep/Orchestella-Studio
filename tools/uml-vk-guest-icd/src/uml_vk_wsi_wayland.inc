@@ -11,6 +11,9 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
+#ifdef ORCHESTELLA_QA_WINDOW
+#include "uml_vk_qa_window.h"
+#endif
 
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001u
@@ -282,6 +285,9 @@ typedef struct IcdSwapchain {
     bool                wl_active;
     bool                force_opaque_alpha;
     bool                comp_present;
+#ifdef ORCHESTELLA_QA_WINDOW
+    QaWindow            window;
+#endif
     uint64_t            surface_id;
     uint32_t            comp_busy_mask;
     uint32_t            comp_slot_busy_mask;
@@ -751,7 +757,13 @@ static VkResult wsi_comp_surface_ctrl(IcdSwapchain *sc, uint32_t ctrl_op) {
     rb_i32(&req, 0); rb_i32(&req, 0); rb_i32(&req, (int32_t)sc->width); rb_i32(&req, (int32_t)sc->height);
     rb_i32(&req, 0); rb_i32(&req, 0); rb_i32(&req, 0); rb_i32(&req, 0); /* auto-fit dst */
     rb_u32(&req, 0u);    /* transform */
+#ifdef ORCHESTELLA_QA_WINDOW
+    /* Never draw a detached window at auto-fit coordinates. Only an active
+     * LAYERS scene can override its invisible per-buffer default. */
+    rb_u32(&req, 0u);
+#else
     rb_u32(&req, 1000u); /* alpha_milli */
+#endif
     RemBuf resp;
     rb_init(&resp, 16u);
     VkResult vr = icd_dev_rpc(sc->dev, OP_COMPOSITOR_SURFACE_CTRL, 0u, &req, &resp, NULL);
@@ -818,6 +830,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
     sc->comp_present = dev->host_composite_enabled &&
                        (pCreateInfo->imageArrayLayers == 1u) &&
                        width <= VKREM_COMP_MAX_EDGE && height <= VKREM_COMP_MAX_EDGE;
+#ifdef ORCHESTELLA_QA_WINDOW
+    sc->window.fd = qa_window_fd();
+    sc->comp_present = sc->comp_present && sc->wl_active && want_opaque && sc->window.fd >= 0;
+#endif
     if (sc->comp_present) {
         uint32_t seq = atomic_fetch_add(&g_wsi_surface_seq, 1u);
         sc->surface_id = (((uint64_t)(uint32_t)getpid()) << 32) | (uint64_t)(seq ? seq : 1u);
@@ -1065,7 +1081,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
         uint32_t wcnt = (i == 0u) ? pPresentInfo->waitSemaphoreCount : 0u;
         if (wcnt > VKREM_MAX_SEMAPHORES) wcnt = VKREM_MAX_SEMAPHORES;
 
-        if (sc->comp_present && sc->surface_id != 0u) {
+        bool direct = sc->comp_present && sc->surface_id != 0u;
+#ifdef ORCHESTELLA_QA_WINDOW
+        /* Real SHM commits map the ordinary application's actual wl_surface.
+         * Only promote after its active fullscreen configure was acknowledged.
+         * Once revoked, retire this swapchain and continue via the normal WSI. */
+        if (direct && !qa_window_allowed(&sc->window, sc->surface_id)) {
+            direct = false;
+            if (sc->comp_direct_frames) {
+                (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
+                sc->comp_present = false;
+                sc->surface_id = 0u;
+            }
+        }
+#endif
+        if (direct) {
             VkResult cvr = VK_SUCCESS;
             uint32_t comp_rflags = 0u;
             uint32_t retired_mask = 0u;
@@ -1123,6 +1153,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             }
             rb_free(&cresp);
             if (cvr == VK_SUCCESS) {
+#ifdef ORCHESTELLA_QA_WINDOW
+                /* Deliver pending Wayland state and frame requests even while
+                 * the pixel data travels exclusively through the host. */
+                g_wl.proxy_marshal((struct wl_proxy *)sc->wl.surface, WL_SURFACE_COMMIT_OP);
+                (void)g_wl.display_flush(sc->wl.display);
+#endif
                 pthread_mutex_unlock(&sc->lock);
                 if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_SUCCESS;
                 continue;
@@ -1292,6 +1328,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             }
             g_wl.proxy_marshal(ws, WL_SURFACE_COMMIT_OP);
             (void)g_wl.display_flush(sc->wl.display);
+#ifdef ORCHESTELLA_QA_WINDOW
+            if (sc->comp_present && !sc->window.offered) {
+                uint32_t (*proxy_id)(struct wl_proxy *) = dlsym(g_wl.lib, "wl_proxy_get_id");
+                if (!proxy_id || !qa_window_offer(&sc->window, sc->surface_id, proxy_id(ws),
+                                                   sc->width, sc->height)) {
+                    (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
+                    sc->surface_id = 0u;
+                    sc->comp_present = false;
+                }
+            }
+#endif
         }
         pthread_mutex_unlock(&sc->lock);
 

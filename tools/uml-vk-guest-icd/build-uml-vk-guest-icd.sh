@@ -38,11 +38,22 @@ if [ ! -f "$HOST_PROTO_ROOT/src/vk_remoting_proto.h" ]; then
     exit 2
 fi
 
+QA_FLAGS=()
+if [ "${2:-}" = --qa-window ]; then
+    # The single-window test driver must stay out of the guest payload.
+    case "$(realpath -m "$OUT_DIR")/" in
+        "$REPO_ROOT/build/wayland2/"*) ;;
+        *) echo "QA window build requires build/wayland2" >&2; exit 2 ;;
+    esac
+    QA_FLAGS+=(-DORCHESTELLA_QA_WINDOW)
+fi
+
 mkdir -p "$OUT_DIR"
 OUT_SO="$OUT_DIR/libvulkan_orchestella.so"
 
 echo "[1/4] Cross-compiling libvulkan_orchestella.so (aarch64-linux-gnu)..."
 "$CC" \
+    "${QA_FLAGS[@]}" \
     -std=c11 -O2 -fPIC -shared -fvisibility=hidden \
     -Wall -Wextra -Wno-unused-parameter \
     -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
