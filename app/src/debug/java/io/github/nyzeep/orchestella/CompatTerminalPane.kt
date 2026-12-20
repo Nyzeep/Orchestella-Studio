@@ -26,6 +26,7 @@ internal class CompatTerminalPane(
     private val terminal = ModernTerminalView(activity)
     private val keys = MobileAuxiliaryKeyBar(activity)
     private val dock = LinearLayout(activity)
+    private val files = Button(activity)
     private val script = Button(activity)
     private val store = ThemeStore(activity)
     private val settings = SettingsManager(activity)
@@ -67,12 +68,17 @@ internal class CompatTerminalPane(
         keys.setTerminalView(terminal)
         keys.setCommandEntryAction(::commandEntry)
         dock.addView(keys, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        OeLegacyViewStyle.action(script, OeLegacyViewStyle.ButtonSize.TERMINAL)
+        files.text = "文件"
+        files.contentDescription = "文件，导入或导出轻量 Linux 文件"
+        files.setOnClickListener { activity.showFiles() }
         script.setOnClickListener { if (model.disconnected) model.retry() else model.edit() }
         script.setOnLongClickListener { showActions(); true }
-        dock.addView(script, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = resources.getDimensionPixelSize(R.dimen.oe_space_xs)
-        })
+        for (button in listOf(files, script)) {
+            OeLegacyViewStyle.action(button, OeLegacyViewStyle.ButtonSize.TERMINAL)
+            dock.addView(button, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = resources.getDimensionPixelSize(R.dimen.oe_space_xs)
+            })
+        }
         addView(dock, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         activity.lifecycle.addObserver(this)
         applyAppearance()
@@ -91,6 +97,7 @@ internal class CompatTerminalPane(
     }
 
     private fun showActions() {
+        if (model.fileStep != null) return
         OeDialogs.choose(activity, model.lastResult() ?: "轻量 Linux",
             arrayOf("Lua 脚本", "发送命令", "清屏", "关闭会话")) { index ->
             if (isAttachedToWindow) when (index) {
@@ -113,9 +120,10 @@ internal class CompatTerminalPane(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         val target = resources.getDimensionPixelSize(R.dimen.oe_btn_h_secondary)
+        updateScriptLabel(w, target)
         keys.setExpansionAvailable(h >= 4 * target)
         keys.visibility = if (h < 3 * target) View.GONE else View.VISIBLE
-        // A very short landscape keyboard leaves room only for the script button.
+        // Keep both actions beside the terminal with a very short landscape IME.
         val horizontal = h < 3 * target
         val next = if (horizontal) HORIZONTAL else VERTICAL
         if (orientation != next) {
@@ -160,7 +168,19 @@ internal class CompatTerminalPane(
         TerminalActivity.applyTerminalKeepScreenOn(activity.window, settings.isTerminalKeepScreenOn)
         keys.applyTheme(theme, chrome)
         dock.setBackgroundColor(chrome.colors.background)
+        OeLegacyViewStyle.terminalAction(files, chrome, chrome.colors.surfaceHigh, chrome.colors.onSurface)
         OeLegacyViewStyle.terminalAction(script, chrome, chrome.colors.primary, chrome.colors.onPrimary)
+    }
+
+    private fun updateScriptLabel(width: Int, target: Int) {
+        val label = when {
+            model.disconnected -> "重连"
+            width < 6 * target || width < 5 * target * resources.configuration.fontScale -> "脚本"
+            else -> "Lua 脚本"
+        }
+        if (script.text != label) script.text = label
+        val description = if (model.disconnected) "重连" else "Lua 脚本"
+        script.contentDescription = "$description，长按打开轻量终端菜单"
     }
 
     fun refresh(frame: Int, bitmap: Bitmap?) {
@@ -172,10 +192,9 @@ internal class CompatTerminalPane(
         }
         if (rendered == frame) return
         rendered = frame
-        val label = if (model.disconnected) "重连" else "Lua 脚本"
-        if (script.text != label) script.text = label
-        script.contentDescription = "$label，长按打开轻量终端菜单"
-        script.isEnabled = !model.busy
+        updateScriptLabel(width, resources.getDimensionPixelSize(R.dimen.oe_btn_h_secondary))
+        files.isEnabled = model.ready
+        script.isEnabled = !model.busy && model.fileStep == null
         if (terminal.isCursorEnabled != model.ready) terminal.setCursorEnabled(model.ready)
         if (initialFocus && model.ready) {
             initialFocus = false

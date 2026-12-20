@@ -1,10 +1,13 @@
 package io.github.nyzeep.orchestella.compat
 
 import android.app.Application
+import android.content.ContentResolver
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
@@ -16,9 +19,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.withResumed
 import io.github.nyzeep.orchestella.CompatTerminalPane
+import io.github.nyzeep.orchestella.PhoneDocuments
 import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
@@ -29,15 +37,45 @@ import io.github.nyzeep.orchestella.ui.screens.theme.rememberTerminalBackground
 import io.github.nyzeep.orchestella.ui.shell.setOe3HostContent
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
-/** Private activity. Its only input is the user's own terminal or script editor. */
+/** Private activity. Document results are accepted only for an outstanding user action. */
 class CompatConsoleActivity : ComponentActivity() {
     private val console by viewModels<CompatConsoleModel>()
+    private val openDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) {
+        console.documentResult(it, exporting = false)
+    }
+    private val createDocument = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { console.documentResult(it, exporting = true) }
+
+    internal fun showFiles() {
+        if (!console.ready || console.editing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+        PhoneDocuments.show(this, "文件保存在 /home，每个最多 64 KiB。导入不会覆盖或运行文件。",
+            console::importFile, console::listFiles)
+    }
+
+    private fun launchPicker(request: FileStep.Picker) {
+        if (console.fileStep !== request || !request.launchOnce()) return
+        try {
+            val file = request.export
+            if (file == null) openDocument.launch(arrayOf("*/*")) else createDocument.launch(file.name)
+        } catch (_: RuntimeException) {
+            console.pickerUnavailable()
+        }
+    }
 
     internal fun handleTerminalInput(event: CompatLineEditor.Event) {
+        if (event is CompatLineEditor.Submit && event.command.trim() == "files") {
+            console.redraw()
+            showFiles()
+            return
+        }
         console.handle(event, ::finish) {
             startActivity(Intent(this, CompatVulkanActivity::class.java))
         }
@@ -63,6 +101,13 @@ class CompatConsoleActivity : ComponentActivity() {
                                 pane.refresh(console.frame, (wallpaper as? TerminalBackgroundState.Loaded)?.bitmap)
                             },
                         )
+                        when (val step = console.fileStep) {
+                            null -> Unit
+                            is FileStep.Picker -> LaunchedEffect(step) {
+                                lifecycle.withResumed { launchPicker(step) }
+                            }
+                            else -> FileDialog(step, console::exportFile, console::dismissFiles)
+                        }
                     }
                 }
             }
@@ -89,7 +134,14 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     private data class Draft(val loaded: String, val text: String)
     private val drafts = mutableMapOf<String, Draft>()
     private var lastCommand: CompatResult? = null
-    val ready get() = !busy && !disconnected
+    private var currentStep by mutableStateOf<FileStep?>(null)
+    var fileStep: FileStep?
+        get() = currentStep
+        private set(value) {
+            currentStep = value
+            redraw()
+        }
+    val ready get() = !busy && !disconnected && fileStep == null
 
     init { perform(null) }
 
@@ -129,7 +181,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     }
 
     fun retry() {
-        if (!disconnected || busy) return
+        if (!disconnected || busy || fileStep != null) return
         editor.reset()
         lastCommand = null
         session = CompatSession(getApplication())
@@ -141,6 +193,139 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         session.close()
         disconnected = true
         buffer.notice("轻量会话已断开，请点按「重连」。")
+    }
+
+    fun importFile() {
+        if (ready && !editing) fileStep = FileStep.Picker(session)
+    }
+
+    fun listFiles() {
+        if (!ready || editing) return
+        transfer("正在读取 /home…") { owner ->
+            withContext(Dispatchers.IO) {
+                val result = owner.transfer()
+                when (result.exitCode) {
+                    0 -> FileStep.Choose(CompatFiles.entries(result.data))
+                    CompatFiles.TOO_LARGE -> FileStep.Message("文件列表过长", "请将部分文件移到子目录后重试。")
+                    else -> FileStep.Message("无法列出文件", "请用 ls /home 检查目录后重试。")
+                }
+            }
+        }
+    }
+
+    fun exportFile(name: String) {
+        val choices = fileStep as? FileStep.Choose ?: return
+        if (name !in choices.names || !CompatFiles.valid(name)) return
+        transfer("正在读取文件…") { owner ->
+            val result = withContext(Dispatchers.IO) { owner.transfer(name) }
+            when (result.exitCode) {
+                0 -> FileStep.Picker(owner, PhoneDocuments.Document(name, result.data))
+                CompatFiles.TOO_LARGE -> FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导出。")
+                else -> FileStep.Message("无法读取文件", "请确认文件仍在 /home 中，再重新选择。")
+            }
+        }
+    }
+
+    fun dismissFiles() {
+        when (val step = fileStep) {
+            is FileStep.Working -> {
+                val notice = step.onCancel ?: return
+                step.job?.cancel()
+                fileStep = notice
+                return
+            }
+            is FileStep.Picker -> return
+            else -> Unit
+        }
+        fileStep = null
+    }
+
+    fun pickerUnavailable() {
+        fileStep = FileStep.Message("无法打开文件选择器", "请启用系统文件管理器，并允许访问所选文件后重试。")
+    }
+
+    fun documentResult(uri: Uri?, exporting: Boolean) {
+        val request = fileStep as? FileStep.Picker
+        if (request == null || !request.takeResult(session, exporting)) {
+            // After process death the launcher may still deliver a result. Its
+            // original session and any in-memory export snapshot are gone.
+            if (fileStep == null || request != null) {
+                fileStep = FileStep.Message("文件选择已失效", "会话已更换，请重新选择文件。")
+            }
+            return
+        }
+        if (uri == null) {
+            buffer.notice(if (exporting) "已取消导出" else "已取消导入")
+            fileStep = null
+            return
+        }
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT || uri.authority.isNullOrEmpty()) {
+            fileStep = FileStep.Message("无法访问所选位置", "请通过系统文件选择器重新选择。")
+            return
+        }
+        val file = request.export
+        if (file == null) readDocument(uri) else writeDocument(uri, file)
+    }
+
+    private fun readDocument(uri: Uri) {
+        transfer("正在读取所选文件…", FileStep.Message("已取消导入", "没有写入 /home。")) { owner ->
+            val file = try {
+                runInterruptible(Dispatchers.IO) { PhoneDocuments.read(getApplication(), uri, CompatFiles.LIMIT) }
+            } catch (error: IOException) {
+                if (error.message == "文件超过大小上限") {
+                    return@transfer FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导入。")
+                }
+                return@transfer FileStep.Message("无法导入文件", "请选择不超过 64 KiB 的文件，并授权读取。")
+            }
+            if (!CompatFiles.valid(file.name) || file.data.size > CompatFiles.LIMIT) {
+                return@transfer FileStep.Message("无法导入文件", "请检查文件名和大小后重试。")
+            }
+            val path = "${CompatFiles.HOME}/${file.name}"
+            if (path in drafts) {
+                return@transfer FileStep.Message("已保留同名草稿", "$path 有未保存的修改。请给手机文件改名后再导入。")
+            }
+            fileStep = FileStep.Working("正在写入 /home…")
+            val result = withContext(Dispatchers.IO) { owner.transfer(file.name, file.data) }
+            when (result.exitCode) {
+                0 -> {
+                    buffer.notice("已导入 $path · ${file.data.size} 字节")
+                    FileStep.Message("已导入文件", CompatFiles.instructions(path, file.data.size))
+                }
+                CompatFiles.EXISTS -> FileStep.Message("未覆盖同名文件", "$path 已存在。请给手机文件改名后再导入。")
+                else -> FileStep.Message("未能写入 /home", "请检查可用空间和文件名后重试。")
+            }
+        }
+    }
+
+    private fun writeDocument(uri: Uri, file: PhoneDocuments.Document) {
+        val canceled = FileStep.Message("已停止等待", "文件服务可能仍在写入。请检查所选位置，再决定是否重新导出。")
+        transfer("正在导出文件…", canceled) {
+            try {
+                runInterruptible(Dispatchers.IO) { PhoneDocuments.write(getApplication(), uri, file.data) }
+                val path = "${CompatFiles.HOME}/${file.name}"
+                buffer.notice("已导出 $path · ${file.data.size} 字节")
+                FileStep.Message("已导出文件", "$path\n已将 ${file.data.size} 字节保存到所选位置。")
+            } catch (_: IOException) {
+                FileStep.Message("导出未完成", "目标文件可能不完整。请检查写入权限和可用空间，再重新选择保存位置。")
+            }
+        }
+    }
+
+    private fun transfer(label: String, onCancel: FileStep.Message? = null, block: suspend (CompatSession) -> FileStep) {
+        val owner = session
+        val progress = FileStep.Working(label, onCancel)
+        fileStep = progress
+        progress.job = viewModelScope.launch {
+            try {
+                val next = block(owner)
+                ensureActive()
+                fileStep = next
+            } catch (_: IOException) {
+                ensureActive()
+                disconnect()
+                fileStep = FileStep.Message("会话已断开", "请点按「重连」，用 ls /home 检查文件后再试。")
+            }
+        }
     }
 
     fun edit(name: String = CompatScript.PATH) {
@@ -226,6 +411,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 if (command == null && !save) buffer.connected() else {
                     buffer.finish(if (command?.trim() == "help" && result.exitCode == 0) {
                         result.copy(output = result.output +
+                            "\nfiles 从手机导入或导出 /home 文件（最多 64 KiB）" +
                             "\nedit [文件] 编辑文本、.lua 或 .sh 脚本\nvkview 打开 Vulkan 视图 · clear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result
