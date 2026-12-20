@@ -1,7 +1,6 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
 import android.app.Activity
-import android.content.ActivityNotFoundException
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
@@ -28,11 +27,11 @@ import io.github.nyzeep.orchestella.DesktopLaunchIntent
 import io.github.nyzeep.orchestella.DistroCreatabilityProjection
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.GuestConsoleLogWriter
 import io.github.nyzeep.orchestella.HostHardwareDetector
 import io.github.nyzeep.orchestella.InstanceActionSafety
 import io.github.nyzeep.orchestella.InstanceCrashWatchdog
 import io.github.nyzeep.orchestella.InstanceDetailActionRules
-import io.github.nyzeep.orchestella.InstanceDetailActivity
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
@@ -375,31 +374,8 @@ class AndroidWorkspaceHostPort(
     }
 
     override fun openLegacyRoute(routeKey: String): HostActionOutcome {
-        if (routeKey == "instance_detail" || routeKey.startsWith("instance_detail:")) {
-            val id = routeKey.substringAfter(':', missingDelimiterValue = "")
-            // FileStore validates instance IDs before resolving a path. Never substitute the active instance.
-            val storedId = try {
-                instanceStore.load(id).id()
-            } catch (_: IllegalArgumentException) {
-                null
-            } catch (_: IOException) {
-                null
-            }
-            if (storedId != id) {
-                return HostActionOutcome(accepted = false, errorCode = "INSTANCE_NOT_FOUND", message = "未找到可读取的目标实例")
-            }
-            val unavailable = HostActionOutcome(accepted = false, errorCode = "DETAIL_UNAVAILABLE", message = "无法打开原生实例详情")
-            return try {
-                activity.startActivity(Intent(activity, InstanceDetailActivity::class.java)
-                    .putExtra(InstanceDetailActivity.EXTRA_INSTANCE_ID, id))
-                HostActionOutcome(accepted = true, completed = true)
-            } catch (_: ActivityNotFoundException) {
-                unavailable
-            } catch (_: SecurityException) {
-                unavailable
-            }
-        }
-        // Old callers must not persist a second shell or push it above Flutter.
+        // Flutter selects detail by ID using getInstanceDetail. Older callers must never
+        // launch a second Activity above it, even for a valid stored instance.
         return HostActionOutcome(accepted = false, errorCode = "ROUTE_RETIRED", message = "请在工作站中打开此功能")
     }
 
@@ -453,7 +429,9 @@ class AndroidWorkspaceHostPort(
 
     override fun readInstanceDetail(instanceId: String): InstanceDetailData? {
         val instance = try {
-            instanceStore.load(instanceId)
+            instanceStore.load(instanceId).takeIf { it.id() == instanceId }
+        } catch (_: IllegalArgumentException) {
+            null
         } catch (_: IOException) {
             null
         } ?: return null
@@ -1248,8 +1226,8 @@ class AndroidWorkspaceHostPort(
             readOwnLogcatBounded()
         } else {
             val logsDir = File(appContext.filesDir, "logs")
-            val file = File(logsDir, "console-${instanceId ?: "unknown"}.log")
-            if (file.isFile) {
+            val file = GuestConsoleLogWriter.logFile(logsDir, instanceId)
+            if (file?.isFile == true) {
                 try {
                     val bytes = Files.readAllBytes(file.toPath())
                     val text = String(bytes, StandardCharsets.UTF_8)
@@ -1317,9 +1295,10 @@ class AndroidWorkspaceHostPort(
                     // Best-effort on restricted ROMs.
                 }
             } else {
-                val file = File(File(appContext.filesDir, "logs"), "console-${instanceId ?: "unknown"}.log")
-                if (file.isFile) {
-                    file.delete()
+                val file = GuestConsoleLogWriter.logFile(File(appContext.filesDir, "logs"), instanceId)
+                    ?: return HostActionOutcome(false, errorCode = "INSTANCE_NOT_FOUND", message = "请先选择实例")
+                if (file.isFile && !file.delete()) {
+                    return HostActionOutcome(false, errorCode = "LOG_CLEAR_FAILED", message = "清空日志失败，请重试")
                 }
             }
             HostActionOutcome(accepted = true, completed = true, message = "日志已清空")

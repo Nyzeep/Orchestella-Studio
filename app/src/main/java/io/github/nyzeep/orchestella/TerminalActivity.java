@@ -40,6 +40,8 @@ import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.terminal.MultiTerminalSessionManager;
 import io.github.nyzeep.orchestella.terminal.TerminalDrawerPanel;
 import io.github.nyzeep.orchestella.terminal.TerminalSessionInstance;
+import io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute;
+import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
@@ -416,7 +418,7 @@ public class TerminalActivity extends ComponentActivity {
         OeLegacyViewStyle.action(drawerSettingsButton, ButtonSize.COMPACT);
         drawerSettingsButton.setOnClickListener(v -> {
             drawerLayout.closeDrawer(GravityCompat.END, false);
-            startActivity(SettingsSubActivity.Companion.intent(this, SettingsSubActivity.SECTION_ADVANCED));
+            startActivity(WorkstationRoute.advanced(this));
         });
         LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
@@ -1593,7 +1595,9 @@ public class TerminalActivity extends ComponentActivity {
                     active.appendOutput(batch);
                 }
                 terminalView.requestSessionRender();
-                if (holder == owner) LogViewerActivity.appendGuestConsole(this, boundInstanceId, batch);
+                if (holder == owner) {
+                    GuestConsoleLogWriter.enqueue(new File(getFilesDir(), "logs"), boundInstanceId, batch);
+                }
             });
         };
         attachedHolder = holder;
