@@ -357,8 +357,8 @@ public class TerminalActivity extends ComponentActivity {
                     return;
                 }
                 drawerLayout.closeDrawer(GravityCompat.END);
-                startActivity(new Intent(TerminalActivity.this, GuestFeaturesActivity.class)
-                        .putExtra("instanceId", instanceId).putExtra("bridgeToken", bridgeToken));
+                startActivity(io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute
+                        .guestFeatures(TerminalActivity.this, instanceId));
             }
 
             @Override
