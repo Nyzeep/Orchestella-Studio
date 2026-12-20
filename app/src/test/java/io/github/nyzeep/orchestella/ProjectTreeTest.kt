@@ -30,6 +30,7 @@ class ProjectTreeTest {
     private val source = File(app.cacheDir, "notes.txt")
     private var reported: Long? = null
     private var repeated = false
+    private var rootName = "demo"
     private var open = true
 
     @Before fun setUp() {
@@ -52,7 +53,7 @@ class ProjectTreeTest {
                     result.addRow(arrayOf("file", "notes.txt", "text/plain", reported))
                     if (repeated) result.addRow(arrayOf("root", "loop", Document.MIME_TYPE_DIR, null))
                 } else {
-                    result.addRow(arrayOf("root", "demo", Document.MIME_TYPE_DIR, null))
+                    result.addRow(arrayOf("root", rootName, Document.MIME_TYPE_DIR, null))
                 }
                 return result
             }
@@ -84,6 +85,9 @@ class ProjectTreeTest {
     }
 
     @Test fun interruptedReadsAndDirectoryLoopsAreNeverPublished() {
+        rootName = ".ssh"
+        assertThrows(ProjectProblem::class.java) { phone().snapshot() }
+        rootName = "demo"
         reported = 10
         assertThrows(PhoneDocuments.Incomplete::class.java) { phone().snapshot() }
         reported = null

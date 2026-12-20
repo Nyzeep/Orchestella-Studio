@@ -186,11 +186,11 @@ internal class TerminalFileTransfers(private val app: Application) : AndroidView
     fun withTarget(bound: TerminalFileTarget?, action: (TerminalFileTarget) -> Unit) {
         if (bound == null) return notice(CHANNEL)
         if (bound !== target || !bound.current()) return notice(CHANGED)
-        if (!bound.available()) return notice(CHANNEL)
         action(bound)
     }
 
     fun begin(bound: TerminalFileTarget?, importing: Boolean) = withTarget(bound) { selected ->
+        if (!selected.available()) return@withTarget notice(CHANNEL)
         step.value = if (importing) FileStep.Pick() else FileStep.Name(
             lastImport?.takeIf { it.first == selected.generation }?.second.orEmpty(),
         )

@@ -30,7 +30,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val store by lazy { ProjectLinks(activity.applicationContext) }
     private val host get() = OeDialogHost.attach(activity)
     private val peripherals by lazy { UsbWorkspace(activity) }
-    private class Request(val target: ProjectTarget, val export: String?)
+    private class Request(val target: ProjectTarget, val export: String?, val destination: String?)
     private var request: Request? = null
     private var job: Job? = null
     private val picker = activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -47,7 +47,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                     !DocumentsContract.isTreeUri(uri) || flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) {
                     message("无法访问目录", "请选择系统文件管理器中的一个项目文件夹。")
                 } else if (pending.export != null) {
-                    export(pending.target, pending.export, uri, flags)
+                    export(pending.target, pending.export, requireNotNull(pending.destination), uri, flags)
                 } else connect(pending.target, uri, flags)
             }
         }
@@ -75,14 +75,14 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             onItemSelected = { actions[it].second() }, modal = true))
     }
 
-    private fun pick(target: ProjectTarget, export: String?) {
+    private fun pick(target: ProjectTarget, export: String?, destination: String? = export) {
         if (!target.current() || request != null || job?.isActive == true) return toast("请重新打开项目。")
         val rationale = if (export == null) {
             "选择一个小型项目文件夹。应用会记住授权，并在 Linux 创建独立副本。写回前会再次确认。跳过 .git、.ssh 和 .env 系列。仅选择可信内容。"
-        } else "选择保存位置，将在其中新建 $export 文件夹，保留已有文件。"
+        } else "选择保存位置，将把 $export 另存到新文件夹 $destination，保留已有文件。"
         confirm(if (export == null) "关联项目目录" else "另存项目", rationale, "选择文件夹") {
             if (!target.current()) return@confirm toast("会话已更换。")
-            request = Request(target, export)
+            request = Request(target, export, destination)
             try {
                 picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
@@ -117,6 +117,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
 
     private fun compare(target: ProjectTarget, link: ProjectLink) {
         work(target, "正在比较两端文件") {
+            if (store.get(target) != link) throw ProjectProblem("关联已变化，请重新打开。")
             val phone = tree(target, link.uri).snapshot()
             val linux = target.snapshot(link.name)
             val a = ProjectRules.digest(phone)
@@ -128,7 +129,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                     ProjectRules.State.SAME -> message("两端内容一致", summary(linux) + "\n${target.basePath}/${link.name}")
                     ProjectRules.State.CONFLICT -> confirm("两端都有修改",
                         "已暂停同步。可把 Linux 版本另存到新目录，原来的手机和 Linux 文件都会保留。",
-                        "另存副本") { exportName(target, unique("copy")) }
+                        "另存副本") { pick(target, link.name, unique("copy")) }
                     ProjectRules.State.PHONE -> confirm("手机目录有更新",
                         "在 Linux 新建一份副本并切换关联。原项目 ${link.name} 将保留。", "获取新版本") {
                         pull(target, link, a)
@@ -137,7 +138,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                         val changed = try { ProjectRules.changes(phone, linux) } catch (_: ProjectProblem) { null }
                         if (changed == null) {
                             confirm("项目结构有变化", "不会自动删除或重命名手机文件。请另存到新目录。", "另存副本") {
-                                exportName(target, unique("copy"))
+                                pick(target, link.name, unique("copy"))
                             }
                         } else {
                             val list = changed.take(6).joinToString("\n")
@@ -212,12 +213,12 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             }, negative = OeDialogAction("取消"), modal = true))
     }
 
-    private fun export(target: ProjectTarget, name: String, uri: Uri, flags: Int) {
+    private fun export(target: ProjectTarget, name: String, destination: String, uri: Uri, flags: Int) {
         work(target, "正在另存项目") {
             if (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) throw PhoneDocuments.AccessDenied()
             val files = target.snapshot(name)
-            tree(target, uri).export(name, files)
-            val done: () -> Unit = { message("项目已另存", "已创建 $name 并核对文件内容。\n" + summary(files)) }
+            tree(target, uri).export(destination, files)
+            val done: () -> Unit = { message("项目已另存", "已创建 $destination 并核对文件内容。\n" + summary(files)) }
             done
         }
     }
@@ -269,7 +270,14 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             val next = try {
                 withTimeout(180_000) { runInterruptible(Dispatchers.IO) {
                     checkTarget(target)
-                    operation().also { checkTarget(target) }
+                    // One in-process transaction at a time, including across
+                    // instances linked to the same tree and cancelled workers.
+                    if (!projectBusy.compareAndSet(false, true)) throw ProjectProblem("另一项目录操作尚未结束，请稍后重试。")
+                    try {
+                        operation().also { checkTarget(target) }
+                    } finally {
+                        projectBusy.set(false)
+                    }
                 } }
             } catch (_: TimeoutCancellationException) {
                 { message("项目操作超时", "请检查两端内容和存储设备。") }
@@ -297,4 +305,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun message(title: String, detail: String) =
         host.show(OeDialogSpec(title, detail, positive = OeDialogAction("知道了"), modal = true))
     private fun toast(text: String) = Toast.makeText(activity, text, Toast.LENGTH_SHORT).show()
+
+    private companion object {
+        val projectBusy = java.util.concurrent.atomic.AtomicBoolean()
+    }
 }
