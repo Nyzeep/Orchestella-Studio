@@ -60,10 +60,13 @@
             </intent-filter>
         </activity>
 
-        <!-- Phase 1 Flutter Add-to-App Workstation host Activity (rollbackable
-             alongside MainActivity; opens native TerminalActivity/DesktopActivity
-             via Android Intents without PlatformView). -->
-        <activity android:name=".flutterbridge.NativeInstallActivity" android:exported="false" />
+        <!-- Flutter owns navigation and installation. The launcher is a nonvisual handoff. -->
+        <activity
+            android:name=".flutterbridge.NativeInstallActivity"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode" />
 
         <activity
             android:name=".flutterbridge.OrchestellaFlutterActivity"
@@ -80,44 +83,10 @@
         </activity>
 
         <activity
-            android:name=".AboutActivity"
-            android:exported="true"
-            android:theme="@style/Theme.Orchestella" />
-
-        <activity
-            android:name=".InstanceDetailActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Orchestella" />
-
-        <!-- T3 settings IA redesign: generic per-section sub-page (no Fragment;
-             section layout selected by intent extra). Not exported: launched
-             only from the settings home directory rows. -->
-
-        <activity
-            android:name=".SettingsSubActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Orchestella" />
-
-        <!-- UI-13: Compose host for the connection secondary pages reached
-             from the legacy View Activities (SSH / port forwarding / VM hardware). -->
-        <activity
-            android:name=".ConnectionPagesActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Orchestella"
-            android:windowSoftInputMode="adjustResize" />
-
-        <activity
             android:name=".TerminalActivity"
             android:exported="true"
             android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
-
-        <!-- Runtime log viewer: guest console stream + app logcat, for field diagnosis -->
-        <activity
-            android:name=".LogViewerActivity"
-            android:exported="false"
-            android:theme="@style/Theme.Orchestella"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
 
         <!-- ADR-0017 & Ticket 43: Android host graphical desktop activity -->
@@ -127,18 +96,9 @@
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden" />
 
-        <activity android:name=".GuestFeaturesActivity" android:exported="false"
-            android:theme="@style/Theme.Orchestella" />
         <activity android:name=".LocalEditorActivity" android:exported="false"
             android:launchMode="singleTask" android:windowSoftInputMode="adjustResize"
             android:theme="@style/Theme.Orchestella" />
-        <!-- UI-15: the legacy SettingsActivity home directory was deleted; the
-             Compose shell (MainActivity) is the only config entry. No
-             parentActivityName here — up navigation follows the real task stack
-             (CompatExplanation is launched from SettingsSubActivity). -->
-        <activity android:name=".CompatExplanationActivity" android:exported="false"
-            android:theme="@style/Theme.Orchestella" />
-
         <!-- ADR-0011: Persistent foreground service for ongoing guest execution -->
         <service
             android:name=".OrchestellaForegroundService"
