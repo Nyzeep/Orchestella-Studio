@@ -46,6 +46,7 @@ class Window:
         self.acked = self.revoked = False
         self.unfocused = False
         self.frames = 0
+        self.commits = 0
 
     def visible(self):
         return (len(self.outputs) == 1 and not self.revoked and self.current == self.extent
@@ -138,6 +139,7 @@ class Window:
                 if word(data, 4) or word(data, 8):
                     self.revoked = True
             elif op == 6:
+                self.commits += 1
                 if self.acked:
                     self.current = self.pending
                 if self.attached is not None:
@@ -247,13 +249,15 @@ def receive_offer(control, pid, display_inode):
 class Overlay:
     """Pause on configuration changes. An invalid role or channel is permanent."""
 
-    def __init__(self, layers, control, display_inode):
+    def __init__(self, layers, control, display_inode, *, interactive=False):
         self.layers = layers
         self.control = control
         self.display_inode = display_inode
+        self.interactive = interactive
         self.offer = None
         self.last_id = 0
         self.generation = 1  # initial empty scene
+        self.last_grant_commit = None
         self.closed = False
         self.direct = self.renew = 0
         self.fallback = None
@@ -261,7 +265,27 @@ class Overlay:
 
     def scene(self, window, sid):
         self.generation += 1
-        publish(self.layers, self.generation, sid, window.extent)
+        if self.layers is not None:
+            publish(self.layers, self.generation, sid, window.extent)
+
+    def connect(self, listener, window):
+        peer = listener.accept()[0]
+        try:
+            check_peer(peer)
+            peer.settimeout(0.25)
+            publish(peer, 1, 0, window.extent)
+        except (OSError, ValueError):
+            peer.close()
+            return
+        self.generation = 1
+        self.layers = peer
+
+    def disconnect(self, window):
+        self.layers.close()
+        self.layers = None
+        if self.direct:
+            window.fresh_buffer = False
+            self.pause(window, "metadata_eof")
 
     def pause(self, window, reason):
         self.scene(window, 0)
@@ -273,7 +297,8 @@ class Overlay:
         self.direct = self.renew = 0
         self.reason = reason
         self.fallback = window.frames
-        print("GFX_REVOKED", flush=True)
+        if not self.interactive:
+            print("GFX_REVOKED", flush=True)
 
     def revoke(self, window, reason="exit"):
         if self.closed:
@@ -285,16 +310,22 @@ class Overlay:
         self.control.close()
         with contextlib.suppress(OSError):
             self.scene(window, 0)
-        self.layers.close()  # per-buffer alpha is zero even on a dropped stream
-        print("GFX_REVOKED", flush=True)
+        if self.layers is not None:
+            self.layers.close()  # per-buffer alpha is zero even on a dropped stream
+        if not self.interactive:
+            print("GFX_REVOKED", flush=True)
 
-    def update(self, window, pid, ready, now):
+    def update(self, window, pid, ready, now, listener=None):
         if self.closed:
             return
         try:
+            if listener is not None and self.layers in ready:
+                self.disconnect(window)
             if self.layers in ready or window.revoked:
                 self.revoke(window, "metadata_eof" if self.layers in ready else "unsupported_role")
                 return
+            if listener in ready and self.layers is None:
+                self.connect(listener, window)
             if self.control in ready:
                 offer = receive_offer(self.control, pid, self.display_inode)
                 if offer[0] <= self.last_id:
@@ -303,19 +334,23 @@ class Overlay:
                     self.pause(window, "new_swapchain")
                 self.offer = offer
                 self.last_id = offer[0]
-            if (not self.offer or not window.visible() or not window.fresh_buffer
+            if (self.layers is None or not self.offer or not window.visible() or not window.fresh_buffer
                     or self.offer[1] != window.surface
                     or self.offer[2] != window.current or self.offer[3] not in window.committed):
                 if self.direct:
                     self.pause(window, "deactivated" if window.unfocused else "geometry_changed")
                 return
-            if now >= self.renew:
+            # An idle app cannot drain the lease queue. Direct presents also
+            # issue wl_surface.commit, even when there is no new SHM buffer.
+            if not self.direct or (now >= self.renew and window.commits != self.last_grant_commit):
                 if not self.direct:
                     self.scene(window, self.offer[0])
                     self.fallback = self.reason = None
                     self.direct = now
-                    print("GFX_ACTIVE", *window.current, window.frames, flush=True)
+                    if not self.interactive:
+                        print("GFX_ACTIVE", *window.current, window.frames, flush=True)
                 self.control.sendall(struct.pack("=QQ", self.offer[0], time.monotonic_ns()))
+                self.last_grant_commit = window.commits
                 self.renew = now + 0.15
         except (OSError, ValueError, struct.error):
             # A failed side channel cannot interrupt ordinary SHM presentation.
@@ -362,39 +397,70 @@ def wayland_env(environ):
     return env
 
 
-def run(args):
+def check_peer(peer):
+    cred = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+    if struct.unpack("=iII", cred)[1] != os.geteuid():
+        raise ValueError("peer")
+
+
+def private_directory():
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not os.path.isabs(runtime):
+        raise ValueError("directory")
+    directory = os.path.join(runtime, "orchestella")
+    for path in (runtime, directory):
+        info = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("directory")
+    return directory
+
+
+def listen(stack, path):
+    listener = stack.enter_context(socket.socket(socket.AF_UNIX))
+    listener.bind(path)
+    identity = os.lstat(path)
+
+    def cleanup():
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(identity, os.lstat(path)):
+                os.unlink(path)
+
+    stack.callback(cleanup)
+    os.chmod(path, 0o600)
+    listener.listen(1)
+    return listener
+
+
+def run(args, *, user_control=None):
     os.umask(0o077)
     base_env = wayland_env(os.environ)
+    directory = private_directory()
     runtime = os.environ["XDG_RUNTIME_DIR"]
-    directory = os.path.join(runtime, "orchestella")
-    info = os.stat(directory, follow_symlinks=False)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise ValueError("directory")
     window = Window(args.width, args.height)
     checkpoint = ExerciseCheckpoint(directory, args.exercise) if args.exercise else None
     with contextlib.ExitStack() as stack:
         own = stack.enter_context
-        listener = own(socket.socket(socket.AF_UNIX))
         path = os.path.join(directory, "orchestella-layers.sock")
-        listener.bind(path)
-        stack.callback(os.unlink, path)
-        os.chmod(path, 0o600)
-        listener.listen(1)
-        listener.settimeout(16 if args.exercise else 2)
-        print("GFX_READY", flush=True)
-        try:
-            layers = own(listener.accept()[0])
-            listener.close()
-            cred = layers.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            if struct.unpack("=iII", cred)[1] != os.geteuid():
-                raise ValueError("peer")
-            layers.settimeout(1)
-            publish(layers, 1, 0, window.extent)
-        except (OSError, ValueError):
-            if args.exercise:
-                raise
-            stack.close()
-            return subprocess.call(args.command, env=dict(base_env, ORCHESTELLA_VK_HOST_COMPOSITE="0"))
+        listener = listen(stack, path)
+        layers = None
+        if user_control is None:
+            listener.settimeout(16 if args.exercise else 2)
+            print("GFX_READY", flush=True)
+            try:
+                layers = own(listener.accept()[0])
+                listener.close()
+                check_peer(layers)
+                layers.settimeout(1)
+                publish(layers, 1, 0, window.extent)
+            except (OSError, ValueError):
+                if args.exercise:
+                    raise
+                stack.close()
+                return subprocess.call(args.command, env=dict(base_env, ORCHESTELLA_VK_HOST_COMPOSITE="0"))
+        else:
+            # Never hold an interactive app at accept(). It can map through
+            # SHM immediately, including before Android joins the scene.
+            listener.setblocking(False)
         upstream = own(socket.socket(socket.AF_UNIX))
         upstream.settimeout(1)
         upstream.connect(os.path.join(runtime, os.getenv("WAYLAND_DISPLAY", "wayland-0")))
@@ -415,16 +481,20 @@ def run(args):
         requests, events = Pipe(window.request, window.revoke), Pipe(window.event, window.revoke)
         stack.callback(requests.close)
         stack.callback(events.close)
-        overlay = Overlay(layers, control, display_inode)
+        overlay = Overlay(layers, control, display_inode, interactive=user_control is not None)
         stack.callback(overlay.revoke, window)
         covered = 0
         recovering = resumed = None
         reported_map = False
         while child.poll() is None:
             watches = [client, upstream]
+            if user_control is not None:
+                watches.append(user_control)
             if not overlay.closed:
-                watches.extend((layers, control))
+                watches.extend((control, overlay.layers if overlay.layers is not None else listener))
             ready = select.select(watches, [], [], 0.1)[0]
+            if user_control in ready and user_control.requested():
+                return 0
             if upstream in ready and not events.relay(upstream, client):
                 break
             if client in ready:
@@ -434,10 +504,12 @@ def run(args):
                 except ConnectionResetError:
                     break  # the application may have closed with unread events
             now = time.monotonic()
-            if not reported_map and window.visible():
+            if user_control is None and not reported_map and window.visible():
                 print("GFX_MAPPED", *window.extent, flush=True)
                 reported_map = True
-            overlay.update(window, child.pid, ready, now)
+            overlay.update(window, child.pid, ready, now, listener if user_control is not None else None)
+            if user_control is not None and overlay.closed:
+                listener.close()
             if recovering is not None:
                 if overlay.closed or (resumed is not None and not overlay.direct):
                     raise ValueError("recovery_lost")
@@ -482,6 +554,14 @@ def run(args):
         if args.exercise:
             print("GFX_FAIL_client_exit", flush=True)
             return 1
+        if user_control is not None:
+            # Some applications probe a display and then reopen WAYLAND_DISPLAY.
+            # Never signal a live app just because it released the inherited fd.
+            overlay.revoke(window)
+            listener.close()
+            upstream.close()
+            client.close()
+            return user_control.wait(child)
         return child.wait(timeout=2)
 
 

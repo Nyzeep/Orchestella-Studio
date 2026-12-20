@@ -14,10 +14,28 @@ test "$(stat -c %s "$out/qa/libvulkan_orchestella.so")" -le 262144 || {
 }
 gzip -cn "$out/qa/libvulkan_orchestella.so" > "$out/gfx-window-icd.gz"
 gzip -cn tools/device-validation/gfx_wayland_window.py > "$out/gfx-window-launcher.gz"
-for artifact in "$out/gfx-window-icd.gz" "$out/gfx-window-launcher.gz"; do
+# The optional single-file desktop command carries its own matched driver.
+# Do not add this zipapp to the APK or to the default guest ICD payload.
+python3 -IB - "$out" <<'PY'
+from pathlib import Path
+import sys
+import zipfile
+
+out = Path(sys.argv[1])
+app = out / "wl-vk"
+src = Path("tools/device-validation")
+app.write_bytes(b"#!/usr/bin/python3 -IB\n")
+with zipfile.ZipFile(app, "a") as bundle:
+    for name, path in (("__main__.py", src / "gfx_wayland_app.py"),
+                       ("gfx_wayland_window.py", src / "gfx_wayland_window.py"),
+                       ("icd.so", out / "qa/libvulkan_orchestella.so")):
+        bundle.writestr(zipfile.ZipInfo(name), path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+app.chmod(0o700)
+PY
+for artifact in "$out/gfx-window-icd.gz" "$out/gfx-window-launcher.gz" "$out/wl-vk"; do
     test "$(stat -c %s "$artifact")" -le 131072 || {
         echo "Compressed window artifact exceeds the W04 staging limit" >&2
         exit 2
     }
 done
-sha256sum "$out/gfx-window-icd.gz" "$out/gfx-window-launcher.gz"
+sha256sum "$out/gfx-window-icd.gz" "$out/gfx-window-launcher.gz" "$out/wl-vk"

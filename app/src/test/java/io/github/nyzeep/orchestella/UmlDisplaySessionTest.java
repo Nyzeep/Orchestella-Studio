@@ -1004,6 +1004,62 @@ public final class UmlDisplaySessionTest {
     }
 
     @Test(timeout = 10_000)
+    public void userPauseSurvivesRefreshAndReattachesWithoutReopeningShm() throws Exception {
+        ByteBuffer ring = createTestRing(2, 2);
+        writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 2, 2, 0, 0, 2, 2);
+        AtomicInteger opens = new AtomicInteger();
+        BlockingQueue<Long> layers = new LinkedBlockingQueue<>();
+        try (PipedInputStream input = new PipedInputStream();
+             PipedOutputStream relay = new PipedOutputStream(input);
+             PipedInputStream first = new PipedInputStream();
+             PipedOutputStream sender = new PipedOutputStream(first);
+             PipedInputStream next = new PipedInputStream();
+             PipedOutputStream replacement = new PipedOutputStream(next);
+             HostCompositorBridge bridge = new HostCompositorBridge(recordingLayersAdapter(layers))) {
+            relay.write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
+            sendShmNotify(new DataOutputStream(relay), 0, 1L);
+            RfbDisplayChannel.StreamConnector connector = () -> {
+                InputStream stream = switch (opens.incrementAndGet()) {
+                    case 1 -> input;
+                    case 2 -> first;
+                    case 3 -> next;
+                    default -> throw new IOException("unexpected reconnect");
+                };
+                return new RfbDisplayChannel.Streams(stream, new ByteArrayOutputStream(), stream);
+            };
+            UmlDisplaySession session = new UmlDisplaySession(connector, TOKEN, () -> null,
+                    () -> new UmlShmDisplayChannel.ByteBufferShmRegion(ring, 0), () -> true);
+            try {
+                assertFalse(session.setWindowComposition(true));
+                session.onGenerationObserved(GENERATION);
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, true));
+                assertTrue(session.setWindowComposition(false));
+                session.setHostCompositorBridge(bridge);
+                assertEquals(1, opens.get());
+                String prefix = "ORCHESTELLA/LAYERS READY 1\nORCHESTELLA/LAYERS FRAME "
+                        + "{\"generation\":1,\"layers\":[{\"surface_id\":";
+                sender.write((prefix + "42}]}\n").getBytes(StandardCharsets.US_ASCII));
+                assertTrue(session.setWindowComposition(true));
+                assertEquals(Long.valueOf(42), layers.poll(2, TimeUnit.SECONDS));
+                assertTrue(session.setWindowComposition(true));
+                assertTrue(session.setWindowComposition(false));
+                assertFalse(session.hasSceneStream());
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, false));
+                assertEquals(2, opens.get());
+                replacement.write((prefix + "43}]}\n").getBytes(StandardCharsets.US_ASCII));
+                assertTrue(session.setWindowComposition(true));
+                assertEquals(Long.valueOf(43), layers.poll(2, TimeUnit.SECONDS));
+                assertEquals(3, opens.get());
+                assertTrue(session.isShmActive());
+                assertFalse(session.wasShmFallbackTriggered());
+            } finally {
+                session.close();
+            }
+            assertFalse(session.setWindowComposition(true));
+        }
+    }
+
+    @Test(timeout = 10_000)
     public void setHostCompositorBridgeDoesNotStartLayersWhenSessionNotConnected() throws Exception {
         AtomicInteger connectAttempts = new AtomicInteger(0);
         RfbDisplayChannel.StreamConnector failingConnector = () -> {
