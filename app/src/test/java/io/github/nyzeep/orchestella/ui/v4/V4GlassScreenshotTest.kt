@@ -30,7 +30,9 @@ import org.robolectric.annotation.GraphicsMode
 
 @RunWith(AndroidJUnit4::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-@Config(sdk = [35], qualifiers = "zh-rCN-w412dp-h240dp-mdpi")
+// Keep height >= Oe3WindowLayout.COMPACT_HEIGHT_DP (480dp) so Oe3DockViewport keeps the
+// glass overlay over the 5-band backdrop instead of clipping the page slot above the dock.
+@Config(sdk = [35], qualifiers = "zh-rCN-w412dp-h480dp-mdpi")
 class V4GlassScreenshotTest {
 
     @get:Rule
