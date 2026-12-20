@@ -511,15 +511,26 @@ def run(args, *, user_control=None):
         covered = 0
         recovering = resumed = None
         reported_map = False
+        stop_deadline = None
+        retire_after = 0
         while child.poll() is None:
             watches = [client, upstream]
-            if user_control is not None:
+            if user_control is not None and stop_deadline is None:
                 watches.append(user_control)
             if not overlay.closed:
                 watches.extend((control, overlay.layers if overlay.layers is not None else listener))
             ready = select.select(watches, [], [], 0.1)[0]
             if user_control in ready and user_control.requested():
-                return 0
+                if not overlay.direct:
+                    return 0
+                # The ICD observes EOF on its next present, destroys the
+                # host surface and resumes SHM. Keep Wayland dispatch alive
+                # through that transition before terminating our own child.
+                # A paused application must still be stoppable.
+                retire_after = window.frames + 2
+                stop_deadline = time.monotonic() + 1.5
+                overlay.revoke(window, "stop")
+                listener.close()
             if upstream in ready and not events.relay(upstream, client):
                 break
             if client in ready:
@@ -529,6 +540,10 @@ def run(args, *, user_control=None):
                 except ConnectionResetError:
                     break  # the application may have closed with unread events
             now = time.monotonic()
+            if stop_deadline is not None:
+                if window.frames >= retire_after or now >= stop_deadline:
+                    return 0
+                continue
             if user_control is None and not reported_map and window.visible():
                 print("GFX_MAPPED", *window.extent, flush=True)
                 reported_map = True
@@ -580,6 +595,8 @@ def run(args, *, user_control=None):
             print("GFX_FAIL_client_exit", flush=True)
             return 1
         if user_control is not None:
+            if stop_deadline is not None:
+                return 0
             # Some applications probe a display and then reopen WAYLAND_DISPLAY.
             # Never signal a live app just because it released the inherited fd.
             overlay.revoke(window)

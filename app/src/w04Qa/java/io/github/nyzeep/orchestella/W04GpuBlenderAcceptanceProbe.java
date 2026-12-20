@@ -997,7 +997,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                             + " && test ! -e " + stop + " && exit 0; i=$((i+1)); sleep .1; done; exit 1"), 10_000);
             require(exited.completed() && exited.exitCode() == 0, "app_stop");
             launched = false;
-            await(() -> !display.hasSceneStream() && bridge.getStats().activeLayers() == 0, 4000, "app_exit_layers");
+            boolean released = until(() -> !display.hasSceneStream() && bridge.getStats().activeLayers() == 0, 4000);
+            require(released, display.hasSceneStream() ? "app_exit_stream" : "app_exit_layers");
             HostCompositorBridge.Stats finished = bridge.getStats();
             require(finished.ahbErrors() == before.ahbErrors() && finished.ahbCacheHits() > before.ahbCacheHits()
                     && session.getGpuDaemonPid() == daemon && activities.desktop == owner && !activities.desktopPaused
@@ -1005,6 +1006,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                     && !display.wasShmFallbackTriggered(), "app_generation");
             requireWaylandOnly();
             return new JSONObject().put("boot_launcher_verified", true).put("wayland_only_checked", true)
+                    .put("scene_stream_closed", !display.hasSceneStream())
                     .put("pixel_changes", changes)
                     .put("resumed_pixel_changes", resumed).put("final_layers", finished.activeLayers())
                     .put("composite_frames", finished.compositeFrames() - before.compositeFrames())

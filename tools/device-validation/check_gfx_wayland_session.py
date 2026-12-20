@@ -142,8 +142,12 @@ def desktop_app(runtime, env, app, client):
             wait_for(runtime / "rpc-resized", child)
             (runtime / "rpc-resized").unlink()
             print("WAYLAND_RESIZED", mode, scale, flush=True)
+        (runtime / "watch-retire").touch(mode=0o600)
         invoke("--stop")
         assert child.wait(timeout=5) == 0
+        assert (runtime / "rpc-retired").is_file()
+        assert json.loads(stream.readline())["layers"] == []
+        assert stream.readline() == ""
         assert not path.exists() and not (directory / "wl-vk-stop.sock").exists()
         assert not list(directory.glob("wl-vk-*"))
     invoke("--stop", success=False)

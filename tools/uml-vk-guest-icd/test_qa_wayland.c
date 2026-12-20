@@ -92,6 +92,7 @@ int main(void) {
     assert(FN(vkCreateSemaphore)(dev, &sem_info, NULL, &acquired) == VK_SUCCESS);
     unsigned initial_reads = 0, first_direct = 0;
     unsigned resize_at = 0;
+    unsigned last_destroy = 0;
     bool reported = false;
     for (int i = 0; i < 1500; ++i) {
         assert(wl_display_dispatch_pending(display) >= 0);
@@ -129,6 +130,14 @@ int main(void) {
             assert(fd >= 0);
             close(fd);
             resize_at = 0;
+        }
+        if (last_destroy != mock.seen_compositor_surface_destroy) {
+            last_destroy = mock.seen_compositor_surface_destroy;
+            if (access("watch-retire", F_OK) == 0) {
+                int fd = open("rpc-retired", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+                assert(fd >= 0);
+                close(fd);
+            }
         }
         usleep(15000);
     }
