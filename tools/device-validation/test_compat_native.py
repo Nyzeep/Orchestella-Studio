@@ -268,6 +268,93 @@ class CompatNativeTest(unittest.TestCase):
         self.run_binary(self.shell, data=editor_request(path, b"truncated")[:-1], rc=2)
         self.assertEqual(self.session(editor_request(path))[0][2], b"")
 
+    def test_script_builds_a_report_with_loops_variables_and_file_tests(self):
+        report = b"""#!/bin/sh
+# One result per input file. A missing file is a handled condition.
+out=reports
+mkdir -p "$out"
+echo "$# inputs" > "$out/log"
+for file in "$@"; do
+    if [ -f "$file" ]; then
+        grep -i ok "$file" | cut -d, -f2 | sort -u >> "${out}/items"
+    else
+        echo "missing: $file" >> "$out/log"
+    fi
+done
+cd "$out"
+if test -n "$1"; then echo "$PWD"; fi
+cat log
+sort items | uniq -c
+wc -l items
+"""
+        results = self.session(
+            editor_request("/tmp/report.sh", report.replace(b"\n", b"\r\n")),
+            "echo ok,abc > 'day 1'", "echo OK,abc >> 'day 1'", "echo OK,xyz > d2",
+            "echo ok,abc >> d2", "sh /tmp/report.sh 'day 1' absent d2 > summary", "pwd",
+            "cat summary", "cat reports/items",
+        )
+        self.assertEqual([r[0] for r in results], [0] * len(results), results)
+        self.assertEqual(results[-3][2], b"/home")
+        self.assertEqual(results[-2][2], results[-3][2] + b"/reports\n3 inputs\nmissing: absent\n2 abc\n1 xyz\n3\n")
+        self.assertEqual(results[-1][2], b"abc\nabc\nxyz\n")
+        self.assertEqual(self.session("cat summary")[0][2], results[-2][2])
+
+    def test_script_arguments_are_data_and_state_does_not_leak(self):
+        script = (b"tag=$1; echo \"$tag\"; echo '$1; | > # $HOME'; echo \"$0 $2 $#\"; "
+                  b"for a in x y; do for b in 1 2; do echo \"${a}$b\"; done; done; "
+                  b"cd /tmp; echo \"$HOME $PWD\"; exit 7; echo unreachable")
+        replies = self.session(
+            editor_request("/tmp/args.sh", script),
+            "sh /tmp/args.sh 'ok; cd / | wc > file' test",
+            editor_request("/tmp/args.sh", b'echo "$tag"; echo "$PWD"'),
+            "sh /tmp/args.sh", "ls", "pwd",
+        )
+        self.assertEqual([r[0] for r in replies], [0, 7, 0, 0, 0, 0], replies)
+        self.assertEqual(replies[1][2], b"ok; cd / | wc > file\n$1; | > # $HOME\n/tmp/args.sh test 2\n"
+                                         b"x1\nx2\ny1\ny2\n/home /tmp\n")
+        self.assertEqual(replies[3][2], b"\n/home\n")
+        self.assertEqual(replies[4][2], b"")
+        self.assertTrue(all(r[1] == "/home" for r in replies))
+
+    def test_script_rejects_host_shell_recursion_bad_structure_and_excess_work(self):
+        bad = [
+            (b"/system/bin/sh -c id", 127), (b"sh /tmp/t.sh", 2), (b"vkview", 127),
+            (b"echo $(id)", 2), (b"echo \x60id\x60", 2), (b"echo bad\0echo hidden", 2),
+            (b"$1 /tmp/t.sh", 2), (b"echo change > protected; for x in a; do echo $x", 2),
+            (b"if [ -f protected ]; then echo missing", 2), (b"cat /../host", 1),
+            (b"echo 'x' > /etc/os-release", 1), (b"echo ok | sh /tmp/t.sh", 2),
+            (b"cd /tmp\nmissing\necho bad > /tmp/changed", 127),
+            (b"v=" + b"a" * 2048 + b"; echo $v$v", 1),
+            (b"for a in 1 2 3 4 5 6 7 8 9; do for b in 1 2 3 4 5 6 7 8 9; do "
+             b"for c in 1 2 3 4; do echo $a$b$c; done; done; done", 124),
+        ]
+        commands = ["echo keep > protected", "sh -c id", "sh /etc/os-release"]
+        for source, _ in bad:
+            commands.extend([editor_request("/tmp/t.sh", source), "sh /tmp/t.sh rm > protected"])
+        replies = self.session(*commands, "cat protected", "pwd")
+        self.assertEqual([r[0] for r in replies[:3]], [0, 2, 1])
+        self.assertEqual([r[0] for r in replies[4:-2:2]], [code for _, code in bad], replies)
+        self.assertIn(b"sh: line 2", replies[4 + 12 * 2][2])
+        self.assertEqual(replies[-2], (0, "/home", b"keep\n"))
+        self.assertEqual(replies[-1], (0, "/home", b"/home"))
+        self.assertFalse((self.root / "tmp" / "changed").exists())
+
+    def test_script_expansion_limits_preserve_files_and_command_boundaries(self):
+        replies = self.session(
+            "echo keep > file",
+            editor_request("/tmp/a.sh", b'echo ' + b'"$@" ' * 20 + b'> file'),
+            "sh /tmp/a.sh " + "x" * 3500, "cat file", "pwd | wc -l",
+            editor_request("/tmp/a.sh", b"pwd > where; cat where; echo step; missing"),
+            "sh /tmp/a.sh", "mkdir project", "cd project",
+            editor_request("/tmp/a.sh", b"mkdir nested; rmdir nested; cd ..; rmdir project"),
+            "sh /tmp/a.sh", "ls",
+        )
+        self.assertEqual([r[0] for r in replies], [0, 0, 1, 0, 0, 0, 127, 0, 0, 0, 1, 0])
+        self.assertEqual(replies[3][2], b"keep\n")
+        self.assertEqual(replies[4][2], b"1\n")
+        self.assertTrue(replies[6][2].startswith(b"/home\nstep\nCommand not found"))
+        self.assertEqual(replies[-1], (0, replies[7][1] + "/project", b""))
+
     def test_wc_without_shell_or_android(self):
         # A word spans two reads. Count bytes (not Unicode code points).
         data = b"a" * 9000 + "\t中文\nc\r\n".encode()
@@ -313,6 +400,7 @@ class CompatNativeTest(unittest.TestCase):
             "rm hardlink", "rm dir/outside", "rm /etc/os-release", "rmdir dir",
             "mv /etc/os-release release", "mkdir -p /etc/sub", "rmdir /tmp",
             "rm original/.", "rm original/test/..", "rm original > out",
+            "touch original/bad/..", "echo bad >> original/.", "touch absent/",
             editor_request("/tmp/../etc/os-release", b"x"),
             editor_request(self.session("pwd")[0][1] + "/link", b"x"),
             editor_request(self.session("pwd")[0][1] + "/hardlink"),
@@ -323,6 +411,7 @@ class CompatNativeTest(unittest.TestCase):
         self.assertEqual(outside.read_bytes(), b"preserve")
         self.assertEqual((home / "original").read_bytes(), b"keep")
         self.assertFalse((self.base / "escape").exists())
+        self.assertFalse((home / "absent").exists())
 
     def test_regular_file_lifecycle_in_mapped_directories(self):
         results = self.session(

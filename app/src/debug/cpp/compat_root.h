@@ -135,7 +135,15 @@ static int open_normalized(char path[PATH_CAP], enum Access access) {
     return rc;
 }
 
+// Never reinterpret file/. or file/.. as a mutation of a different name.
+static int valid_leaf(const char *name) {
+    const char *last = name;
+    for (const char *p = name; *p; ++p) if (*p == '/') last = p + 1;
+    return *last && !equal(last, ".") && !equal(last, "..");
+}
+
 static int guest_open(const char *path, enum Access access) {
+    if (access == APPEND_FILE && !valid_leaf(path)) return -EINVAL;
     char normalized[PATH_CAP];
     int rc = normalize(path, normalized);
     return rc < 0 ? rc : open_normalized(normalized, access);
@@ -156,11 +164,8 @@ static int change_directory(const char *path) {
 }
 
 // Use a directory descriptor and a single final component for all mutations.
-// Never reinterpret file/. or file/.. as a request to delete another name.
 static int mutation_parent(const char *name, char path[PATH_CAP], const char **leaf) {
-    const char *last = name;
-    for (const char *p = name; *p; ++p) if (*p == '/') last = p + 1;
-    if (!*last || equal(last, ".") || equal(last, "..")) return -EINVAL;
+    if (!valid_leaf(name)) return -EINVAL;
     int rc = normalize(name, path);
     if (rc < 0) return rc;
     if (!writable(path)) return -EROFS;

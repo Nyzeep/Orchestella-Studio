@@ -37,7 +37,11 @@ print(sum)"""
 
     fun runCommand(path: String): String? {
         if (resolvePath(path, "/") != path) return null
-        return if (path.endsWith(".lua")) "lua '$path'" else null
+        return when {
+            path.endsWith(".lua") -> "lua '$path'"
+            path.endsWith(".sh") -> "sh '$path'"
+            else -> null
+        }
     }
 
     fun sourceBytes(source: String): ByteArray? {

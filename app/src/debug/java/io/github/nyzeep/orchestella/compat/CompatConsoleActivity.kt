@@ -86,7 +86,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     var draftPath by mutableStateOf(CompatScript.PATH)
         private set
     private var lastLoaded = draft
-    private val drafts = mutableMapOf<String, Pair<String, String>>()
+    private data class Draft(val loaded: String, val text: String)
+    private val drafts = mutableMapOf<String, Draft>()
     private var lastCommand: CompatResult? = null
     val ready get() = !busy && !disconnected
 
@@ -188,7 +189,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
 
     fun leaveEditor() {
         if (draft == lastLoaded) drafts.remove(draftPath)
-        else drafts[draftPath] = lastLoaded to draft
+        else drafts[draftPath] = Draft(lastLoaded, draft)
         editing = false
         redraw()
     }
@@ -196,7 +197,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     fun saveDraft(run: Boolean) {
         if (!ready || !editing || CompatScript.sourceBytes(draft) == null) return
         val command = if (run) CompatScript.runCommand(draftPath) ?: return else null
-        drafts[draftPath] = lastLoaded to draft
+        drafts[draftPath] = Draft(lastLoaded, draft)
         editing = false
         perform(command, save = true)
     }
@@ -225,7 +226,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 if (command == null && !save) buffer.connected() else {
                     buffer.finish(if (command?.trim() == "help" && result.exitCode == 0) {
                         result.copy(output = result.output +
-                            "\nedit [文件] 编辑文本或 Lua 脚本 · vkview 打开 Vulkan 视图\nclear 清屏 · exit 关闭会话")
+                            "\nedit [文件] 编辑文本、.lua 或 .sh 脚本\nvkview 打开 Vulkan 视图 · clear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result
                 }

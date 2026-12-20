@@ -275,9 +275,15 @@ struct Pipeline {
     const char *input, *redirect;
 };
 
+#include "compat_script.h"
+
+static int delimiter(char c) {
+    return !c || sh_space(c) || c == '>' || c == '<' || c == '|';
+}
+
 // Operators can abut words, but are literal inside quotes. Tokenize into
 // separate storage so neither a pipe payload nor a filename is reparsed.
-static int parse(const char *line, struct Pipeline *p, char storage[COMMAND_CAP + 1]) {
+static int parse(const char *line, struct Pipeline *p, char *storage, struct Script *script) {
     int count = 0;
     char redirect = 0;
     char *out = storage;
@@ -302,6 +308,21 @@ static int parse(const char *line, struct Pipeline *p, char storage[COMMAND_CAP 
             }
             continue;
         }
+        if (script && !redirect && starts_with(line, "\"$@\"") && delimiter(line[4])) {
+            if (p->start[p->stages - 1] == count || (p->input && p->stages == 1)) return -EINVAL;
+            for (int i = 1; i < script->argc; ++i) {
+                if (count == MAX_ARGS) return -EINVAL;
+                const char *arg = script->argv[i];
+                unsigned size = length(arg) + 1;
+                if (size > (unsigned)(storage + COMMAND_CAP + 1 - out)) return -EFBIG;
+                p->args[count++] = out;
+                for (unsigned j = 0; j < size; ++j) *out++ = arg[j];
+            }
+            line += 4;
+            continue;
+        }
+        if (out > storage + COMMAND_CAP) return -EFBIG;
+        int program = !redirect && p->start[p->stages - 1] == count;
         if (redirect == '>') p->redirect = out;
         else if (redirect == '<') p->input = out;
         else {
@@ -312,11 +333,21 @@ static int parse(const char *line, struct Pipeline *p, char storage[COMMAND_CAP 
         char quote = 0;
         while (*line) {
             char c = *line;
+            if (!quote && delimiter(c)) break;
+            if (script && c == '$' && quote != '\'') {
+                // Names of programs must be literal. An assignment's value
+                // may still contain parameters, e.g. filename="$1".
+                if (program) return -EINVAL;
+                int rc = expand(script, &line, &out, storage + COMMAND_CAP);
+                if (rc) return rc;
+                continue;
+            }
+            if (out == storage + COMMAND_CAP && c != quote) return -EFBIG;
+            if (c == '=' && !quote) program = 0;
             if (quote) {
                 if (c == quote) quote = 0;
                 else *out++ = c;
             } else if (c == '\'' || c == '"') quote = c;
-            else if (c == ' ' || c == '\t' || c == '>' || c == '<' || c == '|') break;
             else if (c == ';' || c == '&') return -EINVAL;
             else *out++ = c;
             ++line;
@@ -381,6 +412,10 @@ static int dispatch(int n, char **args) {
                "id [-u|-g] | uname [-a|-s|-r|-m|-srm] | bench\n"
                "lua -v | lua --license | lua SCRIPT [ARGS] | lua -e 'CODE'\n"
                "Lua: < FILE supplies input(), arg[1] is the first argument.\n"
+               "sh FILE [ARGS] runs a limited script using only these commands.\n"
+               "name=value, $name, $1..$9, $#, $HOME, $PWD, for x in \"$@\"; do ...; done\n"
+               "if [ -f \"$x\" ]; then ...; else ...; fi  (-d/-n/-z/= /!=), exit [N]\n"
+               "No globbing, eval, bench, nested sh or command substitution. Stops on errors.\n"
                "Filters: grep [-Finvc] TEXT (fixed, ASCII -i), cut [-d SEP] -f N,\n"
                "head/tail [-n N], sort [-ru], uniq [-c]. Pass a file or use < or |.\n"
                "Up to 8 stages. Pipe to filters, Lua input() or a final wc.\n"
@@ -486,16 +521,41 @@ static int stage(struct Pipeline *p, int i) {
     return dispatch(n, args);
 }
 
+static int execute_pipeline(struct Pipeline *p, struct Script *script) {
+    for (int i = 0; i < p->stages; ++i) {
+        const char *cmd = p->args[p->start[i]];
+        if (script && (equal(cmd, "bench") || equal(cmd, "writehex"))) return -EINVAL;
+        if (script && equal(cmd, "rmdir") && i == 0 && p->start[1] == 2) {
+            char target[PATH_CAP];
+            if (!normalize(p->args[1], target) && equal(script->caller_cwd, target)) return -EBUSY;
+        }
+        int rc;
+        if (equal(cmd, "sh")) {
+            if (i || p->input || script) return -EINVAL;
+            rc = run_script(p->start[1], p->args);
+        } else {
+            if (equal(cmd, "wc") || equal(cmd, "lua")) {
+                rc = within_deadline();
+                if (rc) return rc;
+            }
+            rc = stage(p, i);
+        }
+        if (rc) return rc;
+        // Standalone replies historically omit the final LF. Pipelines,
+        // files and scripts consume line-oriented output before framing.
+        if ((script || p->stages > 1 || p->redirect) &&
+            (equal(cmd, "pwd") || equal(cmd, "id") || equal(cmd, "uname") ||
+             equal(cmd, "help") || equal(cmd, "bench"))) append("\n");
+    }
+    return p->redirect ? save_output(p->redirect, p->append) : 0;
+}
+
 static int execute(const char *line) {
     struct Pipeline pipeline;
     char storage[COMMAND_CAP + 1];
-    int rc = parse(line, &pipeline, storage);
-    if (rc < 0) return rc;
-    for (int i = 0; i < pipeline.stages; ++i) {
-        rc = stage(&pipeline, i);
-        if (rc) return rc;
-    }
-    return pipeline.redirect ? save_output(pipeline.redirect, pipeline.append) : 0;
+    int rc = sys(clock_gettime, CLOCK_MONOTONIC, &command_start, 0, 0);
+    if (!rc) rc = parse(line, &pipeline, storage, NULL);
+    return rc ? rc : execute_pipeline(&pipeline, NULL);
 }
 
 // The editor transfers text verbatim, independently of the command parser.
