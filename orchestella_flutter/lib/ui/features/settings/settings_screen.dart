@@ -1,6 +1,3 @@
-import 'package:flutter/foundation.dart' show kDebugMode;
-import 'package:flutter/services.dart'
-    show MethodChannel, MissingPluginException, PlatformException;
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
@@ -12,6 +9,7 @@ import '../../core/theme/optical_signature.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../instances/instance_catalog.dart';
+import '../shared/compat_lab_entry.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
 
@@ -39,35 +37,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _feedbackError = false;
   bool _themeBannerFocused = false;
   ServerPowerStatusData? _powerStatus;
-  static const _compat = MethodChannel('orchestella/compat/v1');
-  bool _hasCompat = false;
 
   @override
   void initState() {
     super.initState();
     _loadPowerStatus();
-    if (kDebugMode) _checkCompat();
-  }
-
-  Future<void> _checkCompat() async {
-    try {
-      final available = await _compat.invokeMethod<bool>('available');
-      if (mounted && available == true) setState(() => _hasCompat = true);
-    } on MissingPluginException {
-      // Only internal Android debug builds include the userspace lab.
-    } on PlatformException {
-      // Keep the entry hidden if the host cannot confirm availability.
-    }
-  }
-
-  Future<void> _openCompat() async {
-    try {
-      await _compat.invokeMethod<void>('open');
-    } on MissingPluginException {
-      _showFeedback('当前构建未包含轻量引擎。', isError: true);
-    } on PlatformException {
-      _showFeedback('轻量引擎启动失败，请重新打开工作站。', isError: true);
-    }
   }
 
   Future<void> _loadPowerStatus() async {
@@ -270,17 +244,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 subtitle: 'UML、QEMU 与 AVF',
                                 onTap: () => vm.openSettingsSubpage('compat'),
                               ),
-                              if (_hasCompat)
-                                _SettingsNavTile(
-                                  key: const ValueKey(
-                                    'settings_nav_compat_lab',
-                                  ),
-                                  iconAsset:
-                                      OrchestellaIconAssets.icSymTerminal,
-                                  title: '轻量 Linux · 实验版',
-                                  subtitle: '共享 Android 内核，试用 ARM64 命令行',
-                                  onTap: _openCompat,
-                                ),
+                              const CompatLabEntry(),
                             ],
                           ),
                         );
