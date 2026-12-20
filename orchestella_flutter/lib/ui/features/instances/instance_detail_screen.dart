@@ -22,6 +22,7 @@ import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../hardware/lan_ssh_card.dart';
+import '../settings/docker_engine_card.dart';
 import '../workstation/workstation_view_model.dart';
 
 enum _DetailSection { overview, hardware, network, diagnostics }
@@ -35,6 +36,7 @@ class InstanceDetailScreen extends StatefulWidget {
     required this.instanceId,
     required this.viewModel,
     required this.onClose,
+    this.openOnServices = false,
     this.onOpenLogs,
     this.onOpenGuestFeatures,
     this.onOpenCompat,
@@ -43,6 +45,7 @@ class InstanceDetailScreen extends StatefulWidget {
   final String instanceId;
   final WorkstationViewModel viewModel;
   final VoidCallback onClose;
+  final bool openOnServices;
   final VoidCallback? onOpenLogs;
   final VoidCallback? onOpenGuestFeatures;
   final VoidCallback? onOpenCompat;
@@ -53,7 +56,9 @@ class InstanceDetailScreen extends StatefulWidget {
 
 class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     with WidgetsBindingObserver {
-  _DetailSection _section = _DetailSection.overview;
+  late _DetailSection _section = widget.openOnServices
+      ? _DetailSection.network
+      : _DetailSection.overview;
   InstanceDetailData? _detail;
   HostHardwareInfoData? _hostInfo;
   List<PortForwardRuleData> _portRules = const <PortForwardRuleData>[];
@@ -171,7 +176,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
               _draftDiskGb != oldDetail.summary.diskGb ||
               _draftGpu != oldDetail.gpuAccelerationEnabled);
       setState(() {
-        _detail = detail;
+        _detail = detail?.summary.id == id ? detail : null;
         _hostInfo = hostInfo;
         _portRules = rules;
         if (detail != null && (!background || !editedHardware)) {
@@ -364,7 +369,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   backKey: const ValueKey('instance_detail_back_btn'),
                   onBack: widget.onClose,
                   title: detail?.summary.name ?? '实例详情',
-                  backLabel: '返回实例列表',
+                  backLabel: widget.openOnServices ? '返回工作站' : '返回实例列表',
                   subtitle: detail == null
                       ? null
                       : '${detail.summary.hostname} · ${detail.summary.engineLabel}',
@@ -381,7 +386,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                       for (final tab in const [
                         (_DetailSection.overview, '概览', 'overview'),
                         (_DetailSection.hardware, '配额', 'hardware'),
-                        (_DetailSection.network, 'SSH 与端口', 'network'),
+                        (_DetailSection.network, '服务与端口', 'network'),
                         (_DetailSection.diagnostics, '诊断', 'diagnostics'),
                       ])
                         CatalogFilter(
@@ -955,9 +960,21 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     OpticalThemeData theme,
   ) {
     final sshCmd = detail.sshCommand;
+    final instance = detail.summary;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (instance.distroId == 'debian' &&
+            instance.status == InstanceStatus.running) ...[
+          DockerEngineCard(
+            key: ValueKey(instance.id),
+            viewModel: widget.viewModel,
+            instanceId: instance.id,
+            instanceName: '${instance.name} · ${instance.hostname}',
+            hideUnsupported: true,
+          ),
+          const SizedBox(height: 12),
+        ],
         LanSshCard(instances: [detail.summary], preferredId: detail.summary.id),
         const SizedBox(height: 12),
         OpticalSurfaceCard(

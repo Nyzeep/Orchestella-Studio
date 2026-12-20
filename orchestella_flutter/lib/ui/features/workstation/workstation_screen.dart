@@ -392,6 +392,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                     'instance_detail_${vm.detailInstanceId}',
                                   ),
                                   instanceId: vm.detailInstanceId!,
+                                  openOnServices: vm.openOnServices,
                                   viewModel: vm,
                                   onClose: vm.closeInstanceDetail,
                                   onOpenCompat: () =>
@@ -768,6 +769,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       onStopAction: vm.stopActiveInstance,
       onDesktopAction: vm.openActiveDesktop,
       onInspectDetails: vm.openDetailSheet,
+      onOpenServices: (id) => vm.openInstanceDetail(id, services: true),
       onCreateInstance: vm.openWizard,
     );
     final storageCard = _WorkstationStorageSection(

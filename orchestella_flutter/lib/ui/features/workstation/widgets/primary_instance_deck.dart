@@ -28,6 +28,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
     required this.onStopAction,
     required this.onDesktopAction,
     required this.onInspectDetails,
+    this.onOpenServices,
     required this.onCreateInstance,
     this.header,
     this.isVisible = true,
@@ -46,6 +47,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
   final VoidCallback onStopAction;
   final VoidCallback onDesktopAction;
   final VoidCallback onInspectDetails;
+  final ValueChanged<String>? onOpenServices;
   final VoidCallback onCreateInstance;
   final bool isVisible;
   final ValueListenable<bool>? isVisibleListenable;
@@ -349,6 +351,16 @@ class PrimaryInstanceDeck extends StatelessWidget {
                           hint: '查看实例详情与操作',
                           asset: OrchestellaIconAssets.icSymInfo,
                           onPressed: onInspectDetails,
+                        ),
+                      if (resume && onOpenServices != null)
+                        SessionTool(
+                          key: const ValueKey('secondary_services_btn'),
+                          label: '服务',
+                          hint: '管理当前实例的服务、SSH 与端口转发',
+                          asset: OrchestellaIconAssets.icOePort,
+                          onPressed: pending
+                              ? null
+                              : () => onOpenServices!(current.id),
                         ),
                       if (current.canStop && hostConnected)
                         SessionTool(
