@@ -20,7 +20,7 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        exec nc -ll -p 8080 -e /bin/sh -ec '
+        exec nc -ll -p 8080 -e /bin/busybox sh -ec '
           while IFS= read -r line; do [ "$${#line}" -gt 1 ] || break; done
           printf "HTTP/1.0 200 OK\r\nContent-Length: 32\r\n\r\n%s" "$$PROOF"
         '
@@ -31,6 +31,6 @@ services:
     # The backend has no published port. A response traverses Docker DNS
     # and the project's bridge on every new request, including after recovery.
     entrypoint: ["/bin/sh", "-ec"]
-    command: ["exec nc -ll -p 8080 -e /bin/sh -ec 'exec nc -w 4 backend 8080'"]
+    command: ["exec nc -ll -p 8080 -e /bin/busybox sh -ec 'exec nc -w 4 backend 8080'"]
     ports:
       - "127.0.0.1:${OE_TEST_PORT:?choose a free loopback port}:8080"
