@@ -480,7 +480,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         ensureHostStoresInitialized(null)
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
-        entryChannel = WorkstationRoute.attach(messenger, intent)
+        entryChannel = WorkstationRoute.attach(messenger, this)
         aboutChannel = AboutChannel(this, messenger)
         if (io.github.nyzeep.orchestella.BuildConfig.DEBUG) {
             val console = Intent().setClassName(this, "io.github.nyzeep.orchestella.compat.CompatConsoleActivity")

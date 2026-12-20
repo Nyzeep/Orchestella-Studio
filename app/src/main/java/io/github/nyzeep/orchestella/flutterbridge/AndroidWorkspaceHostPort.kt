@@ -1124,6 +1124,7 @@ class AndroidWorkspaceHostPort(
             "alpine" -> "apk add --no-cache build-base git curl python3"
             "arch", "archlinux" -> "pacman -Syu --noconfirm base-devel git curl python"
             "fedora", "rocky", "almalinux" -> "dnf install -y gcc gcc-c++ make git curl python3"
+            "opensuse" -> "zypper --non-interactive install -y gcc gcc-c++ make git curl python3"
             else -> "sudo apt update && sudo apt install -y build-essential git curl python3"
         }
         val features = listOf(
