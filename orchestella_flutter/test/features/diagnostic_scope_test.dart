@@ -110,6 +110,135 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  Future<_DiagnosticsBridge> launchUml(WidgetTester tester) async {
+    final bridge = await launch(tester);
+    final sample = bridge.currentSnapshot;
+    final debian = InstanceSummary.decode(sample.instances[1].encode())
+      ..name = 'Debian 13'
+      ..engineId = 'user_mode_kernel'
+      ..engineLabel = 'UML'
+      ..status = InstanceStatus.running
+      ..canLaunch = false
+      ..canOpenTerminal = true
+      ..canStop = true;
+    bridge.pushHostSnapshot(
+      copySnapshot(
+        sample,
+        activeInstanceId: debian.id,
+        instances: [sample.instances.first, debian],
+      ),
+    );
+    await tester.binding.setSurfaceSize(const Size(320, 780));
+    await tester.pumpAndSettle();
+    return bridge;
+  }
+
+  testWidgets('only the labelled UML container changes, after confirmation', (
+    tester,
+  ) async {
+    final bridge = await launchUml(tester);
+    bridge.replies.add(
+      docker('installed', installed: true, phase: 'service-active'),
+    );
+    const channel = MethodChannel('orchestella/docker_services/v1');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    final id = 'ab' * 32;
+    final other = 'cd' * 32;
+    var generation = 'selected-boot';
+    var state = 'exited';
+    Completer<void>? pending;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      await pending?.future;
+      return {
+        'instanceId': 'inst-debian',
+        'sessionGeneration': generation,
+        'containers': [
+          {
+            'id': id,
+            'name': 'backend',
+            'state': state,
+            'exitCode': 1,
+            'health': 'unhealthy',
+            'controllable': true,
+            'ports': <int>[],
+          },
+          {
+            'id': other,
+            'name': 'frontend',
+            'state': 'running',
+            'exitCode': 0,
+            'health': 'none',
+            'controllable': false,
+            'ports': [18080],
+          },
+        ],
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await tap(tester, 'secondary_services_btn');
+    expect(calls, isEmpty);
+    await tap(tester, 'docker_services_list');
+    expect(find.textContaining('退出码 1'), findsOneWidget);
+    expect(find.textContaining('回环端口 · 18080'), findsOneWidget);
+    expect(find.textContaining('仅查看'), findsOneWidget);
+    expect(workspaceTarget('docker_service_$other'), findsNothing);
+    await tap(tester, 'docker_service_$id');
+    await tap(tester, 'confirm_dialog_cancel_btn');
+    expect(calls, hasLength(1));
+    await tap(tester, 'docker_service_$id');
+    state = 'running';
+    pending = Completer<void>();
+    await tap(tester, 'confirm_dialog_confirm_btn');
+    expect(
+      tester
+          .widget<OutlinedButton>(workspaceTarget('docker_stop_btn'))
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(workspaceTarget('docker_services_list'))
+          .onPressed,
+      isNull,
+    );
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('健康检查失败'), findsOneWidget);
+    expect(calls.last.method, 'start');
+    expect(calls.last.arguments, {
+      'instanceId': 'inst-debian',
+      'sessionGeneration': 'selected-boot',
+      'containerId': id,
+    });
+    await tap(tester, 'docker_service_$id');
+    expect(find.textContaining('10 秒'), findsOneWidget);
+    state = 'exited';
+    await tap(tester, 'confirm_dialog_confirm_btn');
+    expect(find.textContaining('退出码 1'), findsOneWidget);
+    generation = 'replacement';
+    await tap(tester, 'docker_services_list');
+    expect(workspaceTarget('docker_service_$id'), findsNothing);
+    expect(find.textContaining('未确认容器状态'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 30));
+    expect(calls.map((call) => call.method), ['list', 'start', 'stop', 'list']);
+    expect(bridge.dockerCalls, [
+      ('inst-debian', DockerEngineAction.status, null),
+    ]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('the public UML gate hides the whole Docker section', (
+    tester,
+  ) async {
+    await launchUml(tester);
+    await tap(tester, 'secondary_services_btn');
+    expect(workspaceTarget('guest_docker_panel'), findsNothing);
+    expect(workspaceTarget('docker_services_list'), findsNothing);
+    expect(workspaceTarget('lan_ssh_card'), findsOneWidget);
+  });
+
   testWidgets(
     'workstation services follow the original UML guest and leave LAN closed',
     (tester) async {
@@ -121,25 +250,8 @@ void main() {
         return <String, Object?>{};
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-      final bridge = await launch(tester);
-      final sample = bridge.currentSnapshot;
-      final debian = InstanceSummary.decode(sample.instances[1].encode())
-        ..name = 'Debian 13'
-        ..engineId = 'uml'
-        ..engineLabel = 'UML'
-        ..status = InstanceStatus.running
-        ..canLaunch = false
-        ..canOpenTerminal = true
-        ..canStop = true;
-      bridge.pushHostSnapshot(
-        copySnapshot(
-          sample,
-          activeInstanceId: debian.id,
-          instances: [sample.instances.first, debian],
-        ),
-      );
-      await tester.binding.setSurfaceSize(const Size(320, 780));
-      await tester.pumpAndSettle();
+      final bridge = await launchUml(tester);
+      final debian = bridge.currentSnapshot.instances[1];
       bridge.replies.addAll([
         docker('installed', installed: true, phase: 'service-active'),
         docker('failed', installed: true, reason: 'docker-daemon-unavailable'),

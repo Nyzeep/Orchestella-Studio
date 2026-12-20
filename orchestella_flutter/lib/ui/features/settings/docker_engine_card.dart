@@ -8,6 +8,7 @@ import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../workstation/workstation_view_model.dart';
+import 'docker_service_list.dart';
 
 /// Guest-owned jobs outlive the page. Only observe them while it is visible.
 class DockerEngineCard extends StatefulWidget {
@@ -17,12 +18,14 @@ class DockerEngineCard extends StatefulWidget {
     required this.instanceId,
     required this.instanceName,
     this.hideUnsupported = false,
+    this.showServiceContainers = false,
   });
 
   final WorkstationViewModel viewModel;
   final String instanceId;
   final String instanceName;
   final bool hideUnsupported;
+  final bool showServiceContainers;
 
   @override
   State<DockerEngineCard> createState() => _DockerEngineCardState();
@@ -38,6 +41,7 @@ class _DockerEngineCardState extends State<DockerEngineCard>
   Timer? _poll;
   bool _visible = true;
   DockerEngineAction? _sending;
+  bool _containersBusy = false;
 
   @override
   void initState() {
@@ -67,7 +71,7 @@ class _DockerEngineCardState extends State<DockerEngineCard>
   }
 
   Future<void> _request(DockerEngineAction action, {int? observation}) async {
-    if (_sending != null || !_visible) return;
+    if (_sending != null || _containersBusy || !_visible) return;
     final reading = action == DockerEngineAction.status;
     final generation = reading && observation == null
         ? null
@@ -196,7 +200,9 @@ class _DockerEngineCardState extends State<DockerEngineCard>
       bool primary = false,
     }) {
       final key = ValueKey('docker_${action.name}_btn');
-      final tap = _sending != null ? null : () => _act(action);
+      final tap = _sending != null || _containersBusy
+          ? null
+          : () => _act(action);
       return ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 48),
         child: primary
@@ -288,6 +294,18 @@ class _DockerEngineCardState extends State<DockerEngineCard>
                 button(DockerEngineAction.status, '刷新状态'),
               ],
             ),
+            if (widget.showServiceContainers &&
+                controls &&
+                status.installed &&
+                _sending == null &&
+                (status.state == 'ready' || status.active))
+              DockerServiceList(
+                key: ValueKey(status.sessionGeneration),
+                instanceId: widget.instanceId,
+                instanceName: widget.instanceName,
+                generation: status.sessionGeneration!,
+                onBusy: (busy) => setState(() => _containersBusy = busy),
+              ),
           ],
         ],
       ),

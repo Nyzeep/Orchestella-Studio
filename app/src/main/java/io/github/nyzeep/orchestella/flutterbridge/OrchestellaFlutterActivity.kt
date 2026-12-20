@@ -18,6 +18,7 @@ import io.flutter.plugin.common.StandardMethodCodec
 import org.json.JSONArray
 import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
+import io.github.nyzeep.orchestella.DockerServiceChannel
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.HeadlessGuestControl
 import io.github.nyzeep.orchestella.InstanceCrashWatchdog
@@ -71,6 +72,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var recentChannel: MethodChannel? = null
     private var compatChannel: MethodChannel? = null
     private var lanSshChannel: LanSshServer.Binding? = null
+    private var dockerServices: DockerServiceChannel? = null
     private var aboutChannel: AboutChannel? = null
     @Volatile
     private var pendingExportInstanceId: String? = null
@@ -502,6 +504,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             }
         }
         lanSshChannel = LanSshServer.attach(applicationContext, messenger)
+        dockerServices = DockerServiceChannel.attach(messenger, instanceStore)
         InstanceCrashWatchdog.getInstance().configureAndroid(applicationContext)
         // Separate private storage, separate serial IO queue. There is no
         // instance controller or filesystem mutation on this channel.
@@ -578,6 +581,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         compatChannel = null
         lanSshChannel?.detach()
         lanSshChannel = null
+        dockerServices?.detach()
+        dockerServices = null
         aboutChannel?.detach()
         aboutChannel = null
         installHandoff.detachChannel()
