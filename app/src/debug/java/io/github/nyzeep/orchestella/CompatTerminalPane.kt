@@ -39,7 +39,7 @@ internal class CompatTerminalPane(
         override fun sendBytes(bytes: ByteArray) { trySendBytes(bytes) }
         override fun trySendBytes(bytes: ByteArray): Boolean {
             if (!model.ready || model.editing) return false
-            model.handle(model.editor.feed(bytes), activity::finish)
+            activity.handleTerminalInput(model.editor.feed(bytes))
             return true
         }
     }
@@ -53,7 +53,7 @@ internal class CompatTerminalPane(
         terminal.setSizeListener { _, _ -> model.redraw() }
         terminal.setPasteInterceptor { value ->
             // Never interpret pasted text as an Enter key or control chord.
-            if (model.ready) model.handle(model.editor.paste(value), activity::finish)
+            if (model.ready) activity.handleTerminalInput(model.editor.paste(value))
             false
         }
         addView(terminal, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
@@ -84,7 +84,7 @@ internal class CompatTerminalPane(
             "运行", "取消", false, true) { text ->
             if (model.ready && !model.editing && isAttachedToWindow) {
                 model.editor.reset()
-                model.handle(model.editor.feed((text + "\r").toByteArray()), activity::finish)
+                activity.handleTerminalInput(model.editor.feed((text + "\r").toByteArray()))
                 terminal.requestTerminalFocus()
             }
         }

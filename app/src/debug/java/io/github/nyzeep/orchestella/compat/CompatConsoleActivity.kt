@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.compat
 
 import android.app.Application
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -32,6 +33,12 @@ import java.io.IOException
 /** Private activity. Its only input is the user's own terminal or script editor. */
 class CompatConsoleActivity : ComponentActivity() {
     private val console by viewModels<CompatConsoleModel>()
+
+    internal fun handleTerminalInput(event: CompatLineEditor.Event) {
+        console.handle(event, ::finish) {
+            startActivity(Intent(this, CompatVulkanActivity::class.java))
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,13 +91,26 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         frame++
     }
 
-    fun handle(event: CompatLineEditor.Event, close: () -> Unit) {
+    fun handle(event: CompatLineEditor.Event, close: () -> Unit, openViewer: () -> Unit) {
         when (event) {
             CompatLineEditor.Edit -> redraw()
             CompatLineEditor.Eof -> close()
             CompatLineEditor.Clear -> { buffer.clear(); redraw() }
             CompatLineEditor.Interrupt -> { buffer.notice("^C"); redraw() }
             is CompatLineEditor.Rejected -> { buffer.notice(event.message); redraw() }
+            CompatLineEditor.Viewer -> {
+                buffer.begin("vkview")
+                val cwd = lastCommand?.cwd ?: "/home"
+                val result = try {
+                    openViewer()
+                    CompatResult(0, "", 0L, cwd)
+                } catch (_: RuntimeException) {
+                    CompatResult(1, "无法打开 Vulkan 视图。", 0L, cwd)
+                }
+                lastCommand = result
+                buffer.finish(result)
+                redraw()
+            }
             is CompatLineEditor.Submit -> when (event.command.trim()) {
                 "exit" -> close()
                 "clear" -> { buffer.clear(); redraw() }
@@ -169,7 +189,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 if (command == null) buffer.connected() else {
                     if (write != null && !saved) buffer.notice("脚本保存失败，未执行。")
                     buffer.finish(if (command.trim() == "help" && result.exitCode == 0) {
-                        result.copy(output = result.output + "\nedit 编辑 Lua 脚本 · clear 清屏 · exit 关闭会话")
+                        result.copy(output = result.output +
+                            "\nedit 编辑 Lua 脚本 · vkview 打开 Vulkan 视图\nclear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result
                 }

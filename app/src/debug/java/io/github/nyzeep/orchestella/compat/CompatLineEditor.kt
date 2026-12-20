@@ -12,6 +12,7 @@ internal class CompatLineEditor {
     data object Interrupt : Event
     data object Eof : Event
     data object Clear : Event
+    data object Viewer : Event
     data class Rejected(val message: String) : Event
 
     var text: String = ""
@@ -81,7 +82,8 @@ internal class CompatLineEditor {
             history.add(command)
         }
         reset()
-        return Submit(command)
+        // UI actions are never triggered by native output or script contents.
+        return if (command == "vkview") Viewer else Submit(command)
     }
 
     /** Clipboard data can only insert text, even if it looks exactly like a key sequence. */
@@ -109,7 +111,7 @@ internal class CompatLineEditor {
         if (cursor != text.length || text.isBlank()) return Edit
         val prefix = text.trimStart()
         val match = COMMANDS.singleOrNull { it.startsWith(prefix) } ?: return Edit
-        return paste(match.substring(prefix.length) + " ")
+        return paste(match.substring(prefix.length) + if (match == "vkview") "" else " ")
     }
 
     private fun recall(step: Int): Event {
@@ -164,6 +166,6 @@ internal class CompatLineEditor {
         const val PASTE_START = "\u001b[200~"
         const val PASTE_END = "\u001b[201~"
         val COMMANDS = listOf("help", "pwd", "cd", "ls", "mkdir", "cat", "echo", "wc", "id", "uname",
-            "bench", "lua", "edit", "exit", "clear", "grep", "cut", "sort", "uniq", "head", "tail")
+            "bench", "lua", "edit", "exit", "clear", "vkview", "grep", "cut", "sort", "uniq", "head", "tail")
     }
 }

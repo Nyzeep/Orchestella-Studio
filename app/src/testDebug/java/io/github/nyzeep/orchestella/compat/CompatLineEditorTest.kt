@@ -127,6 +127,23 @@ class CompatLineEditorTest {
         checkLine("c")
     }
 
+    @Test fun onlyExactViewerCommandOnEnterCanLaunchAndIsRecallable() {
+        send("vkv")
+        send("\t")
+        checkLine("vkview")
+        assertEquals(CompatLineEditor.Viewer, send("\r"))
+        checkLine("")
+        send("\u001b[A")
+        checkLine("vkview")
+        send("\u0003")
+        for (text in listOf("vkview ", " vkview", "vkview arg", "./vkview", "VKVIEW",
+            "vkview | wc", "vkview>file", "'vkview'", "echo vkview")) {
+            assertEquals(Submit(text), send("$text\r"))
+        }
+        assertEquals(Edit, editor.paste("vkview"))
+        assertEquals(CompatLineEditor.Viewer, send("\r"))
+    }
+
     @Test fun clipboardAndBracketedPasteInsertTextOnly() {
         assertEquals(Edit, editor.paste("lua -e 'print(1)'"))
         assertEquals(Edit, send("\u001b[200~ | wc -l\u001b[201~"))
