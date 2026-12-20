@@ -88,8 +88,12 @@ public class LanSshGuestTest {
     }
 
     private FutureTask<LanSshGuest> begin() throws Exception {
+        return begin("# synthetic script");
+    }
+
+    private FutureTask<LanSshGuest> begin(String asset) throws Exception {
         var pending = new FutureTask<>(() -> LanSshGuest.open(
-                session, engine, access, "# synthetic script", disconnected::countDown));
+                session, engine, access, asset, disconnected::countDown));
         Thread thread = new Thread(pending, "synthetic-guest");
         thread.setDaemon(true);
         thread.start();
@@ -105,13 +109,20 @@ public class LanSshGuestTest {
         assertTrue(script.startsWith("set -- visitor " + access.encodedKey + " "
                 + NetworkGatewayDaemon.GUEST_IP + " "));
         assertFalse(script.contains("comment-not-sent"));
+        if (asset.contains("# ORCHSSH_STAGE")) {
+            assertTrue(script.contains("ORCHSSH:STAGED:0"));
+            assertFalse(script.contains("# synthetic script"));
+            assertTrue(host.isEmpty());
+            receive(encodeDataFrame(id, "ORCHSSH:STAGED:0\r\n"));
+            script = next(FRAME_TYPE_DATA).payloadAsString();
+        }
         assertTrue(script.endsWith("# synthetic script\n"));
         assertNull(engine.added);
         return pending;
     }
 
     @Test(timeout=10000) public void stopRevokesOnlyThisEphemeralForwardAndDoesNotTouchPrimary() throws Exception {
-        var pending = begin();
+        var pending = begin("# first\n# ORCHSSH_STAGE\n# synthetic script");
         receive(encodeDataFrame(id, "ORCHSSH:HOST:" + HOST + "\r\n"));
         var guest = pending.get(3, TimeUnit.SECONDS);
         assertTrue(guest.alive());

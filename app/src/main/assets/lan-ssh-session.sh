@@ -28,6 +28,7 @@ elif [ "$#" = 8 ]; then
     permit_open=$7
     idle_sec=$8
 fi
+# ORCHSSH_STAGE
 case "$account" in ''|root|[!a-z_]*|*[!a-z0-9_-]*) refuse account ;; esac
 case "$key" in ''|*[!0-9A-Za-z+/]*) refuse key ;; esac
 case "$address" in 127.0.0.1|192.168.127.15) ;; *) refuse address ;; esac
@@ -68,6 +69,7 @@ if [ "$allow_fwd" = yes ]; then
     set +f
     [ "$count" -ge 1 ] || refuse request
 fi
+# ORCHSSH_STAGE
 [ "$(id -u)" = 0 ] || refuse service
 sshd=$(command -v sshd) || refuse server
 command -v ssh-keygen >/dev/null || refuse service
@@ -87,6 +89,7 @@ if command -v sudo >/dev/null; then
     fi
     unset policy
 fi
+# ORCHSSH_STAGE
 host=/etc/ssh/ssh_host_ed25519_key
 [ -f "$host" ] || refuse hostkey
 fp=$(ssh-keygen -y -P '' -f "$host" | ssh-keygen -l -E sha256 -f - | awk 'NR==1 {print $2}')
@@ -114,6 +117,7 @@ printf 'ssh-ed25519 %s\n' "$key" > "$dir/key"
 chmod 0644 "$dir/key"
 chmod 0711 "$dir"
 ssh-keygen -l -f "$dir/key" >/dev/null || refuse key
+# ORCHSSH_STAGE
 cat > "$dir/config" <<CONFIG
 AddressFamily inet
 Port $port
@@ -159,6 +163,7 @@ if [ ! -d /run/sshd ]; then
     mkdir -p /run/sshd || refuse service
     chmod 0755 /run/sshd || refuse service
 fi
+# ORCHSSH_STAGE
 cp "$dir/config" "$dir/config.probe"
 printf 'ChannelTimeout *=%s\nUnusedConnectionTimeout %s\n' "$idle_sec" "$idle_sec" >> "$dir/config.probe"
 if "$sshd" -t -f "$dir/config.probe" >/dev/null 2>&1; then
@@ -172,6 +177,7 @@ else
     mv "$dir/config.compat" "$dir/config"
 fi
 "$sshd" -t -f "$dir/config" || refuse config
+# ORCHSSH_STAGE
 supervise() {
     # The shell is fed through a private PTY. Some UML kernels leave a
     # foreground wait running on Ctrl-C and hangup. Use a line-oriented stop

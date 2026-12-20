@@ -105,7 +105,16 @@ final class LanSshGuest implements Closeable {
         // Only the fixed APK asset and validated, strictly alphanumeric fields
         // are sent to this guest shell. No user-provided script or key options.
         String argsHeader = buildLaunchArgs(access, address, rule.guestPort(), marker);
-        send(argsHeader + "\n" + script.replace("\r\n", "\n") + "\n");
+        // Keep the UML serial input below its throttle threshold. Markers
+        // only occur between complete shell statements in the packaged asset.
+        String[] stages = (argsHeader + "\n" + script.replace("\r\n", "\n"))
+                .split("\n# ORCHSSH_STAGE\n", -1);
+        for (int i = 0; i < stages.length - 1; i++) {
+            String ack = "STAGED:" + i;
+            send(stages[i] + "\nprintf '\\nORCHSSH:" + ack + "\\n'\n");
+            if (!ack.equals(awaitEvent())) throw new IOException("独立终端未确认 SSH 配置");
+        }
+        send(stages[stages.length - 1] + "\n");
         String event = awaitEvent();
         if (!event.matches("HOST:SHA256:[a-zA-Z0-9+/]{43}")) {
             throw new IOException("实例未返回有效的 SSH 主机指纹");
