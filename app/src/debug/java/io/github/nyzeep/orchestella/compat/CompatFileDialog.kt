@@ -19,10 +19,10 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
 import io.github.nyzeep.orchestella.PhoneDocuments
 import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
+import io.github.nyzeep.orchestella.ui.design.tokens.OeSpacing
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
 import kotlinx.coroutines.Job
@@ -72,21 +72,21 @@ internal fun FileDialog(step: FileStep, onPick: (String) -> Unit, dismiss: () ->
                     item {
                         val hint = if (step.names.isEmpty()) "还没有可导出的文件。可先点「文件」导入。"
                             else "请选择已保存的文件（共 ${step.names.size} 个）。"
-                        Text(hint, Modifier.padding(bottom = 8.dp))
+                        Text(hint, Modifier.padding(bottom = OeSpacing.xs))
                     }
                     items(step.names, key = { it }) { name ->
                         Text(
                             name,
                             Modifier.fillMaxWidth().heightIn(min = Oe3Sizes.minTouchTarget)
                                 .clickable(role = Role.Button, onClickLabel = "选择保存位置") { onPick(name) }
-                                .padding(vertical = 12.dp),
+                                .padding(vertical = OeSpacing.sm),
                             color = MaterialTheme.colorScheme.onSurface,
                             fontFamily = OeFonts.JetBrainsMono,
                         )
                     }
                     item {
                         Text("只列出 /home 下的普通文件，不含子目录。文件名限 60 个字符，以英文字母或数字开头，" +
-                            "可含下划线、连字符和不连续的点，不能以点结尾。", Modifier.padding(top = 8.dp))
+                            "可含下划线、连字符和不连续的点，不能以点结尾。", Modifier.padding(top = OeSpacing.xs))
                     }
                 }
                 is FileStep.Message -> SelectionContainer {
