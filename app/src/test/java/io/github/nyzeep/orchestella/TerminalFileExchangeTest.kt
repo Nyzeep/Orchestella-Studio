@@ -151,7 +151,10 @@ class TerminalFileExchangeTest {
             }
         } finally {
             guest.hub.close()
-            pool.unregister(ID)
+            // The fake handle is already dead. Complete the specific owner
+            // without asking a real runtime supervisor to stop a test process.
+            assertTrue(pool.completeExit(ID, session) {})
+            assertNull(pool.getHolder(ID))
         }
     }
 
