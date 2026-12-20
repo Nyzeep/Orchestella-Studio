@@ -168,11 +168,51 @@ class CompatNativeTest(unittest.TestCase):
     def test_invalid_operators_do_not_change_session_or_files(self):
         invalid = ["echo hi >", "echo hi > keep > keep", "cd / | wc", "mkdir bad > keep",
                    "echo hi |", "echo hi | wc | wc", "lua -e 'print(1)' < > keep",
-                   "cat keep < keep", "lua -e 'print(1)' | wc < keep", "echo hi >> keep"]
+                   "cat keep < keep", "lua -e 'print(1)' | wc < keep", "echo hi >>> keep",
+                   "echo hi | | sort", "echo hi | sort keep", "wc -l < keep | grep x < keep",
+                   "echo hi" + " | sort" * 8, "cat keep | cd /", "echo hi | uniq -x > keep"]
         replies = self.session("echo original > keep", *invalid, "cat keep", "pwd")
         self.assertEqual([r[0] for r in replies[1:-2]], [2] * len(invalid))
         self.assertEqual(replies[-2], (0, "/home", b"original\n"))
         self.assertFalse((self.root / "home" / "bad").exists())
+
+    def test_text_workflow_and_piped_lua(self):
+        replies = self.session(
+            "echo OK,梨 > list", "echo skip,discard >> list", "echo ok,苹果>>list",
+            "echo ok,梨 >> list", "grep -i OK list|cut -d, -f2|sort|uniq -c > report",
+            "head -n 1 report", "tail -n1 < report", "sort -ru list | grep -iv skip | wc -l",
+            "grep -nF ,梨 list", "grep -c 'o.' list",
+            "echo 'print(input():upper()..arg[1])' > fmt.lua",
+            "echo sample | lua fmt.lua done | tail -n 1",
+            "cat list | lua -e 'print(#input())' | grep -F 37",
+            "wc -l < list", "echo '>> || <<'|grep -- '>>'",
+        )
+        self.assertEqual([r[0] for r in replies], [0] * 9 + [1] + [0] * 5, replies)
+        self.assertEqual([r[2].decode() for r in replies[5:]],
+                         ["2 梨\n", "1 苹果\n", "3\n", "1:OK,梨\n4:ok,梨\n", "0\n",
+                          "", "done\n", "37\n", "4\n", ">> || <<\n"])
+
+    def test_filter_bytes_limits_and_failures_preserve_output(self):
+        self.session()
+        home = self.root / "home"
+        (home / "data").write_bytes(b"b:2\na\0x:0\na\0x:0\n\nuntouched")
+        (home / "many").write_bytes(b"\n" * 65536)
+        (home / "long").write_bytes(b"a" * 65536)
+        (home / "full").write_bytes(b"x" * (16 * 1024 * 1024))
+        replies = self.session(
+            "echo keep > safe", "head -n0 data", "tail -n1 data",
+            "cut -d : -f 2 data", "sort -u data", "grep -F x: data | uniq",
+            "sort many | uniq -c", "cat long | lua -e 'print(#input())'",
+            "grep -n a long > safe", "sort long > safe", "grep absent data > safe",
+            "echo overflow >> full", "cut -f0 data", "tail -n -1 data", "cat safe",
+        )
+        self.assertEqual([r[0] for r in replies], [0] * 8 + [1] * 4 + [2, 2, 0], replies)
+        self.assertEqual([r[2] for r in replies[1:8]], [
+            b"", b"untouched", b"2\n0\n0\n\nuntouched", b"\na\0x:0\nb:2\nuntouched\n",
+            b"a\0x:0\n", b"65536 \n", b"65536\n",
+        ])
+        self.assertEqual(replies[-1][2], b"keep\n")
+        self.assertEqual((home / "full").stat().st_size, 16 * 1024 * 1024)
 
     def test_lua_has_no_shell_modules_file_api_or_binary_loading(self):
         self.session()
@@ -236,6 +276,8 @@ class CompatNativeTest(unittest.TestCase):
             "lua link", "lua hardlink", "lua dir/outside", "lua -e 'print(input())' < link",
             "lua -e 'print(1)' > hardlink", "writehex dir/outside 41",
             "lua -e 'print(1)' | wc -l > link", "lua -e 'print(1)' > /etc/os-release",
+            "sort link", "grep x dir/outside", "echo change >> hardlink", "echo change >> link",
+            "echo change >> dir/outside", "echo change >> /etc/os-release",
         )
         for status, cwd, _ in results:
             self.assertNotEqual(status, 0)

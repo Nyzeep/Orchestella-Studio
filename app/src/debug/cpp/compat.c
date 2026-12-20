@@ -24,6 +24,8 @@ static void number(unsigned long n) {
     append(text);
 }
 
+#include "compat_filters.h"
+
 static int read_all(char *p, unsigned n) {
     while (n) {
         long count = read_some(0, p, n);
@@ -139,8 +141,9 @@ static int locate(const char *self, const char *suffix, char *path) {
     return 0;
 }
 
-// The only consumer of buffered pipe input is wc. It consumes the entire
-// stream before writing its short response, so the two pipes cannot deadlock.
+// wc and Lua consume all input before producing output. Feed only those
+// protocols: a program which writes before reading could deadlock here.
+enum Feed { NO_FEED, FEED_STDIN, FEED_DATA };
 static int run_tool(const char *path, const char **args, int fd, int data, int feed) {
     int out[2], in[2];
     int rc = sys(pipe2, out, O_CLOEXEC, 0, 0);
@@ -151,7 +154,8 @@ static int run_tool(const char *path, const char **args, int fd, int data, int f
             close_fd(out[0]); close_fd(out[1]);
             return rc;
         }
-        fd = in[0];
+        if (feed == FEED_DATA) data = in[0];
+        else fd = in[0];
     }
     long parent = sys(getpid, 0, 0, 0, 0);
     long pid = sys(clone, SIGCHLD, 0, 0, 0);
@@ -197,15 +201,15 @@ static int run_tool(const char *path, const char **args, int fd, int data, int f
     return code;
 }
 
-static int run_lua(int n, char **args, const char *input) {
+static int run_lua(int n, char **args, const char *input, int piped) {
     if (n < 2) return -EINVAL;
     const char *argv[MAX_ARGS + 2];
     unsigned count = 0;
     argv[count++] = "lua";
-    if (input) argv[count++] = "--input";
+    if (input || piped) argv[count++] = "--input";
     int fd = -1;
     if (equal(args[1], "-v") || equal(args[1], "--license")) {
-        if (input || n != 2) return -EINVAL;
+        if (input || piped || n != 2) return -EINVAL;
         argv[count++] = args[1];
     } else if (equal(args[1], "-e")) {
         if (n < 3) return -EINVAL;
@@ -223,7 +227,7 @@ static int run_lua(int n, char **args, const char *input) {
     for (int i = 2; i < n; ++i) argv[count++] = args[i];
     argv[count] = NULL;
     int data = input ? guest_open(input, READ_FILE) : -1;
-    int rc = input && data < 0 ? data : run_tool(lua_path, argv, fd, data, 0);
+    int rc = input && data < 0 ? data : run_tool(lua_path, argv, fd, data, piped ? FEED_DATA : NO_FEED);
     if (data >= 0) close_fd(data);
     if (fd >= 0) close_fd(fd);
     return rc;
@@ -251,71 +255,77 @@ static int benchmark(void) {
     return 0;
 }
 
-// Operators are recognized only outside quotes and after a space. No
-// substitutions, shell fallback, implicit execution or arbitrary pipelines.
-struct Command {
+#define MAX_STAGES 8
+struct Pipeline {
     char *args[MAX_ARGS];
-    int count;
-    const char *input, *redirect, *wc;
+    int start[MAX_STAGES + 1], stages, append;
+    const char *input, *redirect;
 };
 
-static int parse(char *line, struct Command *command) {
-    int count = 0, read = -1, write = -1, pipe = -1;
-    char *out = line;
+// Operators can abut words, but are literal inside quotes. Tokenize into
+// separate storage so neither a pipe payload nor a filename is reparsed.
+static int parse(const char *line, struct Pipeline *p, char storage[COMMAND_CAP + 1]) {
+    int count = 0;
+    char redirect = 0;
+    char *out = storage;
+    p->start[0] = 0;
+    p->stages = 1;
+    p->input = p->redirect = NULL;
+    p->append = 0;
     while (*line) {
         while (*line == ' ' || *line == '\t') ++line;
         if (!*line) break;
-        if (count == MAX_ARGS) return -EINVAL;
+        if (p->redirect) return -EINVAL;
         if (*line == '>' || *line == '<' || *line == '|') {
-            if (!count || write >= 0) return -EINVAL;
-            if (*line == '>') write = count;
-            else if (*line == '|' && pipe < 0) pipe = count;
-            else if (*line == '<' && read < 0 && pipe < 0) read = count;
-            else return -EINVAL;
-            ++line;
+            if (redirect || p->start[p->stages - 1] == count) return -EINVAL;
+            char op = *line++;
+            if (op == '|') {
+                if (p->stages == MAX_STAGES) return -EINVAL;
+                p->start[p->stages++] = count;
+            } else {
+                if (op == '<' && (p->input || p->stages != 1)) return -EINVAL;
+                if (op == '>' && *line == '>') { p->append = 1; ++line; }
+                redirect = op;
+            }
             continue;
         }
-        command->args[count++] = out;
+        if (redirect == '>') p->redirect = out;
+        else if (redirect == '<') p->input = out;
+        else {
+            if (count == MAX_ARGS || (p->input && p->stages == 1)) return -EINVAL;
+            p->args[count++] = out;
+        }
+        redirect = 0;
         char quote = 0;
         while (*line) {
-            char c = *line++;
+            char c = *line;
             if (quote) {
                 if (c == quote) quote = 0;
                 else *out++ = c;
             } else if (c == '\'' || c == '"') quote = c;
-            else if (c == ' ' || c == '\t') break;
-            else if (c == '>' || c == '<' || c == '|' || c == ';' || c == '&') return -EINVAL;
+            else if (c == ' ' || c == '\t' || c == '>' || c == '<' || c == '|') break;
+            else if (c == ';' || c == '&') return -EINVAL;
             else *out++ = c;
+            ++line;
         }
         if (quote) return -EINVAL;
         *out++ = 0;
     }
-    if (!count) return -EINVAL;
-    if (write >= 0) {
-        if (write != count - 1) return -EINVAL;
-        command->redirect = command->args[--count];
-    }
-    if (pipe >= 0) {
-        if ((count != pipe + 1 && count != pipe + 2) ||
-            !equal(command->args[pipe], "wc")) return -EINVAL;
-        const char *option = count == pipe + 1 ? "" : command->args[pipe + 1];
-        if (*option && !equal(option, "-w") && !equal(option, "-l") &&
-            !equal(option, "-c")) return -EINVAL;
-        command->wc = option;
-        count = pipe;
-    }
-    if (read >= 0) {
-        if (read != count - 1 || !equal(command->args[0], "lua")) return -EINVAL;
-        command->input = command->args[--count];
-    }
-    command->count = count;
+    if (redirect || p->start[p->stages - 1] == count) return -EINVAL;
+    p->start[p->stages] = count;
     return 0;
 }
 
-static int save_output(const char *name) {
-    int fd = guest_open(name, WRITE_FILE);
+static int save_output(const char *name, int append_mode) {
+    int fd = guest_open(name, append_mode ? APPEND_FILE : WRITE_FILE);
     if (fd < 0) return fd;
-    int rc = write_all(fd, output, used);
+    int rc = 0;
+    if (append_mode) {
+        struct stat st;
+        rc = sys(fstat, fd, &st, 0, 0);
+        if (!rc && st.st_size > FILE_LIMIT - used) rc = -EFBIG;
+    }
+    if (!rc) rc = write_all(fd, output, used);
     used = 0;
     close_fd(fd);
     return rc;
@@ -337,10 +347,10 @@ static int writehex(const char *path, const char *hex) {
         if (hi < 0 || lo < 0 || !(hi | lo)) return -EINVAL;
         output[used++] = (char)((hi << 4) | lo);
     }
-    return save_output(path);
+    return save_output(path, 0);
 }
 
-static int dispatch(int n, char **args, const char *input) {
+static int dispatch(int n, char **args) {
     const char *cmd = args[0];
     if (n != 1 && (equal(cmd, "help") || equal(cmd, "pwd") || equal(cmd, "bench"))) return -EINVAL;
     if (equal(cmd, "help")) {
@@ -349,8 +359,12 @@ static int dispatch(int n, char **args, const char *input) {
                "id [-u|-g] | uname [-a|-s|-r|-m|-srm] | bench\n"
                "lua -v | lua --license | lua SCRIPT [ARGS] | lua -e 'CODE'\n"
                "Lua: < FILE supplies input(), arg[1] is the first argument.\n"
-               "Use | wc [-l|-w|-c] or > FILE after a command.\n"
-               "Write under /home or /tmp. Lua source, input and output: 64 KiB each.");
+               "Filters: grep [-Finvc] TEXT (fixed, ASCII -i), cut [-d SEP] -f N,\n"
+               "head/tail [-n N], sort [-ru], uniq [-c]. Pass a file or use < or |.\n"
+               "Up to 8 stages. Pipe to filters, Lua input() or a final wc.\n"
+               "Example: cat list | sort | uniq -c | head -n 5 > counts\n"
+               "> replaces, >> appends under /home or /tmp on success.\n"
+               "Lua source, input and each buffered stage: 64 KiB.");
         return 0;
     }
     if (equal(cmd, "uname")) return n > 2 ? -EINVAL : uname_command(n == 2 ? args[1] : "-s");
@@ -365,7 +379,6 @@ static int dispatch(int n, char **args, const char *input) {
     if (equal(cmd, "pwd")) { append(cwd); return 0; }
     if (equal(cmd, "cd")) return n > 2 ? -EINVAL : change_directory(n == 2 ? args[1] : "/home");
     if (equal(cmd, "mkdir")) return n == 2 ? guest_open(args[1], MAKE_DIRECTORY) : -EINVAL;
-    if (equal(cmd, "lua")) return run_lua(n, args, input);
     if (equal(cmd, "writehex")) return n == 3 ? writehex(args[1], args[2]) : -EINVAL;
     if (equal(cmd, "echo")) {
         for (int i = 1; i < n; ++i) {
@@ -376,13 +389,11 @@ static int dispatch(int n, char **args, const char *input) {
         return 0;
     }
     int ls = equal(cmd, "ls");
-    int wc = equal(cmd, "wc");
-    if (ls || wc || equal(cmd, "cat")) {
-        if ((!ls && n == 1) || n > (wc ? 3 : 2)) return -EINVAL;
+    if (ls || equal(cmd, "cat")) {
+        if ((!ls && n == 1) || n > 2) return -EINVAL;
         int fd = guest_open(n == 1 ? "." : args[n - 1], ls ? DIRECTORY : READ_FILE);
         if (fd < 0) return fd;
-        const char *argv[] = {"wc", n == 3 ? args[1] : NULL, NULL};
-        int rc = ls ? list_directory(fd) : wc ? run_tool(wc_path, argv, fd, -1, 0) : read_file(fd);
+        int rc = ls ? list_directory(fd) : read_file(fd);
         close_fd(fd);
         return rc;
     }
@@ -390,20 +401,55 @@ static int dispatch(int n, char **args, const char *input) {
     return 127;
 }
 
-static int execute(char *line) {
-    struct Command command;
-    command.input = command.redirect = command.wc = NULL;
-    int rc = parse(line, &command);
-    if (rc < 0) return rc;
-    const char *cmd = command.args[0];
-    if ((command.wc || command.redirect) &&
-        (equal(cmd, "cd") || equal(cmd, "mkdir") || equal(cmd, "writehex"))) return -EINVAL;
-    rc = dispatch(command.count, command.args, command.input);
-    if (!rc && command.wc) {
-        const char *argv[] = {"wc", *command.wc ? command.wc : NULL, NULL};
-        rc = run_tool(wc_path, argv, -1, -1, 1);
+static int stage(struct Pipeline *p, int i) {
+    char **args = p->args + p->start[i];
+    int n = p->start[i + 1] - p->start[i];
+    const char *cmd = args[0], *input = i ? NULL : p->input;
+    if (equal(cmd, "lua")) return run_lua(n, args, input, i != 0);
+    if (equal(cmd, "wc")) {
+        if (i && i + 1 != p->stages) return -EINVAL;
+        if (!i && !input) {
+            if (n < 2) return -EINVAL;
+            input = args[--n];
+        }
+        if (n > 2 || (n == 2 && !equal(args[1], "-l") &&
+            !equal(args[1], "-c") && !equal(args[1], "-w"))) return -EINVAL;
+        const char *argv[] = {"wc", n == 2 ? args[1] : NULL, NULL};
+        int fd = input ? guest_open(input, READ_FILE) : -1;
+        if (input && fd < 0) return fd;
+        int rc = run_tool(wc_path, argv, fd, -1, i ? FEED_STDIN : NO_FEED);
+        if (fd >= 0) close_fd(fd);
+        return rc;
     }
-    return !rc && command.redirect ? save_output(command.redirect) : rc;
+    if (is_filter(cmd)) {
+        struct Filter filter;
+        int rc = parse_filter(&filter, n, args, i || input);
+        if (rc < 0) return rc;
+        if (!i) {
+            int fd = guest_open(input ? input : filter.file, READ_FILE);
+            if (fd < 0) return fd;
+            rc = read_file(fd);
+            close_fd(fd);
+            if (rc < 0) return rc;
+        }
+        return apply_filter(&filter);
+    }
+    if (i || input) return -EINVAL;
+    if ((p->stages > 1 || p->redirect) &&
+        (equal(cmd, "cd") || equal(cmd, "mkdir") || equal(cmd, "writehex"))) return -EINVAL;
+    return dispatch(n, args);
+}
+
+static int execute(const char *line) {
+    struct Pipeline pipeline;
+    char storage[COMMAND_CAP + 1];
+    int rc = parse(line, &pipeline, storage);
+    if (rc < 0) return rc;
+    for (int i = 0; i < pipeline.stages; ++i) {
+        rc = stage(&pipeline, i);
+        if (rc) return rc;
+    }
+    return pipeline.redirect ? save_output(pipeline.redirect, pipeline.append) : 0;
 }
 
 static int run(int argc, char **argv) {

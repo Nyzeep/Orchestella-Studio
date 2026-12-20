@@ -164,6 +164,6 @@ internal class CompatLineEditor {
         const val PASTE_START = "\u001b[200~"
         const val PASTE_END = "\u001b[201~"
         val COMMANDS = listOf("help", "pwd", "cd", "ls", "mkdir", "cat", "echo", "wc", "id", "uname",
-            "bench", "lua", "edit", "exit", "clear")
+            "bench", "lua", "edit", "exit", "clear", "grep", "cut", "sort", "uniq", "head", "tail")
     }
 }

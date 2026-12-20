@@ -8,6 +8,7 @@
 // This is a cooperative path mapper for our own programs, not a chroot. Keep
 // Android's working directory fixed and never pass a command path to execve.
 #define PATH_CAP 1024
+#define FILE_LIMIT (16 * 1024 * 1024)
 #define DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 
 static int root_fd;
@@ -67,13 +68,13 @@ static int normalize(const char *path, char out[PATH_CAP]) {
     return 0;
 }
 
-enum Access { DIRECTORY, READ_FILE, WRITE_FILE, MAKE_DIRECTORY };
+enum Access { DIRECTORY, READ_FILE, WRITE_FILE, APPEND_FILE, MAKE_DIRECTORY };
 
 // This function receives *only* paths returned by normalize. Directory
 // descriptors pin every ancestor. O_NOFOLLOW on just the final name would
 // still allow a symlink in an intermediate directory to escape the tree.
 static int open_normalized(char path[PATH_CAP], enum Access access) {
-    int write = access == WRITE_FILE;
+    int write = access == WRITE_FILE || access == APPEND_FILE;
     if ((write || access == MAKE_DIRECTORY) &&
         !starts_with(path, "/home/") && !starts_with(path, "/tmp/")) return -EROFS;
 
@@ -98,6 +99,7 @@ static int open_normalized(char path[PATH_CAP], enum Access access) {
     if (!*part && access == DIRECTORY) return dir;
     int flags = access == DIRECTORY ? DIR_FLAGS :
         O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (write ? O_CREAT | O_WRONLY : O_RDONLY);
+    if (access == APPEND_FILE) flags |= O_APPEND;
     int fd = sys(openat, dir, part, flags, 0600);
     close_fd(dir);
     if (fd < 0 || access == DIRECTORY) return fd;
@@ -107,8 +109,8 @@ static int open_normalized(char path[PATH_CAP], enum Access access) {
     struct stat st;
     int rc = sys(fstat, fd, &st, 0, 0);
     if (!rc && (!S_ISREG(st.st_mode) || st.st_nlink != 1)) rc = -EPERM;
-    if (!rc && st.st_size > 16 * 1024 * 1024) rc = -EFBIG;
-    if (!rc && write) rc = sys(ftruncate, fd, 0, 0, 0);
+    if (!rc && st.st_size > FILE_LIMIT) rc = -EFBIG;
+    if (!rc && access == WRITE_FILE) rc = sys(ftruncate, fd, 0, 0, 0);
     if (!rc) return fd;
     close_fd(fd);
     return rc;
