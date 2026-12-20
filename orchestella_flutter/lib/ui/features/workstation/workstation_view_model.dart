@@ -90,6 +90,8 @@ class WorkstationViewModel extends ChangeNotifier {
 
   String? _detailInstanceId;
   String? get detailInstanceId => _detailInstanceId;
+  bool _openOnServices = false;
+  bool get openOnServices => _openOnServices;
 
   bool _wizardOpen = false;
   bool get wizardOpen => _wizardOpen;
@@ -550,10 +552,11 @@ class WorkstationViewModel extends ChangeNotifier {
     CreateInstanceRequestData request,
   ) => _repository.createInstance(request);
 
-  void openInstanceDetail(String instanceId) {
+  void openInstanceDetail(String instanceId, {bool services = false}) {
     _detailSheetOpen = false;
     _themeStudioOpen = false;
     _record(instanceId, notify: false);
+    _openOnServices = services;
     _detailInstanceId = instanceId;
     notifyListeners();
   }

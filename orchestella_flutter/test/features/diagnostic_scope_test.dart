@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
@@ -108,6 +109,114 @@ void main() {
     await tester.pump(const Duration(milliseconds: 2600));
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'workstation services follow the original UML guest and leave LAN closed',
+    (tester) async {
+      const channel = MethodChannel('orchestella/lan_ssh/v1');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final ssh = <(String, String)>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        ssh.add((call.method, call.arguments['instanceId'] as String));
+        return <String, Object?>{};
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final bridge = await launch(tester);
+      final sample = bridge.currentSnapshot;
+      final debian = InstanceSummary.decode(sample.instances[1].encode())
+        ..name = 'Debian 13'
+        ..engineId = 'uml'
+        ..engineLabel = 'UML'
+        ..status = InstanceStatus.running
+        ..canLaunch = false
+        ..canOpenTerminal = true
+        ..canStop = true;
+      bridge.pushHostSnapshot(
+        copySnapshot(
+          sample,
+          activeInstanceId: debian.id,
+          instances: [sample.instances.first, debian],
+        ),
+      );
+      await tester.binding.setSurfaceSize(const Size(320, 780));
+      await tester.pumpAndSettle();
+      bridge.replies.addAll([
+        docker('installed', installed: true, phase: 'service-active'),
+        docker('failed', installed: true, reason: 'docker-daemon-unavailable'),
+        docker('starting', installed: true, phase: 'docker-daemon'),
+        docker('ready', installed: true),
+        docker('starting', installed: true, phase: 'stop'),
+        docker('installed', installed: true, phase: 'stopped'),
+      ]);
+      await tap(tester, 'secondary_services_btn');
+      expect(workspaceTarget('lan_ssh_card'), findsOneWidget);
+      expect(workspaceTarget('guest_docker_panel'), findsOneWidget);
+      expect(find.text('完整验证'), findsOneWidget);
+      await tap(tester, 'docker_start_btn');
+      expect(find.textContaining('失败时会停止服务'), findsOneWidget);
+      await tap(tester, 'confirm_dialog_cancel_btn');
+      expect(bridge.dockerCalls, [
+        (debian.id, DockerEngineAction.status, null),
+      ]);
+      bridge.pushHostSnapshot(
+        copySnapshot(bridge.currentSnapshot, activeInstanceId: 'inst-ubuntu'),
+      );
+      await tester.pumpAndSettle();
+      await tap(tester, 'docker_status_btn');
+      expect(find.text('重试启动'), findsOneWidget);
+      expect(workspaceTarget('docker_install_btn'), findsNothing);
+      await tap(tester, 'docker_start_btn');
+      await poll(tester);
+      expect(find.textContaining('已通过容器运行验证'), findsOneWidget);
+      await tap(tester, 'docker_stop_btn');
+      await tap(tester, 'confirm_dialog_confirm_btn');
+      await poll(tester);
+      expect(find.textContaining('服务已停止'), findsOneWidget);
+      expect(bridge.dockerCalls, [
+        (debian.id, DockerEngineAction.status, null),
+        (debian.id, DockerEngineAction.status, null),
+        (debian.id, DockerEngineAction.start, 'selected-boot'),
+        (debian.id, DockerEngineAction.status, 'selected-boot'),
+        (debian.id, DockerEngineAction.stop, 'selected-boot'),
+        (debian.id, DockerEngineAction.status, 'selected-boot'),
+      ]);
+      expect(ssh, [('status', debian.id)]);
+      expect(bridge.selectInstanceCalls, isEmpty);
+      await tap(tester, 'instance_detail_back_btn');
+      await tap(tester, 'secondary_services_btn');
+      expect(workspaceTarget('guest_docker_panel'), findsNothing);
+      expect(ssh.last, ('status', 'inst-ubuntu'));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'missing Docker dependencies offer confirmed repair instead of another start',
+    (tester) async {
+      final bridge = await launch(tester);
+      await openDebianDiagnostics(tester);
+      bridge.replies.addAll([
+        docker('failed', installed: true, reason: 'dependency-missing'),
+        docker('installing', phase: 'packages'),
+        docker('installed', installed: true, phase: 'stopped'),
+      ]);
+      await tap(tester, 'detail_open_guest_features_btn');
+      expect(workspaceTarget('docker_start_btn'), findsNothing);
+      await tap(tester, 'docker_install_btn');
+      expect(find.textContaining('停止 Docker 并联网修复'), findsOneWidget);
+      await tap(tester, 'confirm_dialog_cancel_btn');
+      expect(bridge.dockerCalls, hasLength(1));
+      await tap(tester, 'docker_install_btn');
+      await tap(tester, 'confirm_dialog_confirm_btn');
+      expect(bridge.dockerCalls.last, (
+        'inst-debian',
+        DockerEngineAction.install,
+        'selected-boot',
+      ));
+      await poll(tester);
+      expect(workspaceTarget('docker_start_btn'), findsOneWidget);
+    },
+  );
 
   testWidgets(
     'detail → Docker installs, verifies, and stops only the selected guest',

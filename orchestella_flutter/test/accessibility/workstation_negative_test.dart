@@ -745,6 +745,7 @@ void main() {
           ValueKey('primary_cta_btn'),
           ValueKey('secondary_stop_btn'),
           ValueKey('secondary_detail_btn'),
+          ValueKey('secondary_services_btn'),
           ValueKey('workstation_theme_studio_btn'),
           ValueKey('workstation_refresh_btn'),
           ValueKey('workstation_tools_btn'),
@@ -1012,18 +1013,24 @@ void main() {
 
         await _exportSurfacePng(tester, boundaryKey, variant.name);
 
-        // Keep the two groups and both utilities on one stable baseline.
+        // Keep the two groups and all three utilities on one stable baseline.
         final primary = tester.getRect(
           find.byKey(const ValueKey('primary_cta_btn')),
         );
         final detail = tester.getRect(
           find.byKey(const ValueKey('secondary_detail_btn')),
         );
+        final services = tester.getRect(
+          find.byKey(const ValueKey('secondary_services_btn')),
+        );
         final stop = tester.getRect(
           find.byKey(const ValueKey('secondary_stop_btn')),
         );
         expect(primary.width, greaterThanOrEqualTo(155.0));
-        expect(primary.width, closeTo(stop.width + detail.width, .01));
+        expect(primary.width, closeTo(stop.width + detail.width + services.width, .01));
+        expect(services.size, detail.size);
+        expect(services.shortestSide, greaterThanOrEqualTo(48));
+        expect(services.center.dy, closeTo(primary.center.dy, .01));
         expect(stop.size, detail.size);
         expect(primary.center.dy, closeTo(stop.center.dy, .01));
         expect(primary.center.dy, closeTo(detail.center.dy, .01));
