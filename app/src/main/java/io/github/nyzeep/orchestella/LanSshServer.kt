@@ -335,6 +335,7 @@ internal object LanSshServer {
             private val recoveryCurrent: (() -> Boolean)? = null,
         ) : NetworkMonitor.Listener {
             private val ended = AtomicBoolean()
+            private val revoking = AtomicBoolean()
             @Volatile private var stopRequested = false
             @Volatile private var endedByGuestExit = false
             private var monitorRegistration: AutoCloseable? = null
@@ -496,14 +497,24 @@ internal object LanSshServer {
                 if (guestExited && !intentional) {
                     endedByGuestExit = true
                 }
-                if (!ended.compareAndSet(false, true)) return
-                // Capture stop intent synchronously before the session can be unregistered.
+                if (!revoking.compareAndSet(false, true)) return
+                // Capture stop intent and update auto-resume/notice synchronously BEFORE
+                // flipping ended=true so status()["active"] == null never exposes stale state.
                 val observedStopIntent = runtimeLookup.currentStopIntent(grant.id)
-                if (intentional || stopRequested ||
-                    observedStopIntent != PersistentTerminalSessionPool.StopIntent.NONE
-                ) {
+                val willPreserveAutoResume =
+                    (guestExited || endedByGuestExit || recoveryCurrent?.invoke() == true) &&
+                        !stopRequested &&
+                        !intentional &&
+                        observedStopIntent == PersistentTerminalSessionPool.StopIntent.NONE &&
+                        grant.access.autoResumeOnRestart &&
+                        resumeProfiles[grant.id] === grant.access
+                if (!willPreserveAutoResume) {
                     resumeProfiles.remove(grant.id, grant.access)
+                    if (reason.isNotEmpty()) {
+                        notices[grant.id] = reason
+                    }
                 }
+                ended.set(true)
                 // Close accepted peers synchronously, without blocking a connectivity
                 // callback on a guest command or on gateway IPC.
                 relay?.close()
@@ -525,6 +536,7 @@ internal object LanSshServer {
                 guestExited: Boolean = false,
             ) {
                 if (leases[grant.id] !== this) return
+                revoking.set(true)
                 ended.set(true)
                 ready = false
                 networkState = NetworkState.STOPPED
