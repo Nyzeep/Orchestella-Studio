@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/services/secondary_page_service.dart';
 import '../../../data/repositories/workspace_repository.dart'
     show CommandFeedbackPhase;
 import '../../core/backdrop/workbench_backdrop.dart';
@@ -24,6 +25,7 @@ import '../../core/theme/optical_tokens.dart';
 import '../hardware/lan_ssh_card.dart';
 import '../settings/docker_engine_card.dart';
 import '../workstation/workstation_view_model.dart';
+import 'guest_login_dialog.dart';
 
 enum _DetailSection { overview, hardware, network, diagnostics }
 
@@ -761,6 +763,22 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
               ],
               const SizedBox(height: 12),
               _KeyValueRow(label: '根卷格式', value: detail.rootVolumeFormat),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 48),
+                child: TextButton.icon(
+                  key: const ValueKey('detail_login_btn'),
+                  onPressed: () => showOpticalDialog<void>(
+                    context: context,
+                    builder: (_) => GuestLoginDialog(
+                      instanceId: detail.summary.id,
+                      hostname: detail.summary.hostname,
+                      username: detail.defaultUser,
+                    ),
+                  ),
+                  icon: const Icon(Icons.lock_outline_rounded),
+                  label: const Text('实例登录信息'),
+                ),
+              ),
               _KeyValueRow(label: '已声明能力', value: detail.capabilitySummary),
               _KeyValueRow(label: '图形通道', value: detail.displayTransportLabel),
               _KeyValueRow(
@@ -1282,6 +1300,31 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     );
   }
 
+  Future<void> _crashLogPath() async {
+    final vm = widget.viewModel;
+    final id = widget.instanceId;
+    try {
+      final path = await secondaryPages.invokeMethod<String>('crash.path', id);
+      if (!mounted || !_isViewing(vm, id)) return;
+      if (path == null) {
+        _setFeedback('未记录单独的崩溃日志路径，请查看运行日志。');
+        return;
+      }
+      final answer = await OpticalConfirmDialog.show(
+        context,
+        title: '崩溃日志路径',
+        message: path,
+        confirmLabel: '复制路径',
+        cancelLabel: '关闭',
+      );
+      if (answer == null || !_isViewing(vm, id)) return;
+      await Clipboard.setData(ClipboardData(text: path));
+      if (_isViewing(vm, id)) _setFeedback('已复制日志路径');
+    } on Exception {
+      if (_isViewing(vm, id)) _setFeedback('未能获取或复制日志路径。', isError: true);
+    }
+  }
+
   Widget _buildDiagnosticsSection(
     InstanceDetailData detail,
     OpticalThemeData theme,
@@ -1298,6 +1341,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
           const SizedBox(height: 10),
           if (detail.crashSummary != null) ...[
             OpticalErrorBanner(message: '最近崩溃记录：${detail.crashSummary}'),
+            TextButton(onPressed: _crashLogPath, child: const Text('查看崩溃日志路径')),
             const SizedBox(height: 10),
           ],
           if (detail.recoveryGuidance != null) ...[
@@ -1307,7 +1351,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   ?.copyWith(color: theme.text),
             ),
             const SizedBox(height: 10),
-          ] else
+          ] else if (detail.crashSummary == null)
             Text(
               '未发现启动回退或崩溃记录。',
               style: Theme.of(context).textTheme.bodySmall

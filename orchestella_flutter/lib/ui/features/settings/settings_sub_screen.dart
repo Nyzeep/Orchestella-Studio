@@ -1,9 +1,11 @@
 import 'dart:collection';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/services/secondary_page_service.dart';
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/glass/prism_controls.dart';
 import '../../core/glass/traveling_glass_tabs.dart';
@@ -42,6 +44,9 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
   bool _loading = true;
   bool _saving = false;
   String? _acceleratorStatus;
+  bool _compilerIncluded = true;
+  bool _testingMirrors = false;
+  String? _mirrorReport;
   int _probe = 0;
   String? _statusMessage;
   bool _statusError = false;
@@ -56,6 +61,55 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
     super.initState();
     _selectedInstanceId = widget.viewModel.activeInstance?.id;
     _load();
+    _checkBuild();
+  }
+
+  Future<void> _checkBuild() async {
+    try {
+      final included = await secondaryPages.invokeMethod<bool>(
+        'compiler.included',
+      );
+      if (mounted && included != null) {
+        setState(() => _compilerIncluded = included);
+      }
+    } on Exception {
+      // Older hosts still check the compile gate at startup.
+    }
+  }
+
+  Future<void> _testMirrors() async {
+    if (_testingMirrors) return;
+    setState(() {
+      _testingMirrors = true;
+      _mirrorReport = null;
+    });
+    String? report;
+    try {
+      final rows = await secondaryPages.invokeListMethod<String>('mirrors');
+      if (rows != null && rows.isNotEmpty) {
+        report = '按响应时间排序，当前选择未更改。\n${rows.join('\n')}';
+      }
+    } on Exception {
+      // Do not display raw network or platform errors.
+    }
+    if (!mounted) return;
+    setState(() {
+      _testingMirrors = false;
+      _mirrorReport = report ?? '测速未完成，请检查网络后重试。';
+    });
+  }
+
+  Future<void> _openExtensionGuide() async {
+    try {
+      await const MethodChannel('orchestella/about/v1')
+          .invokeMethod<void>('releases');
+    } on Exception {
+      if (!mounted) return;
+      setState(() {
+        _statusError = true;
+        _statusMessage = '未能打开发布页，请检查浏览器。';
+      });
+    }
   }
 
   Future<void> _load() async {
@@ -322,6 +376,22 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                         ),
                                         const SizedBox(height: 8),
                                         _mirrorChoices(s),
+                                        TextButton(
+                                          key: const ValueKey('mirror_test'),
+                                          onPressed: _testingMirrors
+                                              ? null
+                                              : _testMirrors,
+                                          child: Text(
+                                            _testingMirrors
+                                                ? '正在测速…'
+                                                : '联网测试镜像源响应时间',
+                                          ),
+                                        ),
+                                        if (_mirrorReport != null)
+                                          Semantics(
+                                            liveRegion: true,
+                                            child: Text(_mirrorReport!),
+                                          ),
                                         const SizedBox(height: 12),
                                         const OpticalSectionHeading(
                                           icon: Icons.animation_rounded,
@@ -505,18 +575,33 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
                                           ),
                                           title: const Text('pVM 编译加速（实验）'),
                                           subtitle: Text(
-                                            s.acceleratorLaneEnabled
+                                            !_compilerIncluded
+                                                ? '此版本未包含编译桥，可在实例内本地编译。'
+                                                : s.acceleratorLaneEnabled
                                                 ? '${_acceleratorStatus ?? '正在检查条件'}。下次冷启动 QEMU 时尝试，'
                                                       '在「硬件」查看 distcc 提交方式。'
                                                 : '默认关闭，只用于 QEMU 内的 distcc 编译。'
                                                       '更改在下次冷启动时生效。'
                                                       '不可用时仍可本地编译，不影响 UML。',
                                           ),
-                                          value: s.acceleratorLaneEnabled,
-                                          onChanged: (v) => _save(
-                                            _copy(s, acceleratorLaneEnabled: v),
-                                          ),
+                                          value:
+                                              _compilerIncluded &&
+                                              s.acceleratorLaneEnabled,
+                                          onChanged: !_compilerIncluded
+                                              ? null
+                                              : (v) => _save(
+                                                  _copy(
+                                                    s,
+                                                    acceleratorLaneEnabled: v,
+                                                  ),
+                                                ),
                                         ),
+                                        if (_compilerIncluded &&
+                                            s.acceleratorLaneEnabled)
+                                          TextButton(
+                                            onPressed: _openExtensionGuide,
+                                            child: const Text('查看加速扩展发布页'),
+                                          ),
                                         PreferenceSwitch(
                                           key: const ValueKey(
                                             'settings_switch_stage_trace',
