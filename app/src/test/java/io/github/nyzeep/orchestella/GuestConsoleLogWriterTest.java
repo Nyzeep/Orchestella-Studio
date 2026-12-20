@@ -2,12 +2,14 @@ package io.github.nyzeep.orchestella;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -61,6 +63,21 @@ public class GuestConsoleLogWriterTest {
         GuestConsoleLogWriter.append(logsDir, "inst-4", "more\n", 1024L);
         assertEquals("keep\nmore\n", new String(
                 Files.readAllBytes(new File(logsDir, "console-inst-4.log").toPath()), StandardCharsets.UTF_8));
+    }
+
+    @Test
+    public void terminalQueueWritesInOrderToOnlyTheSelectedGuestLog() throws Exception {
+        File dir = tmp.newFolder("logs");
+        assertNull(GuestConsoleLogWriter.logFile(dir, "../other"));
+        assertNull(GuestConsoleLogWriter.logFile(dir, "a\\b"));
+        GuestConsoleLogWriter.enqueue(dir, "first", "1");
+        GuestConsoleLogWriter.enqueue(dir, "second", "x");
+        GuestConsoleLogWriter.enqueue(dir, "first", "2");
+        File first = GuestConsoleLogWriter.logFile(dir, "first");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (first.length() < 2 && System.nanoTime() < deadline) Thread.sleep(5);
+        assertEquals("12", Files.readString(first.toPath()));
+        assertEquals("x", Files.readString(GuestConsoleLogWriter.logFile(dir, "second").toPath()));
     }
 
     @Test

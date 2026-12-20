@@ -234,33 +234,6 @@ public class LogViewerActivity extends Activity {
         Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
     }
 
-    /**
-     * Single-thread executor for guest console writes. Every PTY output chunk used to be
-     * written to disk synchronously on the UI thread (a direct terminal-input jank source);
-     * a single worker keeps chunks ordered while the UI thread only enqueues.
-     */
-    private static final java.util.concurrent.ExecutorService CONSOLE_LOG_EXECUTOR =
-            java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
-                Thread worker = new Thread(runnable, "guest-console-log");
-                worker.setDaemon(true);
-                return worker;
-            });
-
-    /** Appends one console chunk to the guest log off the UI thread, rotating at {@link GuestConsoleLogWriter#MAX_BYTES}. */
-    public static void appendGuestConsole(Context context, String instanceId, String chunk) {
-        if (instanceId == null || instanceId.isEmpty() || chunk == null || chunk.isEmpty()) {
-            return;
-        }
-        File logsDir = new File(context.getFilesDir(), "logs");
-        CONSOLE_LOG_EXECUTOR.execute(() -> {
-            try {
-                GuestConsoleLogWriter.append(logsDir, instanceId, chunk);
-            } catch (Exception ignored) {
-                // Logging must never break the terminal output path.
-            }
-        });
-    }
-
     private int dp(int value) {
         return (int) android.util.TypedValue.applyDimension(
                 android.util.TypedValue.COMPLEX_UNIT_DIP, value, getResources().getDisplayMetrics());
