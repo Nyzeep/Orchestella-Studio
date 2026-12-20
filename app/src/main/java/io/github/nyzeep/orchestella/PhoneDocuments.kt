@@ -32,17 +32,27 @@ object PhoneDocuments {
     class Occupied : IOException("目标文件已有内容")
 
     @JvmStatic
-    fun show(activity: ComponentActivity, detail: String, onImport: Runnable, onExport: Runnable) {
+    fun show(
+        activity: ComponentActivity, detail: String, onImport: Runnable, onExport: Runnable,
+        onProjects: (() -> Unit)? = null, onUsb: (() -> Unit)? = null,
+    ) {
         OeDialogHost.attach(activity).show(
             OeDialogSpec(
                 title = "文件交换",
                 message = detail,
-                items = listOf("从手机或 U 盘导入", "导出到手机或 U 盘", "查看 USB 设备"),
+                items = listOfNotNull(
+                    "从手机或 U 盘导入", "导出到手机或 U 盘",
+                    if (onUsb == null) "查看 USB 设备" else "USB 设备与串口",
+                    if (onProjects == null) null else "项目目录与开发模板",
+                ),
                 onItemSelected = { index ->
                     when (index) {
                         0 -> onImport.run()
                         1 -> onExport.run()
-                        2 -> usbDevices(activity) { show(activity, detail, onImport, onExport) }
+                        2 -> if (onUsb != null) onUsb() else usbDevices(activity) {
+                            show(activity, detail, onImport, onExport, onProjects)
+                        }
+                        3 -> onProjects?.invoke()
                     }
                 },
                 modal = true,
