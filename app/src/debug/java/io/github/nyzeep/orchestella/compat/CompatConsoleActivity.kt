@@ -271,11 +271,12 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         transfer("正在读取所选文件…", FileStep.Message("已取消导入", "没有写入 /home。")) { owner ->
             val file = try {
                 runInterruptible(Dispatchers.IO) { PhoneDocuments.read(getApplication(), uri, CompatFiles.LIMIT) }
-            } catch (error: IOException) {
-                if (error is PhoneDocuments.TooLarge) {
-                    return@transfer FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导入。")
-                }
-                return@transfer FileStep.Message("无法导入文件", "请选择不超过 64 KiB 的文件，并授权读取。")
+            } catch (_: PhoneDocuments.TooLarge) {
+                return@transfer FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导入。")
+            } catch (_: PhoneDocuments.AccessDenied) {
+                return@transfer FileStep.Message("没有读取权限", "请重新选择文件，并授权读取。")
+            } catch (_: IOException) {
+                return@transfer FileStep.Message("无法导入文件", "请确认文件仍可访问，再重新选择。")
             }
             if (!CompatFiles.valid(file.name) || file.data.size > CompatFiles.LIMIT) {
                 return@transfer FileStep.Message("无法导入文件", "请检查文件名和大小后重试。")
@@ -305,8 +306,10 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 val path = "${CompatFiles.HOME}/${file.name}"
                 buffer.notice("已导出 $path · ${file.data.size} 字节")
                 FileStep.Message("已导出文件", "$path\n已将 ${file.data.size} 字节保存到所选位置。")
+            } catch (_: PhoneDocuments.AccessDenied) {
+                FileStep.Message("没有写入权限", "请重新选择可写入的位置，并授权保存。")
             } catch (_: IOException) {
-                FileStep.Message("导出未完成", "目标文件可能不完整。请检查写入权限和可用空间，再重新选择保存位置。")
+                FileStep.Message("导出未完成", "目标文件可能不完整。请检查可用空间，再重新选择保存位置。")
             }
         }
     }
