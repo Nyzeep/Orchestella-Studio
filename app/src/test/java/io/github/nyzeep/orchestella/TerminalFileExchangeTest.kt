@@ -15,6 +15,7 @@ import io.github.nyzeep.orchestella.terminal.PtyMultiplexerProtocol as Frames
 import java.io.ByteArrayOutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
@@ -113,8 +114,11 @@ class TerminalFileExchangeTest {
         val port = FutureTask { project.openGuestPort() }
         Thread(port).start()
         val create = guest.next(Frames.FRAME_TYPE_CREATE)
-        assertEquals(132, create.resizeColumns())
-        assertEquals(32, create.resizeRows())
+        // The resize accessors return defaults on CREATE. Check the guest's two big-endian ints.
+        val grid = ByteBuffer.wrap(create.payload())
+        assertEquals(8, grid.remaining())
+        assertEquals(132, grid.int)
+        assertEquals(32, grid.int)
         guest.receive(Frames.encodeFrame(Frames.FRAME_TYPE_CREATE, create.sessionId(), null))
         port.get(5, TimeUnit.SECONDS).close()
         assertEquals(create.sessionId(), guest.next(Frames.FRAME_TYPE_CLOSE).sessionId())
