@@ -19,7 +19,7 @@ PACKAGES = {
     # DW-04: pulseaudio belongs to the desktop profile. Without it the audio-relay
     # unit restart-loops against a missing 127.0.0.1:9104 endpoint (PCM=0); the
     # Debian desktop lane (orchestella-desktop-setup.sh) installs the same pair.
-    "desktop-labwc": ("python3", "labwc", "wayvnc", "foot", "waybar", "fonts-dejavu-core", "fonts-noto-core", "dbus-user-session", "pulseaudio", "pulseaudio-utils", "xwayland", "wayland-utils", "grim", "wlr-randr", "wl-clipboard"),
+    "desktop-labwc": ("python3", "labwc", "wayvnc", "foot", "waybar", "fonts-dejavu-core", "fonts-noto-core", "dbus-user-session", "pulseaudio", "pulseaudio-utils", "wayland-utils", "grim", "wlr-randr", "wl-clipboard"),
     "podman": ("python3", "podman", "uidmap", "fuse-overlayfs", "slirp4netns", "passt", "netavark", "aardvark-dns", "dbus-user-session", "libseccomp2", "util-linux"),
     "code-server": ("python3", "ca-certificates", "libc6", "libstdc++6", "dbus-user-session"),
     "docker-cli": ("python3", "docker-cli"),
@@ -1282,6 +1282,12 @@ class Controller:
     def desktop_compositor_unit_body(self, graphics):
         lines = [
             "Environment=WLR_BACKENDS=headless\n",
+            # Debian labwc depends on Xwayland. Disable the lazy X server in
+            # wlroots without removing packages from an existing instance.
+            "UnsetEnvironment=DISPLAY XAUTHORITY\n",
+            "Environment=WLR_XWAYLAND=/bin/false\n",
+            "Environment=XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland\n",
+            "Environment=SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1\n",
             "Environment=WLR_RENDERER=%s\n" % graphics["compositor_renderer"],
             "Environment=WLR_HEADLESS_OUTPUTS=1\n",
             "Environment=GALLIUM_DRIVER=%s\n" % graphics["gallium_driver"],

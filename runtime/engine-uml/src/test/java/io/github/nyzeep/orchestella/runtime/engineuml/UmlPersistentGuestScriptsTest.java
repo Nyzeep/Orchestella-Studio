@@ -147,6 +147,12 @@ public final class UmlPersistentGuestScriptsTest {
         }) {
             assertTrue("must parse um.disphfs= from /proc/cmdline",
                     script.contains("um.disphfs=*)"));
+            assertTrue("optional W04 launcher is published in volatile storage before unmount",
+                    script.contains("if [ -r /run/orchestella-creds/wl-vk ]; then")
+                            && script.contains("chmod 0755 /run/orchestella/bin/wl-vk.next")
+                            && script.indexOf("mv -f /run/orchestella/bin/wl-vk.next /run/orchestella/bin/wl-vk") > 0
+                            && script.indexOf("/run/orchestella/bin/wl-vk.next") < script.indexOf("umount /run/orchestella-creds")
+                            && !script.contains("/usr/local/bin/wl-vk"));
             assertTrue("must atomically install orchestella-shm-capture with 0755",
                     script.contains("/run/orchestella-creds/orchestella-shm-capture")
                             && script.contains("/usr/local/lib/orchestella/orchestella-shm-capture.next")

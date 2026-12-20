@@ -16,6 +16,8 @@ mkdir -p "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 
 # 2. Export Standard Wayland & Desktop Variables
+unset DISPLAY XAUTHORITY
+export WLR_XWAYLAND=/bin/false
 export WAYLAND_DISPLAY="wayland-0"
 export XDG_CURRENT_DESKTOP="labwc:wlroots"
 export XDG_SESSION_TYPE="wayland"

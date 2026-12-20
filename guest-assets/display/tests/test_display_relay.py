@@ -1819,9 +1819,13 @@ class LayersProtocolTests(unittest.TestCase):
             self.assertEqual(1, len(parsed["layers"]))
             self.assertEqual(4096, parsed["layers"][0]["w"])
             self.assertEqual(0.75, parsed["layers"][0]["alpha"])
+            backend_peer.sendall(b'{"generation":8,"layers":[]}\n')
             backend_peer.close()
             t.join(timeout=3)
             self.assertEqual([True], done)
+            host.settimeout(2)
+            self.assertEqual({"generation": 8, "layers": []}, relay.decode_layers_frame(read_line(host.fileno())))
+            self.assertEqual(b"ORCHESTELLA/LAYERS END 1\n", read_line(host.fileno()))
         finally:
             host.close()
             server.close()

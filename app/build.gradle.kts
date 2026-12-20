@@ -2168,6 +2168,21 @@ abstract class StageUmlGpuBackendTask : DefaultTask() {
             displayOut.mkdirs()
             capture.copyTo(File(displayOut, capture.name), overwrite = true)
             digest.copyTo(File(displayOut, digest.name), overwrite = true)
+            // Optional W04 zipapp. Keep its private test ICD out of the
+            // default guest Vulkan loader and out of every other build.
+            val launcher = File(backendRoot, "wl-vk")
+            val checksum = File(backendRoot, "wl-vk.sha256")
+            if (listOf(launcher, checksum).any { it.exists() || Files.isSymbolicLink(it.toPath()) }) {
+                if (!launcher.isFile || Files.isSymbolicLink(launcher.toPath()) ||
+                    launcher.length() !in 1L..131072L || !checksum.isFile ||
+                    Files.isSymbolicLink(checksum.toPath()) || checksum.length() !in 70L..74L ||
+                    checksum.readText().trimEnd() != "${sha256Of(launcher)}  wl-vk") {
+                    throw GradleException("Invalid W04 wl-vk package or SHA-256")
+                }
+                val staged = launcher.copyTo(File(displayOut, launcher.name), overwrite = true)
+                check(sha256Of(staged) == checksum.readText().substringBefore(' '))
+                checksum.copyTo(File(displayOut, checksum.name), overwrite = true)
+            }
         }
         logger.lifecycle(
             "stageUmlGpuBackend: staged uml-vk-host-arm64 into variant generated directory " +

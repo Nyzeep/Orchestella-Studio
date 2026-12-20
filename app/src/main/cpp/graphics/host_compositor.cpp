@@ -228,7 +228,7 @@ GLuint linkOesProgram(const char* vsSrc, const char* fsSrc) {
     return p;
 }
 
-void computeEffectiveDstRect(int32_t rawDst[4], uint32_t texW, uint32_t texH, int vw, int vh,
+void computeEffectiveDstRect(const int32_t rawDst[4], uint32_t texW, uint32_t texH, int vw, int vh,
                              int32_t& dx, int32_t& dy, int32_t& dw, int32_t& dh) {
     dx = rawDst[0];
     dy = rawDst[1];
@@ -250,19 +250,19 @@ void computeQuadVertices(const int32_t rawDst[4], const int32_t crop[4],
                          uint32_t texW, uint32_t texH, uint32_t transform,
                          int vw, int vh, float outVerts[16]) {
     int32_t dx = 0, dy = 0, dw = 0, dh = 0;
-    computeEffectiveDstRect(const_cast<int32_t*>(rawDst), texW, texH, vw, vh, dx, dy, dw, dh);
+    computeEffectiveDstRect(rawDst, texW, texH, vw, vh, dx, dy, dw, dh);
 
     float x0 = (2.0f * static_cast<float>(dx) / static_cast<float>(vw)) - 1.0f;
-    float x1 = (2.0f * static_cast<float>(dx + dw) / static_cast<float>(vw)) - 1.0f;
+    float x1 = (2.0f * (static_cast<float>(dx) + dw) / static_cast<float>(vw)) - 1.0f;
     float yTop = 1.0f - (2.0f * static_cast<float>(dy) / static_cast<float>(vh));
-    float yBot = 1.0f - (2.0f * static_cast<float>(dy + dh) / static_cast<float>(vh));
+    float yBot = 1.0f - (2.0f * (static_cast<float>(dy) + dh) / static_cast<float>(vh));
 
     float tw = static_cast<float>(texW ? texW : 1u);
     float th = static_cast<float>(texH ? texH : 1u);
     float u0 = (crop[2] > 0) ? (static_cast<float>(crop[0]) / tw) : 0.0f;
     float v0 = (crop[3] > 0) ? (static_cast<float>(crop[1]) / th) : 0.0f;
-    float u1 = (crop[2] > 0) ? (static_cast<float>(crop[0] + crop[2]) / tw) : 1.0f;
-    float v1 = (crop[3] > 0) ? (static_cast<float>(crop[1] + crop[3]) / th) : 1.0f;
+    float u1 = (crop[2] > 0) ? ((static_cast<float>(crop[0]) + crop[2]) / tw) : 1.0f;
+    float v1 = (crop[3] > 0) ? ((static_cast<float>(crop[1]) + crop[3]) / th) : 1.0f;
     u0 = std::max(0.0f, std::min(1.0f, u0));
     v0 = std::max(0.0f, std::min(1.0f, v0));
     u1 = std::max(0.0f, std::min(1.0f, u1));
@@ -340,16 +340,24 @@ bool HostCompositor::startSocket(const std::string& socketPath, const std::strin
         return false;
     }
 
-    unlink(socketPath.c_str());
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, socketPath.c_str(), socketPath.size());
     socklen_t addrLen = static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + socketPath.size() + 1u);
 
+#if defined(ORCHESTELLA_GFX_SCENE_PROBE)
+    // Android's shell domain cannot create filesystem sockets. Only the
+    // standalone NDK test uses an abstract address. Peer checks stay identical.
+    addr.sun_path[0] = '\0';
+    if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), addrLen) != 0 ||
+        listen(fd, 4) != 0) {
+#else
+    unlink(socketPath.c_str());
     if (bind(fd, reinterpret_cast<struct sockaddr*>(&addr), addrLen) != 0 ||
         chmod(socketPath.c_str(), 0600) != 0 ||
         listen(fd, 4) != 0) {
+#endif
         LOGE("startSocket bind/chmod/listen failed errno=%d", errno);
         close(fd);
         unlink(socketPath.c_str());
@@ -444,10 +452,9 @@ float sanitizeAlpha(float alpha) {
 
 void HostCompositor::updateActiveLayersLocked() {
     int64_t active = 0;
-    bool hasSceneGraph = !sceneLayers_.empty();
     for (const auto& s : surfaces_) {
         if (!s.active) continue;
-        if (hasSceneGraph) {
+        if (hasSceneGraph_) {
             bool visibleInScene = false;
             for (const auto& m : sceneLayers_) {
                 if (m.surfaceId == s.surfaceId && m.visible && m.alpha > 0.0f) {
@@ -476,7 +483,12 @@ void HostCompositor::closeClientLocked() {
             }
             surf.active = false;
         }
-        sceneLayers_.clear();
+        // LAYERS uses a separate connection which can publish before the
+        // Vulkan producer authenticates. Only its owner or shutdown resets it.
+        if (!socketRunning_.load()) {
+            hasSceneGraph_ = false;
+            sceneLayers_.clear();
+        }
         incomingFrameSeq_++;
         activeLayers_.store(0, std::memory_order_release);
     }
@@ -1235,25 +1247,24 @@ void HostCompositor::updateSceneLayer(uint64_t surfaceId, int32_t zOrder,
     found->transform = transform;
     found->alpha = sanitizeAlpha(alpha);
     found->visible = visible;
+    hasSceneGraph_ = true;
     updateActiveLayersLocked();
     incomingFrameSeq_++;
     frameCv_.notify_all();
 }
 
 void HostCompositor::applySceneLayers(std::vector<SceneLayerMeta> layers) {
-    std::vector<SceneLayerMeta> normalized;
-    normalized.reserve(std::min(layers.size(), static_cast<size_t>(VKREM_COMP_MAX_SURFACES)));
+    if (layers.size() > VKREM_COMP_MAX_SURFACES) return;
     for (auto& l : layers) {
-        if (l.surfaceId == 0) continue;
-        if (normalized.size() >= VKREM_COMP_MAX_SURFACES) break;
+        if (l.surfaceId == 0) return;
         l.alpha = sanitizeAlpha(l.alpha);
-        normalized.push_back(l);
     }
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(sceneMutex_);
-        if (!sceneLayersEqual(sceneLayers_, normalized)) {
-            sceneLayers_.swap(normalized);
+        if (!hasSceneGraph_ || !sceneLayersEqual(sceneLayers_, layers)) {
+            hasSceneGraph_ = true;
+            sceneLayers_.swap(layers);
             updateActiveLayersLocked();
             incomingFrameSeq_++;
             changed = true;
@@ -1268,7 +1279,8 @@ void HostCompositor::clearSceneLayers() {
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(sceneMutex_);
-        if (!sceneLayers_.empty()) {
+        if (hasSceneGraph_) {
+            hasSceneGraph_ = false;
             sceneLayers_.clear();
             updateActiveLayersLocked();
             incomingFrameSeq_++;
@@ -1410,11 +1422,22 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
     postDrawRetires.clear();
     bool drewFreshFrame = false;
     uint64_t peer;
-    bool hasSceneGraph = false;
+    // LAYERS destinations are in guest output pixels, unlike the legacy auto-fit
+    // path. Use the same GL viewport as the SHM texture. Clip space then also
+    // clips partially off-desktop layers without changing their texture coordinates.
+    int canvasW = vw, canvasH = vh;
+    ViewportRect output{0, 0, vw, vh, vw, vh};
+    bool coveredByOpaqueLayer = false;
     {
         std::lock_guard<std::mutex> lock(sceneMutex_);
         peer = peerGeneration_;
-        hasSceneGraph = !sceneLayers_.empty();
+        if (hasSceneGraph_ && !usingOwnSurface && shmPresenter &&
+            shmPresenter->textureWidth() > 0 && shmPresenter->textureHeight() > 0 &&
+            shmPresenter->lastViewport().destWidth > 0 && shmPresenter->lastViewport().destHeight > 0) {
+            output = shmPresenter->lastViewport();
+            canvasW = shmPresenter->textureWidth();
+            canvasH = shmPresenter->textureHeight();
+        }
         for (auto& ring : surfaces_) {
             if (!ring.active || ring.latestSlot >= VKREM_COMP_SLOTS_PER_SURFACE) continue;
             // The watcher coalesces bursts. Return *every* superseded slot, including
@@ -1432,7 +1455,7 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
             if (!slot.valid || !slot.ahb) continue;
 
             const SceneLayerMeta* meta = nullptr;
-            if (hasSceneGraph) {
+            if (hasSceneGraph_) {
                 for (const auto& m : sceneLayers_) {
                     if (m.surfaceId == ring.surfaceId) {
                         meta = &m;
@@ -1446,7 +1469,8 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
             float alpha = meta ? meta->alpha : (static_cast<float>(slot.alphaMilli) / 1000.0f);
             if (alpha <= 0.0f) continue;
 
-            DrawableLayer dl;
+            DrawableLayer dl{};
+            dl.ringIndex = static_cast<size_t>(&ring - surfaces_.data());
             dl.surfaceId = ring.surfaceId;
             dl.slotIdx = ring.latestSlot;
             dl.generation = slot.generation;
@@ -1467,6 +1491,44 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
             dl.transform = meta ? static_cast<uint32_t>(meta->transform) : slot.transform;
             dl.alpha = alpha;
             dl.flags = slot.flags;
+            computeEffectiveDstRect(dl.dst, dl.texW, dl.texH, canvasW, canvasH,
+                                    dl.dst[0], dl.dst[1], dl.dst[2], dl.dst[3]);
+            drawList.push_back(dl);
+        }
+
+        std::sort(drawList.begin(), drawList.end(), [](const DrawableLayer& a, const DrawableLayer& b) {
+            if (a.zOrder != b.zOrder) return a.zOrder < b.zOrder;
+            return a.surfaceId < b.surfaceId;
+        });
+
+        // Cull before taking ownership of the acquire fence. A covered frame
+        // stays leased and fresh, ready to sample if its occluder moves away.
+        size_t visible = 0;
+        for (size_t i = 0; i < drawList.size(); ++i) {
+            auto& dl = drawList[i];
+            const int left = std::max(0, dl.dst[0]);
+            const int top = std::max(0, dl.dst[1]);
+            const int64_t right = std::min<int64_t>(canvasW, static_cast<int64_t>(dl.dst[0]) + dl.dst[2]);
+            const int64_t bottom = std::min<int64_t>(canvasH, static_cast<int64_t>(dl.dst[1]) + dl.dst[3]);
+            if (right <= left || bottom <= top) continue;
+            bool covered = false;
+            for (size_t j = i + 1; j < drawList.size(); ++j) {
+                const auto& over = drawList[j];
+                if ((over.flags & VKREM_COMP_FRAME_FLAG_OPAQUE) && over.alpha == 1.0f &&
+                    over.dst[0] <= left && over.dst[1] <= top &&
+                    static_cast<int64_t>(over.dst[0]) + over.dst[2] >= right &&
+                    static_cast<int64_t>(over.dst[1]) + over.dst[3] >= bottom) {
+                    covered = true;
+                    break;
+                }
+            }
+            if (covered) continue;
+            if ((dl.flags & VKREM_COMP_FRAME_FLAG_OPAQUE) && dl.alpha == 1.0f &&
+                left == 0 && top == 0 && right == canvasW && bottom == canvasH &&
+                output.destX == 0 && output.destY == 0 && output.destWidth == vw && output.destHeight == vh) {
+                coveredByOpaqueLayer = true;
+            }
+            AhbSlot& slot = surfaces_[dl.ringIndex].slots[dl.slotIdx];
             dl.ahb = slot.ahb;
             AHardwareBuffer_acquire(dl.ahb);
             dl.eglImage = slot.eglImage;
@@ -1475,8 +1537,10 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
             slot.acquireSyncFd = -1;
             drewFreshFrame |= slot.fresh;
             slot.fresh = false;
-            drawList.push_back(dl);
+            if (visible != i) drawList[visible] = dl;
+            ++visible;
         }
+        drawList.resize(visible);
     }
     for (const auto& r : retires) {
         sendRetireAck(peer, r.surfaceId, r.slotIdx, r.generation, r.fenceFd);
@@ -1494,26 +1558,6 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
         return -1;
     };
 
-    std::sort(drawList.begin(), drawList.end(), [](const DrawableLayer& a, const DrawableLayer& b) {
-        if (a.zOrder != b.zOrder) return a.zOrder < b.zOrder;
-        return a.surfaceId < b.surfaceId;
-    });
-
-    bool coveredByOpaqueLayer = false;
-    for (const auto& dl : drawList) {
-        if ((dl.flags & VKREM_COMP_FRAME_FLAG_OPAQUE) != 0u && dl.alpha >= 0.999f) {
-            int32_t effX = 0, effY = 0, effW = 0, effH = 0;
-            computeEffectiveDstRect(const_cast<int32_t*>(dl.dst), dl.texW, dl.texH, vw, vh,
-                                    effX, effY, effW, effH);
-            if (effW > 0 && effH > 0
-                    && effX <= 0 && effY <= 0
-                    && (static_cast<int64_t>(effX) + effW) >= vw
-                    && (static_cast<int64_t>(effY) + effH) >= vh) {
-                coveredByOpaqueLayer = true;
-                break;
-            }
-        }
-    }
     bool drewBase = false;
     bool skipBase = (shmPresenter == nullptr) || coveredByOpaqueLayer;
     if (!skipBase && shmPresenter != nullptr && shmPresenter->isReady() &&
@@ -1543,7 +1587,8 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
         }
     } drawListGuard{drawList};
 
-    glViewport(0, 0, vw, vh);
+    glViewport(output.destX, std::max(0, vh - output.destY - output.destHeight),
+               output.destWidth, output.destHeight);
     glUseProgram(oesProgram_);
 
     struct TransientGlGuard {
@@ -1652,7 +1697,7 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
             }
         }
 
-        int isOpaqueBlend = (((dl.flags & VKREM_COMP_FRAME_FLAG_OPAQUE) != 0u) && dl.alpha >= 0.999f) ? 1 : 0;
+        int isOpaqueBlend = (((dl.flags & VKREM_COMP_FRAME_FLAG_OPAQUE) != 0u) && dl.alpha == 1.0f) ? 1 : 0;
         if (cachedBlendOpaque != isOpaqueBlend) {
             if (isOpaqueBlend) {
                 glDisable(GL_BLEND);
@@ -1665,7 +1710,7 @@ int HostCompositor::renderCompositeFrame(NativeGlesPresenter* shmPresenter, int 
         }
 
         float verts[16];
-        computeQuadVertices(dl.dst, dl.crop, dl.texW, dl.texH, dl.transform, vw, vh, verts);
+        computeQuadVertices(dl.dst, dl.crop, dl.texW, dl.texH, dl.transform, canvasW, canvasH, verts);
 
         if (!texUnitBound) {
             glActiveTexture(GL_TEXTURE0);

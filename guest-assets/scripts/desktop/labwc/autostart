@@ -16,6 +16,8 @@ export XCURSOR_SIZE="${XCURSOR_SIZE:-32}"
 export QT_AUTO_SCREEN_SCALE_FACTOR=1
 
 # Start sfwbar status bar in background if installed
+unset DISPLAY XAUTHORITY
+export XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland
 if command -v sfwbar >/dev/null 2>&1; then
     sfwbar &
 fi
@@ -23,11 +25,6 @@ fi
 # Start foot terminal in background if installed
 if command -v foot >/dev/null 2>&1; then
     foot &
-fi
-
-# Ensure XWayland support is initialized
-if [ -z "${DISPLAY:-}" ] && [ -S "/tmp/.X11-unix/X0" ]; then
-    export DISPLAY=":0"
 fi
 
 # Start PulseAudio headless audio sink daemon in background if installed

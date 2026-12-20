@@ -97,6 +97,12 @@ public final class UmlPersistentGuestScripts {
                                 mv -f /usr/local/lib/orchestella/orchestella-shm-capture.next /usr/local/lib/orchestella/orchestella-shm-capture 2>/dev/null || :
                             fi
                         fi
+                        if [ -r /run/orchestella-creds/wl-vk ]; then
+                            mkdir -p /run/orchestella/bin &&
+                                cp /run/orchestella-creds/wl-vk /run/orchestella/bin/wl-vk.next &&
+                                chmod 0755 /run/orchestella/bin/wl-vk.next &&
+                                mv -f /run/orchestella/bin/wl-vk.next /run/orchestella/bin/wl-vk || :
+                        fi
                         umount /run/orchestella-creds 2>/dev/null || :
                     fi
                 fi
@@ -569,6 +575,12 @@ public final class UmlPersistentGuestScripts {
                                 "$BB" chmod 0755 /usr/local/lib/orchestella/orchestella-shm-capture.next 2>/dev/null || :
                                 "$BB" mv -f /usr/local/lib/orchestella/orchestella-shm-capture.next /usr/local/lib/orchestella/orchestella-shm-capture 2>/dev/null || :
                             fi
+                        fi
+                        if [ -r /run/orchestella-creds/wl-vk ]; then
+                            "$BB" mkdir -p /run/orchestella/bin &&
+                                "$BB" cp /run/orchestella-creds/wl-vk /run/orchestella/bin/wl-vk.next &&
+                                "$BB" chmod 0755 /run/orchestella/bin/wl-vk.next &&
+                                "$BB" mv -f /run/orchestella/bin/wl-vk.next /run/orchestella/bin/wl-vk || :
                         fi
                         "$BB" umount /run/orchestella-creds 2>/dev/null || :
                     fi

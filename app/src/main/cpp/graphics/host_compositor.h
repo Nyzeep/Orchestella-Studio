@@ -130,6 +130,7 @@ private:
     };
 
     struct DrawableLayer {
+        size_t           ringIndex;
         uint64_t         surfaceId;
         uint32_t         slotIdx;
         uint64_t         generation;
@@ -185,6 +186,9 @@ private:
     int64_t                       incomingFrameSeq_ = 0;
     bool                          stopWaiters_ = false;
     std::vector<SurfaceSlotRing>  surfaces_;
+    // An authoritative empty LAYERS frame hides every surface. Only an absent
+    // metadata channel permits the legacy per-frame auto-fit placement.
+    bool                         hasSceneGraph_ = false;
     std::vector<SceneLayerMeta>   sceneLayers_;
     std::vector<GcItem>           gcQueue_;
     std::atomic<int64_t>          compositeFrames_{0};

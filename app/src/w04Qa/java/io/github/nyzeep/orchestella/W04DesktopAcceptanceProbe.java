@@ -659,7 +659,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         W04GuestShell.CommandResult res = guestShell.run(
                 "dpkg-query -W -f='${Package}=${Version}\\n' "
                         + "labwc wayvnc wlr-randr foot waybar pulseaudio pulseaudio-utils "
-                        + "xwayland grim wl-clipboard 2>/dev/null || true",
+                        + "wayland-utils grim wl-clipboard 2>/dev/null || true",
                 20_000L);
         JSONObject packages = new JSONObject();
         if (res.completed() && res.output() != null) {

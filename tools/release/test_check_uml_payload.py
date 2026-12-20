@@ -1496,6 +1496,43 @@ class GpuBackendPayloadGateTest(unittest.TestCase):
         verified_entries = {item["entry"] for item in json.loads(out_ok.read_text(encoding="utf-8"))["verified"]}
         self.assertIn("assets/uml-display-guest/orchestella-shm-capture", verified_entries)
 
+    def test_wayland_launcher_requires_w04_paired_digest_and_exact_source(self) -> None:
+        base = "assets/uml-display-guest/"
+        name = base + "wl-vk"
+        capture = _build_synthetic_aarch64_elf(pt_load_align=4096)
+        scripts = Path(__file__).resolve().parents[1] / "device-validation"
+
+        def bundle(driver=capture, changed=False):
+            out = io.BytesIO()
+            out.write(b"#!/usr/bin/python3 -IB\n")
+            with zipfile.ZipFile(out, "a", compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr("__main__.py", b"pass" if changed else (scripts / "gfx_wayland_app.py").read_bytes())
+                z.writestr("gfx_wayland_window.py", (scripts / "gfx_wayland_window.py").read_bytes())
+                z.writestr("icd.so", driver)
+            return out.getvalue()
+
+        def check(data, *, w04=True, stale=False, absent=False, extra=False):
+            files = {
+                base + "orchestella-shm-capture": capture,
+                base + "orchestella-shm-capture.sha256": f"{_sha(capture)}  orchestella-shm-capture\n".encode(),
+                name: data,
+            }
+            if not absent:
+                files[name + ".sha256"] = f"{_sha(b'stale' if stale else data)}  wl-vk\n".encode()
+            if extra:
+                files[base + "other"] = data
+            with zipfile.ZipFile(self._apk("wl-vk.apk", files)) as apk:
+                return gate._check_shm_capture(apk, set(files), allow=True, require=w04)
+
+        valid = bundle()
+        problems, verified = check(valid)
+        self.assertFalse(problems)
+        self.assertIn(name, {item.entry for item in verified})
+        for args in (dict(w04=False), dict(stale=True), dict(absent=True), dict(extra=True)):
+            self.assertTrue(check(valid, **args)[0])
+        for invalid in (bundle(changed=True), bundle(driver=b"bad"), b"bad", valid[:128], bytes(131073)):
+            self.assertTrue(check(invalid)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

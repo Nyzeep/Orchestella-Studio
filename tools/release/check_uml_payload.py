@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import string
@@ -75,6 +76,7 @@ import struct
 import sys
 import tempfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -696,6 +698,38 @@ def _is_w04_gpu_manifest(archive: zipfile.ZipFile, names: set[str]) -> bool:
     return any(line.strip() == "# qa_purpose=w04" for line in text.splitlines())
 
 
+def _check_wayland_launcher(archive: zipfile.ZipFile, entry: str) -> tuple[list[Problem], list[Verified]]:
+    """Verify the packaged W04 command without loading or executing guest code."""
+    manifest = entry + ".sha256"
+    if any(archive.namelist().count(name) != 1 for name in (entry, manifest)):
+        return [Problem(entry, "missing or duplicate launcher or digest", code="MANIFEST_APK_MISMATCH")], []
+    if archive.getinfo(entry).file_size > 131072 or archive.getinfo(manifest).file_size > 74:
+        return [Problem(entry, "oversized launcher or digest", code="MANIFEST_APK_MISMATCH")], []
+    raw = archive.read(entry)
+    digest = hashlib.sha256(raw).hexdigest()
+    if archive.read(manifest).rstrip() != f"{digest}  wl-vk".encode("ascii"):
+        return [Problem(entry, "launcher does not match its digest", code="SHA256_MISMATCH")], []
+    source = Path(__file__).resolve().parents[1] / "device-validation"
+    scripts = {"__main__.py": "gfx_wayland_app.py", "gfx_wayland_window.py": "gfx_wayland_window.py"}
+    try:
+        if not raw.startswith(b"#!/usr/bin/python3 -IB\nPK\x03\x04"):
+            raise ValueError("wrong interpreter")
+        with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
+            if sorted(bundle.namelist()) != sorted([*scripts, "icd.so"]):
+                raise ValueError("unexpected launcher members")
+            if any(info.file_size > 262144 or info.compress_type != zipfile.ZIP_DEFLATED
+                   for info in bundle.infolist()):
+                raise ValueError("invalid archive members")
+            for member, filename in scripts.items():
+                if bundle.read(member) != (source / filename).read_bytes():
+                    raise ValueError("unexpected launcher code")
+            driver = bundle.read("icd.so")
+    except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error):
+        return [Problem(entry, "invalid W04 Wayland zipapp or source mismatch", code="MANIFEST_APK_MISMATCH")], []
+    problems = check_elf64_aarch64_guest_binary(driver, entry + "!icd.so")
+    return problems, [] if problems else [Verified(entry, digest)]
+
+
 def _check_shm_capture(
     archive: zipfile.ZipFile, names: set[str], allow: bool, *, require: bool = False,
 ) -> tuple[list[Problem], list[Verified]]:
@@ -718,7 +752,9 @@ def _check_shm_capture(
         ], []
     capture_entry = SHM_CAPTURE_PREFIX + SHM_CAPTURE_NAME
     manifest = capture_entry + ".sha256"
-    if entries != {capture_entry, manifest}:
+    launcher = SHM_CAPTURE_PREFIX + "wl-vk"
+    with_launcher = require and entries == {capture_entry, manifest, launcher, launcher + ".sha256"}
+    if entries != {capture_entry, manifest} and not with_launcher:
         return [Problem(capture_entry, "expected the SHM capturer and its digest",
                         code="MANIFEST_APK_MISMATCH")], []
     binary = archive.read(capture_entry)
@@ -727,7 +763,12 @@ def _check_shm_capture(
         return [Problem(capture_entry, "SHM capturer does not match its digest",
                         code="SHA256_MISMATCH")], []
     problems = check_elf64_aarch64_guest_binary(binary, capture_entry)
-    return problems, [] if problems else [Verified(capture_entry, sha)]
+    if problems:
+        return problems, []
+    if not with_launcher:
+        return [], [Verified(capture_entry, sha)]
+    problems, verified = _check_wayland_launcher(archive, launcher)
+    return problems, [] if problems else [Verified(capture_entry, sha), *verified]
 
 
 def _parse_gpu_backend_pin_from_lock(gpu_lock: Path) -> str:
