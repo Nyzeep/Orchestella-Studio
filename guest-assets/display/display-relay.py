@@ -51,6 +51,7 @@ PREAMBLE = b"ORCHESTELLA/DISPLAY 1 "
 SHM_PREAMBLE = b"ORCHESTELLA/DISPLAY-SHM 1 "
 LAYERS_PREAMBLE = b"ORCHESTELLA/LAYERS 1 "
 LAYERS_READY = b"ORCHESTELLA/LAYERS READY 1\n"
+LAYERS_END = b"ORCHESTELLA/LAYERS END 1\n"
 LAYERS_FRAME_PREFIX = b"ORCHESTELLA/LAYERS FRAME "
 LAYERS_SOCKET_NAME = "orchestella-layers.sock"
 MAX_SCENE_LAYERS = 32
@@ -1020,6 +1021,12 @@ def serve_layers_session(read_fd, write_fd, connect_layers_backend, stall_timeou
                 except BlockingIOError:
                     chunk = None
                 if chunk == b"":
+                    # A TCP relay may keep the return path open after the Unix
+                    # producer exits. End this scene explicitly, after its last
+                    # complete frame. Older readers ignore non-FRAME lines.
+                    if not out_buf:
+                        progress = time.monotonic()
+                    out_buf.extend(LAYERS_END)
                     while out_buf:
                         now_inner = time.monotonic()
                         remaining = stall_timeout - (now_inner - progress)

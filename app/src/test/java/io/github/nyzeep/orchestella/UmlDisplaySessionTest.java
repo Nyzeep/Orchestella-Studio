@@ -1050,6 +1050,18 @@ public final class UmlDisplaySessionTest {
                 assertTrue(session.setWindowComposition(true));
                 assertEquals(Long.valueOf(43), layers.poll(2, TimeUnit.SECONDS));
                 assertEquals(3, opens.get());
+                // The relay's TCP stream is still open. An empty layout can
+                // resume. Only an explicit end must retire this generation.
+                replacement.write(("ORCHESTELLA/LAYERS FRAME {\"generation\":2,\"layers\":[]}\n"
+                        + "ORCHESTELLA/LAYERS FRAME {\"generation\":3,\"layers\":[{\"surface_id\":44}]}\n")
+                        .getBytes(StandardCharsets.US_ASCII));
+                replacement.flush();
+                assertEquals(Long.valueOf(44), layers.poll(2, TimeUnit.SECONDS));
+                replacement.write("ORCHESTELLA/LAYERS END 1\n".getBytes(StandardCharsets.US_ASCII));
+                replacement.flush();
+                long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (session.hasSceneStream() && System.nanoTime() < end) Thread.sleep(10);
+                assertFalse(session.hasSceneStream());
                 assertTrue(session.isShmActive());
                 assertFalse(session.wasShmFallbackTriggered());
             } finally {

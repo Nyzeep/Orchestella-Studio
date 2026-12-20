@@ -34,6 +34,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     public static final String ERROR_PREFIX = "ORCHESTELLA/DISPLAY ERROR ";
     public static final String LAYERS_PREAMBLE_PREFIX = "ORCHESTELLA/LAYERS 1 ";
     public static final String LAYERS_READY_LINE = "ORCHESTELLA/LAYERS READY 1";
+    public static final String LAYERS_END_LINE = "ORCHESTELLA/LAYERS END 1";
     public static final String LAYERS_FRAME_PREFIX = "ORCHESTELLA/LAYERS FRAME ";
     public static final int MAX_LAYERS_PER_FRAME = 32;
     public static final int MAX_LAYERS_LINE_BYTES = 16384;
@@ -1313,7 +1314,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 byte[] lineBuffer = new byte[MAX_LAYERS_LINE_BYTES];
                 while (!closing && streams == opened) {
                     String line = readBoundedAsciiLine(in, lineBuffer);
-                    if (line == null) {
+                    if (line == null || LAYERS_END_LINE.equals(line)) {
                         break;
                     }
                     if (!line.startsWith(LAYERS_FRAME_PREFIX)) {
@@ -1337,8 +1338,13 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 // Never call the owner while holding the client lock. An EOF
                 // may race bridge replacement or arrive before connect returns.
                 if (notify) {
-                    opened.close();
-                    onStreamEnded.run();
+                    // Retire this generation even if the forwarding transport
+                    // blocks while closing its own read/write endpoints.
+                    try {
+                        onStreamEnded.run();
+                    } finally {
+                        opened.close();
+                    }
                 }
             }
         }
