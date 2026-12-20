@@ -53,6 +53,9 @@ internal class AndroidProjectTree(
 
     fun folderName(): String = rows(root, false).single().also {
         if (!it.directory) throw IOException()
+        if (it.name.startsWith('.') || it.name.isBlank()) {
+            throw ProjectProblem("不能关联隐藏目录，请选用普通项目文件夹。")
+        }
     }.name
 
     private fun read(node: Node, max: Int): ByteArray {
@@ -65,13 +68,15 @@ internal class AndroidProjectTree(
     fun snapshot(): ProjectFiles = scan(root).files
 
     private fun scan(directory: Uri): Scan {
+        folderName()
         val files = linkedMapOf<String, ByteArray?>()
         val nodes = mutableMapOf("" to directory)
         val seen = mutableSetOf(directory)
         var remaining = ProjectRules.TOTAL
         fun visit(parent: Uri, prefix: String, level: Int) {
             for (entry in rows(parent, true)) {
-                if (entry.name in setOf(".git", ".ssh", ".env") || entry.name.startsWith(".env.")) continue
+                if (entry.name.lowercase() in setOf(".git", ".ssh", ".env") ||
+                    entry.name.startsWith(".env.", ignoreCase = true)) continue
                 if (level > ProjectRules.DEPTH || files.size >= ProjectRules.COUNT) {
                     throw ProjectProblem("请选择最多 6 层、64 项的小项目。")
                 }
@@ -137,6 +142,7 @@ internal class AndroidProjectTree(
 
     fun export(name: String, files: ProjectFiles) {
         ProjectRules.checkRoot(name)
+        folderName()
         ProjectRules.check(files)
         if (rows(root, true).any { it.name.equals(name, ignoreCase = true) }) throw PhoneDocuments.Occupied()
         val directory = create(root, name, true, listOf(root))

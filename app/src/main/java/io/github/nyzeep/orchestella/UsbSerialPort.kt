@@ -82,7 +82,8 @@ internal class UsbSerialPort private constructor(
             return Candidate(device, driver, control, data, input, output)
         }
 
-        fun open(manager: UsbManager, choice: Candidate, baud: Int): UsbSerialPort {
+        fun open(manager: UsbManager, choice: Candidate, baud: Int, check: () -> Unit): UsbSerialPort {
+            check()
             if (!choice.stillAttached(manager)) throw ProjectProblem("设备已断开或授权已失效。")
             val connection = manager.openDevice(choice.device) ?: throw IOException()
             try {
@@ -92,6 +93,7 @@ internal class UsbSerialPort private constructor(
                 }
                 val type = if (choice.driver == SerialDriver.ACM) 0x21 else 0x41
                 for (transfer in choice.driver.setup(baud)) {
+                    check()
                     val count = connection.controlTransfer(type, transfer.request, transfer.value, choice.control.id,
                         transfer.bytes, transfer.bytes.size, 1000)
                     if (count != transfer.bytes.size) throw ProjectProblem("设备不接受当前串口参数。")
@@ -105,15 +107,25 @@ internal class UsbSerialPort private constructor(
         }
     }
 
+    private var immediateFailures = 0
+
     fun read(): ByteArray {
         val bytes = ByteArray(512)
+        val before = System.nanoTime()
         val size = connection.bulkTransfer(inbound, bytes, bytes.size, 50)
+        // The Android bulk API also returns a negative value for a normal idle
+        // timeout. Repeated immediate failures must not spin forever on a stalled endpoint.
+        if (size < 0 && System.nanoTime() - before < 20_000_000L) {
+            if (++immediateFailures >= 8) throw IOException()
+            Thread.sleep(25)
+        } else immediateFailures = 0
         return if (size > 0) bytes.copyOf(size) else byteArrayOf()
     }
 
-    fun write(bytes: ByteArray) {
+    fun write(bytes: ByteArray, check: () -> Unit) {
         var offset = 0
         while (offset < bytes.size) {
+            check()
             val n = connection.bulkTransfer(outbound, bytes, offset, bytes.size - offset, 1000)
             if (n <= 0 || n > bytes.size - offset) throw IOException()
             offset += n

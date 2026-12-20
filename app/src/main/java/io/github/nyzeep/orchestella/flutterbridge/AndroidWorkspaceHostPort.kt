@@ -606,6 +606,8 @@ class AndroidWorkspaceHostPort(
     override fun deleteInstance(instanceId: String): HostActionOutcome {
         return try {
             lifecycleController.delete(instanceId)
+            // Removal has already succeeded. Only release grants owned by this feature.
+            runCatching { io.github.nyzeep.orchestella.ProjectLinks(appContext).deleted(instanceId) }
             HostActionOutcome(accepted = true, completed = true, message = "实例及磁盘卷已永久删除")
         } catch (ex: Exception) {
             HostActionOutcome(
