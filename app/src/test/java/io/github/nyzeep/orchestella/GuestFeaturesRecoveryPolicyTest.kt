@@ -9,6 +9,15 @@ import org.junit.Test
  * DW-07: Pure-JVM unit tests for [GuestFeaturesRecoveryPolicy].
  */
 class GuestFeaturesRecoveryPolicyTest {
+    @Test
+    fun desktopStopDoesNotShowAStartOrOpenMessage() {
+        fun label(state: String, phase: String) =
+            GuestFeaturesRecoveryPolicy.formatStatus(state, phase, "none", desktopProfile = true).first
+        assertTrue(label("starting", "stop").contains("正在停止桌面"))
+        assertTrue(label("installed", "stopped").contains("可重新启动"))
+        assertTrue(label("installed", "complete").contains("请先启动"))
+        assertTrue(label("awaiting-frame", "host-frame-confirmation").contains("等待手机显示首帧"))
+    }
 
     @Test
     fun needsRecovery_trueForFailedOrRecoveryRequiredOrInterruptedOrBusy() {

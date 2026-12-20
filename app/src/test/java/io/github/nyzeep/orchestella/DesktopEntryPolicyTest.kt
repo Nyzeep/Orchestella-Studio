@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella
 
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -17,6 +18,26 @@ import org.junit.Test
  * 生产 1 参重载必须与「2 参 + supportsDesktop()」等价，防止单源旁路。
  */
 class DesktopEntryPolicyTest {
+    @Test
+    fun setupRequiresACompatibleRunningW04GuestAndNeverEnablesPresentation() {
+        fun allowed(
+            w04: Boolean = true, bundled: Boolean = true, live: Boolean = true,
+            strategy: ExecutionStrategy = ExecutionStrategy.USER_MODE_KERNEL,
+            distro: String? = "debian", kernel: String? = "full-smp-arm64",
+        ) = DesktopEntryPolicy.canConfigureWayland(w04, bundled, live, strategy, distro, kernel)
+
+        assertTrue(allowed())
+        assertTrue(allowed(distro = "ubuntu"))
+        assertFalse(allowed(w04 = false))
+        assertFalse(allowed(live = false))
+        assertFalse(allowed(bundled = false))
+        assertFalse(allowed(strategy = ExecutionStrategy.SOFTWARE_VIRTUALIZATION))
+        assertFalse(allowed(kernel = "fast-up-arm64"))
+        assertFalse(allowed(distro = "alpine"))
+        assertFalse(allowed(distro = null))
+        assertFalse(DesktopEntryPolicy.supportsDesktop())
+        assertFalse(DesktopEntryPolicy.canLaunchDesktopInQa(true, true, false, true))
+    }
 
     // ---------- 单一来源的现状契约 ----------
 

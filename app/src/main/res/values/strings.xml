@@ -555,6 +555,8 @@
     <string name="terminal_drawer_close_title">关闭终端</string>
     <string name="terminal_drawer_desktop">桌面模式</string>
     <string name="terminal_drawer_desktop_content_desc">打开图形桌面</string>
+    <string name="terminal_drawer_wayland_setup">管理 Wayland 桌面</string>
+    <string name="terminal_drawer_wayland_setup_desc">安装、启动或打开当前实例的 Wayland 桌面</string>
     <string name="terminal_drawer_advanced_settings">高级设置</string>
     <string name="terminal_power_force_message">强制断电会直接停止虚拟机，可能丢失未写入的数据。</string>
     <string name="terminal_power_force_confirm">确认断电</string>
@@ -613,8 +615,8 @@
     <string name="detail_btn_cli_only">仅 CLI 终端</string>
     <string name="detail_btn_desktop_tools">桌面与开发工具</string>
     <string name="guest_features_intro">功能安装在当前 Linux 实例内，使用实例配置的普通用户。安装遇到问题时可重试，也可返回终端查看状态。</string>
-    <string name="guest_features_desktop_intro">首次使用 labwc 需联网安装桌面组件。安装完成后可以打开桌面，并等待手机显示首帧。功能使用实例配置的普通 Linux 用户。</string>
-    <string name="guest_features_install_desktop_first">请先安装 labwc，安装完成后即可打开桌面。</string>
+    <string name="guest_features_desktop_intro">首次使用需联网安装 labwc。在下方桌面卡片点「启动」，等到提示等待首帧后，点「打开桌面」。桌面使用实例中的普通 Linux 账号。</string>
+    <string name="guest_features_install_desktop_first">请先安装并启动 labwc，再打开桌面。</string>
     <string name="guest_features_open_desktop">打开桌面</string>
     <string name="guest_features_enable_qa_desktop">启用并打开 QA 桌面</string>
     <string name="detail_btn_feature_control">功能控制面</string>

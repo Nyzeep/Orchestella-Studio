@@ -16,6 +16,7 @@ import androidx.annotation.Nullable;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import io.github.nyzeep.orchestella.ExecutionSession;
+import io.github.nyzeep.orchestella.DesktopEntryPolicy;
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry;
 import io.github.nyzeep.orchestella.R;
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogs;
@@ -54,6 +55,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
         void onCloseDrawerRequested();
         /** G-04：桌面模式入口（Terminal→Desktop 方向），enabled 由 DesktopEntryPolicy 单源判定。 */
         void onDesktopModeRequested();
+        default void onDesktopSetupRequested(ExecutionSession expected) {}
     }
 
     private String instanceId;
@@ -115,7 +117,10 @@ public final class TerminalDrawerPanel extends LinearLayout {
         applyTheme(theme);
     }
 
-    public void setDistroId(@Nullable String id) { distroId = id; }
+    public void setDistroId(@Nullable String id) {
+        distroId = id;
+        refreshDesktopEntry();
+    }
 
     public void cancelPendingClose() {
         pendingClose = null;
@@ -188,6 +193,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
     private final TextView tvHeaderSubtitle;
     private final Button btnNewTerminal;
     private final Button btnDesktopMode;
+    private ExecutionSession desktopSetupOwner;
     private final TextView tvDesktopReason;
     private final Button btnCollapse;
     private AppTheme theme;
@@ -287,7 +293,8 @@ public final class TerminalDrawerPanel extends LinearLayout {
 
         btnDesktopMode.setOnClickListener(v -> {
             if (this.callback != null && btnDesktopMode.isEnabled()) {
-                this.callback.onDesktopModeRequested();
+                if (desktopSetupOwner == null) this.callback.onDesktopModeRequested();
+                else this.callback.onDesktopSetupRequested(desktopSetupOwner);
             }
         });
         LinearLayout.LayoutParams desktopBtnLp = new LinearLayout.LayoutParams(
@@ -360,16 +367,20 @@ public final class TerminalDrawerPanel extends LinearLayout {
         boolean hasBoundInstance = instanceId != null;
         boolean running = instanceRunningProvider != null && instanceRunningProvider.getAsBoolean();
         ExecutionSession session = instanceId != null ? ExecutionSessionRegistry.get(instanceId) : null;
-        boolean supportsRfb = session != null
-                && session.capabilityMatrix() != null
-                && session.capabilityMatrix().supportsRfbDisplay();
-        io.github.nyzeep.orchestella.DesktopEntryPolicy.EntryState state =
-                io.github.nyzeep.orchestella.DesktopEntryPolicy.effectiveDrawerEntry(
-                        hasBoundInstance, running, supportsRfb);
+        var capabilities = session == null ? null : session.capabilityMatrix();
+        boolean supportsRfb = capabilities != null && capabilities.supportsRfbDisplay();
+        DesktopEntryPolicy.EntryState state = DesktopEntryPolicy.effectiveDrawerEntry(
+                hasBoundInstance, running, supportsRfb);
+        boolean setup = !state.enabled && capabilities != null && DesktopEntryPolicy.offersWaylandSetup(
+                running, capabilities.executionStrategy(), distroId, session.kernelProfile());
+        desktopSetupOwner = setup ? session : null;
+        btnDesktopMode.setText(setup ? R.string.terminal_drawer_wayland_setup : R.string.terminal_drawer_desktop);
+        btnDesktopMode.setContentDescription(getContext().getString(setup
+                ? R.string.terminal_drawer_wayland_setup_desc : R.string.terminal_drawer_desktop_content_desc));
         int visibility = state.visible ? View.VISIBLE : View.GONE;
         btnDesktopMode.setVisibility(visibility);
-        btnDesktopMode.setEnabled(state.enabled);
-        if (state.reasonRes != null) {
+        btnDesktopMode.setEnabled(state.enabled || setup);
+        if (state.reasonRes != null && !setup) {
             tvDesktopReason.setText(getContext().getString(state.reasonRes));
             tvDesktopReason.setVisibility(visibility);
         } else {
