@@ -162,6 +162,8 @@ final class LanSshGuest implements Closeable {
                     throw new PrerequisiteException(reason, "实例缺少可用的 Ed25519 主机密钥");
                 case "service":
                     throw new PrerequisiteException(reason, "实例内 OpenSSH 未就绪，请检查服务端与主机密钥");
+                case "docker":
+                    throw new PrerequisiteException(reason, "无法排除该账号的 Docker 管理权限，请换用受限账号");
                 default:
                     break;
             }
