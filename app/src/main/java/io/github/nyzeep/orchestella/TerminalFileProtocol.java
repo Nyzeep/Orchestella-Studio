@@ -38,16 +38,18 @@ final class TerminalFileProtocol {
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/sh -s 2>/dev/null'\r";
 
     // Stage fixed statements separately, below the UML serial throttle. Pin the cwd under a
-    // trusted parent. Neither directory may be writable by another guest account.
+    // trusted parent. Neither directory may be writable by another guest account. Disable job
+    // control so EXIT cleanup can still run rm/rmdir after the private PTY has hung up.
     private static final String SETUP = """
             set -fuC
+            set +m
             umask 077
             fail() {
                 if [ -n "${tmp:-}" ]; then trap - 0; clean; fi
                 echo "OE_FILE:E$1"
                 exit 1
             }
-            for cmd in id stat mkdir mktemp rm rmdir ln head base64 sha256sum; do
+            for cmd in id stat mkdir mktemp rm rmdir chmod ln head base64 sha256sum; do
                 command -v "$cmd" >/dev/null || fail TOOLS
             done
             who=$(id -u) || fail TOOLS
@@ -75,19 +77,27 @@ final class TerminalFileProtocol {
             regular() {
                 [ ! -L "$1" ] && [ -f "$1" ] && [ "$(stat -c %h "$1")" = 1 ]
             }
+            stamp=%d:%i:%h:%y:%z:%s
+            stable() {
+                here && regular "$file" && [ "$(stat -c "$stamp" "$file")" = "$info" ] &&
+                    [ "$(stat -Lc "$stamp" /proc/self/fd/3)" = "$info" ]
+            }
             clean() {
                 [ ! -L "$tmp" ] && rm -f "$tmp/wire" "$tmp/data" && rmdir "$tmp"
             }
             begin() {
                 echo OE_FILE:NAME
-                IFS= read -r name || exit 1
+                read -r name expected || exit 1
                 case "$name" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*|*..*|*.) fail NAME;; esac
                 [ "${#name}" -le 60 ] || fail NAME
+                actual=$(printf %s "$name" | sha256sum) || fail IO
+                [ "${actual%% *}" = "$expected" ] || fail VERIFY
                 file="./$name"
                 here || fail DIRECTORY
+                trap '' HUP
                 tmp=$(mktemp -d ./.oe.XXXXXX) || fail IO
                 trap clean 0
-                trap 'exit 1' HUP INT TERM
+                trap 'exit 1' INT TERM
             }
             finish() {
                 clean || fail IO
@@ -123,6 +133,7 @@ final class TerminalFileProtocol {
                 echo OE_FILE:VERIFIED
                 IFS= read -r ok && [ "$ok" = PUBLISH ] || exit 1
                 here && safe_dir "$tmp" && regular "$tmp/data" || fail UNSAFE
+                chmod 600 "$tmp/data" || fail IO
                 vacant
                 ln -T "$tmp/data" "$file" || { vacant; fail IO; }
                 finish
@@ -131,31 +142,32 @@ final class TerminalFileProtocol {
             """;
 
     // Compare the open descriptor with the lstat identity before reading. Bound the snapshot
-    // even if the source grows, then hash and encode the same private copy.
+    // even if the source grows, then hash and encode the same private copy. Re-read from the
+    // pinned inode before DONE for stat implementations with coarse timestamp resolution.
     private static final String GET = """
             get() {
                 begin
                 [ ! -L "$file" ] || fail UNSAFE
                 [ -e "$file" ] || fail MISSING
                 regular "$file" || fail UNSAFE
-                info=$(stat -c %d:%i:%h:%s "$file") || fail IO
+                info=$(stat -c "$stamp" "$file") || fail IO
                 size=${info##*:}
                 [ "$size" -le %LIMIT% ] || fail SIZE
                 [ -r "$file" ] || fail IO
                 exec 3<"$file"
-                [ "$(stat -Lc %d:%i:%h:%s /proc/self/fd/3)" = "$info" ] &&
-                    [ -f /proc/self/fd/3 ] && regular "$file" || fail UNSAFE
+                [ -f /proc/self/fd/3 ] && stable || fail VERIFY
                 head -c $((size + 1)) <&3 >"$tmp/data" || fail IO
-                exec 3<&-
-                here && regular "$file" && [ "$(stat -c %d:%i:%h:%s "$file")" = "$info" ] &&
-                    [ "$(stat -c %s "$tmp/data")" = "$size" ] || fail VERIFY
+                stable && [ "$(stat -c %s "$tmp/data")" = "$size" ] || fail VERIFY
                 sum=$(sha256sum <"$tmp/data") || fail IO
                 base64 -w %WIDTH% <"$tmp/data" >"$tmp/wire" || fail TOOLS
                 echo "OE_FILE:DATA $size ${sum%% *}"
-                while IFS= read -r b <&3 || [ -n "$b" ]; do
+                while IFS= read -r b <&4 || [ -n "$b" ]; do
                     echo "$b"
                     IFS= read -r ok && [ "$ok" = NEXT ] || exit 1
-                done 3<"$tmp/wire"
+                done 4<"$tmp/wire"
+                [ "$(head -c $((size + 1)) </proc/self/fd/3 | sha256sum)" = "$sum" ] &&
+                    stable || fail VERIFY
+                exec 3<&-
                 finish
             }
             get; exit 1
@@ -236,7 +248,8 @@ final class TerminalFileProtocol {
         expect("SETUP");
         send(script.replace("%LIMIT%", Integer.toString(LIMIT)).replace("%WIDTH%", Integer.toString(WIDTH)));
         expect("NAME");
-        send(name + "\n");
+        // A dropped character must not silently select another valid leaf.
+        send(name + " " + digest(name.getBytes(StandardCharsets.US_ASCII)) + "\n");
     }
 
     private void expect(String marker) throws IOException {

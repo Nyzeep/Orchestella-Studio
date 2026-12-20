@@ -54,7 +54,8 @@ public class TerminalFileProtocolTest {
         TerminalFileProtocol wire = new TerminalFileProtocol(new ByteArrayInputStream(replies.getBytes(US_ASCII)),
                 sent, () -> !sent.toString(US_ASCII).endsWith("AQID\n"));
         assertEquals(SESSION, assertThrows(Failure.class, () -> wire.put("private.bin", new byte[]{1, 2, 3})).reason);
-        assertTrue(sent.toString(US_ASCII).endsWith("private.bin\n3 " +
+        assertTrue(sent.toString(US_ASCII).contains("\nprivate.bin "));
+        assertTrue(sent.toString(US_ASCII).endsWith("\n3 " +
                 "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81\nAQID\n"));
     }
 
@@ -75,22 +76,27 @@ public class TerminalFileProtocolTest {
         return Files.createDirectory(temp.getRoot().toPath().resolve("mnt"));
     }
 
+    private OutputStream testWriter(OutputStream out, UnaryOperator<String> filter) {
+        return new OutputStream() {
+            @Override public void write(int b) { throw new AssertionError(); }
+            @Override public void write(byte[] bytes) throws IOException {
+                assertTrue("stage too large: " + bytes.length, bytes.length < 1500);
+                String data = new String(bytes, US_ASCII);
+                if (data.contains("/mnt")) {
+                    assertTrue(data.startsWith("set -fuC"));
+                    data = "base=$(pwd)\n" + data.replace("/mnt", "\"$base/mnt\"");
+                }
+                out.write(filter.apply(data).getBytes(US_ASCII));
+                out.flush();
+            }
+        };
+    }
+
     private byte[] exchange(String name, byte[] upload, UnaryOperator<String> filter) throws Exception {
         Process shell = new ProcessBuilder("/usr/bin/script", "-qefc", "exec /bin/sh -i", "/dev/null")
                 .directory(temp.getRoot()).start();
         try {
-            OutputStream writer = new OutputStream() {
-                @Override public void write(int b) { throw new AssertionError(); }
-                @Override public void write(byte[] bytes) throws IOException {
-                    assertTrue("stage too large: " + bytes.length, bytes.length < 1500);
-                    String data = new String(bytes, US_ASCII);
-                    if (data.startsWith("set -fuC")) {
-                        data = "base=$(pwd)\n" + data.replace("/mnt", "\"$base/mnt\"");
-                    }
-                    shell.getOutputStream().write(filter.apply(data).getBytes(US_ASCII));
-                    shell.getOutputStream().flush();
-                }
-            };
+            OutputStream writer = testWriter(shell.getOutputStream(), filter);
             TerminalFileProtocol protocol = new TerminalFileProtocol(shell.getInputStream(), writer, () -> true);
             if (upload == null) return protocol.get(name);
             protocol.put(name, upload);
@@ -107,6 +113,53 @@ public class TerminalFileProtocolTest {
 
     private void rejected(Reason expected, String name, byte[] data) {
         assertEquals(expected, assertThrows(Failure.class, () -> exchange(name, data)).reason);
+    }
+
+    @Test(timeout = 30000) public void linuxGuestMuxRoundTripAndHangupBeforePublish() throws Exception {
+        Path dir = mount().resolve("exchange");
+        Assume.assumeTrue(Files.isExecutable(Path.of("/usr/bin/cc")) && Files.isExecutable(Path.of("/bin/bash")));
+        Path source = Path.of("guest-assets/agent/terminal-pty.c");
+        if (!Files.exists(source)) source = Path.of("..").resolve(source);
+        Assume.assumeTrue(Files.isRegularFile(source));
+        Path binary = temp.getRoot().toPath().resolve("pty-test");
+        assertEquals(0, new ProcessBuilder("/usr/bin/cc", "-DPTY_TEST", source.toString(), "-o",
+                binary.toString(), "-lutil").inheritIO().start().waitFor());
+        ProcessBuilder builder = new ProcessBuilder(binary.toString()).directory(temp.getRoot());
+        builder.environment().clear();
+        builder.environment().put("PATH", "/usr/bin:/bin");
+        builder.environment().put("HOME", temp.getRoot().toString());
+        Process server = builder.start();
+        try (TerminalPtyHub hub = new TerminalPtyHub(server.getInputStream(), server.getOutputStream(),
+                server.getOutputStream())) {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (!hub.available() && System.nanoTime() < until) Thread.sleep(5);
+            assertTrue(hub.available());
+            byte[] data = new byte[4097];
+            new Random(7).nextBytes(data);
+            for (int i = 0; i < 3; i++) {
+                ExecutionSession child = hub.open(132, 32);
+                try {
+                    OutputStream out = testWriter(child.terminalInput(), row -> {
+                        if (row.equals("PUBLISH\n") && Files.exists(dir.resolve("saved"))) {
+                            throw new IllegalStateException("simulated disconnect");
+                        }
+                        return row;
+                    });
+                    var protocol = new TerminalFileProtocol(child.terminalOutput(), out, () -> true);
+                    if (i == 0) protocol.put("saved", data);
+                    if (i == 1) assertArrayEquals(data, protocol.get("saved"));
+                    if (i == 2) assertThrows(IllegalStateException.class, () -> protocol.put("cancelled", data));
+                } finally {
+                    child.close();
+                }
+            }
+            until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (dir.toFile().list().length != 1 && System.nanoTime() < until) Thread.sleep(5);
+            assertArrayEquals(new String[]{"saved"}, dir.toFile().list());
+            assertTrue(hub.available());
+        } finally {
+            if (!server.waitFor(2, TimeUnit.SECONDS)) server.destroyForcibly();
+        }
     }
 
     @Test(timeout = 30000) public void linuxShellRoundTripsBinaryAndEmptyFilesWithoutExecutionOrOverwrite() throws Exception {
@@ -164,10 +217,27 @@ public class TerminalFileProtocolTest {
         assertEquals(6, dir.toFile().list().length);
     }
 
+    @Test(timeout = 10000) public void linuxShellRejectsSameLengthOverwriteDuringDownload() throws Exception {
+        Path dir = Files.createDirectory(mount().resolve("exchange"));
+        Path file = Files.write(dir.resolve("sample"), new byte[]{1, 2, 3});
+        assertEquals(VERIFY, assertThrows(Failure.class, () -> exchange("sample", null, row -> {
+            if (row.equals("NEXT\n")) {
+                try { Files.write(file, new byte[]{4, 5, 6}); }
+                catch (IOException e) { throw new AssertionError(e); }
+            }
+            return row;
+        })).reason);
+        assertArrayEquals(new byte[]{4, 5, 6}, Files.readAllBytes(file));
+        assertEquals(1, dir.toFile().list().length);
+    }
+
     @Test(timeout = 10000) public void linuxShellChecksIntegrityAndConflictsAgainBeforePublication() throws Exception {
         Path dir = mount().resolve("exchange");
         Path file = dir.resolve("test");
         byte[] data = {1, 2, 3};
+        assertEquals(VERIFY, assertThrows(Failure.class, () ->
+                exchange("test", data, row -> row.replaceFirst("^test ", "est "))).reason);
+        assertFalse(Files.exists(dir.resolve("est")));
         assertEquals(VERIFY, assertThrows(Failure.class,
                 () -> exchange("test", data, row -> row.equals("AQID\n") ? "AQIA\n" : row)).reason);
         assertFalse(Files.exists(file));
