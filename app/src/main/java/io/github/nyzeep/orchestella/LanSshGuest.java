@@ -206,11 +206,11 @@ final class LanSshGuest implements Closeable {
     @Override public void close() throws IOException {
         if (!closed.compareAndSet(false, true)) return;
         try {
-            // Interrupt the supervising shell, not any PID from untrusted
-            // output. Its EXIT trap revokes the key and terminates the child.
+            // Give the dedicated supervisor time to revoke its key and reap
+            // its own child. A control character alone can leave wait blocked.
             if (hostFingerprint != null && exited.getCount() != 0) {
                 try {
-                    send("\003");
+                    send("ORCHSSH:STOP\n");
                     exited.await(1200, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();

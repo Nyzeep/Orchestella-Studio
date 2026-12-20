@@ -95,6 +95,7 @@ dir=$(mktemp -d /run/orch-ssh.XXXXXXXX) || refuse service
 child=
 cleanup() {
     trap - EXIT
+    trap - CHLD
     trap '' HUP INT TERM
     # Revoke first, even if a hangup reaches sshd and triggers a reload.
     rm -f "$dir/key" "$dir/config" "$dir/config.probe" "$dir/config.compat"
@@ -171,11 +172,24 @@ else
     mv "$dir/config.compat" "$dir/config"
 fi
 "$sshd" -t -f "$dir/config" || refuse config
-"$sshd" -D -e -f "$dir/config" </dev/null &
-child=$!
-# Only advertise to Android. Android independently checks the live version
-# marker before binding and on every new connection, never falls back to :22.
-printf '\nORCHSSH:HOST:%s\n' "$fp"
-wait "$child" || :
-child=
-refuse stopped
+supervise() {
+    # The shell is fed through a private PTY. Some UML kernels leave a
+    # foreground wait running on Ctrl-C and hangup. Use a line-oriented stop
+    # request and never execute the contents of a control line.
+    if [ -t 0 ]; then trap 'exit 1' CHLD; fi
+    "$sshd" -D -e -f "$dir/config" </dev/null &
+    child=$!
+    printf '\nORCHSSH:HOST:%s\n' "$fp"
+    if [ -t 0 ]; then
+        while IFS= read -r control; do
+            [ -n "$control" ] || continue
+            [ "$control" = ORCHSSH:STOP ] && exit 0
+            exit 1
+        done
+        exit 1
+    fi
+    wait "$child" || :
+    child=
+    refuse stopped
+}
+supervise

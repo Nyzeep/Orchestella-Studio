@@ -121,7 +121,7 @@ public class LanSshGuestTest {
         assertTrue(engine.added.guestPort() >= 20000 && engine.added.guestPort() < 60000);
         var stopping = new FutureTask<Void>(() -> { guest.close(); return null; });
         new Thread(stopping).start();
-        assertEquals("\003", next(FRAME_TYPE_DATA).payloadAsString());
+        assertEquals("ORCHSSH:STOP\n", next(FRAME_TYPE_DATA).payloadAsString());
         receive(encodeCloseFrame(id));
         stopping.get(3, TimeUnit.SECONDS);
         guest.close();
@@ -168,7 +168,7 @@ public class LanSshGuestTest {
         engine.collision = true;
         var pending = begin();
         receive(encodeDataFrame(id, "ORCHSSH:HOST:" + HOST + "\r\n"));
-        assertEquals("\003", next(FRAME_TYPE_DATA).payloadAsString());
+        assertEquals("ORCHSSH:STOP\n", next(FRAME_TYPE_DATA).payloadAsString());
         receive(encodeCloseFrame(id));
         var failed = assertThrows(ExecutionException.class, () -> pending.get(3, TimeUnit.SECONDS));
         assertTrue(failed.getCause().getMessage().contains("端口冲突"));

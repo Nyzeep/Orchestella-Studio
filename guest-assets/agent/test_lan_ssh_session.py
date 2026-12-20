@@ -40,6 +40,7 @@ class LanSshSessionScriptTests(unittest.TestCase):
         modern_sshd: bool = True,
         fail_all_sshd_t: bool = False,
         privsep_symlink: bool = False,
+        pty_stop: bool = False,
     ) -> tuple[int, str, str, str, list[str], int | None]:
         with tempfile.TemporaryDirectory(prefix="lan-ssh-test-") as td:
             root = Path(td)
@@ -108,6 +109,8 @@ class LanSshSessionScriptTests(unittest.TestCase):
             else:
                 sshd_body.append("if [ \"$mode\" = test ]; then exit 0; fi")
             sshd_body.append(f"cp \"$cfg\" '{captured_cfg}'")
+            if pty_stop:
+                sshd_body.append("exec sleep 12")
             sshd_body.append("exit 0")
             _write_exec(fake_bin / "sshd", "\n".join(sshd_body) + "\n")
 
@@ -125,12 +128,39 @@ class LanSshSessionScriptTests(unittest.TestCase):
             isolated_script = root / "lan-ssh-session.sh"
             isolated_script.write_text(isolated, encoding="utf-8", newline="\n")
 
-            res = subprocess.run(
-                ["/bin/sh", str(isolated_script), *args],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            if pty_stop:
+                import pty
+                import select
+                import time
+                master, slave = pty.openpty()
+                try:
+                    with subprocess.Popen(["/bin/sh", "-s", "--", *args], stdin=slave, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) as child:
+                        try:
+                            os.write(master, isolated.encode("ascii") + b"\n")
+                            self.assertTrue(select.select([child.stdout], [], [], 4)[0])
+                            self.assertEqual("\n", child.stdout.readline())
+                            self.assertIn("ORCHSSH:HOST:", child.stdout.readline())
+                            deadline = time.monotonic() + 3
+                            while not captured_cfg.exists() and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                            self.assertTrue(captured_cfg.exists())
+                            os.write(master, b"ORCHSSH:STOP\n")
+                            out, err = child.communicate(timeout=3)
+                            res = subprocess.CompletedProcess(child.args, child.returncode, out, err)
+                        finally:
+                            if child.poll() is None:
+                                child.kill()
+                finally:
+                    os.close(master)
+                    os.close(slave)
+            else:
+                res = subprocess.run(
+                    ["/bin/sh", str(isolated_script), *args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
             cfg_text = captured_cfg.read_text(encoding="utf-8") if captured_cfg.exists() else ""
             leftovers = [p.name for p in run_dir.rglob("*")]
             privsep_mode = (
@@ -139,6 +169,12 @@ class LanSshSessionScriptTests(unittest.TestCase):
                 else None
             )
             return res.returncode, res.stdout, res.stderr, cfg_text, leftovers, privsep_mode
+
+    def test_pty_stop_reaps_live_server_and_deletes_its_key(self) -> None:
+        rc, _, err, _, leftovers, _ = self._run_harness(
+            ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER], pty_stop=True)
+        self.assertEqual(0, rc, err)
+        self.assertEqual([], leftovers)
 
     def test_modern_openssh_enables_channel_timeout_and_unused_connection_timeout(self) -> None:
         # 5-arg default (600s, DisableForwarding yes)
