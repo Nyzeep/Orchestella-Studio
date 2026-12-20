@@ -221,6 +221,26 @@ class CompatNativeTest(unittest.TestCase):
         self.assertEqual(replies[-1][2], b"keep\n")
         self.assertEqual((home / "full").stat().st_size, 16 * 1024 * 1024)
 
+    def test_printf_and_decimal_frequency_reports(self):
+        exact = 2 ** 53
+        replies = self.session(
+            r"printf '%s\n' z a z a z b a a a a a a a a a | sort | uniq -c | sort -nr",
+            r"printf '%s\n' 10 -0.03 .012 2.01 -2 2.009 02.010 0.00 other | sort -nu",
+            rf"printf '%s\n' {exact + 1} {exact} 0.00001 | sort -n",
+            r"printf 'name=%s\t%%\r\n' 'a|b' '%s' '\n'",
+            r"printf '%s' keep > file", r"printf '%n' > file", r"printf '\x' > file",
+            "printf '" + "x" * 3000 + "%s' " + "x " * 30 + "> file", "cat file",
+            editor_request("/tmp/print.sh", b"""printf '%s\\n' "$@" | sort -n"""),
+            "sh /tmp/print.sh 100 3 21",
+        )
+        self.assertEqual([r[0] for r in replies], [0] * 5 + [2, 2, 1, 0, 0, 0])
+        self.assertEqual(replies[0][2], b"11 a\n3 z\n1 b\n")
+        self.assertEqual(replies[1][2], b"-2\n-0.03\n0.00\n.012\n2.009\n2.01\n10\n")
+        self.assertEqual(replies[2][2], f"0.00001\n{exact}\n{exact + 1}\n".encode())
+        self.assertEqual(replies[3][2], b"name=a|b\t%\r\nname=%s\t%\r\nname=\\n\t%\r\n")
+        self.assertEqual(replies[8][2], b"keep")
+        self.assertEqual(replies[-1][2], b"3\n21\n100\n")
+
     def test_lua_has_no_shell_modules_file_api_or_binary_loading(self):
         self.session()
         home = self.root / "home"

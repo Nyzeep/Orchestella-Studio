@@ -19,7 +19,7 @@ static int positive_count(const char *s) {
 
 struct Filter {
     const char *name, *pattern, *file;
-    int limit, reverse, unique, count, ignore_case, invert, numbered;
+    int limit, reverse, numeric, unique, count, ignore_case, invert, numbered;
     char delimiter;
 };
 
@@ -27,7 +27,7 @@ static int parse_filter(struct Filter *f, int n, char **args, int has_input) {
     f->name = args[0];
     f->pattern = f->file = NULL;
     f->limit = 10;
-    f->ignore_case = f->invert = f->numbered = f->count = f->reverse = f->unique = 0;
+    f->ignore_case = f->invert = f->numbered = f->count = f->reverse = f->unique = f->numeric = 0;
     f->delimiter = '\t';
     int grep = equal(f->name, "grep"), cut = equal(f->name, "cut");
     int slice = equal(f->name, "head") || equal(f->name, "tail");
@@ -53,6 +53,7 @@ static int parse_filter(struct Filter *f, int n, char **args, int has_input) {
             else if (grep && *option == 'v') f->invert = 1;
             else if (grep && *option == 'n') f->numbered = 1;
             else if (sort && *option == 'r') f->reverse = 1;
+            else if (sort && *option == 'n') f->numeric = 1;
             else if (sort && *option == 'u') f->unique = 1;
             else if (!sort && *option == 'c') f->count = 1;
             else return -EINVAL;
@@ -89,18 +90,74 @@ static int compare_lines(unsigned a, unsigned b, unsigned size) {
     return (a < size && filter_data[a] != '\n') - (b < size && filter_data[b] != '\n');
 }
 
+// Compare signed decimal prefixes without integer overflow or floating-point
+// rounding. Cache just the two heads of the merge, so a long prefix is
+// scanned once per run even when paired with thousands of short lines.
+struct SortNumber {
+    unsigned at, first, point, end;
+    int sign;
+};
+
+static int digit_at(unsigned i, unsigned size) {
+    return i < size && filter_data[i] >= '0' && filter_data[i] <= '9';
+}
+
+static void sort_number(struct SortNumber *key, unsigned at, unsigned size) {
+    if (key->at == at) return;
+    key->at = at;
+    while (at < size && (filter_data[at] == ' ' || filter_data[at] == '\t')) ++at;
+    int negative = at < size && filter_data[at] == '-';
+    at += negative;
+    while (at < size && filter_data[at] == '0') ++at;
+    key->first = at;
+    while (digit_at(at, size)) ++at;
+    key->point = at;
+    if (at < size && filter_data[at] == '.') {
+        ++at;
+        while (digit_at(at, size)) ++at;
+        while (at > key->point + 1 && filter_data[at - 1] == '0') --at;
+    }
+    key->end = at;
+    key->sign = key->point == key->first && at <= key->point + 1 ? 0 : negative ? -1 : 1;
+}
+
+static int compare_numbers(const struct SortNumber *a, const struct SortNumber *b) {
+    if (a->sign != b->sign) return a->sign - b->sign;
+    int digits = (int)(a->point - a->first) - (int)(b->point - b->first);
+    if (digits) return digits * a->sign;
+    for (unsigned i = 0; i < a->point - a->first; ++i) {
+        int diff = filter_data[a->first + i] - filter_data[b->first + i];
+        if (diff) return diff * a->sign;
+    }
+    for (unsigned i = a->point + 1, j = b->point + 1; i < a->end || j < b->end; ++i, ++j) {
+        int diff = (i < a->end ? filter_data[i] : '0') - (j < b->end ? filter_data[j] : '0');
+        if (diff) return diff * a->sign;
+    }
+    return 0;
+}
+
 // Bottom-up merge sort keeps space bounded even for 65536 empty lines.
-static uint16_t *sort_lines(unsigned lines, unsigned size, int reverse) {
+static uint16_t *sort_lines(unsigned lines, unsigned size, const struct Filter *f) {
     uint16_t *from = line_start, *to = work;
     for (unsigned width = 1; width < lines; width *= 2) {
         for (unsigned i = 0; i < lines; i += 2 * width) {
             unsigned mid = i + width < lines ? i + width : lines;
             unsigned end = mid + width < lines ? mid + width : lines;
             unsigned left = i, right = mid;
+            struct SortNumber a, b;
+            a.at = b.at = size;
             for (unsigned j = i; j < end; ++j) {
-                int take_left = right == end || (left < mid &&
-                    compare_lines(from[left], from[right], size) * (reverse ? -1 : 1) <= 0);
-                to[j] = take_left ? from[left++] : from[right++];
+                if (left == mid) { to[j] = from[right++]; continue; }
+                if (right == end) { to[j] = from[left++]; continue; }
+                int diff = 0;
+                if (f->numeric) {
+                    sort_number(&a, from[left], size);
+                    sort_number(&b, from[right], size);
+                    diff = compare_numbers(&a, &b);
+                }
+                if (!diff && !(f->numeric && f->unique))
+                    diff = compare_lines(from[left], from[right], size);
+                to[j] = (f->reverse ? diff >= 0 : diff <= 0) ? from[left++] : from[right++];
             }
         }
         uint16_t *temp = from; from = to; to = temp;
@@ -159,7 +216,7 @@ static int apply_filter(const struct Filter *f) {
             work[i] = (uint16_t)match_step(f, work[i - 1], f->pattern[i]);
     }
     int sort = equal(f->name, "sort"), uniq = equal(f->name, "uniq");
-    uint16_t *order = sort ? sort_lines(lines, size, f->reverse) : line_start;
+    uint16_t *order = sort ? sort_lines(lines, size, f) : line_start;
     unsigned first = 0, last = lines, selected = 0;
     if (equal(f->name, "head") && (unsigned)f->limit < lines) last = f->limit;
     if (equal(f->name, "tail") && (unsigned)f->limit < lines) first = lines - f->limit;
@@ -173,7 +230,16 @@ static int apply_filter(const struct Filter *f) {
             if (f->numbered) { number(i + 1); append(":"); }
         } else if (uniq || f->unique) {
             unsigned begin = i;
-            while (i + 1 < last && !compare_lines(start, order[i + 1], size)) ++i;
+            if (f->numeric) {
+                struct SortNumber a, b;
+                a.at = b.at = size;
+                sort_number(&a, start, size);
+                while (i + 1 < last) {
+                    sort_number(&b, order[i + 1], size);
+                    if (compare_numbers(&a, &b)) break;
+                    ++i;
+                }
+            } else while (i + 1 < last && !compare_lines(start, order[i + 1], size)) ++i;
             if (f->count) { number(i - begin + 1); append(" "); }
         } else if (equal(f->name, "cut")) {
             cut_field(f, &start, &end);

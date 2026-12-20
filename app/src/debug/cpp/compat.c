@@ -402,6 +402,40 @@ static int mutates(const char *cmd) {
            equal(cmd, "rm") || equal(cmd, "rmdir");
 }
 
+// Deliberately small printf grammar. Format strings never reach a variadic
+// library function. Values substituted for %s are always literal bytes.
+static int print_format(int n, char **args) {
+    if (n < 2) return -EINVAL;
+    int arg = 2;
+    do {
+        int before = arg;
+        for (const char *p = args[1]; *p; ++p) {
+            char c = *p;
+            if (c == '%') {
+                if (*++p == 's') {
+                    if (arg < n) {
+                        const char *value = args[arg++];
+                        if (length(value) > sizeof(output) - used) return -EFBIG;
+                        append(value);
+                    }
+                    continue;
+                }
+                if (*p != '%') return -EINVAL;
+            } else if (c == '\\') {
+                char escape = *++p;
+                if (escape == 'n') c = '\n';
+                else if (escape == 't') c = '\t';
+                else if (escape == 'r') c = '\r';
+                else if (escape != '\\') return -EINVAL;
+            }
+            if (used == sizeof(output)) return -EFBIG;
+            output[used++] = c;
+        }
+        if (before == arg) break;
+    } while (arg < n);
+    return 0;
+}
+
 static int dispatch(int n, char **args) {
     const char *cmd = args[0];
     if (n != 1 && (equal(cmd, "help") || equal(cmd, "pwd") || equal(cmd, "bench"))) return -EINVAL;
@@ -409,6 +443,7 @@ static int dispatch(int n, char **args) {
         append("pwd | cd [DIR] | ls [DIR] | mkdir [-p] DIR | cat FILE...\n"
                "touch FILE | cp FILE FILE (64 KiB) | mv FILE FILE | rm FILE | rmdir DIR\n"
                "echo TEXT [> FILE] | wc [-l|-w|-c] FILE\n"
+               "printf FORMAT [ARGS] (%s, %%, \\n, \\r, \\t, \\\\)\n"
                "id [-u|-g] | uname [-a|-s|-r|-m|-srm] | bench\n"
                "lua -v | lua --license | lua SCRIPT [ARGS] | lua -e 'CODE'\n"
                "Lua: < FILE supplies input(), arg[1] is the first argument.\n"
@@ -417,9 +452,9 @@ static int dispatch(int n, char **args) {
                "if [ -f \"$x\" ]; then ...; else ...; fi  (-d/-n/-z/= /!=), exit [N]\n"
                "No globbing, eval, bench, nested sh or command substitution. Stops on errors.\n"
                "Filters: grep [-Finvc] TEXT (fixed, ASCII -i), cut [-d SEP] -f N,\n"
-               "head/tail [-n N], sort [-ru], uniq [-c]. Pass a file or use < or |.\n"
+               "head/tail [-n N], sort [-nru], uniq [-c]. Pass a file or use < or |.\n"
                "Up to 8 stages. Pipe to filters, Lua input() or a final wc.\n"
-               "Example: cat list | sort | uniq -c | head -n 5 > counts\n"
+               "Example: printf '%s\\n' a b a | sort | uniq -c | sort -nr > counts\n"
                "> replaces, >> appends under /home or /tmp on success.\n"
                "Lua source, input and each buffered stage: 64 KiB.");
         return 0;
@@ -458,6 +493,7 @@ static int dispatch(int n, char **args) {
         return rc ? rc : save_output(args[2], 0);
     }
     if (equal(cmd, "writehex")) return n == 3 ? writehex(args[1], args[2]) : -EINVAL;
+    if (equal(cmd, "printf")) return print_format(n, args);
     if (equal(cmd, "echo")) {
         for (int i = 1; i < n; ++i) {
             if (i > 1) append(" ");
