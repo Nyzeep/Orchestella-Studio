@@ -262,6 +262,17 @@ public final class UmlPasstNetworkTest {
                 network.replaceRule(loopTcp, upgradedLanTcp);
                 assertTrue(network.isApplied(upgradedLanTcp));
                 assertEquals("guest:9200", echoRoundTrip(upgradePort, "upgraded"));
+
+                routes.lan.switchLink("second-wifi");
+                assertFalse(network.isApplied(lanTcp));
+                assertFalse(network.isApplied(lanUdpRetarget));
+                assertFalse(network.isApplied(upgradedLanTcp));
+                assertTrue(routes.lan.unregistered.await(3, TimeUnit.SECONDS));
+                assertEquals(0, ServerLeaseRegistry.getInstance().lanForwardingLeaseCount());
+                // A fresh explicit request can reuse the released endpoint.
+                network.addRule(lanTcp);
+                assertTrue(network.isApplied(lanTcp));
+                assertEquals("guest:9100", echoRoundTrip(sharedPort, "reopened"));
             } finally {
                 network.closeAfterGuestExit();
                 ServerLeaseRegistry.getInstance().clear();
@@ -427,7 +438,8 @@ public final class UmlPasstNetworkTest {
         int hostPortA = freePort();
         int hostPortB = freePort();
         PortForwardingRule persisted = rule("persisted", Protocol.TCP, hostPortA, 9001, false);
-        store.saveRules("inst-1", List.of(persisted));
+        PortForwardingRule savedLan = rule("lan", Protocol.UDP, hostPortA, 9001, true);
+        store.saveRules("inst-1", List.of(persisted, savedLan));
 
         try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
             FakeRouteMonitor routes = new FakeRouteMonitor(null, null);
@@ -443,6 +455,8 @@ public final class UmlPasstNetworkTest {
                 network.restoreBeforePublish();
                 assertTrue(network.isRunning());
                 assertTrue(network.isApplied(persisted));
+                assertFalse(network.isApplied(savedLan));
+                assertThrows(IOException.class, () -> network.addRule(savedLan));
 
                 network.start();
                 awaitStatus(network, UmlPasstNetwork.Status.OFFLINE, 5_000L);
@@ -453,6 +467,7 @@ public final class UmlPasstNetworkTest {
                 routes.update("wifi-net", "8.8.8.8", observedStatuses::add, network);
                 awaitStatus(network, UmlPasstNetwork.Status.READY, 5_000L);
                 assertTrue(spawnCount.get() >= 2);
+                assertFalse(network.isApplied(savedLan));
                 assertFalse("route transition must not report HELPER_EXITED",
                         observedStatuses.contains(UmlPasstNetwork.Status.HELPER_EXITED));
 
@@ -671,17 +686,21 @@ public final class UmlPasstNetworkTest {
 
     private static final class FakeRouteMonitor implements UmlPasstNetwork.RouteMonitor {
         private final AtomicReference<UmlPasstNetwork.HostRoute> current;
+        private final TestLanMonitor lan;
         private Runnable callback;
 
         FakeRouteMonitor(Object key, String dns) {
             this.current = new AtomicReference<>(new UmlPasstNetwork.HostRoute(key, dns));
+            this.lan = new TestLanMonitor(key, "127.0.0.1");
         }
+        @Override public LanForwardingScope.Monitor lanMonitor() { return lan; }
 
         void update(Object key, String dns,
                 java.util.function.Consumer<UmlPasstNetwork.Status> statusProbe,
                 UmlPasstNetwork network) {
             statusProbe.accept(network.status());
             current.set(new UmlPasstNetwork.HostRoute(key, dns));
+            lan.switchLink(key);
             if (callback != null) callback.run();
         }
 

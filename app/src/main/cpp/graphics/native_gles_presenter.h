@@ -66,6 +66,7 @@ public:
     GLuint targetTexture() const { return targetTexture_; }
     int textureWidth() const { return textureWidth_; }
     int textureHeight() const { return textureHeight_; }
+    ViewportRect lastViewport() const { return lastViewport_; }
     int surfaceWidth() const { return surfaceWidth_; }
     int surfaceHeight() const { return surfaceHeight_; }
     bool drawBaseLayerInCurrentContext(int viewportWidth, int viewportHeight);

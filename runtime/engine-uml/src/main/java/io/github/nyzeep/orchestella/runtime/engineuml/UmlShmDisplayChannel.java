@@ -1237,6 +1237,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         private final RfbDisplayChannel.StreamConnector connector;
         private final String token;
         private final LayersListener listener;
+        private final Runnable onStreamEnded;
         private final Object lifecycleLock = new Object();
         private volatile boolean closing;
         private volatile RfbDisplayChannel.Streams streams;
@@ -1247,12 +1248,22 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 RfbDisplayChannel.StreamConnector connector,
                 String token,
                 LayersListener listener) {
+            this(connector, token, listener, () -> {});
+        }
+
+        /** Reports remote EOF or a read failure after READY. Explicit close owns its own cleanup. */
+        public LayersClient(
+                RfbDisplayChannel.StreamConnector connector,
+                String token,
+                LayersListener listener,
+                Runnable onStreamEnded) {
             this.connector = Objects.requireNonNull(connector, "connector");
             this.token = Objects.requireNonNull(token, "token");
             if (!UmlGpuEndpointLayout.isValidHexToken(token)) {
                 throw new IllegalArgumentException("layers token must be 64 lowercase hex characters");
             }
             this.listener = Objects.requireNonNull(listener, "listener");
+            this.onStreamEnded = Objects.requireNonNull(onStreamEnded, "onStreamEnded");
         }
 
         public boolean connect() {
@@ -1317,7 +1328,18 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 }
             } catch (IOException ignored) {
             } finally {
-                opened.close();
+                boolean notify;
+                synchronized (lifecycleLock) {
+                    notify = !closing && streams == opened;
+                    if (streams == opened) streams = null;
+                    if (readerThread == Thread.currentThread()) readerThread = null;
+                }
+                // Never call the owner while holding the client lock. An EOF
+                // may race bridge replacement or arrive before connect returns.
+                if (notify) {
+                    opened.close();
+                    onStreamEnded.run();
+                }
             }
         }
 

@@ -104,7 +104,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     private static final Set<String> VALID_PHASES = Set.of(
             "all", "driver_truth", "paired_bench", "blender", "stress_fault",
-            "host_present", "host_composite_ab", "host_composite_soak");
+            "host_present", "host_composite_ab", "host_composite_soak", "host_composite_scene");
 
     private static final String[] UML_PROC_MARKERS = {
         "libuml_kernel", "libuml_stub", "libuml_net", "libuml_passt"
@@ -234,6 +234,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         boolean previousKeepScreenOn = settings.isTerminalKeepScreenOn();
         boolean previousClipboardSync = settings.isDesktopClipboardSyncEnabled();
         String previousTransport = DesktopEntryPolicy.getQaUmlDisplayTransportOverride();
+        boolean hostCompositePhase = "host_present".equals(phase) || phase.startsWith("host_composite_");
 
         application.registerActivityLifecycleCallbacks(activities);
         try {
@@ -242,9 +243,6 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             settings.setDesktopClipboardSyncEnabled(true);
 
             boolean runAll = "all".equals(phase);
-            boolean hostCompositePhase = "host_present".equals(phase)
-                    || "host_composite_ab".equals(phase)
-                    || "host_composite_soak".equals(phase);
             if (hostCompositePhase) {
                 DesktopEntryPolicy.setQaUmlDisplayTransportOverride("shm");
             }
@@ -263,6 +261,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             // Deliberately excluded from "all" and from desktop readiness gate.
             if ("host_present".equals(phase)) {
                 runHostPresent(results);
+            } else if ("host_composite_scene".equals(phase)) {
+                results.put(phase, runHostCompositeScene());
             } else if ("host_composite_ab".equals(phase)) {
                 runHostCompositeAb(results, payload);
             } else if ("host_composite_soak".equals(phase)) {
@@ -291,9 +291,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             } catch (Exception ignored) {
                 // Best-effort rotation restore.
             }
-            if ("host_present".equals(phase)
-                    || "host_composite_ab".equals(phase)
-                    || "host_composite_soak".equals(phase)) {
+            if (hostCompositePhase) {
                 DesktopEntryPolicy.setQaUmlDisplayTransportOverride(previousTransport);
             }
             application.unregisterActivityLifecycleCallbacks(activities);
@@ -482,6 +480,12 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         stage = "desktop_feature_start";
         long startBegin = SystemClock.elapsedRealtime();
         String currentState = statusJson.optString("state");
+        if ("host_composite_scene".equals(phase) && syncedGuestScripts > 0 && !reusedRunningSession
+                && ("awaiting-frame".equals(currentState) || "ready".equals(currentState))) {
+            // A warm QA image may already be running the old single-stream relay.
+            require(bridge.feature("STOP", "desktop-labwc").accepted(), "scene_relay_restart");
+            currentState = "stopped";
+        }
         if (!"awaiting-frame".equals(currentState) && !"ready".equals(currentState)) {
             BridgeClient.Result startRes = bridge.feature("START", "desktop-labwc");
             require(startRes.accepted(), "desktop_start_rejected_" + startRes.responseKind());
@@ -810,6 +814,83 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 }
             }
         }
+    }
+
+    /** Guest-owned LAYERS stream, two Wayland swapchains and sampled output. No screenshot files. */
+    private JSONObject runHostCompositeScene() throws Exception {
+        stage = "scene_preflight";
+        long daemon = session.getGpuDaemonPid();
+        HostCompositorBridge bridge = session.hostCompositorBridge();
+        require(daemon > 0 && bridge != null && bridge.isSocketListening(), "scene_gpu_unavailable");
+        require(session.displayChannel() instanceof UmlDisplaySession, "scene_display_missing");
+        UmlDisplaySession display = (UmlDisplaySession) session.displayChannel();
+        require(display.isShmActive() && !display.wasShmFallbackTriggered(), "scene_requires_shm");
+        DesktopActivity owner = activities.desktop;
+        WaylandSurfaceView view = owner.surfaceControllerForQa().view();
+        ViewportAspectCalculator.ViewportMapping mapping = onUi(() ->
+                view.getController().getRenderer().presentedViewport(view.getWidth(), view.getHeight()));
+        require(mapping != null, "scene_viewport");
+        String digest = arguments.getString("scene_sha256", "");
+        Path client = target.getCacheDir().toPath().resolve("gfx-wayland-scene");
+        require(digest.matches("[0-9a-f]{64}") && Files.isRegularFile(client)
+                && !Files.isSymbolicLink(client) && Files.size(client) <= 131072, "scene_client");
+        byte[] binary = Files.readAllBytes(client);
+        require(W04ProcSampler.sha256Hex(binary).equals(digest), "scene_client_digest");
+        W04GuestShell.CommandResult relay = guestShell.run(
+                "grep -q 'ORCHESTELLA/LAYERS 1' /usr/local/lib/orchestella/display-relay.py", 5000);
+        require(relay.completed() && relay.exitCode() == 0, "scene_relay_outdated");
+        String program = "/run/orchestella/w04-scene-" + runToken;
+        String output = "$XDG_RUNTIME_DIR/orchestella/w04-scene-" + runToken + ".log";
+        HostCompositorBridge.Stats before = bridge.getStats();
+        stage = "scene_stage";
+        stageGuestBinaryFile(program, binary, "0755", digest);
+        try {
+            stage = "scene_launch";
+            W04SceneSamples samples = new W04SceneSamples(view, mapping);
+            String launch = "umask 077; export ORCHESTELLA_VK_HOST_COMPOSITE=1 "
+                    + "VK_ICD_FILENAMES=/etc/orchestella/vulkan/orchestella_icd.json; "
+                    + "setsid -f timeout 40 " + program + " " + mapping.contentWidth() + " "
+                    + mapping.contentHeight() + " </dev/null >" + output + " 2>&1; "
+                    + "i=0; while [ $i -lt 100 ]; do grep -q '^GFX_READY' " + output + " && exit 0; "
+                    + "grep -q '^GFX_FAIL' " + output + " && break; i=$((i+1)); sleep .1; done; "
+                    + "tail -c 256 " + output + "; exit 1";
+            W04GuestShell.CommandResult started = guestShell.run(asDesktopUserWithGfx(false, launch), 20_000);
+            require(started.completed() && started.exitCode() == 0,
+                    "scene_start_" + sceneFailureCode(started.output()));
+            stage = "scene_layers";
+            // Initial session attachment predates our optional guest producer.
+            // Reopen only the metadata connection after the socket is listening.
+            display.reconnectSceneLayers();
+            int matched = samples.observe(bridge);
+            W04GuestShell.CommandResult result = guestShell.run(W04GuestShell.asDesktopUser(
+                    "i=0; while [ $i -lt 50 ]; do grep -q '^GFX_WAYLAND_OK' " + output + " && break; "
+                            + "grep -q '^GFX_FAIL' " + output + " && break; i=$((i+1)); sleep .1; done; "
+                            + "tail -c 256 " + output), 10_000);
+            Matcher ok = Pattern.compile("GFX_WAYLAND_OK ([0-9]+)").matcher(result.output());
+            require(result.completed() && ok.find(), "scene_guest_" + sceneFailureCode(result.output()));
+            HostCompositorBridge.Stats after = bridge.getStats();
+            require(matched == 5, "scene_pixels_matched_" + matched);
+            require(session.getGpuDaemonPid() == daemon && activities.desktop == owner
+                    && !activities.desktopPaused && display.isShmActive() && !display.wasShmFallbackTriggered(),
+                    "scene_generation_changed");
+            require(after.activeLayers() == 0 && after.ahbErrors() == before.ahbErrors()
+                    && after.ahbCacheHits() > before.ahbCacheHits()
+                    && after.compositeFrames() > before.compositeFrames(), "scene_ahb_stats");
+            return new JSONObject().put("wayland_surfaces", 2).put("swapchains", 2)
+                    .put("scene_source", "guest_probe").put("matched_stages", matched)
+                    .put("guest_queue_presents", Integer.parseInt(ok.group(1)))
+                    .put("composite_frames", after.compositeFrames() - before.compositeFrames())
+                    .put("ahb_cache_hits", after.ahbCacheHits() - before.ahbCacheHits())
+                    .put("ahb_errors", after.ahbErrors() - before.ahbErrors());
+        } finally {
+            bridge.clearSceneLayers();
+            guestShell.run("rm -f " + program + " && " + W04GuestShell.asDesktopUser("rm -f " + output), 5000);
+        }
+    }
+
+    private static String sceneFailureCode(String text) {
+        Matcher error = Pattern.compile("GFX_FAIL_([a-zA-Z0-9_]+)").matcher(text);
+        return error.find() ? error.group(1) : "timeout";
     }
 
     /**

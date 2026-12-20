@@ -12,11 +12,14 @@ import io.github.nyzeep.orchestella.runtime.contract.DisplayMode;
 import io.github.nyzeep.orchestella.runtime.contract.display.RfbDisplayChannel;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmDisplayChannel;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmRingFormat;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -951,6 +954,51 @@ public final class UmlDisplaySessionTest {
                 bridge2.close();
                 session.close();
                 mockRelay.interrupt();
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void emptySceneEndsAtRemoteEofAndSameBridgeCanReconnectWithoutRestartingShm() throws Exception {
+        ByteBuffer ring = createTestRing(2, 2);
+        writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 2, 2, 0, 0, 2, 2);
+        AtomicInteger opens = new AtomicInteger();
+        BlockingQueue<Integer> updates = new LinkedBlockingQueue<>();
+        try (PipedInputStream input = new PipedInputStream();
+             PipedOutputStream relay = new PipedOutputStream(input);
+             HostCompositorBridge bridge = new HostCompositorBridge(recordingLayersAdapter(new LinkedBlockingQueue<>())) {
+                 @Override public void applySceneLayers(java.util.List<SceneLayer> layers) {
+                     updates.offer(layers.size());
+                 }
+                 @Override public void clearSceneLayers() { updates.offer(-1); }
+             }) {
+            relay.write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
+            sendShmNotify(new DataOutputStream(relay), 0, 1L);
+            RfbDisplayChannel.StreamConnector connector = () -> {
+                int n = opens.incrementAndGet();
+                if (n == 1) return new RfbDisplayChannel.Streams(input, new ByteArrayOutputStream(), input);
+                String layers = n == 2 ? "[]" : "[{\"surface_id\":42}]";
+                String response = "ORCHESTELLA/LAYERS READY 1\nORCHESTELLA/LAYERS FRAME "
+                        + "{\"generation\":1,\"layers\":" + layers + "}\n";
+                return new RfbDisplayChannel.Streams(
+                        new ByteArrayInputStream(response.getBytes(StandardCharsets.US_ASCII)),
+                        new ByteArrayOutputStream(), () -> {});
+            };
+            UmlDisplaySession session = new UmlDisplaySession(connector, TOKEN, () -> null,
+                    () -> new UmlShmDisplayChannel.ByteBufferShmRegion(ring, 0), () -> true);
+            try {
+                session.onGenerationObserved(GENERATION);
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, true));
+                session.setHostCompositorBridge(bridge);
+                assertEquals(Integer.valueOf(0), updates.poll(2, TimeUnit.SECONDS));
+                assertEquals(Integer.valueOf(-1), updates.poll(2, TimeUnit.SECONDS));
+                assertTrue(session.connect(RfbDisplayChannel.InputCapabilities.NONE, false));
+                assertEquals(Integer.valueOf(1), updates.poll(2, TimeUnit.SECONDS));
+                assertEquals(Integer.valueOf(-1), updates.poll(2, TimeUnit.SECONDS));
+                assertEquals(3, opens.get());
+                assertTrue(session.isShmActive());
+            } finally {
+                session.close();
             }
         }
     }

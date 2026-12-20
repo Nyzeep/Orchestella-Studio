@@ -93,20 +93,41 @@ internal object LanSshServer {
 
         override fun register(listener: NetworkMonitor.Listener): AutoCloseable {
             val callback = object : ConnectivityManager.NetworkCallback() {
+                // The default-network callbacks are ordered. A synchronous manager
+                // query from a callback can still describe the previous network.
+                private var active: Network? = null
+                private var capabilities: NetworkCapabilities? = null
+                private var properties: LinkProperties? = null
+
                 override fun onLost(network: Network) {
-                    listener.onLinkChanged(currentLink())
+                    if (active != network) return
+                    active = null
+                    listener.onLinkChanged(null)
                 }
 
                 override fun onAvailable(network: Network) {
-                    listener.onLinkChanged(currentLink())
+                    if (active != null && active != network) listener.onLinkChanged(null)
+                    active = network
+                    capabilities = null
+                    properties = null
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    listener.onLinkChanged(currentLink())
+                    if (active != network) return
+                    capabilities = caps
+                    publish(network)
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) {
-                    listener.onLinkChanged(currentLink())
+                    if (active != network) return
+                    properties = props
+                    publish(network)
+                }
+
+                private fun publish(network: Network) {
+                    val caps = capabilities ?: return
+                    if (!allowed(caps)) listener.onLinkChanged(null)
+                    else properties?.let { listener.onLinkChanged(link(network, it)) }
                 }
             }
             cm.registerDefaultNetworkCallback(callback)

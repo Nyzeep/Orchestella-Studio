@@ -550,6 +550,10 @@ android {
 
     buildTypes {
         debug {
+            // The Linux userspace lab is packaged only in internal debug builds.
+            val compatLab = buildChannel != "release"
+            externalNativeBuild.cmake.arguments += "-DORCHESTELLA_COMPAT_LAB=" + if (compatLab) "ON" else "OFF"
+            manifestPlaceholders["compatLabEnabled"] = compatLab.toString()
             buildConfigField(
                 "boolean",
                 "UML_BUNDLED_FULL_PROFILE",

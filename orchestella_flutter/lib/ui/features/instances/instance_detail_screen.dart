@@ -15,6 +15,7 @@ import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
 import '../shared/capacity_row.dart';
+import '../shared/lan_port_forward.dart';
 import '../shared/storage_distribution.dart';
 import '../shared/session_commands.dart';
 import '../../core/surfaces/optical_page_bar.dart';
@@ -271,18 +272,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     final guestPort = int.tryParse(_guestPortCtrl.text.trim()) ?? -1;
     final vm = widget.viewModel;
     final id = widget.instanceId;
-    final isLan = _pfBindAddress == '0.0.0.0';
+    final isLan = _pfBindAddress == lanPortScope;
     if (isLan) {
-      final confirmed = await OpticalConfirmDialog.show(
-        context,
-        title: '确认开启局域网 0.0.0.0 暴露？',
-        message:
-            '绑定 0.0.0.0:${hostPort > 0 ? hostPort : '?'} (${_pfProtocol.name.toUpperCase()}) '
-            '后，同一局域网下的任意设备均可直接访问该实例的 ${guestPort > 0 ? guestPort : '?'} 端口。',
-        confirmLabel: '确认暴露到局域网',
-        destructive: true,
-      );
-      if (!mounted || !_isViewing(vm, id) || confirmed == null) return;
+      final confirmed = await confirmLanForward(context, _pfProtocol, hostPort, guestPort);
+      if (!_isViewing(vm, id) || !confirmed) return;
     }
     final res = await vm.addPortForward(
       instanceId: id,
@@ -302,6 +295,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       _hostPortCtrl.clear();
       _guestPortCtrl.clear();
       _pfDescCtrl.clear();
+      _pfBindAddress = '127.0.0.1';
       await _loadAll();
     }
   }
@@ -1085,7 +1079,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${rule.canToggle ? rule.bindAddress : '宿主'}:${rule.hostPort} → Guest:${rule.guestPort} (${rule.protocol.name.toUpperCase()})',
+                                '${rule.canToggle || rule.usesLan ? rule.endpointLabel : '宿主'}:${rule.hostPort} → Guest:${rule.guestPort} (${rule.protocol.name.toUpperCase()})',
                                 style: Theme.of(context).textTheme.labelLarge
                                     ?.copyWith(
                                       color: theme.text,
@@ -1095,10 +1089,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                               const SizedBox(height: 2),
                               Text(
                                 '${rule.description.isEmpty ? '自定义转发' : rule.description}'
-                                '${rule.lanExposed || rule.bindAddress == '0.0.0.0' ? ' · 局域网暴露' : ''}'
+                                '${rule.usesLan && rule.enabled ? ' · 局域网可访问' : ''}'
                                 ' · ${rule.statusLabel}',
                                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                  color: rule.lanExposed || rule.bindAddress == '0.0.0.0'
+                                  color: rule.usesLan && rule.enabled
                                       ? theme.statusError
                                       : theme.textDim,
                                 ),
@@ -1116,6 +1110,15 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                                 ? (v) async {
                                     final vm = widget.viewModel;
                                     final id = widget.instanceId;
+                                    if (v && rule.usesLan) {
+                                      final confirmed = await confirmLanForward(
+                                        context,
+                                        rule.protocol,
+                                        rule.hostPort,
+                                        rule.guestPort,
+                                      );
+                                      if (!_isViewing(vm, id) || !confirmed) return;
+                                    }
                                     final res = await vm.togglePortForward(
                                       id,
                                       rule.id,
@@ -1182,7 +1185,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     keyPrefix: 'detail_pf_bind_',
                     items: const [
                       ('127.0.0.1', '127.0.0.1 本机'),
-                      ('0.0.0.0', '0.0.0.0 局域网'),
+                      (lanPortScope, '当前局域网'),
                     ],
                     value: _pfBindAddress == '0.0.0.0'
                         ? '0.0.0.0'

@@ -304,7 +304,16 @@ extension on DockerEngineSnapshot {
     'unsafe-ordinary-user' ||
     'profile-identity-action-required' => '请先在终端配置实例的普通 Linux 用户',
     'docker-daemon-unavailable' => 'Docker 守护进程未就绪',
-    'container-run-failed' => '容器启动验证失败，请检查实例能否下载镜像',
+    'container-image-failed' => '无法取得固定版本的容器镜像，请检查仓库和证书',
+    'container-import-failed' => '无法导入已校验的 Alpine 根文件系统',
+    'input-download-failed' => '无法下载验证用的 Alpine 根文件系统，请检查实例网络',
+    'input-hash-mismatch' ||
+    'input-size-mismatch' ||
+    'cached-input-mismatch' => 'Alpine 根文件系统校验失败，已停止验证',
+    'container-run-failed' => '镜像已就绪，容器启动验证失败',
+    'container-limits-failed' => '容器未应用指定的内存或进程数限制',
+    'container-volume-failed' => '跨容器读写数据卷验证失败',
+    'container-port-failed' => '容器本地端口映射验证失败',
     'container-network-failed' => switch (phase) {
       'container-dns' => '容器 DNS 解析失败',
       'container-tls' => '容器 HTTPS/TLS 验证失败',

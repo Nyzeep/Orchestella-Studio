@@ -2,6 +2,8 @@
 #include <jni.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <array>
+#include <new>
 #include <string>
 
 #include "graphics/host_compositor.h"
@@ -119,35 +121,41 @@ JNIEXPORT void JNICALL
 Java_io_github_nyzeep_orchestella_HostCompositorBridge_nativeApplySceneLayers(
     JNIEnv* env, jclass /*clazz*/, jlong handle,
     jlongArray surfaceIds, jintArray ints, jfloatArray alphas, jbooleanArray visibles) {
-    if (handle == 0) {
-        return;
-    }
+    if (!handle || !surfaceIds || !ints || !alphas || !visibles) return;
     auto* comp = reinterpret_cast<orchestella::HostCompositor*>(handle);
-    jsize count = surfaceIds ? env->GetArrayLength(surfaceIds) : 0;
-    if (count <= 0 || !ints || !alphas || !visibles) {
-        comp->clearSceneLayers();
+    const jsize count = env->GetArrayLength(surfaceIds);
+    if (env->ExceptionCheck() || count > static_cast<jsize>(VKREM_COMP_MAX_SURFACES)) return;
+    if (env->GetArrayLength(ints) != count * 10 || env->ExceptionCheck() ||
+        env->GetArrayLength(alphas) != count || env->ExceptionCheck() ||
+        env->GetArrayLength(visibles) != count || env->ExceptionCheck()) return;
+    if (count == 0) {
+        comp->applySceneLayers({});
         return;
     }
-    if (count > static_cast<jsize>(VKREM_COMP_MAX_SURFACES)) {
-        count = static_cast<jsize>(VKREM_COMP_MAX_SURFACES);
-    }
-    if (env->GetArrayLength(ints) < count * 10 ||
-        env->GetArrayLength(alphas) < count ||
-        env->GetArrayLength(visibles) < count) {
-        return;
-    }
-    std::vector<jlong> ids(static_cast<size_t>(count));
-    std::vector<jint> intBuf(static_cast<size_t>(count) * 10u);
-    std::vector<jfloat> alphaBuf(static_cast<size_t>(count));
-    std::vector<jboolean> visBuf(static_cast<size_t>(count));
+    std::array<jlong, VKREM_COMP_MAX_SURFACES> ids;
+    std::array<jint, VKREM_COMP_MAX_SURFACES * 10u> intBuf;
+    std::array<jfloat, VKREM_COMP_MAX_SURFACES> alphaBuf;
+    std::array<jboolean, VKREM_COMP_MAX_SURFACES> visBuf;
     env->GetLongArrayRegion(surfaceIds, 0, count, ids.data());
+    if (env->ExceptionCheck()) return;
     env->GetIntArrayRegion(ints, 0, count * 10, intBuf.data());
+    if (env->ExceptionCheck()) return;
     env->GetFloatArrayRegion(alphas, 0, count, alphaBuf.data());
+    if (env->ExceptionCheck()) return;
     env->GetBooleanArrayRegion(visibles, 0, count, visBuf.data());
+    if (env->ExceptionCheck()) return;
 
     std::vector<orchestella::SceneLayerMeta> layers;
-    layers.reserve(static_cast<size_t>(count));
+    try {
+        layers.reserve(static_cast<size_t>(count));
+    } catch (const std::bad_alloc&) {
+        // Leave the last complete scene intact. C++ exceptions cannot cross JNI.
+        jclass error = env->FindClass("java/lang/OutOfMemoryError");
+        if (error) env->ThrowNew(error, "Unable to allocate compositor scene");
+        return;
+    }
     for (jsize i = 0; i < count; ++i) {
+        if (ids[static_cast<size_t>(i)] <= 0) return;
         size_t base = static_cast<size_t>(i) * 10u;
         orchestella::SceneLayerMeta m;
         m.surfaceId = static_cast<uint64_t>(ids[static_cast<size_t>(i)]);

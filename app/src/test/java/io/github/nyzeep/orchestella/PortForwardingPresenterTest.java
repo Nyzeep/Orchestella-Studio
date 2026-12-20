@@ -295,6 +295,11 @@ public final class PortForwardingPresenterTest {
         assertEquals("0.0.0.0", udpItem.getBindAddress());
         assertTrue(udpItem.isLanExposed());
         assertTrue(udpItem.isEnabled());
+        presenter.toggleRule(udpItem.getId(), false);
+        assertFalse(view.displayedRules.get(1).isEnabled());
+        assertTrue(manager.getRule(udpItem.getId()).isPresent());
+        presenter.toggleRule(udpItem.getId(), true);
+        assertTrue(view.displayedRules.get(1).isEnabled());
     }
 
     @Test public void activeSessionProjectionControlsOperationsAndRefreshesAfterReplacement()

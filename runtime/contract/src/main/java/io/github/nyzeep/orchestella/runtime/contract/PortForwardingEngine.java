@@ -30,6 +30,11 @@ public interface PortForwardingEngine {
 
         boolean isApplied(PortForwardingRule rule);
 
+        /** The address displayed for a live listener. A saved LAN scope is never a dialable address. */
+        default String boundAddress(PortForwardingRule rule) {
+            return rule.isLanExposed() ? null : rule.bindAddress();
+        }
+
         default boolean supportsRule(PortForwardingRule rule) {
             return supportsControlledTcpUdp(rule);
         }

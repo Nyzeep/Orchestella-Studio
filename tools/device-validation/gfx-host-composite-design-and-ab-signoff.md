@@ -85,6 +85,39 @@ Host GLES Compositor (liborchestella_gles.so / HostCompositorBridge)
 
 ---
 
+### 3.4 双表面像素核验
+
+`LAYERS 1` 的目标位置和大小使用 Guest 桌面像素，裁剪矩形使用源纹理像素。宿主在底图的实际显示矩形内合成，裁掉越界区域。较高的单个不透明窗口完全盖住下层窗口时，跳过被盖住纹理的导入与绘制，保留最新槽位及写入栅栏。移走上层窗口后可以直接取用下层的最新图像。
+
+收到空的 `layers` 数组表示隐藏全部表面。元数据连接结束时仅清理对应连接的场景，恢复缓冲区自带的位置和尺寸。新生产者可单独重连元数据通道，SHM 底图与 VM 继续运行。
+
+从仓库根目录使用 Bash 执行以下命令。独立测试只需要 ARM64 Android 设备和 NDK，使用真实合成器、两块合成测试图案的 AHardwareBuffer 和 AImageReader。测试程序通过抽象 Unix socket 运行，APK 继续使用私有文件 socket。通过时输出 `GFX_SCENE_OK`。该测试覆盖遮挡、移动、透明度、重排、边界裁剪、空场景和断开生产者后的底图恢复。
+
+```bash
+bash tools/device-validation/build_gfx_scene_probe.sh
+adb push build/gfx-scene/gfx-scene-probe /data/local/tmp/gfx-scene-probe
+adb shell chmod 700 /data/local/tmp/gfx-scene-probe
+adb shell /data/local/tmp/gfx-scene-probe
+adb shell rm -f /data/local/tmp/gfx-scene-probe
+```
+
+Guest 测试需要 ARM64 Linux 交叉编译器、匹配的 w04 QA 主包与测试包、已配置的 UML Debian 桌面实例和 Vulkan 后端。设置 `INSTANCE_ID` 指向专用测试实例。普通桌面用户启动测试客户端，连接现有 Wayland 服务并创建两个 `wl_surface`、两个 Vulkan 交换链。客户端在一次 `vkQueuePresentKHR` 调用中提交两条交换链，通过 `orchestella-layers.sock` 发送预设场景。宿主通过已认证的显示中继接收，使用 [PixelCopy](https://developer.android.com/reference/android/view/PixelCopy) 在内存中核对桌面 Surface 最新入队缓冲区的颜色，不保存图像。
+
+```bash
+bash tools/device-validation/build_gfx_wayland_scene.sh
+qa=io.github.nyzeep.orchestella.qa.w04
+client=build/gfx-scene/gfx-wayland-scene
+adb exec-in run-as "$qa" dd of=cache/gfx-wayland-scene bs=65536 < "$client"
+adb shell am instrument -w -r -e phase host_composite_scene \
+    -e instance_id "${INSTANCE_ID:?set the QA desktop instance ID}" \
+    -e run_token "$(python3 -c 'import secrets; print(secrets.token_hex(16))')" \
+    -e scene_sha256 "$(sha256sum "$client" | cut -d' ' -f1)" \
+    "$qa.test/io.github.nyzeep.orchestella.W04GpuBlenderAcceptanceProbe"
+adb shell run-as "$qa" rm -f cache/gfx-wayland-scene
+```
+
+检查 `status=ok`、`matched_stages=5`、`ahb_errors=0`、非零的 `composite_frames` 和 `ahb_cache_hits`，并核对本轮运行标识和停机结果。该场景的位置和层级由测试客户端提供，没有从 labwc 提取任意应用的窗口树。采样包含主动限速和读像素，不能作为实际屏幕刷新率、输入延迟或完整 A/B 签收依据。
+
 ## 四、物理真机成对 A/B 签收实验方案（Paired A/B Sign-Off Protocol）
 
 ### 4.1 实验脚本与运行约束

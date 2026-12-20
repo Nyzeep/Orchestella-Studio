@@ -94,6 +94,14 @@ flowchart LR
 
 General host port forwarding still binds only to `127.0.0.1`. LAN SSH is a separate, opt-in feature available for both **QEMU and UML** instances, off by default. Confirm it for a running instance and use it only on the same private IPv4 subnet over trusted Wi-Fi or Ethernet. The guest needs OpenSSH server and a regular Linux account; if the server is missing in Debian or Ubuntu, the app shows actionable guidance without opening a listener so you can install `openssh-server` from official distribution repositories in the guest terminal. Only Ed25519 public-key authentication is permitted: provide only the `.pub` file, keep the private key on the client, and verify the host fingerprint shown by the app. Closing access, switching networks, or stopping the instance revokes the session and never reopens automatically on boot. Public internet access, password or root login, and general LAN port forwarding remain outside scope.
 
+### Development and isolated QA builds
+
+The preceding sections describe v0.7.1. Current source adds three experiments that work without Android root.
+
+- **Lightweight Linux**. In an ARM64 dev or QA debug build, open Settings → 轻量 Linux · 实验版. A persistent command process shares the Android kernel. Try `help`, `ls /`, `wc /etc/os-release` and `bench`. The separately compiled Linux `wc` runs as a child process. Files live in private app storage and disappear when app data is cleared. Only packaged commands are supported. This environment does not isolate third-party code or boot a distribution. Use a VM for systemd or Docker.
+- **Servers**. TCP and UDP rules default to loopback. Explicit approval allows same-subnet clients on trusted private IPv4 Wi-Fi or Ethernet. Approve saved LAN rules again after network changes or restarts. Expose only authenticated services to trusted devices. On isolated QA builds, the Debian 13 full UML profile can verify and import a pinned Alpine root filesystem for container tests when Docker Hub times out. This does not verify Docker Hub connectivity.
+- **Wayland**. The W04 QA build tests Android composition of Vulkan layers over the desktop with software fallback. The two-layer test supplies its own layout data. Regular Wayland windows cannot yet provide it automatically.
+
 ## Installation and Verification
 
 - **Requirements**: ARM64 (`arm64-v8a`) device running Android 8.0 (API 26) or later (standalone UML requires 4 KB host pages and Android 11+).

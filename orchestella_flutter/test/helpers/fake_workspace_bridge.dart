@@ -1240,7 +1240,9 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         statusLabel: '已在当前会话生效',
         enabled: true,
         canToggle: true,
-        bindAddress: request.bindAddress,
+        bindAddress: request.bindAddress == '0.0.0.0'
+            ? '192.0.2.5'
+            : request.bindAddress,
         lanExposed: request.allowLanExposure && request.bindAddress == '0.0.0.0',
       ),
     );
@@ -1274,6 +1276,10 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
           statusLabel: enabled ? '已在当前会话生效' : '已暂停监听',
           enabled: enabled,
           canToggle: cur.canToggle,
+          bindAddress: cur.lanExposed
+              ? (enabled ? '192.0.2.5' : '0.0.0.0')
+              : cur.bindAddress,
+          lanExposed: cur.lanExposed,
         );
       }
     }
