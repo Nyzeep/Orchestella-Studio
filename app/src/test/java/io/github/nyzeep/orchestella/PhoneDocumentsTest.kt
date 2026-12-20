@@ -83,6 +83,7 @@ class PhoneDocumentsTest {
         grant = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         assertThrows(PhoneDocuments.AccessDenied::class.java) { PhoneDocuments.read(context, picked, 5) }
         fun metadata(length: Long) = object : BaseCursor() {
+            override fun close() = Unit
             override fun moveToFirst() = true
             override fun getColumnIndex(name: String) = if (name == OpenableColumns.SIZE) 1 else 0
             override fun getString(column: Int) = "result.bin"
