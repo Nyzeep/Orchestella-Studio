@@ -85,6 +85,10 @@ public class DesktopActivity extends ComponentActivity
     private boolean collapsed;
     private Object activeHostDialog;
     private volatile int windowAction;
+    private Button cubeAction, waylandMenu;
+    private Thread waylandWorker;
+    private Runnable waylandTimeout;
+    private String lastWaylandAction;
     private boolean desktopForeground;
     private androidx.activity.OnBackPressedCallback tinyBack;
     private record PhysicalKey(int device, int scan, int code) {}
@@ -299,6 +303,12 @@ public class DesktopActivity extends ComponentActivity
         ViewCompat.addAccessibilityAction(surface, "收拢桌面控制", (v, args) -> { setCollapsed(true, false); return true; });
         ViewCompat.addAccessibilityAction(surface, "桌面工具", (v, args) -> { showMore(); return true; });
         ViewCompat.addAccessibilityAction(surface, "返回终端", (v, args) -> btnSwitchTerminal.performClick());
+        if (waylandMenu != null) {
+            ViewCompat.addAccessibilityAction(surface, "全屏 Vulkan", (v, args) -> {
+                showWaylandActions();
+                return true;
+            });
+        }
         tinyBack = new androidx.activity.OnBackPressedCallback(false) {
             @Override public void handleOnBackPressed() {
                 setCollapsed(true, false);
@@ -361,6 +371,12 @@ public class DesktopActivity extends ComponentActivity
         LinearLayout.LayoutParams gapParams = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, actionHeight);
         gapParams.leftMargin = gap;
+        if (supportsWaylandActions()) {
+            cubeAction = addAction(controlsRow, "启动立方体", () -> runWaylandAction(WindowAction.CUBE));
+            cubeAction.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            waylandMenu = addAction(controlsRow, "全屏 Vulkan ▾", this::showWaylandActions);
+            waylandMenu.setContentDescription("全屏 Vulkan，展开应用控制");
+        }
         controlsRow.addView(btnSwitchTerminal, switchParams);
         controlsRow.addView(btnPointerCapture, gapParams);
         controlsRow.addView(btnToggleTouchMode, gapParams);
@@ -368,15 +384,11 @@ public class DesktopActivity extends ComponentActivity
         clipboard = addAction(controlsRow, "", this::toggleClipboard);
         updateClipboardLabel();
         addAction(controlsRow, "刷新 / 重连", this::requestRecovery);
-        if (BuildConfig.IS_ISOLATED_QA_BUILD && "io.github.nyzeep.orchestella.qa.w04".equals(getPackageName())
-                && session instanceof UmlInstanceLauncher.Session && DesktopEntryPolicy.isQaDesktopEntryEnabled()) {
-            addAction(controlsRow, "全屏 Vulkan", this::showWaylandActions);
-        }
         addAction(controlsRow, "更多设置", this::showMore);
         addAction(controlsRow, "安全离开", this::leaveDesktop);
 
         HorizontalScrollView controlsScroll = new HorizontalScrollView(this);
-        controlsScroll.setHorizontalScrollBarEnabled(false);
+        controlsScroll.setHorizontalScrollBarEnabled(waylandMenu != null);
         controlsScroll.setFillViewport(true);
         tools = controlsScroll;
         controlsScroll.addView(controlsRow);
@@ -441,9 +453,14 @@ public class DesktopActivity extends ComponentActivity
     }
 
     private void confirmDesktopAction(String title, String message, String ok, String cancel, Runnable action) {
+        confirmDesktopAction(title, message, ok, cancel, false, action);
+    }
+
+    private void confirmDesktopAction(String title, String message, String ok, String cancel,
+            boolean destructive, Runnable action) {
         if (isFinishing() || isDestroyed()) return;
         Object token = beginHostDialog();
-        var handle = OeDialogs.confirm(this, title, message, ok, cancel, false, false, action,
+        var handle = OeDialogs.confirm(this, title, message, ok, cancel, destructive, destructive, action,
                 ignored -> endHostDialog(token));
         if (handle == null || !handle.isShowing()) endHostDialog(token);
     }
@@ -461,7 +478,12 @@ public class DesktopActivity extends ComponentActivity
     }
 
     private void showMore() {
-        chooseDesktopAction("桌面控制", new String[]{"恢复详情", "触控板灵敏度", "安全离开", "返回终端", "虚拟按键", "收拢桌面控制"}, which -> {
+        String[] actions = {"恢复详情", "触控板灵敏度", "安全离开", "返回终端", "虚拟按键", "收拢桌面控制"};
+        if (waylandMenu != null && supportsWaylandActions()) {
+            actions = java.util.Arrays.copyOf(actions, 7);
+            actions[6] = "全屏 Vulkan";
+        }
+        chooseDesktopAction("桌面控制", actions, which -> {
             if (which == 0) confirmDesktopAction("恢复详情", hudController.recoveryDetail(),
                     getString(R.string.dialog_close), null, () -> {});
             if (which == 1) touchMode.performLongClick();
@@ -473,66 +495,178 @@ public class DesktopActivity extends ComponentActivity
                 setCollapsed(false, false); pill.showKeys = true; pill.requestLayout();
             }
             if (which == 5) setCollapsed(true, false);
+            if (which == 6) showWaylandActions();
         });
+    }
+
+    private boolean supportsWaylandActions() {
+        return WaylandAppControl.supported(BuildConfig.IS_ISOLATED_QA_BUILD, getPackageName(),
+                DesktopEntryPolicy.isQaDesktopEntryEnabled(), session instanceof UmlInstanceLauncher.Session
+                        && observedDisplayChannel instanceof UmlDisplaySession);
+    }
+
+    private enum WindowAction {
+        CUBE(WaylandAppControl.Action.CUBE), STOP(WaylandAppControl.Action.STOP),
+        FOOT(WaylandAppControl.Action.FOOT), ATTACH("正在接入应用"), DETACH("正在切回桌面");
+
+        final WaylandAppControl.Action guest;
+        final String progress;
+
+        WindowAction(WaylandAppControl.Action guest) {
+            this.guest = guest;
+            progress = guest.progress;
+        }
+
+        WindowAction(String progress) {
+            guest = null;
+            this.progress = progress;
+        }
     }
 
     private void showWaylandActions() {
-        chooseDesktopAction("全屏 Vulkan · 单个 Wayland 应用",
-                new String[]{"接入当前应用", "切回桌面合成", "启动和退出方法"}, which -> {
-            if (which == 2) {
-                confirmDesktopAction("启动和退出",
-                        "在桌面终端输入 wl-vk 运行立方体，或输入 wl-vk -- 程序名 启动 Wayland 应用。"
-                                + "再选择「接入当前应用」。若找不到命令，请检查当前 QA 包是否包含启动器。"
-                                + "\n\n立方体可用虚拟按键 Esc 退出。其他应用请正常关闭，"
-                                + "或在另一桌面终端输入 wl-vk --stop 强制结束。"
-                                + "\n\n切回桌面合成会保留应用。支持单屏、1 倍或 2 倍桌面缩放的全屏窗口。",
-                        getString(R.string.dialog_close), null, () -> {});
-            } else if (which == 0 || which == 1) {
-                selectWaylandPresentation(which == 0);
-            }
+        if (waylandMenu == null || !supportsWaylandActions() || !desktopForeground || isFinishing() || isDestroyed()) return;
+        // A platform popup scrolls on a short display and owns keyboard navigation until dismissal.
+        Object token = beginHostDialog();
+        var popup = new android.widget.PopupMenu(this, waylandMenu.isShown() ? waylandMenu : surfaceController.view());
+        var menu = popup.getMenu();
+        if (waylandWorker == null) {
+            menu.add("启动立方体").setOnMenuItemClickListener(item -> runWaylandAction(WindowAction.CUBE));
+            menu.add("接入当前应用").setOnMenuItemClickListener(item -> runWaylandAction(WindowAction.ATTACH));
+            menu.add("切回桌面合成").setOnMenuItemClickListener(item -> runWaylandAction(WindowAction.DETACH));
+            menu.add("退出当前应用").setOnMenuItemClickListener(item -> {
+                confirmDesktopAction("退出当前全屏应用？",
+                        "将关闭此桌面用户通过 wl-vk 启动的应用，未保存的内容可能丢失。只想保留应用时，请选「切回桌面合成」。",
+                        "退出应用", "取消", true, () -> runWaylandAction(WindowAction.STOP));
+                return true;
+            });
+            menu.add("打开桌面终端").setOnMenuItemClickListener(item -> runWaylandAction(WindowAction.FOOT));
+        }
+        menu.add("状态与用法").setOnMenuItemClickListener(item -> {
+            String current = readRecoverySignals().windowStatus(desktopForeground, displayConnected());
+            String last = lastWaylandAction == null ? "" : (waylandWorker == null ? "\n上次操作：" : "\n操作中：")
+                    + lastWaylandAction;
+            confirmDesktopAction("全屏 Vulkan", "打开时状态：" + current + last
+                            + "\n\n立方体按 Esc 退出。也可在桌面终端运行 wl-vk，再选「接入当前应用」。"
+                            + "全屏接入支持单屏、正常方向和 1 倍或 2 倍缩放。"
+                            + "\n\n切回桌面合成会保留应用。退出失败时可在桌面终端运行 wl-vk --stop。",
+                    getString(R.string.dialog_close), null, () -> {});
+            return true;
         });
+        popup.setOnDismissListener(ignored -> endHostDialog(token));
+        popup.show();
     }
 
-    private void selectWaylandPresentation(boolean enable) {
-        if (!desktopForeground || isFinishing() || isDestroyed()
-                || !(observedDisplayChannel instanceof UmlDisplaySession display)
-                || session.displayChannel() != display || desktopSessionForInstance(instanceId) != session) return;
-        int request = ++windowAction;
+    private void reportWayland(String message) {
+        lastWaylandAction = message;
+        readRecoverySignals();
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private boolean displayConnected() {
+        return observedDisplayChannel != null && observedDisplayChannel.isConnected()
+                && desktopSessionForInstance(instanceId) == session && !sessionCoordinator.needsNewDisplayBinding();
+    }
+
+    private boolean runWaylandAction(WindowAction action) {
+        if (waylandWorker != null || !desktopForeground || !supportsWaylandActions()
+                || isFinishing() || isDestroyed() || !(observedDisplayChannel instanceof UmlDisplaySession display)
+                || !(session instanceof UmlInstanceLauncher.Session owner)) return true;
+        long epoch = owner.desktopTransportEpoch();
+        long revision = sessionCoordinator.currentStreamRevision();
+        BridgeClient control = owner.bridgeClient();
         HostCompositorBridge bridge = display.hostCompositorBridge();
-        if (enable && (bridge == null || !display.isShmActive() || !sessionCoordinator.hasCurrentPresentationEvidence())) {
-            Toast.makeText(this, "请先启用实例 GPU，并等待共享内存桌面就绪", Toast.LENGTH_LONG).show();
-            return;
+        if (owner.displayChannel() != display || desktopSessionForInstance(instanceId) != owner
+                || !owner.isRuntimeAlive()) {
+            reportWayland("桌面通道已更换，请重新打开桌面。");
+            return true;
         }
-        displayEvidence.execute(() -> {
-            if (request != windowAction || display.hostCompositorBridge() != bridge) return;
-            long before = enable ? bridge.getStats().compositeFrames() : 0;
-            boolean accepted = display.setWindowComposition(enable);
+        boolean attach = action == WindowAction.CUBE || action == WindowAction.ATTACH;
+        if (attach && (epoch <= 0 || !display.isShmActive() || bridge == null || !bridge.isSocketListening()
+                || owner.getGpuDaemonPid() <= 0 || sessionCoordinator.isWaitingForResizeFrame()
+                || !sessionCoordinator.hasCurrentPresentationEvidence())) {
+            reportWayland("请在实例中启用 GPU 和共享内存显示，等待桌面就绪后重试。");
+            return true;
+        }
+        int request = ++windowAction;
+        java.util.function.BooleanSupplier current = () -> request == windowAction
+                && !Thread.currentThread().isInterrupted() && owner == ExecutionSessionRegistry.get(instanceId)
+                && display == owner.displayChannel() && owner.desktopTransportEpoch() == epoch
+                && owner.bridgeClient() == control && DesktopEntryPolicy.isQaDesktopEntryEnabled()
+                && (!attach || (sessionCoordinator.currentStreamRevision() == revision && display.isShmActive()
+                        && display.hostCompositorBridge() == bridge && bridge.isSocketListening()));
+        cubeAction.setEnabled(false);
+        cubeAction.setText(action.progress + "…");
+        reportWayland(action.progress + "…");
+        waylandWorker = new Thread(() -> {
+            String result;
             try {
-                displayEvidence.schedule(() -> {
-                    if (request != windowAction) return;
-                    var stats = enable ? bridge.getStats() : HostCompositorBridge.Stats.ZERO;
-                    uiHandler.post(() -> {
-                        if (request != windowAction || !desktopForeground || isFinishing() || isDestroyed()
-                                || display != observedDisplayChannel || session.displayChannel() != display
-                                || desktopSessionForInstance(instanceId) != session
-                                || display.hostCompositorBridge() != bridge) return;
-                        String message;
-                        if (!accepted || (enable && !display.hasSceneStream())) {
-                            message = "未找到图层。请先在桌面终端运行 wl-vk，再接入";
-                        } else if (!enable) {
-                            message = "已断开全屏图层，应用继续运行";
-                        } else {
-                            message = stats.activeLayers() == 1 && stats.compositeFrames() > before
-                                    ? "已通过 Android 合成全屏 Vulkan 画面"
-                                    : "已连接，尚未收到新的全屏 Vulkan 帧";
-                        }
-                        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-                    });
-                }, enable ? 1500 : 0, java.util.concurrent.TimeUnit.MILLISECONDS);
-            } catch (java.util.concurrent.RejectedExecutionException destroyed) {
-                // onActivityDestroyed already shut down this activity's evidence worker.
+                result = performWaylandAction(action, owner, display, bridge, current);
+            } catch (InterruptedException cancelled) {
+                return;
+            } catch (RuntimeException unavailable) {
+                result = WaylandAppControl.Result.FAILED.message;
             }
-        });
+            String message = result;
+            uiHandler.post(() -> {
+                if (request != windowAction || !desktopForeground || isFinishing() || isDestroyed()) return;
+                boolean valid = current.getAsBoolean();
+                endWaylandAction();
+                reportWayland(valid ? message : "连接已变化。请检查桌面，重新接入或退出当前应用。");
+            });
+        }, "wayland-app-control");
+        waylandTimeout = () -> {
+            if (request != windowAction) return;
+            endWaylandAction();
+            reportWayland(WaylandAppControl.Result.TIMEOUT.message);
+        };
+        uiHandler.postDelayed(waylandTimeout, action == WindowAction.CUBE ? 26_000 : 18_000);
+        waylandWorker.start();
+        return true;
+    }
+
+    private void endWaylandAction() {
+        windowAction++;
+        if (waylandWorker == null) return;
+        uiHandler.removeCallbacks(waylandTimeout);
+        waylandTimeout = null;
+        waylandWorker.interrupt();
+        waylandWorker = null;
+        cubeAction.setText("启动立方体");
+        cubeAction.setEnabled(true);
+    }
+
+    /** No waiting on the HUD thread, display evidence executor or any user terminal. */
+    private static String performWaylandAction(WindowAction action, UmlInstanceLauncher.Session owner,
+            UmlDisplaySession display, HostCompositorBridge bridge, java.util.function.BooleanSupplier current)
+            throws InterruptedException {
+        if (action.guest != null) {
+            var result = WaylandAppControl.run(owner.secondaryTerminals(), action.guest, current);
+            if (result == WaylandAppControl.Result.STOPPED && current.getAsBoolean()) {
+                display.setWindowComposition(false);
+            }
+            if (result != WaylandAppControl.Result.LAYERS) return result.message;
+        }
+        if (!current.getAsBoolean()) return WaylandAppControl.Result.FAILED.message;
+        if (action == WindowAction.DETACH) {
+            return display.setWindowComposition(false) ? "已切回桌面合成，未关闭应用。"
+                    : "未能切回桌面，请刷新后重试。";
+        }
+        long before = bridge.lastCompositeNs();
+        display.setWindowComposition(true);
+        for (int i = 0; i < 60 && current.getAsBoolean(); i++) {
+            if (display.hasSceneStream() && bridge.lastCompositeNs() > before
+                    && bridge.getStats().activeLayers() == 1
+                    && display.presentationPolicyDecision().tier()
+                    == HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE) {
+                return "已接入全屏应用。按 Esc 可退出立方体。";
+            }
+            // A late layer relay can retry its metadata connection, never the application launch.
+            if (i == 19 && !display.hasSceneStream()) display.setWindowComposition(true);
+            Thread.sleep(100);
+        }
+        return action == WindowAction.CUBE
+                ? "立方体已启动，全屏接入超时。请查看桌面，再接入或退出当前应用。"
+                : "未收到新的全屏画面。请确认应用正在运行，再重新接入。";
     }
 
     private DesktopHudController.Signals readRecoverySignals() {
@@ -552,7 +686,8 @@ public class DesktopActivity extends ComponentActivity
         boolean shmFallback = shm && policy.tier() == HostCompositePolicy.PresentationTier.FALLBACK_SHM
                 && policy.reasonCode() != HostCompositePolicy.ReasonCode.SHM_ACTIVE;
         long compositeNs = 0;
-        if (shm && policy.tier() == HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE
+        if (desktopForeground && (hasWindowFocus() || activeHostDialog != null) && shm
+                && policy.tier() == HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE
                 && uml.hasSceneStream()) {
             HostCompositorBridge bridge = uml.hostCompositorBridge();
             if (bridge != null && !bridge.isOwnSurfaceAttached() && bridge.hasActiveLayers()) {
@@ -560,7 +695,7 @@ public class DesktopActivity extends ComponentActivity
                 if (sessionCoordinator.isCurrentComposite(stamp)) compositeNs = stamp;
             }
         }
-        return new DesktopHudController.Signals(sessionCoordinator.hasCurrentPresentationEvidence(),
+        var signals = new DesktopHudController.Signals(sessionCoordinator.hasCurrentPresentationEvidence(),
                 session instanceof RuntimeOwnedSession r && r.isRuntimeAlive(),
                 session == null ? 0 : session.desktopTransportEpoch(),
                 session == null ? null : session.networkDiagnostic(),
@@ -569,7 +704,14 @@ public class DesktopActivity extends ComponentActivity
                 sessionCoordinator.needsNewDisplayBinding() ? "DISPLAY_CHANNEL_REPLACED"
                         : channel == null ? "NO_DISPLAY_CHANNEL" : channel.state() == DisplayChannel.ConnectionState.ERROR
                         ? (uml != null ? uml.message() : "DISPLAY_CHANNEL_ERROR") : "DISPLAY_CHANNEL_CLOSED",
-                compositeNs, shm);
+                compositeNs, shm, sessionCoordinator.hasDisplayedPendingResize());
+        if (waylandMenu != null) {
+            String current = signals.windowStatus(desktopForeground && hasWindowFocus(), displayConnected());
+            String description = "全屏 Vulkan，展开应用控制。当前：" + current;
+            if (!description.equals(waylandMenu.getContentDescription()))
+                waylandMenu.setContentDescription(description);
+        }
+        return signals;
     }
 
     /**
@@ -783,12 +925,16 @@ public class DesktopActivity extends ComponentActivity
 
     @Override
     protected void onPause() {
-        windowAction++;
+        if (waylandWorker != null) {
+            lastWaylandAction = "操作已中断，请检查桌面，再尝试接入或退出当前应用。";
+        }
+        endWaylandAction();
         uiHandler.removeCallbacks(idleCollapse);
         if (sessionCoordinator != null) {
             settleWindowKeys();
         }
         desktopForeground = false;
+        if (waylandMenu != null) readRecoverySignals();
         if (sessionCoordinator != null) {
             sessionCoordinator.onBackground();
             hudController.stop();
@@ -827,6 +973,7 @@ public class DesktopActivity extends ComponentActivity
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (waylandMenu != null) readRecoverySignals();
         if (!hasFocus) settleWindowKeys();
         if (hasFocus) {
             enableImmersiveMode();

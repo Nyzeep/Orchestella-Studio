@@ -85,14 +85,24 @@ public final class DesktopHudController {
     private String lastConnectionGuidance;
     record Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
             boolean fallback, String reason, long inputs, boolean resizing, String errorCode,
-            long compositeNs, boolean shm) {
+            long compositeNs, boolean shm, boolean displayedResize) {
         Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
                 boolean fallback, String reason, long inputs, boolean resizing, String errorCode) {
-            this(confirmed, alive, epoch, diagnostic, fallback, reason, inputs, resizing, errorCode, 0, false);
+            this(confirmed, alive, epoch, diagnostic, fallback, reason, inputs, resizing, errorCode, 0, false, false);
         }
 
         boolean compositing() { return shm && epoch > 0 && compositeNs > 0; }
-        boolean presented() { return !resizing && (confirmed || compositing()); }
+        boolean presented() { return resizing ? confirmed && displayedResize : confirmed || compositing(); }
+
+        String windowStatus(boolean focused, boolean connected) {
+            if (!focused) return "桌面未聚焦";
+            if (!connected || !alive || epoch <= 0) return "桌面连接不可用";
+            if (resizing) return displayedResize ? "新尺寸已显示，等待来宾确认" : "正在调整分辨率";
+            if (compositing()) return "全屏应用已呈现 · Android 合成";
+            if (!confirmed) return "等待当前桌面画面";
+            if (!shm) return "桌面使用兼容传输";
+            return fallback ? "已回退至共享内存桌面" : "共享内存桌面，暂无可见全屏图层";
+        }
     }
     private Supplier<Signals> signals;
     private Consumer<Boolean> stableLayer;
@@ -175,7 +185,8 @@ public final class DesktopHudController {
             case CONNECTING -> s.resizing() ? "◷ 分辨率协商中，等待新尺寸首帧" :
                     info.connectionState() == DisplayChannel.ConnectionState.CONNECTED
                     ? "◷ 等待已确认的桌面首帧" : "◷ 正在连接桌面";
-            case LIVE -> s.compositing() ? "● 全屏应用已呈现 · Android 合成"
+            case LIVE -> s.resizing() ? "● 新尺寸已显示，等待来宾确认"
+                    : s.compositing() ? "● 全屏应用已呈现 · Android 合成"
                     : s.shm() ? "● 桌面已呈现 · 共享内存" : "● 已呈现";
             case FALLBACK -> s.shm() ? "▽ 已回退至共享内存桌面" : "▽ 已切换至兼容传输";
             case STALE -> "△ 输入后画面暂未更新";

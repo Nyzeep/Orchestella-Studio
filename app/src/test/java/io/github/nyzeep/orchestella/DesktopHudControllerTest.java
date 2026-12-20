@@ -28,20 +28,28 @@ public final class DesktopHudControllerTest {
         var tracker = new DesktopHudController.RecoveryTracker();
         var frame = new WaylandSurfaceController.HudBadgeInfo(0, DisplayChannel.ConnectionState.CONNECTED,
                 640, 480, 640, 480, 1, 0);
-        var waiting = new DesktopHudController.Signals(false, true, 4, null, false, null, 0, false, null, 0, true);
-        var visible = new DesktopHudController.Signals(false, true, 4, null, false, null, 0, false, null, 10, true);
-        var input = new DesktopHudController.Signals(false, true, 4, null, false, null, 1, false, null, 10, true);
-        var next = new DesktopHudController.Signals(false, true, 4, null, false, null, 1, false, null, 20, true);
+        var waiting = new DesktopHudController.Signals(false, true, 4, null, false, null, 0, false, null, 0, true, false);
+        var visible = new DesktopHudController.Signals(false, true, 4, null, false, null, 0, false, null, 10, true, false);
+        var input = new DesktopHudController.Signals(false, true, 4, null, false, null, 1, false, null, 10, true, false);
+        var next = new DesktopHudController.Signals(false, true, 4, null, false, null, 1, false, null, 20, true, false);
         assertEquals("CONNECTING", tracker.observe(waiting, frame, 0, false).name());
         assertEquals("LIVE", tracker.observe(visible, frame, 1, false).name());
         tracker.observe(input, frame, 2, false);
         assertEquals("LIVE", tracker.observe(next, frame, 4000, false).name());
         assertEquals("CONNECTING", tracker.observe(waiting, frame, 5000, false).name());
-        var fallback = new DesktopHudController.Signals(true, true, 4, null, true, null, 1, false, null, 0, true);
+        var fallback = new DesktopHudController.Signals(true, true, 4, null, true, null, 1, false, null, 0, true, false);
         assertEquals("FALLBACK", tracker.observe(fallback, frame, 6000, false).name());
-        var resizing = new DesktopHudController.Signals(true, true, 4, null, false, null, 1, true, null, 30, true);
+        var resizing = new DesktopHudController.Signals(true, true, 4, null, false, null, 1, true, null, 30, true, false);
         assertEquals("CONNECTING", tracker.observe(resizing, frame, 7000, false).name());
-        var lost = new DesktopHudController.Signals(false, true, 0, null, false, null, 1, false, null, 30, true);
+        var swapped = new DesktopHudController.Signals(true, true, 4, null, false, null, 1, true, null, 0, true, true);
+        assertEquals("LIVE", tracker.observe(swapped, frame, 7100, false).name());
+        assertEquals("新尺寸已显示，等待来宾确认", swapped.windowStatus(true, true));
+        assertEquals("全屏应用已呈现 · Android 合成", visible.windowStatus(true, true));
+        assertEquals("桌面未聚焦", visible.windowStatus(false, true));
+        assertEquals("桌面连接不可用", visible.windowStatus(true, false));
+        assertEquals("已回退至共享内存桌面", fallback.windowStatus(true, true));
+        assertEquals("等待当前桌面画面", waiting.windowStatus(true, true));
+        var lost = new DesktopHudController.Signals(false, true, 0, null, false, null, 1, false, null, 30, true, false);
         assertEquals("RECONNECTING", tracker.observe(lost, frame, 8000, false).name());
         assertEquals("RECONNECTING", tracker.observe(lost, frame, 9000, false).name());
     }
