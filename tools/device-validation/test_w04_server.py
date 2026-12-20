@@ -8,7 +8,8 @@ class ServiceReceiptTest(unittest.TestCase):
     def setUp(self):
         self.service = dict(guest_http=True, initial_http=True, new_kernel=True, same_container=True,
                             cleanup_pending=False,
-                            same_volume=True, recovered_http=True, cleaned=True,
+                            container_listed=True, container_stopped=True, container_started=True,
+                            same_backend=True, same_volume=True, recovered_http=True, cleaned=True,
                             background_checks=6, background_ms=15100, lan_http=True,
                             lan_stayed_closed=True)
         self.phases = dict(service=self.service, first_stop=dict(stopped=True, forced=False),

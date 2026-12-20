@@ -20,11 +20,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.UUID;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 import org.json.JSONObject;
 
-/** One disposable HTTP service. The second boot may observe Docker, never start or repair it. */
+/** A front end and a volume-backed HTTP service. The second boot may observe Docker, never start or repair it. */
 final class W04ServiceContinuity implements AutoCloseable {
     private final String name = "oe-continuity-" + UUID.randomUUID();
     private final String volume = name + "-data";
@@ -36,6 +38,7 @@ final class W04ServiceContinuity implements AutoCloseable {
     private W04GuestShell shell;
     private PortForwardingEngine.Live engine;
     private String container;
+    private String backend;
     private String boot;
     private PortForwardingRule local;
     private PortForwardingRule lan;
@@ -122,10 +125,21 @@ final class W04ServiceContinuity implements AutoCloseable {
                 + ">/srv/http && chmod 755 /srv/http && printf %s " + proof + " >/srv/body && chmod 644 /srv/body";
         run("docker run --label orchestella.qa=" + name + " --pull=never --rm --network none -v " + volume + ":/srv " + image
                 + " sh -ec " + W04GuestShell.shellQuote(handler), "seed_volume");
-        String id = run("docker run -d --label orchestella.qa=" + name + " --pull=never --restart=unless-stopped --name " + name
+        String network = name + "-net";
+        run("docker network create --driver bridge --label orchestella.qa=" + name + " " + network,
+                "create_network");
+        String common = "docker run -d --label orchestella.qa=" + name
+                + " --pull=never --restart=unless-stopped --network " + network
                 + " --read-only --cap-drop=ALL --security-opt=no-new-privileges --user 65534:65534"
-                + " --memory=64m --pids-limit=32 -v " + volume + ":/srv:ro -p 127.0.0.1:" + port
-                + ":8080 " + image + " nc -ll -p 8080 -e /srv/http 2>/dev/null", "start_container");
+                + " --memory=64m --pids-limit=32 --stop-timeout 2";
+        // The backend has no published port. Only the mount-free front end
+        // opts in to the same controls available from the workstation.
+        backend = run(common + " --name " + name + "-backend --network-alias backend -v "
+                + volume + ":/srv:ro " + image + " nc -ll -p 8080 -e /srv/http 2>/dev/null", "start_backend");
+        check(backend.matches("[a-f0-9]{64}"), "backend_receipt");
+        String id = run(common + " --label io.orchestella.service=true --name " + name
+                + " -p 127.0.0.1:" + port + ":8080 " + image
+                + " nc -ll -p 8080 -e /bin/sh -ec 'exec nc -w 4 backend 8080' 2>/dev/null", "start_container");
         check(id.matches("[a-f0-9]{64}"), "container_receipt");
         container = id;
         // Isolate container/bridge failures from Android forwarding failures.
@@ -141,6 +155,52 @@ final class W04ServiceContinuity implements AutoCloseable {
         forwarding.addRule(local, engine);
         expectHttp(20_000);
         evidence.put("initial_http", true);
+    }
+
+    /** Use the same private PTY and command protocol as the workstation. No direct
+     * docker start or stop commands in the probe, even if an operation fails. */
+    private void verifyAction(String action, String expected) throws Exception {
+        var active = owner;
+        var hub = active.secondaryTerminals();
+        check(hub != null, "container_pty");
+        var pty = hub.open(132, 32);
+        try {
+            var task = new FutureTask<>(() -> DockerServiceProtocol.INSTANCE.exchange(
+                    pty.terminalOutput(), pty.terminalInput(), action, action.equals("list") ? null : container,
+                    () -> owner == active && active.isRuntimeAlive()));
+            try {
+                var worker = new Thread(task, "w04-container-control");
+                worker.setDaemon(true);
+                worker.start();
+                var rows = task.get(40, TimeUnit.SECONDS);
+                var found = rows.stream().filter(row -> container.equals(row.getId())).findFirst();
+                check(found.isPresent(), "container_not_listed");
+                var row = found.get();
+                check(row.getControllable() && name.equals(row.getName())
+                        && row.getPorts().equals(java.util.List.of(local.guestPort())), "container_identity");
+                check(expected.equals(row.getState()), "container_action_" + action);
+            } finally {
+                task.cancel(true);
+            }
+        } finally {
+            pty.close();
+        }
+    }
+
+    void verifyControls() throws Exception {
+        verifyAction("list", "running");
+        evidence.put("container_listed", true);
+        verifyAction("stop", "exited");
+        try {
+            expectHttp(0);
+            throw new Failure("container_still_serving");
+        } catch (Failure stopped) {
+            if (!"http_response".equals(stopped.getMessage())) throw stopped;
+        }
+        evidence.put("container_stopped", true);
+        verifyAction("start", "running");
+        expectHttp(20_000);
+        evidence.put("container_started", true);
     }
 
     void backgroundChecks(BooleanSupplier background) throws Exception {
@@ -182,9 +242,14 @@ final class W04ServiceContinuity implements AutoCloseable {
         check(engine.isApplied(local), "local_rule_not_restored");
         expectHttp(35_000);
         String actual = run("docker inspect --format '{{.Id}} {{.State.Running}}"
-                + " {{.HostConfig.RestartPolicy.Name}} {{(index .Mounts 0).Name}}' " + name, "inspect_recovered");
-        check(actual.equals(container + " true unless-stopped " + volume), "wrong_container_or_volume");
-        evidence.put("same_container", true).put("same_volume", true).put("recovered_http", true);
+                + " {{.HostConfig.RestartPolicy.Name}} {{(index .Mounts 0).Name}}' " + name + "-backend",
+                "inspect_backend");
+        check(actual.equals(backend + " true unless-stopped " + volume), "wrong_backend_or_volume");
+        String front = run("docker inspect --format '{{.Id}} {{.State.Running}}"
+                + " {{.HostConfig.RestartPolicy.Name}}' " + name, "inspect_recovered");
+        check(front.equals(container + " true unless-stopped"), "wrong_frontend");
+        evidence.put("same_container", true).put("same_backend", true)
+                .put("same_volume", true).put("recovered_http", true);
     }
 
     private void expectHttp(long waitMs) throws Exception {
@@ -220,6 +285,9 @@ final class W04ServiceContinuity implements AutoCloseable {
                 String filter = " --filter label=orchestella.qa=" + ownerName;
                 run("(set -e; c=$(docker ps -aq" + filter + "); "
                         + "if [ -n \"$c\" ]; then docker rm -f $c >/dev/null; fi; "
+                        + "n=$(docker network ls --format '{{.Name}}'" + filter + "); "
+                        + "if [ -n \"$n\" ]; then test \"$n\" = " + ownerName
+                        + "-net && docker network rm \"$n\" >/dev/null || exit 1; fi; "
                         + "v=$(docker volume ls -q" + filter + "); "
                         + "if [ -n \"$v\" ]; then test \"$v\" = " + ownerName + "-data && docker volume rm \"$v\" >/dev/null || exit 1; fi; "
                         + "im=$(docker image ls -aq" + filter + "); "

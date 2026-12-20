@@ -1955,6 +1955,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 stage = "service_lan";
                 service.verifyLan(target.getCacheDir().toPath(), runToken);
             }
+            stage = "service_controls";
+            service.verifyControls();
             stage = "service_background";
             require(device.pressHome(), "home_failed");
             BooleanSupplier background = () -> {
