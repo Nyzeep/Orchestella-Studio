@@ -32,6 +32,12 @@ internal class ProjectLinks(context: Context) {
 
     fun writable(uri: Uri) = resolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
 
+    fun deleted(instanceId: String) = synchronized(lock) {
+        val link = decode(prefs.getString("link." + instanceId, null))
+        prefs.edit().remove("link." + instanceId).remove("last." + instanceId).apply()
+        if (link != null) releaseUnused(link.uri)
+    }
+
     fun set(target: ProjectTarget, value: ProjectLink?) = synchronized(lock) {
         if (!target.current()) throw IOException()
         val old = get(target)
@@ -49,8 +55,10 @@ internal class ProjectLinks(context: Context) {
             if (modes and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) throw PhoneDocuments.AccessDenied()
             val previous = resolver.persistedUriPermissions.firstOrNull { it.uri == uri }
             resolver.takePersistableUriPermission(uri, modes)
-            if (previous == null) prefs.edit().putInt("owned.$uri", modes).apply()
-            else if (prefs.contains("owned.$uri")) prefs.edit().putInt("owned.$uri", prefs.getInt("owned.$uri", 0) or modes).apply()
+            val existing = (if (previous?.isReadPermission == true) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
+                (if (previous?.isWritePermission == true) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+            val owned = prefs.getInt("owned.$uri", 0) or (modes and existing.inv())
+            if (owned != 0) prefs.edit().putInt("owned.$uri", owned).apply()
             inFlight[uri] = (inFlight[uri] ?: 0) + 1
         }
         try {
