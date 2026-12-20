@@ -161,6 +161,17 @@ class StateTests(unittest.TestCase):
         win.request(7, 6, b"")
         self.assertFalse(win.visible())
 
+    def test_geometry_changes_apply_on_commit_and_scale_is_not_assumed(self):
+        win = mapped()
+        win.request(8, 3, words(0, 0, 640, 480))
+        self.assertTrue(win.visible())
+        win.request(7, 6, b"")
+        self.assertFalse(win.visible())
+        for op, value in ((2, 2), (3, 1)):
+            win = mapped()
+            win.event(7, op, words(value))
+            self.assertTrue(win.revoked)
+
 
 @unittest.skipUnless(sys.platform == "linux", "Linux Wayland socket ABI")
 class LocalSocketTests(unittest.TestCase):
@@ -259,6 +270,42 @@ class LocalSocketTests(unittest.TestCase):
         self.overlay.update(self.win, self.pid, [self.control], 10)
         self.assertFalse(self.overlay.direct)
 
+    def test_resize_requires_independent_output_proof_for_this_offer(self):
+        self.start()
+        configure(self.win, 2, 4, w=960)
+        self.overlay.update(self.win, self.pid, [], 11)
+        self.assertEqual([], json.loads(self.relay.recv(512))["layers"])
+        self.assertEqual((self.sid, 0), struct.unpack("=QQ", self.icd.recv(16)))
+        self.win.request(8, 4, words(42))
+        self.win.request(8, 3, words(0, 0, 960, 720))
+        self.win.request(11, 0, words(17, 0, 960, 720, 3840, 1))
+        self.win.request(7, 1, words(17, 0, 0))
+        self.win.request(7, 6, b"")
+        self.icd.send(self.offer(sid=self.sid + 1, width=960)[:-4] + words(17))
+        self.overlay.update(self.win, self.pid, [self.control], 12)
+        self.assertFalse(self.overlay.direct)  # fixed QA viewport
+        self.overlay.verify_output = lambda sid, size, now: False
+        self.overlay.update(self.win, self.pid, [], 13)
+        self.assertFalse(self.overlay.direct)
+        self.assertEqual((1280, 720), self.win.extent)
+        self.overlay.verify_output = lambda sid, size, now: sid == self.sid + 1 and size == (960, 720)
+        self.overlay.update(self.win, self.pid, [], 14)
+        self.assertEqual((960, 720), self.win.extent)
+        self.assertEqual(960, json.loads(self.relay.recv(512))["layers"][0]["w"])
+
+    def test_output_probe_does_not_authorize_a_new_swapchain_with_an_old_reply(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            control = app.UserControl(stack, os.path.join(directory, "stop"))
+            with patch.object(app, "current_output", side_effect=[(1280, 720), None]):
+                self.assertFalse(control.verify_output(1, (1280, 720), 10))
+                control.probe[1].result(timeout=1)
+                self.assertFalse(control.verify_output(2, (1280, 720), 11))
+                control.probe[1].result(timeout=1)
+                self.assertFalse(control.verify_output(2, (1280, 720), 12))
+                self.assertIsNone(control.probe)
+                self.assertFalse(control.verify_output(2, (1280, 720), 12.5))
+                self.assertIsNone(control.probe)
+
     def test_waits_for_live_ack_and_an_additional_commit(self):
         with tempfile.TemporaryDirectory() as root:
             checkpoint = launch.ExerciseCheckpoint(root, "w04-window-" + "a" * 32 + ".ack")
@@ -308,7 +355,7 @@ class LocalSocketTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "stop")
             with contextlib.ExitStack() as stack:
-                control = app.StopControl(stack, path)
+                control = app.UserControl(stack, path)
                 with socket.socket(socket.AF_UNIX) as client:
                     client.connect(path)
                     client.sendall(b"INVALID\n")

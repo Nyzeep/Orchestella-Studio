@@ -87,13 +87,28 @@ int main(void) {
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR};
     VkSwapchainKHR chain;
     assert(FN(vkCreateSwapchainKHR)(dev, &sci, NULL, &chain) == VK_SUCCESS);
+    VkSemaphoreCreateInfo sem_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphore acquired;
+    assert(FN(vkCreateSemaphore)(dev, &sem_info, NULL, &acquired) == VK_SUCCESS);
     unsigned initial_reads = 0, first_direct = 0;
+    unsigned resize_at = 0;
+    bool reported = false;
     for (int i = 0; i < 1500; ++i) {
         assert(wl_display_dispatch_pending(display) >= 0);
+        if (sci.imageExtent.width != (unsigned)width || sci.imageExtent.height != (unsigned)height) {
+            assert(FN(vkDeviceWaitIdle)(dev) == VK_SUCCESS);
+            sci.oldSwapchain = chain;
+            sci.imageExtent = (VkExtent2D){width, height};
+            xdg_surface_set_window_geometry(xdg, 0, 0, width, height);
+            assert(FN(vkCreateSwapchainKHR)(dev, &sci, NULL, &chain) == VK_SUCCESS);
+            FN(vkDestroySwapchainKHR)(dev, sci.oldSwapchain, NULL);
+            resize_at = mock.seen_queue_present_composite;
+        }
         uint32_t index;
-        assert(FN(vkAcquireNextImageKHR)(dev, chain, UINT64_MAX, VK_NULL_HANDLE,
+        assert(FN(vkAcquireNextImageKHR)(dev, chain, UINT64_MAX, acquired,
                                        VK_NULL_HANDLE, &index) == VK_SUCCESS);
         VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired,
             .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &index};
         assert(FN(vkQueuePresentKHR)(queue, &pi) == VK_SUCCESS);
         if (mock.seen_queue_present_composite && !initial_reads) {
@@ -102,10 +117,18 @@ int main(void) {
         }
         if (mock.seen_compositor_surface_destroy && !first_direct)
             first_direct = mock.seen_queue_present_composite;
-        if (first_direct && mock.seen_queue_present_composite >= first_direct + 4) {
+        if (!reported && first_direct && mock.seen_queue_present_composite >= first_direct + 4) {
             assert(mock.seen_inline_read >= initial_reads + 4);
             int fd = open("rpc-recovered", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-            if (fd >= 0) close(fd);
+            assert(fd >= 0);
+            close(fd);
+            reported = true;
+        }
+        if (resize_at && mock.seen_queue_present_composite >= resize_at + 4) {
+            int fd = open("rpc-resized", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            assert(fd >= 0);
+            close(fd);
+            resize_at = 0;
         }
         usleep(15000);
     }

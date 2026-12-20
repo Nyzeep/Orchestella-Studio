@@ -41,6 +41,7 @@ class Window:
         self.committed = set()
         self.surface = self.xdg = self.top = None
         self.pending = self.current = self.serial = None
+        self.geometry = self.next_geometry = None
         self.buffer = self.attached = None
         self.fresh_buffer = False
         self.acked = self.revoked = False
@@ -48,9 +49,10 @@ class Window:
         self.frames = 0
         self.commits = 0
 
-    def visible(self):
-        return (len(self.outputs) == 1 and not self.revoked and self.current == self.extent
-                and self.buffer == self.extent and self.top is not None)
+    def visible(self, extent=None):
+        extent = extent or self.extent
+        return (len(self.outputs) == 1 and not self.revoked and self.current == extent
+                and self.buffer == extent and self.geometry in (None, extent) and self.top is not None)
 
     def revoke(self):
         self.revoked = True
@@ -92,6 +94,8 @@ class Window:
         elif obj == self.xdg and op == 0:
             self.serial = word(data)
             self.acked = False
+        elif obj == self.surface and ((op == 2 and word(data) != 1) or (op == 3 and word(data))):
+            self.revoke()  # preferred_buffer_scale / preferred_buffer_transform
 
     def request(self, obj, op, data):
         if self.revoked:
@@ -129,7 +133,12 @@ class Window:
                 return struct.pack("=III", self.top, (12 << 16) | 11, 0)
             if op == 4:  # ack_configure
                 self.acked = self.serial == word(data)
-            if op in (0, 2) or (op == 3 and struct.unpack("=iiii", data) != (0, 0, *self.extent)):
+            if op == 3:  # xdg_surface.set_window_geometry is double buffered
+                x, y, w, h = struct.unpack("=iiii", data)
+                if x or y or not 0 < w <= 4096 or not 0 < h <= 4096:
+                    self.revoke()
+                self.next_geometry = (w, h)
+            if op in (0, 2):
                 self.revoked = True
         elif obj == self.top and op in (0, 12, 13):
             self.revoked = True
@@ -140,11 +149,13 @@ class Window:
                     self.revoked = True
             elif op == 6:
                 self.commits += 1
+                if self.next_geometry is not None:
+                    self.geometry, self.next_geometry = self.next_geometry, None
                 if self.acked:
                     self.current = self.pending
                 if self.attached is not None:
                     self.buffer = self.buffers.get(self.attached)
-                    self.fresh_buffer = self.current == self.extent and self.buffer == self.extent
+                    self.fresh_buffer = self.current is not None and self.buffer == self.current
                     if self.buffer:
                         self.committed.add(self.attached)
                         self.frames += 1
@@ -249,11 +260,11 @@ def receive_offer(control, pid, display_inode):
 class Overlay:
     """Pause on configuration changes. An invalid role or channel is permanent."""
 
-    def __init__(self, layers, control, display_inode, *, interactive=False):
+    def __init__(self, layers, control, display_inode, *, verify_output=None):
         self.layers = layers
         self.control = control
         self.display_inode = display_inode
-        self.interactive = interactive
+        self.verify_output = verify_output
         self.offer = None
         self.last_id = 0
         self.generation = 1  # initial empty scene
@@ -297,7 +308,7 @@ class Overlay:
         self.direct = self.renew = 0
         self.reason = reason
         self.fallback = window.frames
-        if not self.interactive:
+        if self.verify_output is None:
             print("GFX_REVOKED", flush=True)
 
     def revoke(self, window, reason="exit"):
@@ -312,7 +323,7 @@ class Overlay:
             self.scene(window, 0)
         if self.layers is not None:
             self.layers.close()  # per-buffer alpha is zero even on a dropped stream
-        if not self.interactive:
+        if self.verify_output is None:
             print("GFX_REVOKED", flush=True)
 
     def update(self, window, pid, ready, now, listener=None):
@@ -334,11 +345,19 @@ class Overlay:
                     self.pause(window, "new_swapchain")
                 self.offer = offer
                 self.last_id = offer[0]
-            if (self.layers is None or not self.offer or not window.visible() or not window.fresh_buffer
-                    or self.offer[1] != window.surface
-                    or self.offer[2] != window.current or self.offer[3] not in window.committed):
+            if (self.layers is None or not self.offer or not window.visible(self.offer[2])
+                    or not window.fresh_buffer or self.offer[1] != window.surface
+                    or self.offer[3] not in window.committed):
                 if self.direct:
                     self.pause(window, "deactivated" if window.unfocused else "geometry_changed")
+                return
+            if not self.direct and self.verify_output is not None:
+                # Only the interactive command can follow a resized output. The
+                # instrumentation path remains pinned to Android's initial viewport.
+                if not self.verify_output(self.offer[0], self.offer[2], now):
+                    return
+                window.extent = self.offer[2]
+            if window.extent != self.offer[2]:
                 return
             # An idle app cannot drain the lease queue. Direct presents also
             # issue wl_surface.commit, even when there is no new SHM buffer.
@@ -347,7 +366,7 @@ class Overlay:
                     self.scene(window, self.offer[0])
                     self.fallback = self.reason = None
                     self.direct = now
-                    if not self.interactive:
+                    if self.verify_output is None:
                         print("GFX_ACTIVE", *window.current, window.frames, flush=True)
                 self.control.sendall(struct.pack("=QQ", self.offer[0], time.monotonic_ns()))
                 self.last_grant_commit = window.commits
@@ -481,7 +500,8 @@ def run(args, *, user_control=None):
         requests, events = Pipe(window.request, window.revoke), Pipe(window.event, window.revoke)
         stack.callback(requests.close)
         stack.callback(events.close)
-        overlay = Overlay(layers, control, display_inode, interactive=user_control is not None)
+        overlay = Overlay(layers, control, display_inode,
+                          verify_output=user_control.verify_output if user_control is not None else None)
         stack.callback(overlay.revoke, window)
         covered = 0
         recovering = resumed = None

@@ -65,6 +65,35 @@ def exercise(runtime, env, command, recover):
             assert not any(scenes)
 
 
+def cpu_remoting(runtime, env, host, icd, lavapipe):
+    """Route the real cube through both ends of the bridge without AHB support."""
+    token = runtime / "test-auth"
+    token.touch(mode=0o600, exist_ok=False)
+    token.write_text(secrets.token_hex(32), encoding="ascii")
+    ready = runtime / "test-ready"
+    manifest = runtime / "guest.json"
+    manifest.write_text(json.dumps({"file_format_version": "1.0.0", "ICD": {
+        "library_path": str(icd.resolve()), "api_version": "1.3.0"}}), encoding="utf-8")
+    with socket.socket(socket.AF_INET) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = str(reservation.getsockname()[1])
+    cpu = dict(env, VK_DRIVER_FILES=str(lavapipe.resolve()))
+    guest = dict(env, VK_DRIVER_FILES=str(manifest), ORCHESTELLA_VK_HOST="127.0.0.1",
+                 ORCHESTELLA_VK_PORT=port, ORCHESTELLA_VK_TOKEN_FILE=str(token))
+    daemon = subprocess.Popen([str(host.resolve()), "--port", port, "--token-file", str(token),
+                               "--ready-file", str(ready)], env=cpu, cwd=runtime,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_for(ready, daemon)
+        exercise(runtime, guest, ["vkcube-wayland", "--width", "1280", "--height", "720", "--c", "24"], False)
+        assert daemon.poll() is None
+    finally:
+        stop(daemon)
+        token.unlink()
+    assert daemon.returncode == 0
+    print("WAYLAND_CPU_REMOTING_OK")
+
+
 def desktop_app(runtime, env, app, client):
     """Run the actual zipapp, substituting only the test client's Vulkan host."""
     directory = runtime / "orchestella"
@@ -87,7 +116,7 @@ def desktop_app(runtime, env, app, client):
         relay.connect(str(path))
         stream = stack.enter_context(relay.makefile("r"))
         assert json.loads(stream.readline())["layers"] == []
-        return json.loads(stream.readline())["layers"][0]["surface_id"]
+        return stream, json.loads(stream.readline())["layers"][0]["surface_id"]
 
     invoke("--check")
     with contextlib.ExitStack() as stack:
@@ -96,11 +125,23 @@ def desktop_app(runtime, env, app, client):
         wait_for(path, child)
         invoke("--shm", "/bin/true", success=False)  # cannot replace the session
         with contextlib.ExitStack() as first:
-            sid = attach(first)
+            _, sid = attach(first)
             time.sleep(.4)
         time.sleep(.6)
-        assert attach(stack) != sid
+        stream, restored = attach(stack)
+        assert restored != sid
         wait_for(done, child)
+        for mode in ("960x540", "1280x720"):
+            subprocess.run(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", mode],
+                           env=env, check=True, timeout=4)
+            assert json.loads(stream.readline())["layers"] == []
+            scene = json.loads(stream.readline())["layers"]
+            assert len(scene) == 1 and scene[0]["surface_id"] != restored
+            assert f'{scene[0]["w"]}x{scene[0]["h"]}' == mode
+            restored = scene[0]["surface_id"]
+            wait_for(runtime / "rpc-resized", child)
+            (runtime / "rpc-resized").unlink()
+            print("WAYLAND_RESIZED", mode, flush=True)
         invoke("--stop")
         assert child.wait(timeout=5) == 0
         assert not path.exists() and not (directory / "wl-vk-stop.sock").exists()
@@ -114,10 +155,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("client", type=Path, help="test_qa_wayland executable")
     parser.add_argument("--app", type=Path, help="also exercise the installable wl-vk zipapp")
+    parser.add_argument("--host", type=Path, help="native Linux build of uml_vk_host")
+    parser.add_argument("--icd", type=Path, help="native Linux build of the QA guest ICD")
     parser.add_argument("--lavapipe", type=Path, help="also run unmodified vkcube-wayland on this CPU ICD")
     args = parser.parse_args()
     if os.geteuid() == 0:
         parser.error("run as an ordinary user")
+    if (args.host or args.icd) and not (args.host and args.icd and args.lavapipe):
+        parser.error("the remoting test requires --host, --icd and --lavapipe")
     with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
         runtime = Path(temp)
         (runtime / "orchestella").mkdir(mode=0o700)
@@ -132,6 +177,8 @@ def main():
         if args.lavapipe:
             cpu = dict(env, VK_DRIVER_FILES=str(args.lavapipe.resolve()))
             exercise(runtime, cpu, ["vkcube-wayland", "--width", "1280", "--height", "720", "--c", "24"], False)
+        if args.host:
+            cpu_remoting(runtime, env, args.host, args.icd, args.lavapipe)
         exercise(runtime, env, [str(args.client.resolve())], True)
         if args.app:
             desktop_app(runtime, env, args.app, args.client)
