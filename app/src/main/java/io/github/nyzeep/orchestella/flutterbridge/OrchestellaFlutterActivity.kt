@@ -483,7 +483,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         ensureHostStoresInitialized(null)
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
-        entryChannel = WorkstationRoute.attach(messenger, intent)
+        entryChannel = WorkstationRoute.attach(messenger, this)
         aboutChannel = AboutChannel(this, messenger)
         lanSshChannel = LanSshServer.attach(applicationContext, messenger)
         dockerServices = DockerServiceChannel.attach(messenger, instanceStore)
