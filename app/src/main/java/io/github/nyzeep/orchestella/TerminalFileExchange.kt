@@ -186,8 +186,10 @@ internal class TerminalFileTransfers(private val app: Application) : AndroidView
                 // Provider and transport exceptions may contain private names or guest data.
                 FileStep.Notice(when (e) {
                     is PhoneDocuments.TooLarge -> failureMessage(Reason.SIZE)
+                    is PhoneDocuments.Incomplete -> "文件读取不完整，请检查存储设备或网络后再试。"
+                    is PhoneDocuments.Occupied -> "目标文件已有内容，请另选文件名。"
                     is PhoneDocuments.AccessDenied -> "没有文件访问权限，请重新选择并授权。"
-                    else -> "无法完成文件交换。请检查文件授权、可用空间和独立终端通道，再核对目标位置。"
+                    else -> "文件交换未完成，目标可能不完整。请检查文件授权、可用空间和独立终端通道。"
                 })
             }
             if (step.value !== running) return@launch

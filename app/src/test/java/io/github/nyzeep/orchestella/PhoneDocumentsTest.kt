@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbConstants
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.ByteArrayInputStream
@@ -21,6 +22,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.fakes.BaseCursor
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], application = Application::class)
@@ -52,6 +54,17 @@ class PhoneDocumentsTest {
     }
 
     @Test
+    fun streamMustMatchAnyKnownLength() {
+        val bytes = byteArrayOf(4, 2, 0)
+        for (declared in listOf(0L, 2L, 4L)) {
+            assertThrows(PhoneDocuments.Incomplete::class.java) {
+                PhoneDocuments.boundedBytes(bytes.inputStream(), 10, declared)
+            }
+        }
+        assertArrayEquals(bytes, PhoneDocuments.boundedBytes(bytes.inputStream(), 10, 3))
+    }
+
+    @Test
     fun validatesDirectionAndUsesOnlyThePickedContentStream() {
         val app = ApplicationProvider.getApplicationContext<Context>()
         val picked = Uri.parse("content://test.documents/document/123")
@@ -69,6 +82,17 @@ class PhoneDocumentsTest {
         assertArrayEquals(data, PhoneDocuments.read(context, picked, 5).data)
         grant = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         assertThrows(PhoneDocuments.AccessDenied::class.java) { PhoneDocuments.read(context, picked, 5) }
+        fun metadata(length: Long) = object : BaseCursor() {
+            override fun moveToFirst() = true
+            override fun getColumnIndex(name: String) = if (name == OpenableColumns.SIZE) 1 else 0
+            override fun getString(column: Int) = "result.bin"
+            override fun isNull(column: Int) = false
+            override fun getLong(column: Int) = length
+        }
+        shadowOf(app.contentResolver).setCursor(picked, metadata(10))
+        assertThrows(PhoneDocuments.Occupied::class.java) { PhoneDocuments.write(context, picked, data) }
+        assertEquals(0, output.size())
+        shadowOf(app.contentResolver).setCursor(picked, metadata(0))
         PhoneDocuments.write(context, picked, data)
         assertArrayEquals(data, output.toByteArray())
     }
