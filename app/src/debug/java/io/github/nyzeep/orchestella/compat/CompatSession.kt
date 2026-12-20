@@ -52,7 +52,7 @@ class CompatSession(context: Context) : Closeable {
             close()
             throw IOException("Session closed during startup")
         }
-        val result = exchange(child, null, startNs)
+        val result = exchange(child, null, startNs).text()
         if (result.exitCode != 0) {
             close()
             throw IOException("Linux startup failed: " + result.output)
@@ -66,7 +66,15 @@ class CompatSession(context: Context) : Closeable {
         val child = process.get() ?: throw IOException("No active session")
         val frame = CompatScript.frame(path, source)
             ?: return CompatResult(2, "无效的文件名或文本内容", 0L, cwd)
-        return exchange(child, frame, System.nanoTime(), editorFrame = true)
+        return exchange(child, frame, System.nanoTime(), framed = true).text(preserveOutput = true)
+    }
+
+    @Synchronized
+    @Throws(IOException::class)
+    internal fun transfer(name: String? = null, data: ByteArray? = null): CompatProtocol.Reply {
+        val child = process.get() ?: throw IOException("No active session")
+        val frame = CompatFiles.frame(name, data) ?: throw IllegalArgumentException("Invalid transfer")
+        return exchange(child, frame, System.nanoTime(), framed = true)
     }
 
     @Synchronized
@@ -76,15 +84,15 @@ class CompatSession(context: Context) : Closeable {
         val startNs = System.nanoTime()
         val bytes = CompatProtocol.encode(command)
             ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
-        return exchange(child, bytes, startNs)
+        return exchange(child, bytes, startNs).text()
     }
 
     private fun exchange(
         child: Process,
         bytes: ByteArray?,
         startNs: Long,
-        editorFrame: Boolean = false,
-    ): CompatResult {
+        framed: Boolean = false,
+    ): CompatProtocol.Reply {
         val done = AtomicBoolean()
         val timeout = watchdog.schedule({
             if (done.compareAndSet(false, true)) close()
@@ -92,12 +100,12 @@ class CompatSession(context: Context) : Closeable {
         try {
             if (bytes != null) {
                 DataOutputStream(child.outputStream).apply {
-                    if (!editorFrame) writeInt(bytes.size)
+                    if (!framed) writeInt(bytes.size)
                     write(bytes)
                     flush()
                 }
             }
-            val result = CompatProtocol.read(DataInputStream(child.inputStream), startNs, preserveOutput = editorFrame)
+            val result = CompatProtocol.readReply(DataInputStream(child.inputStream), startNs)
             if (!done.compareAndSet(false, true)) throw IOException("Session timed out")
             cwd = result.cwd
             return result
@@ -136,23 +144,32 @@ internal object CompatProtocol {
         return command.toByteArray(Charsets.UTF_8).takeIf { it.size <= 4096 }
     }
 
-    fun read(input: DataInputStream, startNs: Long, preserveOutput: Boolean = false): CompatResult {
+    class Reply(val exitCode: Int, val data: ByteArray, val elapsedUs: Long, val cwd: String) {
+        fun text(preserveOutput: Boolean = false): CompatResult {
+            val output = data.toString(Charsets.UTF_8)
+            if (preserveOutput && exitCode == 0 && ('\u0000' in output || !output.toByteArray().contentEquals(data))) {
+                return CompatResult(1, "仅可编辑 UTF-8 文本文件", 0L, cwd)
+            }
+            // The terminal supplies its own line break. In source files every newline is data.
+            val text = if (preserveOutput) output else output.removeSuffix("\n")
+            return CompatResult(exitCode, text, elapsedUs, cwd)
+        }
+    }
+
+    fun read(input: DataInputStream, startNs: Long, preserveOutput: Boolean = false): CompatResult =
+        readReply(input, startNs).text(preserveOutput)
+
+    fun readReply(input: DataInputStream, startNs: Long): Reply {
         if (input.readInt() != MAGIC) throw IOException("Unknown session protocol")
         val code = input.readInt()
         val cwdSize = input.readInt()
         val size = input.readInt()
-        if (code !in 0..255 || cwdSize !in 1..1023 || size !in 0..65536) {
+        if (code !in 0..255 || cwdSize !in 1..1023 || size !in 0..CompatFiles.LIMIT) {
             throw IOException("Invalid session frame")
         }
         val cwd = ByteArray(cwdSize).also { input.readFully(it) }.toString(Charsets.UTF_8)
         if (!cwd.startsWith('/') || cwd.any { it < ' ' }) throw IOException("Invalid session path")
         val bytes = ByteArray(size).also { input.readFully(it) }
-        val output = bytes.toString(Charsets.UTF_8)
-        if (preserveOutput && code == 0 && ('\u0000' in output || !output.toByteArray().contentEquals(bytes))) {
-            return CompatResult(1, "仅可编辑 UTF-8 文本文件", 0L, cwd)
-        }
-        // The terminal supplies its own line break. In source files every newline is data.
-        val text = if (preserveOutput) output else output.removeSuffix("\n")
-        return CompatResult(code, text, (System.nanoTime() - startNs) / 1000, cwd)
+        return Reply(code, bytes, (System.nanoTime() - startNs) / 1000, cwd)
     }
 }
