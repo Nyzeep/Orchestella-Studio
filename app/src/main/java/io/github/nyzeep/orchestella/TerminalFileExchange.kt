@@ -38,13 +38,17 @@ import kotlinx.coroutines.withTimeout
 
 /** The user chose a specific launch and terminal. Reattaching after a picker is not a new launch. */
 internal class TerminalFileTarget(private val owner: SessionHolder, private val tab: SessionHolder) {
-    private val id = owner.instanceId()
+    internal val instanceId: String = owner.instanceId()
     private val session = owner.rawSession()
     val generation: String = owner.generation()
     private val hub = session.secondaryTerminals()
     @Volatile var retired = false
 
+    fun matches(owner: SessionHolder, tab: SessionHolder) =
+        this.owner === owner && this.tab === tab && current()
+
     fun current(): Boolean {
+        val id = instanceId
         if (retired || !owner.isAlive || !tab.isAlive || session.secondaryTerminals() !== hub ||
             generation != ExecutionSessionRegistry.generation(id, session) ||
             InstanceLaunchGuard.isSuperseded(id, generation) ||
@@ -55,6 +59,8 @@ internal class TerminalFileTarget(private val owner: SessionHolder, private val 
 
     fun available() = (session is UmlInstanceLauncher.Session || session is QemuInstanceLauncher.Session) &&
         hub?.available() == true
+
+    internal fun privateHub(): TerminalPtyHub? = hub?.takeIf { current() && available() }
 
     fun checkCurrent() {
         if (!current() || Thread.currentThread().isInterrupted) throw Failure(Reason.SESSION)
@@ -79,11 +85,72 @@ internal class TerminalFileTarget(private val owner: SessionHolder, private val 
 
 private class ChannelUnavailable : IOException()
 
-private const val DETAIL = "Linux 目录 $DIRECTORY，单个文件最多 ${LIMIT / 1024} KiB。导入不会覆盖同名文件。"
+private const val DETAIL = "Linux 目录 $DIRECTORY，单个文件最多 ${LIMIT / 1024} KiB。导入不会覆盖同名文件。项目目录交换需要 Linux 中的 python3。"
 private const val CHANNEL = "独立终端通道不可用。请等 UML 或 QEMU 启动完成，或关闭一个多余的终端标签后重试。"
 private const val CHANGED = "终端会话已切换或停止。请核对原会话中的文件，再重新选择。"
 private const val INTERRUPTED = "文件交换已中断。请先检查目标位置，再重新选择文件。"
 private const val NAME_RULE = "文件名限 60 个字符，以英文字母或数字开头，可含点、下划线和连字符。不能包含连续的点或以点结尾。"
+
+/** Keep the launch and tab, never an Activity, a visible terminal stream or a reusable PTY. */
+internal class TerminalProjectTarget(internal val bound: TerminalFileTarget) : ProjectTarget {
+    override val bindingKey = bound.instanceId
+    override val basePath = DIRECTORY
+    override fun current() = bound.current()
+
+    private fun checkCurrent() {
+        try {
+            bound.checkCurrent()
+        } catch (_: Failure) {
+            throw ProjectProblem(CHANGED)
+        }
+    }
+
+    override fun openGuestPort(): ExecutionSession {
+        checkCurrent()
+        val hub = bound.privateHub() ?: throw ProjectProblem(CHANNEL)
+        val child = try {
+            hub.open(132, 32, 5000)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw ProjectProblem(INTERRUPTED)
+        } catch (_: IOException) {
+            throw ProjectProblem(CHANNEL)
+        }
+        // CREATE can take several seconds. Never hand a late acknowledgement to the new launch.
+        try {
+            checkCurrent()
+            return child
+        } catch (e: IOException) {
+            child.close()
+            throw e
+        }
+    }
+
+    override fun publish(name: String, entries: ProjectFiles) {
+        ProjectRules.checkRoot(name)
+        ProjectRules.check(entries)
+        transfer { it.publish(name, entries) }
+    }
+
+    override fun snapshot(name: String): ProjectFiles {
+        ProjectRules.checkRoot(name)
+        return transfer { it.snapshot(name) }
+    }
+
+    private fun <T> transfer(action: (TerminalProjectProtocol) -> T): T {
+        val child = openGuestPort()
+        try {
+            val wire = TerminalProjectProtocol(child.terminalOutput(), child.terminalInput(), ::current)
+            return action(wire).also { checkCurrent() }
+        } catch (e: ProjectProblem) {
+            throw e
+        } catch (_: IOException) {
+            throw ProjectProblem("项目通道已中断。请检查 $DIRECTORY 中的项目后重试。")
+        } finally {
+            child.close()
+        }
+    }
+}
 
 internal sealed interface FileStep {
     data object Idle : FileStep
@@ -100,11 +167,14 @@ internal sealed interface FileStep {
 internal class TerminalFileTransfers(private val app: Application) : AndroidViewModel(app) {
     val step = MutableStateFlow<FileStep>(FileStep.Idle)
     var target: TerminalFileTarget? = null
+        set(value) {
+            if (field !== value) field?.retired = true
+            field = value
+        }
     private var active: Job? = null
     private var lastImport: Pair<String, String>? = null
 
     fun changedInstance() {
-        target?.retired = true
         target = null
         lastImport = null
         active?.cancel()
@@ -113,12 +183,16 @@ internal class TerminalFileTransfers(private val app: Application) : AndroidView
         if (pending !is FileStep.Idle && !(pending is FileStep.Pick && pending.launched)) notice(CHANGED)
     }
 
-    fun begin(bound: TerminalFileTarget?, importing: Boolean) {
+    fun withTarget(bound: TerminalFileTarget?, action: (TerminalFileTarget) -> Unit) {
         if (bound == null) return notice(CHANNEL)
         if (bound !== target || !bound.current()) return notice(CHANGED)
         if (!bound.available()) return notice(CHANNEL)
+        action(bound)
+    }
+
+    fun begin(bound: TerminalFileTarget?, importing: Boolean) = withTarget(bound) { selected ->
         step.value = if (importing) FileStep.Pick() else FileStep.Name(
-            lastImport?.takeIf { it.first == bound.generation }?.second.orEmpty(),
+            lastImport?.takeIf { it.first == selected.generation }?.second.orEmpty(),
         )
     }
 
@@ -237,6 +311,7 @@ internal class TerminalFileExchange(private val activity: ComponentActivity, res
     private val create = activity.registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { model.selected(it, exporting = true) }
+    private val projects = ProjectWorkspace(activity)
     private val host = OeDialogHost.attach(activity)
 
     init {
@@ -263,9 +338,20 @@ internal class TerminalFileExchange(private val activity: ComponentActivity, res
             } else render(current)
             return
         }
-        val bound = if (owner != null && tab != null) TerminalFileTarget(owner, tab) else null
+        val bound = if (owner != null && tab != null) {
+            model.target?.takeIf { it.matches(owner, tab) } ?: TerminalFileTarget(owner, tab)
+        } else null
         model.target = bound
-        PhoneDocuments.show(activity, DETAIL, { model.begin(bound, true) }, { model.begin(bound, false) })
+        val target = bound?.let(::TerminalProjectTarget)
+        fun guarded(action: (TerminalProjectTarget) -> Unit): (() -> Unit)? {
+            if (target == null) return null
+            return { model.withTarget(target.bound) { action(target) } }
+        }
+        PhoneDocuments.show(
+            activity, DETAIL, { model.begin(bound, true) }, { model.begin(bound, false) },
+            onProjects = guarded { projects.show(it) },
+            onUsb = guarded { projects.usb(it) },
+        )
     }
 
     private fun render(state: FileStep) {

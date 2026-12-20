@@ -1,0 +1,236 @@
+package io.github.nyzeep.orchestella;
+
+/** Fixed Python 3 helper for the dedicated Linux PTY. All requests are data on stdin. */
+final class TerminalProjectGuest {
+    private TerminalProjectGuest() {}
+
+    static final String PROGRAM = """
+            import base64, hashlib, os, re, signal, stat, struct, sys
+
+            def reply(text):
+                print("OE_PROJECT:" + text)
+
+            def require(ok, error="VERIFY"):
+                if not ok:
+                    reply("E" + error)
+                    sys.exit(1)
+
+            def read():
+                row = sys.stdin.buffer.readline(1026)
+                require(row.endswith(b"\\n") and len(row) <= 1025)
+                return row[:-1]
+
+            def digest(data):
+                return hashlib.sha256(data).hexdigest()
+
+            def valid(name):
+                return (re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}", name)
+                        and ".." not in name and not name.endswith("."))
+
+            def check(path, seen):
+                require(len(seen) < 64 and path.count("/") < 6, "SIZE")
+                for part in path.split("/"):
+                    require(valid(part) or part in (".gitignore", ".editorconfig"), "UNSAFE")
+                require(path.lower() not in seen, "UNSAFE")
+                seen.add(path.lower())
+
+            def receive(size, expected):
+                require(0 <= size <= 196608 + 64 * (365 + 8), "SIZE")
+                packet = bytearray()
+                while len(packet) < size:
+                    reply("NEXT")
+                    row = read()
+                    data = base64.b64decode(row, validate=True)
+                    require(len(data) == min(768, size - len(packet)) and base64.b64encode(data) == row)
+                    packet.extend(data)
+                require(digest(packet) == expected)
+                files, seen = {}, set()
+                offset = total = 0
+                while offset < size:
+                    length, count = struct.unpack_from(">ii", packet, offset)
+                    offset += 8
+                    require(1 <= length <= 365 and -1 <= count <= 65536, "SIZE")
+                    total += max(0, count)
+                    require(total <= 196608 and offset + length + max(0, count) <= size, "SIZE")
+                    path = packet[offset:offset+length].decode("ascii")
+                    offset += length
+                    check(path, seen)
+                    parent = path.rpartition("/")[0]
+                    require(not parent or files.get(parent, False) is None, "UNSAFE")
+                    files[path] = None if count < 0 else packet[offset:offset+count]
+                    offset += max(0, count)
+                return files
+
+            # Pin every directory. Never reopen a multi-component path or follow a link.
+            def trusted(info):
+                return (stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.geteuid())
+                        and not info.st_mode & 0o022)
+
+            def directory(parent, leaf):
+                fd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                require(trusted(os.fstat(fd)), "UNSAFE")
+                return fd
+
+            def same(parent, leaf, info):
+                return os.path.samestat(os.lstat(leaf, dir_fd=parent), info)
+
+            def here():
+                for parent, leaf, fd in ((None, sys.argv[1], mount), (mount, "exchange", base)):
+                    info = os.fstat(fd)
+                    require(trusted(info) and same(parent, leaf, info), "BASE")
+
+            def slot(writing):
+                here()
+                found = False
+                with os.scandir(base) as children:
+                    for item in children:
+                        if item.name.lower() == name.lower():
+                            require(not writing, "EXISTS")
+                            require(item.name == name, "UNSAFE")
+                            found = True
+                require(writing or found, "MISSING")
+
+            def stamp(s):
+                return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+            def snapshot(root):
+                files, marks, seen = {}, {}, set()
+                total = 0
+
+                def visit(parent, leaf, path):
+                    nonlocal total
+                    if path:
+                        check(path, seen)
+                    info = os.lstat(leaf, dir_fd=parent)
+                    require(info.st_dev == os.fstat(base).st_dev, "UNSAFE")
+                    marks[path] = stamp(info)
+                    if stat.S_ISDIR(info.st_mode):
+                        fd = directory(parent, leaf)
+                        try:
+                            require(stamp(os.fstat(fd)) == marks[path])
+                            if path:
+                                files[path] = None
+                            with os.scandir(fd) as children:
+                                for item in children:
+                                    visit(fd, item.name, path + "/" + item.name if path else item.name)
+                        finally:
+                            os.close(fd)
+                    else:
+                        require(path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "UNSAFE")
+                        total += info.st_size
+                        require(info.st_size <= 65536 and total <= 196608, "SIZE")
+                        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                        with os.fdopen(os.open(leaf, flags, dir_fd=parent), "rb") as src:
+                            require(stamp(os.fstat(src.fileno())) == marks[path])
+                            files[path] = src.read(info.st_size + 1)
+                            require(len(files[path]) == info.st_size)
+                    require(stamp(os.lstat(leaf, dir_fd=parent)) == marks[path])
+
+                visit(base, root, "")
+                return files, marks
+
+            def download():
+                slot(False)
+                files, marks = snapshot(name)
+                packet = bytearray()
+                for path, data in sorted(files.items()):
+                    packet.extend(struct.pack(">ii", len(path), -1 if data is None else len(data)))
+                    packet.extend(path.encode("ascii"))
+                    if data:
+                        packet.extend(data)
+                reply("DATA " + str(len(packet)) + " " + digest(packet))
+                for pos in range(0, len(packet), 768):
+                    require(read() == b"NEXT")
+                    print(base64.b64encode(packet[pos:pos+768]).decode("ascii"))
+                require(read() == b"CHECK")
+                slot(False)
+                require(snapshot(name) == (files, marks))
+                here()
+
+            def upload(size, expected):
+                try:
+                    import ctypes, errno, fcntl
+                    libc = ctypes.CDLL(None, use_errno=True)
+                    rename = libc.renameat2
+                except (ImportError, AttributeError):
+                    require(False, "TOOLS")
+                slot(True)
+                files = receive(size, expected)
+                stage = ".oe-project-" + os.urandom(12).hex()
+                created = []
+
+                def mkdir(parent, leaf):
+                    os.mkdir(leaf, 0o700, dir_fd=parent)
+                    fd = directory(parent, leaf)
+                    created.append((parent, leaf, os.fstat(fd), os.rmdir))
+                    return fd
+
+                try:
+                    here()
+                    dirs = {"": mkdir(base, stage)}
+                    for path, data in files.items():
+                        parent, _, leaf = path.rpartition("/")
+                        fd = dirs[parent]
+                        if data is None:
+                            dirs[path] = mkdir(fd, leaf)
+                        else:
+                            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                            out = os.open(leaf, flags, 0o600, dir_fd=fd)
+                            created.append((fd, leaf, os.fstat(out), os.unlink))
+                            with os.fdopen(out, "wb") as dst:
+                                dst.write(data)
+                    require(snapshot(stage)[0] == files)
+                    reply("VERIFIED " + expected)
+                    require(read() == b"PUBLISH")
+                    # Serialize case-insensitive checks between app writers. The kernel
+                    # must also refuse an external writer's new file or empty directory.
+                    fcntl.flock(base, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    slot(True)
+                    require(snapshot(stage)[0] == files and same(base, stage, os.fstat(dirs[""])))
+                    here()
+                    if rename(base, stage.encode(), base, name.encode(), 1) != 0:  # RENAME_NOREPLACE
+                        require(False, "EXISTS" if ctypes.get_errno() == errno.EEXIST else "IO")
+                    created.clear()
+                    here()
+                    require(same(base, name, os.fstat(dirs[""])))
+                finally:
+                    # Never recursively remove user-controlled contents on hangup or conflict.
+                    for parent, leaf, info, remove in reversed(created):
+                        try:
+                            if same(parent, leaf, info):
+                                remove(leaf, dir_fd=parent)
+                        except OSError:
+                            pass
+
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            os.umask(0o077)
+            reply("READY")
+            try:
+                fields = read().decode("ascii").split(" ")
+                method, name, checksum = fields[:3]
+                require(valid(name) and digest((method + " " + name).encode("ascii")) == checksum)
+                require((method == "PUT" and len(fields) == 5) or (method == "GET" and len(fields) == 3))
+                try:
+                    mount = directory(None, sys.argv[1])
+                    if method == "PUT":
+                        try:
+                            os.mkdir("exchange", 0o700, dir_fd=mount)
+                        except FileExistsError:
+                            pass
+                    base = directory(mount, "exchange")
+                    here()
+                except FileNotFoundError:
+                    require(False, "MISSING" if method == "GET" else "BASE")
+                except OSError:
+                    require(False, "BASE")
+                if method == "PUT":
+                    upload(int(fields[3]), fields[4])
+                else:
+                    download()
+                reply("DONE")
+            except (ValueError, struct.error):
+                require(False)
+            except OSError:
+                require(False, "IO")
+            """;
+}
