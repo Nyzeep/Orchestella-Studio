@@ -5808,7 +5808,7 @@ exit "$code"
 ORCHESTELLA_FEATURE_48C73A85707C3E37
     chmod 0755 "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" || return 1
     mv "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" "$1/usr/local/lib/orchestella/bootstrap-python.sh" || return 1
-    cat > "$1/usr/local/lib/orchestella/feature-session.py.next" <<'ORCHESTELLA_FEATURE_B83F5FB603E9528F' || return 1
+    cat > "$1/usr/local/lib/orchestella/feature-session.py.next" <<'ORCHESTELLA_FEATURE_D468616E4CBAB0E0' || return 1
 #!/usr/bin/env python3
 """Fixed ordinary-user service executables. Never accepts a shell command."""
 import ipaddress
@@ -5874,6 +5874,8 @@ def desktop_apps(runtime):
     os.environ.pop("XAUTHORITY", None)
     os.environ.update(XDG_SESSION_TYPE="wayland", GDK_BACKEND="wayland",
                       QT_QPA_PLATFORM="wayland", SDL_VIDEODRIVER="wayland", MOZ_ENABLE_WAYLAND="1")
+    if os.access("/run/orchestella/bin/wl-vk", os.X_OK):
+        os.environ["PATH"] = "/run/orchestella/bin:" + os.environ.get("PATH", os.defpath)
     stopped = threading.Event()
     def stop(signum, frame):
         stopped.set()
@@ -6061,7 +6063,7 @@ if __name__ == "__main__":
     except (OSError, ValueError, KeyError, IndexError):
         # The service journal must not contain paths, desktop content or credentials.
         sys.exit(1)
-ORCHESTELLA_FEATURE_B83F5FB603E9528F
+ORCHESTELLA_FEATURE_D468616E4CBAB0E0
     chmod 0755 "$1/usr/local/lib/orchestella/feature-session.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/feature-session.py.next" "$1/usr/local/lib/orchestella/feature-session.py" || return 1
     cat > "$1/usr/local/lib/orchestella/rootless-probe.py.next" <<'ORCHESTELLA_FEATURE_3B766B91CAA9F153' || return 1

@@ -1209,6 +1209,15 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         } catch (IOException absent) {
             // Optional guest SHM capturer absent: UmlDisplaySession falls back cleanly to ZRLE.
         }
+        if (BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_GPU_BACKEND) {
+            Path launcher = bootCredsDir.resolve("wl-vk");
+            try (InputStream in = appContext.getAssets().open(DISPLAY_SHM_GUEST_ASSET_DIR + "/wl-vk")) {
+                Files.copy(in, launcher);
+            } catch (IOException absent) {
+                // Never expose a partial program on the boot hostfs.
+                try { Files.deleteIfExists(launcher); } catch (IOException ignored) { }
+            }
+        }
     }
 
     private static boolean isUserUmlDisplayShmEnabled(Context appContext) {

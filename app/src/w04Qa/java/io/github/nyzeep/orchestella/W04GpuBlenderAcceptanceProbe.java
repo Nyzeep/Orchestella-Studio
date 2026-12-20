@@ -2772,7 +2772,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             W04GuestShell.CommandResult checkGpu = guestShell.run(
                     "[ -r /run/orchestella/gpu.probe.json ] && [ -r /etc/orchestella/vulkan/orchestella_icd.json ] && [ -r /usr/local/lib/orchestella/libvulkan_orchestella.so ] && echo OK || echo MISSING",
                     10_000L);
-            if (!checkGpu.completed() || checkGpu.output() == null || !checkGpu.output().contains("OK")) {
+            if (credsUpdated || !checkGpu.completed() || checkGpu.output() == null || !checkGpu.output().contains("OK")) {
                 guestShell.run("/usr/lib/orchestella/setup-creds.sh >/dev/null 2>&1 || true", 20_000L);
                 anyUpdated = true;
             }
