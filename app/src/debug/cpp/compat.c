@@ -9,6 +9,7 @@
 #define MAX_ARGS 64
 #define FRAME_MAGIC 0x4f435331u  // OCS1
 #define FILE_REQUEST 0x4f434631u // OCF1
+#define TRANSFER_REQUEST 0x4f435831u // OCX1
 #define READ_REQUEST 0xffffffffu
 
 static char wc_path[4096];
@@ -101,7 +102,21 @@ struct dirent64 {
     char name[];
 };
 
-static int list_directory(int fd) {
+// Match PhoneDocuments and CompatFiles. OCX1 accepts a single leaf, never a
+// command, a cwd-relative path or a name containing terminal control bytes.
+static int transfer_name(const char *name) {
+    if (!*name) return 0;
+    for (unsigned i = 0; name[i]; ++i) {
+        char c = name[i];
+        if (i >= 60) return 0;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue;
+        if (!i || (c != '.' && c != '-' && c != '_')) return 0;
+        if (c == '.' && (!name[i + 1] || name[i + 1] == '.')) return 0;
+    }
+    return 1;
+}
+
+static int list_directory(int fd, int for_transfer) {
     _Alignas(struct dirent64) char entries[4096];
     for (;;) {
         long n = sys(getdents64, fd, entries, sizeof(entries), 0);
@@ -115,7 +130,8 @@ static int list_directory(int fd) {
             long len = 0;
             while (len < entry->size - head && entry->name[len]) ++len;
             if (len >= entry->size - head) return -EIO;
-            if (!equal(entry->name, ".") && !equal(entry->name, "..")) {
+            if (!equal(entry->name, ".") && !equal(entry->name, "..") &&
+                (!for_transfer || (transfer_name(entry->name) && !check_leaf(fd, entry->name, 0)))) {
                 if (used + (unsigned)len + 1 > sizeof(output)) return -EFBIG;
                 append(entry->name); append("\n");
             }
@@ -362,7 +378,7 @@ static int parse(const char *line, struct Pipeline *p, char *storage, struct Scr
 
 static int save_output(const char *name, int append_mode) {
     if (!append_mode) {
-        int rc = replace_file(name, output, used);
+        int rc = publish_file(name, output, used, REPLACE_FILE);
         used = 0;
         return rc;
     }
@@ -514,7 +530,7 @@ static int dispatch(int n, char **args) {
         if (n > 2) return -EINVAL;
         int fd = guest_open(n == 1 ? "." : args[1], DIRECTORY);
         if (fd < 0) return fd;
-        int rc = list_directory(fd);
+        int rc = list_directory(fd, 0);
         close_fd(fd);
         return rc;
     }
@@ -594,24 +610,51 @@ static int execute(const char *line) {
     return rc ? rc : execute_pipeline(&pipeline, NULL);
 }
 
-// The editor transfers text verbatim, independently of the command parser.
+// An empty read name lists export candidates. Always re-open and check the
+// actual file at selection time, even if it passed the directory filter.
+static int transfer_file(const char *name, unsigned size) {
+    if (!*name && size == READ_REQUEST) {
+        int fd = guest_open("/home", DIRECTORY);
+        if (fd < 0) return fd;
+        int rc = list_directory(fd, 1);
+        close_fd(fd);
+        return rc;
+    }
+    if (!transfer_name(name)) return -EINVAL;
+    static const char prefix[] = "/home/";
+    char path[PATH_CAP];
+    unsigned pos = 0;
+    while (prefix[pos]) { path[pos] = prefix[pos]; ++pos; }
+    while (*name) path[pos++] = *name++;
+    path[pos] = 0;
+    return size == READ_REQUEST ? read_named(path) : publish_file(path, output, size, CREATE_ONLY);
+}
+
+// OCF1 is for editor text, OCX1 for binary transfers. Neither uses the parser.
 // An invalid frame size is fatal; a rejected path or payload consumes exactly
 // one frame and leaves the next command synchronized.
-static int editor_request(int *status) {
+static int file_request(int *status, int transfer) {
     uint32_t fields[2];
     char name[PATH_CAP], path[PATH_CAP];
     if (!read_all((char *)fields, sizeof(fields))) return 0;
     unsigned n = __builtin_bswap32(fields[0]), size = __builtin_bswap32(fields[1]);
-    if (!n || n >= PATH_CAP || (size != READ_REQUEST && size > sizeof(output))) return 0;
+    if ((!n && !transfer) || n >= PATH_CAP || (size != READ_REQUEST && size > sizeof(output))) return 0;
     if (!read_all(name, n) || (size != READ_REQUEST && !read_all(output, size))) return 0;
     name[n] = 0;
     *status = -EINVAL;
-    if (name[0] != '/' || length(name) != n) return 1;
+    if (length(name) != n) return 1;
+    if (transfer) {
+        int rc = transfer_file(name, size);
+        if (rc) used = 0;
+        *status = rc == -EEXIST ? 4 : rc == -EFBIG ? 5 : rc;
+        return 1;
+    }
+    if (name[0] != '/') return 1;
     int rc = normalize(name, path);
     if (rc || !writable(path) || !equal(name, path)) return 1;
     if (size != READ_REQUEST) {
         for (unsigned i = 0; i < size; ++i) if (!output[i]) return 1;
-        *status = replace_file(name, output, size);
+        *status = publish_file(name, output, size, REPLACE_FILE);
     } else {
         const char *leaf;
         int dir = open_parent(path, &leaf, 0);
@@ -647,8 +690,8 @@ static int run(int argc, char **argv) {
         unsigned n = __builtin_bswap32(header);
         used = 0;
         rc = 0;
-        if (n == FILE_REQUEST) {
-            if (!editor_request(&rc)) return 2;
+        if (n == FILE_REQUEST || n == TRANSFER_REQUEST) {
+            if (!file_request(&rc, n == TRANSFER_REQUEST)) return 2;
         } else {
             if (!n || n > COMMAND_CAP || !read_all(line, n)) return 2;
             line[n] = 0;
