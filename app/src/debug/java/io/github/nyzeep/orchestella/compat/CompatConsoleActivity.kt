@@ -273,6 +273,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 runInterruptible(Dispatchers.IO) { PhoneDocuments.read(getApplication(), uri, CompatFiles.LIMIT) }
             } catch (_: PhoneDocuments.TooLarge) {
                 return@transfer FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导入。")
+            } catch (_: PhoneDocuments.Incomplete) {
+                return@transfer FileStep.Message("文件读取不完整", "请检查存储设备或网络后再试。")
             } catch (_: PhoneDocuments.AccessDenied) {
                 return@transfer FileStep.Message("没有读取权限", "请重新选择文件，并授权读取。")
             } catch (_: IOException) {
@@ -306,6 +308,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 val path = "${CompatFiles.HOME}/${file.name}"
                 buffer.notice("已导出 $path · ${file.data.size} 字节")
                 FileStep.Message("已导出文件", "$path\n已将 ${file.data.size} 字节保存到所选位置。")
+            } catch (_: PhoneDocuments.Occupied) {
+                FileStep.Message("目标文件已有内容", "请另选文件名。")
             } catch (_: PhoneDocuments.AccessDenied) {
                 FileStep.Message("没有写入权限", "请重新选择可写入的位置，并授权保存。")
             } catch (_: IOException) {
