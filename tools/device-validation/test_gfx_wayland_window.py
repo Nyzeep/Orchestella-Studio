@@ -64,8 +64,15 @@ class AppTests(unittest.TestCase):
   Scale: 1.000000
 """
 
-    def test_output_requires_one_unscaled_verified_mode(self):
-        self.assertEqual((1280, 720), app.output_size(self.output))
+    def test_output_requires_one_verified_mode_and_exact_integer_scale(self):
+        self.assertEqual(app.Output((1280, 720), 1), app.output_size(self.output))
+        mobile = self.output.replace("1280x720", "1080x2400").replace("1.000000", "2.000000")
+        mode = app.output_size(mobile)
+        self.assertEqual((540, 1200), mode.logical)
+        self.assertEqual((1080, 2400), mode.destination((540, 1200)))
+        self.assertIsNone(mode.destination((540, 1199)))
+        self.assertIsNone(app.output_size(mobile.replace("1080", "1081")))
+        self.assertIsNone(app.output_size(mobile + "  Scale: 1.0\n"))
         for description in (self.output * 2, self.output.replace("1.000000", "1.250000"),
                             self.output.replace("normal", "90"), self.output.replace("1280", "4097"),
                             self.output.replace("current", "available"), self.output.replace("yes", "no")):
@@ -288,15 +295,24 @@ class LocalSocketTests(unittest.TestCase):
         self.overlay.update(self.win, self.pid, [], 13)
         self.assertFalse(self.overlay.direct)
         self.assertEqual((1280, 720), self.win.extent)
-        self.overlay.verify_output = lambda sid, size, now: sid == self.sid + 1 and size == (960, 720)
+        self.overlay.verify_output = lambda sid, size, now: (960, 720) if sid == self.sid + 1 and size == (960, 720) else None
         self.overlay.update(self.win, self.pid, [], 14)
         self.assertEqual((960, 720), self.win.extent)
         self.assertEqual(960, json.loads(self.relay.recv(512))["layers"][0]["w"])
 
+    def test_scaled_output_expands_only_destination_never_the_committed_surface(self):
+        mode = app.Output((2560, 1440), 2)
+        self.overlay.verify_output = lambda sid, size, now: mode.destination(size)
+        self.icd.send(self.offer())
+        self.overlay.update(self.win, self.pid, [self.control], 10)
+        self.assertEqual((1280, 720), self.win.extent)
+        layer = json.loads(self.relay.recv(512))["layers"][0]
+        self.assertEqual((2560, 1440), (layer["w"], layer["h"]))
+
     def test_output_probe_does_not_authorize_a_new_swapchain_with_an_old_reply(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
             control = app.UserControl(stack, os.path.join(directory, "stop"))
-            with patch.object(app, "current_output", side_effect=[(1280, 720), None]):
+            with patch.object(app, "current_output", side_effect=[app.Output((1280, 720), 1), None]):
                 self.assertFalse(control.verify_output(1, (1280, 720), 10))
                 control.probe[1].result(timeout=1)
                 self.assertFalse(control.verify_output(2, (1280, 720), 11))

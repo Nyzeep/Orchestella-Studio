@@ -105,7 +105,7 @@ flowchart LR
   运行 `cd` 回到主目录，然后输入 `echo 2 7 4 9 5 > plot.txt` 和 `vkview` 查看曲线。该示例会覆盖同名文件。文件不存在时由随包 Linux Lua 生成示例。Android 10 及以上且设备支持时，宿主 Vulkan 将曲线画入硬件缓冲区，其他情况使用兼容绘制。这条路径仅绘制数值序列。可用 `lua --license` 查看 Lua 和 musl 许可。轻量引擎尚不提供完整发行版、第三方程序隔离或独立内核。
 - **服务器**。在工作站运行中的实例点「服务」管理 Docker、SSH 与端口。实例重启会等旧会话退出并核验新控制连接。TCP 和 UDP 默认只监听本机。显式确认后可在受信任的 Wi-Fi 或有线 IPv4 私网使用，来源限当前子网。换网或重启后需重新确认。仅向可信设备开放有认证的服务。局域网 SSH 拒绝 Docker 管理员账号。
   隔离 QA 的 Debian 13 UML 完整档支持受管 Docker。可用[离线双服务示例](tools/device-validation/run_w04_service_pair.py)和[配置](tools/device-validation/server-compose.yaml)验证带 `io.orchestella.service=true` 标签的受限容器。服务页仅允许启停通过复核的容器。先在专用实例完成 Docker 自检，再用 [W04 服务器工具](tools/device-validation/run_w04_server.py) 的 `--service-reboot` 验证前端启停、内部网络、数据卷及双容器跨冷启动恢复。测试会关机并重启实例，只有 `--verify-lan` 临时开放测试端口。使用校验过的 Alpine 根文件系统不代表 Docker Hub 可达。
-- **Wayland**。在[带启动器的 W04 包](tools/device-validation/gfx-host-composite-design-and-ab-signoff.md)中，启动已配置桌面与 GPU 的 UML 实例，在桌面的 foot 中输入 `wl-vk` 或 `wl-vk -- 程序名 参数`，在 Android 控制条选择「全屏 Vulkan → 接入当前应用」。切回桌面合成保留应用。仅单输出、无缩放、有效的原生全屏 Wayland 窗口可接入。失焦后使用共享内存，新窗口状态和帧确认后才恢复。UML 的 Vulkan 命令仍经客体 ICD 转发，宿主合成可省去符合条件的画面回读。无需运行 X11 或 XWayland。
+- **Wayland**。在[带启动器的 W04 包](tools/device-validation/gfx-host-composite-design-and-ab-signoff.md)中，启动已配置桌面与 GPU 的 UML 实例，在桌面的 foot 中输入 `wl-vk` 或 `wl-vk -- 程序名 参数`，在 Android 控制条选择「全屏 Vulkan → 接入当前应用」。切回桌面合成保留应用。仅支持单输出、常规方向、1 倍或 2 倍桌面缩放的原生 Wayland 全屏窗口。失焦后使用共享内存，新窗口状态和帧确认后才恢复。UML 的 Vulkan 命令仍经客体 ICD 转发，宿主合成可省去符合条件的画面回读。无需运行 X11 或 XWayland。
 
 ## 安装与校验
 

@@ -485,7 +485,7 @@ public class DesktopActivity extends ComponentActivity
                                 + "再选择「接入当前应用」。若找不到命令，请检查当前 QA 包是否包含启动器。"
                                 + "\n\n立方体可用虚拟按键 Esc 退出。其他应用请正常关闭，"
                                 + "或在另一桌面终端输入 wl-vk --stop 强制结束。"
-                                + "\n\n切回桌面合成会保留应用。仅单屏、无缩放的全屏窗口可接入。",
+                                + "\n\n切回桌面合成会保留应用。支持单屏、1 倍或 2 倍桌面缩放的全屏窗口。",
                         getString(R.string.dialog_close), null, () -> {});
             } else if (which == 0 || which == 1) {
                 selectWaylandPresentation(which == 0);

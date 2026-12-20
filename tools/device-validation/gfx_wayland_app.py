@@ -18,24 +18,41 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from typing import NamedTuple
 
 import gfx_wayland_window as window
 
 
+class Output(NamedTuple):
+    pixels: tuple
+    scale: int
+
+    @property
+    def logical(self):
+        return tuple(n // self.scale for n in self.pixels)
+
+    def destination(self, surface):
+        # labwc configures client geometry in surface units. Only accept an
+        # exact full-output match with the independently committed client size.
+        return self.pixels if surface in (self.logical, self.pixels) else None
+
+
 def output_size(description):
-    """Require exactly one unrotated, unscaled output. Never print its name."""
+    """One normal output with an integral desktop scale and an exact mode."""
     blocks = re.findall(r"(?m)^\S[^\n]*(?:\n[ \t]+[^\n]*)*", description)
     if len(blocks) != 1:
         return None
     lines = [s.strip() for s in blocks[0].splitlines()[1:]]
-    if ("Enabled: yes" not in lines or "Transform: normal" not in lines
-            or not any(re.fullmatch(r"Scale: 1(?:\.0+)?", s) for s in lines)):
+    scales = [s for s in lines if s.startswith("Scale:")]
+    scale = re.fullmatch(r"Scale: ([12])(?:\.0+)?", scales[0]) if len(scales) == 1 else None
+    if "Enabled: yes" not in lines or "Transform: normal" not in lines or not scale:
         return None
     modes = [re.match(r"^(\d+)x(\d+) px\b", s) for s in lines if re.search(r"\bcurrent\b", s)]
     if len(modes) == 1 and modes[0]:
         pair = tuple(map(int, modes[0].groups()))
-        if all(0 < n <= 4096 for n in pair):
-            return pair
+        factor = int(scale[1])
+        if all(0 < n <= 4096 and n % factor == 0 for n in pair):
+            return Output(pair, factor)
     return None
 
 
@@ -105,8 +122,10 @@ class UserControl:
                 return False
             self.probe = None
             if previous_id == sid:
-                if result.result() == extent:
-                    return True
+                mode = result.result()
+                destination = mode.destination(extent) if mode else None
+                if destination:
+                    return destination
                 self.retry = now + 1
         if now >= self.retry:
             self.probe = sid, self.worker.submit(current_output)
@@ -190,8 +209,9 @@ def main():
     info = os.lstat(os.path.join(os.environ["XDG_RUNTIME_DIR"], display))
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
         raise ValueError("display")
-    size = current_output()
-    eligible = size is not None and enabled(os.environ)
+    mode = current_output()
+    size = mode.logical if mode else None
+    eligible = mode is not None and enabled(os.environ)
     if args.check:
         print("可以申请全屏接入。" if eligible else "当前使用桌面合成。")
         return 0 if eligible else 1

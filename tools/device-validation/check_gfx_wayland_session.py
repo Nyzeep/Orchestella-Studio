@@ -131,8 +131,8 @@ def desktop_app(runtime, env, app, client):
         stream, restored = attach(stack)
         assert restored != sid
         wait_for(done, child)
-        for mode in ("960x540", "1280x720"):
-            subprocess.run(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", mode],
+        for mode, scale in (("960x540", "1"), ("1080x2400", "2"), ("1280x720", "1")):
+            subprocess.run(["wlr-randr", "--output", "HEADLESS-1", "--custom-mode", mode, "--scale", scale],
                            env=env, check=True, timeout=4)
             assert json.loads(stream.readline())["layers"] == []
             scene = json.loads(stream.readline())["layers"]
@@ -141,7 +141,7 @@ def desktop_app(runtime, env, app, client):
             restored = scene[0]["surface_id"]
             wait_for(runtime / "rpc-resized", child)
             (runtime / "rpc-resized").unlink()
-            print("WAYLAND_RESIZED", mode, flush=True)
+            print("WAYLAND_RESIZED", mode, scale, flush=True)
         invoke("--stop")
         assert child.wait(timeout=5) == 0
         assert not path.exists() and not (directory / "wl-vk-stop.sock").exists()

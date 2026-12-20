@@ -265,6 +265,7 @@ class Overlay:
         self.control = control
         self.display_inode = display_inode
         self.verify_output = verify_output
+        self.output_pixels = None
         self.offer = None
         self.last_id = 0
         self.generation = 1  # initial empty scene
@@ -277,7 +278,7 @@ class Overlay:
     def scene(self, window, sid):
         self.generation += 1
         if self.layers is not None:
-            publish(self.layers, self.generation, sid, window.extent)
+            publish(self.layers, self.generation, sid, self.output_pixels or window.extent)
 
     def connect(self, listener, window):
         peer = listener.accept()[0]
@@ -354,8 +355,12 @@ class Overlay:
             if not self.direct and self.verify_output is not None:
                 # Only the interactive command can follow a resized output. The
                 # instrumentation path remains pinned to Android's initial viewport.
-                if not self.verify_output(self.offer[0], self.offer[2], now):
+                destination = self.verify_output(self.offer[0], self.offer[2], now)
+                if not destination:
                     return
+                # A 1x client buffer on a 2x desktop remains in logical units.
+                # The Android scene is positioned in full output pixels.
+                self.output_pixels = destination
                 window.extent = self.offer[2]
             if window.extent != self.offer[2]:
                 return
