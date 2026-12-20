@@ -281,6 +281,11 @@ static void wsi_wl_state_destroy(WsiWlState *ws) {
 
 static atomic_uint g_wsi_surface_seq = 1u;
 
+static uint64_t wsi_next_surface_id(void) {
+    uint32_t seq = atomic_fetch_add(&g_wsi_surface_seq, 1u);
+    return (((uint64_t)(uint32_t)getpid()) << 32) | (uint64_t)(seq ? seq : 1u);
+}
+
 typedef struct IcdSwapchainImage {
     VkImage           image;
     VkDeviceMemory    image_mem;
@@ -850,8 +855,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
     sc->comp_present = sc->comp_present && sc->wl_active && want_opaque && sc->window.fd >= 0;
 #endif
     if (sc->comp_present) {
-        uint32_t seq = atomic_fetch_add(&g_wsi_surface_seq, 1u);
-        sc->surface_id = (((uint64_t)(uint32_t)getpid()) << 32) | (uint64_t)(seq ? seq : 1u);
+        sc->surface_id = wsi_next_surface_id();
         sc->comp_frame_flags = want_opaque ? VKREM_COMP_FRAME_FLAG_OPAQUE : VKREM_COMP_FRAME_FLAG_PREMULT;
     }
 
@@ -1114,13 +1118,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
 #ifdef ORCHESTELLA_QA_WINDOW
         /* Real SHM commits map the ordinary application's actual wl_surface.
          * Only promote after its active fullscreen configure was acknowledged.
-         * Once revoked, retire this swapchain and continue via the normal WSI. */
+         * Retire the host surface on pause. Never re-show cached pixels or
+         * carry busy slots into a new grant, even for the same VkSwapchain. */
         if (direct && !qa_window_allowed(&sc->window, sc->surface_id)) {
             direct = false;
-            if (sc->comp_direct_frames) {
-                (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
-                sc->comp_present = false;
-                sc->surface_id = 0u;
+            if (sc->window.refresh || sc->window.failed) {
+                VkResult retired = wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
+                for (uint32_t slot = 0u; slot < VKREM_COMP_SLOTS_PER_SURFACE; ++slot)
+                    wsi_comp_release_slot_locked(sc, slot);
+                sc->comp_consecutive_not_ready = 0;
+                sc->window.offered = false;
+                sc->surface_id = wsi_next_surface_id();
+                if (retired != VK_SUCCESS || sc->window.failed ||
+                    wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_CREATE) != VK_SUCCESS) {
+                    sc->comp_present = false;
+                    sc->surface_id = 0u;
+                }
             }
         }
 #endif

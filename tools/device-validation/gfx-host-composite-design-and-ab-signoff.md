@@ -129,7 +129,7 @@ adb shell run-as "$qa" rm -f cache/gfx-wayland-scene
 ```bash
 set -euo pipefail
 bash tools/device-validation/build_gfx_wayland_window.sh
-out=build/wayland2
+out=build/wayland2/r3
 python3 -B -m unittest discover -s tools/device-validation -p test_gfx_wayland_window.py
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
     tools/uml-vk-guest-icd/test_qa_window.c -o "$out/test_qa_window"
@@ -139,7 +139,7 @@ trap 'adb shell run-as "$qa" rm -f cache/gfx-window-icd.gz cache/gfx-window-laun
 for name in gfx-window-icd.gz gfx-window-launcher.gz; do
     adb exec-in run-as "$qa" dd "of=cache/$name" bs=65536 < "$out/$name"
 done
-adb shell am instrument -w -r -e phase host_composite_window \
+adb shell am instrument -w -r -e phase host_composite_recovery \
     -e instance_id "${INSTANCE_ID:?set the QA desktop instance ID}" \
     -e run_token "$(python3 -c 'import secrets; print(secrets.token_hex(16))')" \
     -e window_icd_sha256 "$(sha256sum "$out/gfx-window-icd.gz" | cut -d' ' -f1)" \
@@ -152,6 +152,28 @@ adb shell am instrument -w -r -e phase host_composite_window \
 启动器随后启动真实 `foot`，等待 labwc 取消激活并观察至少 3 次新的 SHM 缓冲区提交。两个客户端持续运行。Android 必须观测到零活动图层、SHM 接收和桌面呈现继续增长、AHB 合成帧数不再增长，才写入本轮专属确认文件。启动器最多等待 15 秒，并在收到确认后再观察一次 SHM 提交。核对 `live_fallback_confirmed=true`、`live_desktop_frames>0`、`unfocused_shm_commits>=4` 和 `final_layers=0`。
 
 此路径限单进程、单输出、单个不透明顶层窗口、缩放 1。协议中的 activated 不能证明键盘焦点或无遮挡。未触发状态变化的菜单、指针和系统叠层仍可能被盖住。该项不验证自由窗口位置、多窗口层级或物理显示延迟。
+
+#### 3.5.1 恢复与退出
+
+`host_composite_window` 保留原先的失活回退检查。上面的 `host_composite_recovery` 还会关闭遮挡窗口，等待同一客户端收到激活配置并确认、提交新的 SHM 帧。失活时先发空场景和零租约，ICD 在下一次 present 时销毁旧宿主表面，清除占用槽位，用新编号重新申请。显式撤销后不能用过期授权恢复。重建交换链时需要新的首缓冲区提交。[Khronos 关于 oldSwapchain 的说明](https://docs.vulkan.org/refpages/latest/refpages/source/VkSwapchainCreateInfoKHR.html) 允许旧交换链仍有已获取的图像。编号倒退、第二窗口、弹窗或通道失效时保留桌面合成。跨内核 Vulkan RPC、宿主图像复制和 SHM 回退仍然存在。
+
+恢复后 Android 必须观测到同一会话的 `resumed_composite_frames >= 4`、`resumed_pixel_changes >= 2`、缓存命中增长和零新增 AHB 错误。确认后才允许启动器清理客户端和 socket。最终图层数在清理后重新采集，检查 `final_layers=0` 和正常停机。脚本不保存像素、输入和 Wayland 消息。
+
+Linux 主机可用单独的无头 labwc 校验控制协议，需普通用户、Python 3、foot、wayland-scanner、Wayland 客户端开发包、wayland-protocols 和 Vulkan 头文件。下列测试使用真实 Wayland、Guest ICD 和回环 RPC 模拟宿主，检查两次直呈请求之间的 SHM 回读、图层换号和退出，无 Android AHB 或硬件性能结论。可选追加 `--lavapipe /path/to/lvp_icd.json`，使用系统的 `vkcube-wayland` 验证无授权路径。
+
+```bash
+set -eu
+out=build/wayland2/r3
+mkdir -p "$out"
+xml="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
+wayland-scanner client-header "$xml" "$out/xdg-shell-client-protocol.h"
+wayland-scanner private-code "$xml" "$out/xdg-shell-protocol.c"
+cc -O1 -std=c11 -Wall -Wextra -Wno-unused-parameter -DORCHESTELLA_QA_WINDOW \
+    -I"$out" -Itools/uml-vk-host -Itools/uml-vk-guest-icd/src "$out/xdg-shell-protocol.c" \
+    tools/uml-vk-guest-icd/{test_qa_wayland.c,src/uml_vk_config.c,src/uml_vk_guest_icd.c} \
+    -lwayland-client -pthread -ldl -o "$out/test_qa_wayland"
+timeout -k 5 50 python3 -B tools/device-validation/check_gfx_wayland_session.py "$out/test_qa_wayland"
+```
 
 ## 四、物理真机成对 A/B 签收实验方案（Paired A/B Sign-Off Protocol）
 

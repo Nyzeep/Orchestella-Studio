@@ -30,6 +30,8 @@ typedef struct {
     int fd;
     uint64_t granted_ns;
     bool offered;
+    bool refresh;
+    bool failed;
 } QaWindow;
 
 static int qa_window_fd(void) {
@@ -59,6 +61,8 @@ static bool qa_window_offer(QaWindow *window, uint64_t id, int display_fd,
     struct stat st;
     if (fstat(display_fd, &st) || !S_ISSOCK(st.st_mode) || !st.st_ino) return false;
     const QaWindowOffer msg = {id, (uint64_t)st.st_ino, wl_id, w, h, first_buffer};
+    window->granted_ns = 0;
+    window->refresh = false;
     window->offered = wl_id && first_buffer && send(window->fd, &msg, sizeof(msg),
                                     MSG_DONTWAIT | MSG_NOSIGNAL) == (ssize_t)sizeof(msg);
     return window->offered;
@@ -67,22 +71,42 @@ static bool qa_window_offer(QaWindow *window, uint64_t id, int display_fd,
 /* Drain a bounded queue without ever blocking an application's presentation
  * thread. A zero grant, stale lease, malformed reply, backlog or EOF fails shut. */
 static bool qa_window_allowed(QaWindow *window, uint64_t id) {
-    if (!window->offered) return false;
+    if (!window->offered || window->refresh || window->failed) return false;
     for (int i = 0; i < 16; ++i) {
         QaWindowLease msg;
         ssize_t len = recv(window->fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_TRUNC);
         if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             struct timespec now;
-            if (!window->granted_ns || clock_gettime(CLOCK_MONOTONIC, &now)) return false;
+            if (!window->granted_ns) return false;
+            if (clock_gettime(CLOCK_MONOTONIC, &now)) {
+                window->failed = true;
+                return false;
+            }
             uint64_t ns = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
-            return ns >= window->granted_ns && ns - window->granted_ns <= 750000000u;
-        }
-        if (len != (ssize_t)sizeof(msg) || msg.id != id || !msg.granted_ns) {
+            if (ns >= window->granted_ns && ns - window->granted_ns <= 750000000u) return true;
             window->granted_ns = 0;
+            window->refresh = true;
+            return false;
+        }
+        if (len != (ssize_t)sizeof(msg)) {
+            window->failed = true;
+            window->granted_ns = 0;
+            return false;
+        }
+        if (msg.id != id) {
+            /* A previous swapchain may still have a queued renewal. */
+            window->granted_ns = 0;
+            continue;
+        }
+        if (!msg.granted_ns) {
+            window->granted_ns = 0;
+            window->refresh = true;
             return false;
         }
         window->granted_ns = msg.granted_ns;
     }
+    window->granted_ns = 0;
+    window->failed = true;
     return false;
 }
 #endif

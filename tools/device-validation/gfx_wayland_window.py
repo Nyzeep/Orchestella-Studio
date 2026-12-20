@@ -42,6 +42,7 @@ class Window:
         self.surface = self.xdg = self.top = None
         self.pending = self.current = self.serial = None
         self.buffer = self.attached = None
+        self.fresh_buffer = False
         self.acked = self.revoked = False
         self.unfocused = False
         self.frames = 0
@@ -82,6 +83,7 @@ class Window:
                 # in force. Any incompatible state hides it before the next ack.
                 if self.current != self.pending:
                     self.current = None
+                    self.fresh_buffer = False
                 self.acked = False
                 self.serial = None
             elif op == 1:  # close
@@ -140,6 +142,7 @@ class Window:
                     self.current = self.pending
                 if self.attached is not None:
                     self.buffer = self.buffers.get(self.attached)
+                    self.fresh_buffer = self.current == self.extent and self.buffer == self.extent
                     if self.buffer:
                         self.committed.add(self.attached)
                         self.frames += 1
@@ -242,47 +245,74 @@ def receive_offer(control, pid, display_inode):
 
 
 class Overlay:
-    """Bind one authenticated offer to one committed role. Revocation is final."""
+    """Pause on configuration changes. An invalid role or channel is permanent."""
 
     def __init__(self, layers, control, display_inode):
         self.layers = layers
         self.control = control
         self.display_inode = display_inode
         self.offer = None
+        self.last_id = 0
+        self.generation = 1  # initial empty scene
+        self.closed = False
         self.direct = self.renew = 0
         self.fallback = None
         self.reason = None
 
+    def scene(self, window, sid):
+        self.generation += 1
+        publish(self.layers, self.generation, sid, window.extent)
+
+    def pause(self, window, reason):
+        self.scene(window, 0)
+        # One control queue is shared during oldSwapchain hand-off. Never
+        # send a stop intended for the old driver to a replacement chain.
+        if reason != "new_swapchain":
+            self.control.sendall(struct.pack("=QQ", self.offer[0], 0))
+        self.offer = None
+        self.direct = self.renew = 0
+        self.reason = reason
+        self.fallback = window.frames
+        print("GFX_REVOKED", flush=True)
+
     def revoke(self, window, reason="exit"):
-        if self.fallback is None:
-            self.reason = reason
-            self.fallback = window.frames
-            self.control.close()  # the next present drains all leases and sees EOF
-            with contextlib.suppress(OSError):
-                publish(self.layers, 3, 0, window.extent)
-            self.layers.close()  # per-buffer alpha is zero even on a dropped stream
-            print("GFX_REVOKED", flush=True)
+        if self.closed:
+            return
+        self.closed = True
+        self.reason = reason
+        self.fallback = window.frames
+        self.direct = 0
+        self.control.close()
+        with contextlib.suppress(OSError):
+            self.scene(window, 0)
+        self.layers.close()  # per-buffer alpha is zero even on a dropped stream
+        print("GFX_REVOKED", flush=True)
 
     def update(self, window, pid, ready, now):
-        if self.fallback is not None:
+        if self.closed:
             return
         try:
             if self.layers in ready or window.revoked:
                 self.revoke(window, "metadata_eof" if self.layers in ready else "unsupported_role")
                 return
             if self.control in ready:
+                offer = receive_offer(self.control, pid, self.display_inode)
+                if offer[0] <= self.last_id:
+                    raise ValueError("stale_offer")
                 if self.direct:
-                    self.revoke(window, "new_swapchain")
-                    return
-                self.offer = receive_offer(self.control, pid, self.display_inode)
-            if (not self.offer or not window.visible() or self.offer[1] != window.surface
+                    self.pause(window, "new_swapchain")
+                self.offer = offer
+                self.last_id = offer[0]
+            if (not self.offer or not window.visible() or not window.fresh_buffer
+                    or self.offer[1] != window.surface
                     or self.offer[2] != window.current or self.offer[3] not in window.committed):
                 if self.direct:
-                    self.revoke(window, "deactivated" if window.unfocused else "geometry_changed")
+                    self.pause(window, "deactivated" if window.unfocused else "geometry_changed")
                 return
             if now >= self.renew:
                 if not self.direct:
-                    publish(self.layers, 2, self.offer[0], window.current)
+                    self.scene(window, self.offer[0])
+                    self.fallback = self.reason = None
                     self.direct = now
                     print("GFX_ACTIVE", *window.current, window.frames, flush=True)
                 self.control.sendall(struct.pack("=QQ", self.offer[0], time.monotonic_ns()))
@@ -379,10 +409,11 @@ def run(args):
         overlay = Overlay(layers, control, display_inode)
         stack.callback(overlay.revoke, window)
         covered = 0
+        recovering = resumed = None
         reported_map = False
         while child.poll() is None:
             watches = [client, upstream]
-            if overlay.fallback is None:
+            if not overlay.closed:
                 watches.extend((layers, control))
             ready = select.select(watches, [], [], 0.1)[0]
             if upstream in ready and not events.relay(upstream, client):
@@ -398,6 +429,22 @@ def run(args):
                 print("GFX_MAPPED", *window.extent, flush=True)
                 reported_map = True
             overlay.update(window, child.pid, ready, now)
+            if recovering is not None:
+                if overlay.closed or (resumed is not None and not overlay.direct):
+                    raise ValueError("recovery_lost")
+                if now - recovering >= 32:
+                    raise ValueError("recovery_timeout")
+                if overlay.direct:
+                    if resumed is None:
+                        resumed = window.frames
+                        print("GFX_RESUMED", resumed, flush=True)
+                    elif not os.path.lexists(checkpoint.path):
+                        # Android removed its ack after observing new AHB frames.
+                        # Unwind the stack before announcing successful exit.
+                        stack.close()
+                        print("GFX_WINDOW_OK", frames, flush=True)
+                        return 0
+                continue
             if checkpoint and overlay.fallback is not None and not covered:
                 raise ValueError("early_" + overlay.reason)
             if args.exercise and overlay.direct and not covered and now >= overlay.direct + 3:
@@ -415,6 +462,12 @@ def run(args):
                     raise ValueError("focus_" + overlay.reason)
                 frames = window.frames - overlay.fallback
                 if checkpoint.observe(frames, now):
+                    if args.recover:
+                        recovering = now
+                        stop(terminal)
+                        print("GFX_UNCOVERED", frames, flush=True)
+                        continue
+                    stack.close()
                     print("GFX_WINDOW_OK", frames, flush=True)
                     return 0
         if args.exercise:
@@ -426,10 +479,13 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exercise", metavar="ACK_NAME", help="W04 instrumentation checkpoint")
+    parser.add_argument("--recover", action="store_true", help="also wait for a live AHB recovery ack")
     parser.add_argument("width", type=int)
     parser.add_argument("height", type=int)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
+    if options.recover and not options.exercise:
+        parser.error("--recover requires --exercise")
     if not options.command or not all(0 < v <= 4096 for v in (options.width, options.height)):
         parser.error("expected output dimensions and a Wayland command")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(124))
@@ -439,6 +495,7 @@ if __name__ == "__main__":
         # Only allow fixed failure labels. Never serialize paths or protocol data.
         label = str(error) if isinstance(error, ValueError) else ""
         if not re.fullmatch(r"directory|peer|descriptors|packet|ack_name|early_ack|ack_timeout|bad_ack|"
+                            r"recovery_lost|recovery_timeout|"
                             r"terminal_exit|client_exit|(?:early|focus)_(?:metadata_eof|unsupported_role|"
                             r"new_swapchain|deactivated|geometry_changed|control_failed)", label):
             label = type(error).__name__
