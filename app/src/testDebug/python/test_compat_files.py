@@ -1,4 +1,4 @@
-"""Offline OCX1 checks. Use the same Linux ARM64 binaries as test_compat_native.py."""
+"""Offline OCX1/OCP1 checks. Use the same Linux ARM64 binaries as test_compat_native.py."""
 
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -22,8 +22,41 @@ def command(line):
     return struct.pack(">I", len(line)) + line
 
 
+def project(name, records=None):
+    if records is None:
+        return struct.pack(">3I", 0x4f435031, len(name), 0xffffffff) + name
+    body = bytearray([len(records)])
+    for parent, leaf, data in records:
+        size = 0xffffffff if data is None else len(data)
+        body.extend(struct.pack(">BBI", parent, len(leaf), size))
+        body.extend(leaf)
+        body.extend(data or b"")
+    return struct.pack(">3I", 0x4f435031, len(name), len(body)) + name + body
+
+
+def unpack(body):
+    parents = [b""]
+    files = {}
+    pos = 1
+    for _ in range(body[0]):
+        parent, n, size = struct.unpack_from(">BBI", body, pos)
+        pos += 6
+        path = parents[parent] + body[pos:pos+n]
+        pos += n
+        if path in files:
+            raise ValueError("duplicate entry")
+        parents.append(path + b"/" if size == 0xffffffff else None)
+        files[path] = None
+        if size != 0xffffffff:
+            files[path] = body[pos:pos+size]
+            pos += size
+    if pos != len(body):
+        raise ValueError("incomplete snapshot")
+    return files
+
+
 @unittest.skipUnless(BIN_DIR and sys.platform == "linux", "needs local arm64 debug ELF targets on Linux")
-class CompatFilesTest(unittest.TestCase):
+class CompatSessionCase(unittest.TestCase):
     def setUp(self):
         self.shell = Path(BIN_DIR).resolve() / "liborchestella_compat.so"
         work = tempfile.TemporaryDirectory()
@@ -32,9 +65,9 @@ class CompatFilesTest(unittest.TestCase):
         self.home = self.base / "compat-lab-v1" / "home"
         self.assertEqual(self.session(transfer()), [(0, b"")])
 
-    def session(self, *frames, rc=0):
+    def session(self, *frames, rc=0, preexec_fn=None):
         process = subprocess.run([self.shell], cwd=self.base, env={}, input=b"".join(frames),
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, preexec_fn=preexec_fn)
         self.assertEqual(process.returncode, rc, process.stderr)
         if rc:
             return
@@ -51,6 +84,8 @@ class CompatFilesTest(unittest.TestCase):
         self.assertEqual(results.pop(0)[0], 0)
         return results
 
+
+class CompatFilesTest(CompatSessionCase):
     def test_binary_round_trip_and_linux_tools_are_independent_of_cwd(self):
         data = bytes(range(256)) * 255 + b"OCS1\0\xff\r\n" + bytes(248)
         self.assertEqual(len(data), 65536)
@@ -103,6 +138,133 @@ class CompatFilesTest(unittest.TestCase):
         winner = (b"a", b"b")[statuses.index(0)]
         self.assertEqual(self.session(transfer(b"race")), [(0, winner * 65536)])
         self.assertEqual(list(self.home.iterdir()), [self.home / "race"])
+
+
+class CompatProjectsTest(CompatSessionCase):
+    def test_template_and_editor_share_the_terminal_tree(self):
+        script = b"lua src/main.lua < data/input.txt > result.txt\nwc -c result.txt\n"
+        lua = b"print(input():upper())\n"
+        records = [(0, b"src", None), (0, b"data", None), (2, b"input.txt", b"hello"),
+                   (1, b"main.lua", lua), (0, b"run.sh", script), (0, b"empty", None),
+                   (0, b".gitignore", b"result.txt\n"), (1, b".editorconfig", b"")]
+        guest_root = self.session(command(b"pwd"))[0][1] + b"/Demo"
+        path = guest_root + b"/src/edited.lua"
+        source = b"print(6*7)"
+        edit = struct.pack(">3I", 0x4f434631, len(path), len(source)) + path + source
+        replies = self.session(
+            command(b"cd /tmp"), project(b"Demo", records), project(b"Demo"), transfer(),
+            command(b"pwd"), command(b"cd " + guest_root), command(b"wc -c data/input.txt"),
+            command(b"sh run.sh"), command(b"cat result.txt"), command(b"cd src"),
+            edit, command(b"lua edited.lua > answer"), project(b"Demo"), command(b"pwd"),
+        )
+        self.assertEqual([rc for rc, _ in replies], [0] * len(replies), replies)
+        before = {b"src": None, b"data": None, b"data/input.txt": b"hello", b"src/main.lua": lua,
+                  b"run.sh": script, b"empty": None, b".gitignore": b"result.txt\n", b"src/.editorconfig": b""}
+        self.assertEqual(unpack(replies[2][1]), before)  # nothing auto-executed
+        self.assertEqual([data for _, data in replies[3:10]], [b"", b"/tmp", b"", b"5\n", b"6\n", b"HELLO\n", b""])
+        self.assertEqual(unpack(replies[12][1]),
+                         {**before, b"result.txt": b"HELLO\n", b"src/edited.lua": source, b"src/answer": b"42\n"})
+        self.assertEqual(replies[-1][1], guest_root + b"/src")
+        self.assertEqual(self.session(project(b"Demo")), [replies[12]])  # persistent after reconnect
+
+    def test_exact_limits_include_directories_and_binary_bytes(self):
+        data = bytes(range(256)) * 256
+        records = [(i, b"d" * 60, None) for i in range(5)]
+        records += [(5, bytes([i]) * 60, data if i < 68 else b"") for i in range(65, 91)]
+        records += [(0, str(i).encode().zfill(60), None) for i in range(64 - len(records))]
+        root = b"x" * 60
+        created, snapshot, pwd = self.session(project(root, records), project(root), command(b"pwd"))
+        self.assertEqual((created, snapshot[0], pwd), ((0, b""), 0, (0, b"/home")))
+        self.assertEqual(len(snapshot[1]), 1 + 64 * 66 + 196608)
+        entries = unpack(snapshot[1])
+        self.assertEqual(len(entries), 64)
+        self.assertEqual(entries[(b"d" * 60 + b"/") * 5 + b"B" * 60], data)
+        self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(0, b""), (0, b"\x00")])
+
+    def test_invalid_packets_never_publish_or_desynchronize(self):
+        bad = [b"", b".", b"..", b".git", b".ssh", b".env", b".config", b"a..b", b"a.", b"a/b",
+               b"a\\b", b"x\nid", b"x\0y", b"d" * 61, b"-a", b"\xff", b"/tmp", b"../escape", b"x > y"]
+        rejected = [project(name, []) for name in bad + [b".gitignore", b".editorconfig"]]
+        rejected += [project(b"p", [(0, b"dir", None), (1, name, b"")]) for name in bad]
+        for records in (
+            [(1, b"self", None)], [(2, b"child", b""), (0, b"late", None)],
+            [(0, b"regular", b""), (1, b"child", b"")],
+            [(0, b"file", None), (0, b"file", b"")], [(0, b"ReadMe", b""), (0, b"README", None)],
+            [(i, b"dir", None) for i in range(7)], [(0, str(i).encode(), b"") for i in range(65)],
+            [(0, b"file", bytes(65537))], [(0, str(i).encode(), bytes(49153)) for i in range(4)],
+        ):
+            rejected.append(project(b"p", records))
+        valid = project(b"p", [(0, b"one", b"1")])
+        rejected.extend([valid[:13] + bytes([count]) + valid[14:] for count in (0, 2)])
+        for status, data in self.session(*rejected):
+            self.assertNotEqual(status, 0)
+            self.assertEqual(data, b"")
+        for frame in (valid[:-1], valid[:11], struct.pack(">3I", 0x4f435031, 1, 200834)):
+            self.session(frame, rc=2)
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.home.parent.iterdir()), ["etc", "home", "tmp"])
+
+    def test_no_replacement_and_no_partial_snapshot_of_unsafe_tree(self):
+        other = self.base / "other"
+        other.mkdir()
+        (other / "keep").write_bytes(b"keep")
+        (self.home / "link").symlink_to(other)
+        (self.home / "file").touch()
+        root = self.home / "project"
+        root.mkdir()
+        (root / "good").touch()
+        (root / "sub").mkdir()
+        for name in (b"link", b"file", b"project", b"Project"):
+            self.assertEqual(self.session(project(name, [(0, b"keep", b"bad")])), [(4, b"")])
+        for name in (b"link", b"file", b"../other", b"/tmp", b".env", b"Project"):
+            status, data = self.session(project(name))[0]
+            self.assertNotEqual(status, 0)
+            self.assertEqual(data, b"")
+        bad = root / "sub" / "bad"
+        for make in (lambda: bad.symlink_to(other), lambda: bad.symlink_to(other / "keep"),
+                     lambda: bad.hardlink_to(other / "keep"), lambda: os.mkfifo(bad),
+                     lambda: bad.write_bytes(bytes(65537))):
+            make()
+            status, data = self.session(project(b"project"))[0]
+            self.assertNotEqual(status, 0)
+            self.assertEqual(data, b"")
+            bad.unlink()
+        for name in (".env", ".git", ".ssh", "a..b", "x\ny", "GOOD"):
+            (root / name).mkdir()
+            self.assertEqual(self.session(project(b"project")), [(2, b"")])
+            (root / name).rmdir()
+        self.assertEqual((other / "keep").read_bytes(), b"keep")
+        self.assertEqual(self.session(project(b"project"))[0][0], 0)
+        for i in range(63):
+            (root / str(i)).touch()
+        self.assertEqual(self.session(project(b"project")), [(5, b"")])
+
+    def test_concurrent_sessions_publish_one_complete_project(self):
+        def send(byte):
+            return self.session(project(b"race", [(0, b"dir", None), (1, b"x", byte * 65536),
+                                                   (0, b"y", byte * 65536)]))[0][0]
+
+        with ThreadPoolExecutor(2) as pool:
+            statuses = list(pool.map(send, (b"a", b"b")))
+        self.assertEqual(sorted(statuses), [0, 4])
+        winner = (b"a", b"b")[statuses.index(0)] * 65536
+        self.assertEqual(unpack(self.session(project(b"race"))[0][1]),
+                         {b"dir": None, b"dir/x": winner, b"y": winner})
+        self.assertEqual(sorted(p.name for p in self.home.parent.iterdir()), ["etc", "home", "tmp"])
+
+    def test_staging_failure_cleans_only_this_transfer_and_allows_retry(self):
+        import resource
+
+        def limit_fds():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+
+        records = [(0, b"file", b"sample")] + [(0, str(i).encode(), None) for i in range(63)]
+        frame = project(b"p", records)
+        replies = self.session(transfer(b"prior", b"keep"), frame, transfer(b"prior"), preexec_fn=limit_fds)
+        self.assertEqual(replies, [(0, b""), (1, b""), (0, b"keep")])
+        self.assertEqual(list(self.home.iterdir()), [self.home / "prior"])
+        self.assertEqual(sorted(p.name for p in self.home.parent.iterdir()), ["etc", "home", "tmp"])
+        self.assertEqual(self.session(frame), [(0, b"")])
 
 
 if __name__ == "__main__":
