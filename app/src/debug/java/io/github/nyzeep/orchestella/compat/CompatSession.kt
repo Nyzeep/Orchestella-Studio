@@ -1,6 +1,8 @@
 package io.github.nyzeep.orchestella.compat
 
 import android.content.Context
+import io.github.nyzeep.orchestella.ProjectProblem
+import io.github.nyzeep.orchestella.ProjectTarget
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -77,6 +79,32 @@ class CompatSession(context: Context) : Closeable {
         return exchange(child, frame, System.nanoTime(), framed = true)
     }
 
+    internal fun projectTarget(onDisconnect: () -> Unit): ProjectTarget {
+        val owner = process.get()
+        return CompatProjectTarget(
+            connected = {
+                val same = owner != null && process.get() === owner && !closed.get()
+                if (same && !owner.isAlive) {
+                    onDisconnect()
+                    false
+                } else same
+            },
+        ) { frame, snapshot ->
+            // Serialize a complete OCP1 exchange with terminal, editor and OCX1 traffic.
+            synchronized(this) {
+                if (owner == null || process.get() !== owner || closed.get() || Thread.currentThread().isInterrupted) {
+                    throw ProjectProblem("轻量会话已更换或操作已取消，请重新打开项目。")
+                }
+                try {
+                    exchange(owner, frame, System.nanoTime(), framed = true, projectSnapshot = snapshot)
+                } catch (_: IOException) {
+                    onDisconnect()
+                    throw ProjectProblem("轻量会话已断开。请点按「重连」，用 ls /home 检查项目后再试。")
+                }
+            }
+        }
+    }
+
     @Synchronized
     @Throws(IOException::class)
     fun execute(command: String): CompatResult {
@@ -92,6 +120,7 @@ class CompatSession(context: Context) : Closeable {
         bytes: ByteArray?,
         startNs: Long,
         framed: Boolean = false,
+        projectSnapshot: Boolean = false,
     ): CompatProtocol.Reply {
         val done = AtomicBoolean()
         val timeout = watchdog.schedule({
@@ -105,7 +134,7 @@ class CompatSession(context: Context) : Closeable {
                     flush()
                 }
             }
-            val result = CompatProtocol.readReply(DataInputStream(child.inputStream), startNs)
+            val result = CompatProtocol.readReply(DataInputStream(child.inputStream), startNs, projectSnapshot)
             if (!done.compareAndSet(false, true)) throw IOException("Session timed out")
             cwd = result.cwd
             return result
@@ -159,12 +188,13 @@ internal object CompatProtocol {
     fun read(input: DataInputStream, startNs: Long, preserveOutput: Boolean = false): CompatResult =
         readReply(input, startNs).text(preserveOutput)
 
-    fun readReply(input: DataInputStream, startNs: Long): Reply {
+    fun readReply(input: DataInputStream, startNs: Long, projectSnapshot: Boolean = false): Reply {
         if (input.readInt() != MAGIC) throw IOException("Unknown session protocol")
         val code = input.readInt()
         val cwdSize = input.readInt()
         val size = input.readInt()
-        if (code !in 0..255 || cwdSize !in 1..1023 || size !in 0..CompatFiles.LIMIT) {
+        val limit = if (projectSnapshot && code == 0) CompatProjectTarget.MAX_BODY else CompatFiles.LIMIT
+        if (code !in 0..255 || cwdSize !in 1..1023 || size !in 0..limit) {
             throw IOException("Invalid session frame")
         }
         val cwd = ByteArray(cwdSize).also { input.readFully(it) }.toString(Charsets.UTF_8)

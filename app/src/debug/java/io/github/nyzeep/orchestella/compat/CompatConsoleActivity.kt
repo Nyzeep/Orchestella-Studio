@@ -27,6 +27,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.withResumed
 import io.github.nyzeep.orchestella.CompatTerminalPane
 import io.github.nyzeep.orchestella.PhoneDocuments
+import io.github.nyzeep.orchestella.ProjectTarget
+import io.github.nyzeep.orchestella.ProjectWorkspace
 import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
@@ -52,12 +54,22 @@ class CompatConsoleActivity : ComponentActivity() {
     private val createDocument = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { console.documentResult(it, exporting = true) }
+    private val projects = ProjectWorkspace(this)
 
-    internal fun showFiles() {
+    internal fun showFiles(directProjects: Boolean = false) {
         if (!console.ready || console.editing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
         WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
-        PhoneDocuments.show(this, "文件保存在 /home，每个最多 64 KiB。导入不会覆盖或运行文件。",
-            console::importFile, console::listFiles)
+        val target = console.projectTarget()
+        if (directProjects) {
+            projects.show(target)
+            return
+        }
+        PhoneDocuments.show(
+            this, "文件和项目保存在 /home。单个文件最多 64 KiB。导入不会覆盖或运行文件。",
+            console::importFile, console::listFiles,
+            onProjects = { projects.show(target) },
+            onUsb = { projects.usb(target) },
+        )
     }
 
     private fun launchPicker(request: FileStep.Picker) {
@@ -71,9 +83,10 @@ class CompatConsoleActivity : ComponentActivity() {
     }
 
     internal fun handleTerminalInput(event: CompatLineEditor.Event) {
-        if (event is CompatLineEditor.Submit && event.command.trim() == "files") {
+        val command = (event as? CompatLineEditor.Submit)?.command?.trim()
+        if (command == "files" || command == "projects") {
             console.redraw()
-            showFiles()
+            showFiles(directProjects = command == "projects")
             return
         }
         console.handle(event, ::finish) {
@@ -193,6 +206,18 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         session.close()
         disconnected = true
         buffer.notice("轻量会话已断开，请点按「重连」。")
+    }
+
+    fun projectTarget(): ProjectTarget {
+        val owner = session
+        return owner.projectTarget {
+            viewModelScope.launch {
+                if (session === owner && !disconnected) {
+                    disconnect()
+                    redraw()
+                }
+            }
+        }
     }
 
     fun importFile() {
@@ -419,6 +444,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                     buffer.finish(if (command?.trim() == "help" && result.exitCode == 0) {
                         result.copy(output = result.output +
                             "\nfiles 从手机导入或导出 /home 文件（最多 64 KiB）" +
+                            "\nprojects 管理项目目录和开发模板。先 cd 到项目目录，再运行可信脚本。" +
                             "\nedit [文件] 编辑文本、.lua 或 .sh 脚本\nvkview 打开 Vulkan 视图 · clear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result

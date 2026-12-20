@@ -69,7 +69,7 @@ internal class CompatTerminalPane(
         keys.setCommandEntryAction(::commandEntry)
         dock.addView(keys, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         files.text = "文件"
-        files.contentDescription = "文件，导入或导出轻量 Linux 文件"
+        files.contentDescription = "文件，导入导出、项目目录、开发模板和 USB 设备"
         files.setOnClickListener { activity.showFiles() }
         script.setOnClickListener { if (model.disconnected) model.retry() else model.edit() }
         script.setOnLongClickListener { showActions(); true }
