@@ -5,81 +5,112 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import androidx.appcompat.app.AppCompatActivity
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
+import android.view.WindowManager
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
-import io.github.nyzeep.orchestella.ShizukuClientDialog
-import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
-import io.github.nyzeep.orchestella.ui.oe3.tokens.LocalOe3PageBottomPadding
+import io.flutter.FlutterInjector
+import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineGroup
+import io.flutter.embedding.engine.dart.DartExecutor
+import io.github.nyzeep.orchestella.OrchestellaApplication
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardController
-import io.github.nyzeep.orchestella.ui.screens.wizard.WizardScreen
-import io.github.nyzeep.orchestella.ui.theme.ThemeApplier
-import io.github.nyzeep.orchestella.ui.shell.setOe3HostContent
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 
-/** Purpose-scoped, non-exported installer; it never starts or switches the legacy shell. */
-class NativeInstallActivity : AppCompatActivity() {
+/** A private Flutter surface. Only the retained Android controller can commit an instance. */
+class NativeInstallActivity : FlutterFragmentActivity() {
     private lateinit var session: Session
+    private var engine: FlutterEngine? = null
+    private var bridge: InstallWizardChannel? = null
+    private val folder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (::session.isInitialized && session.picker == "folder") {
+            session.picker = null
+            session.controller.onSharedDirPicked(uri)
+            bridge?.refresh()
+        }
+    }
+    private val archive = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (::session.isInitialized && session.picker == "archive") {
+            session.picker = null
+            session.controller.onLocalRootfsPicked(uri)
+            bridge?.refresh()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        ThemeApplier.prepare(this)
         super.onCreate(savedInstanceState)
         val distro = intent.getStringExtra(DISTRO)
         val id = intent.getStringExtra(REQUEST)
         if (id.isNullOrBlank() || distro.isNullOrBlank() || !WizardController.isKnownWizardDistro(distro)) {
-            setResult(Activity.RESULT_FIRST_USER, Intent().putExtra(REQUEST, id))
-            finish()
+            closeInstaller(Activity.RESULT_FIRST_USER)
             return
         }
-        val draft = savedInstanceState?.getBundle(DRAFT)?.let { b ->
-            b.keySet().mapNotNull { k -> b.getString(k)?.let { k to it } }.toMap()
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        val palette = ThemeStore(this).resolve()
+        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(palette.background))
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !palette.isDark
+            isAppearanceLightNavigationBars = !palette.isDark
         }
         session = ViewModelProvider(this)[Session::class.java]
-        session.open(distro, draft)
-        // The host owns the wallpaper/gradient, user radius, font, surface opacity
-        // and system bars. OeScaffold already reserves the status bar once.
-        setOe3HostContent {
-            LaunchedEffect(session.createdId) {
-                session.createdId?.let { created ->
-                    setResult(Activity.RESULT_OK, Intent().putExtra(REQUEST, id).putExtra(INSTANCE, created))
-                    finish()
-                }
+        session.open(distro, savedInstanceState)
+        session.onCreated = { closeInstaller(Activity.RESULT_OK, it) }
+        if (session.createdId != null) closeInstaller(Activity.RESULT_OK, session.createdId) else attachBridge()
+    }
+
+    override fun provideFlutterEngine(context: Context): FlutterEngine {
+        val group = (application as OrchestellaApplication).getFlutterEngineGroup()
+        val entry = DartExecutor.DartEntrypoint(FlutterInjector.instance().flutterLoader().findAppBundlePath(), "installMain")
+        return group.createAndRunEngine(FlutterEngineGroup.Options(context).setDartEntrypoint(entry))
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        engine = flutterEngine
+        // Restored fragments can attach synchronously inside super.onCreate().
+        attachBridge()
+    }
+
+    private fun attachBridge() {
+        val messenger = engine?.dartExecutor?.binaryMessenger ?: return
+        if (!::session.isInitialized || bridge != null || isFinishing) return
+        bridge = InstallWizardChannel(this, messenger, session, pick = { kind ->
+            session.picker = kind
+            try {
+                if (kind == "folder") folder.launch(null) else archive.launch(arrayOf("*/*"))
+            } catch (failure: RuntimeException) {
+                session.picker = null
+                throw failure
             }
-            LaunchedEffect(session.showAuthorization) {
-                if (session.showAuthorization) {
-                    session.showAuthorization = false
-                    ShizukuClientDialog().show(supportFragmentManager, "installer-auth")
-                }
-            }
-            CompositionLocalProvider(LocalOe3PageBottomPadding provides 12.dp) {
-                WizardScreen(
-                    controller = session.controller,
-                    modifier = Modifier
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-                        .imePadding(),
-                    onExit = {
-                        setResult(Activity.RESULT_CANCELED, Intent().putExtra(REQUEST, id))
-                        finish()
-                    },
-                    onLeaveSubmission = {
-                        setResult(Activity.RESULT_FIRST_USER, Intent().putExtra(REQUEST, id))
-                        finish()
-                    },
-                )
-            }
-        }
+        }, leave = { uncertain ->
+            closeInstaller(if (uncertain) Activity.RESULT_FIRST_USER else Activity.RESULT_CANCELED)
+        })
+    }
+
+    private fun closeInstaller(code: Int, instanceId: String? = null) {
+        if (isFinishing || isDestroyed) return
+        setResult(code, Intent().putExtra(REQUEST, intent.getStringExtra(REQUEST)).putExtra(INSTANCE, instanceId))
+        finish()
+    }
+
+    override fun onStop() {
+        bridge?.stopAuthorization()
+        super.onStop()
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        bridge?.detach()
+        bridge = null
+        engine = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onDestroy() {
+        if (::session.isInitialized) session.onCreated = null
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(out: Bundle) {
@@ -87,20 +118,36 @@ class NativeInstallActivity : AppCompatActivity() {
             val draft = Bundle()
             session.controller.saveDraft().forEach { (key, value) -> draft.putString(key, value) }
             out.putBundle(DRAFT, draft)
+            out.putString("picker", session.picker)
+            out.putString("editor", session.editor)
         }
         super.onSaveInstanceState(out)
     }
 
     class Session(private val app: Application) : AndroidViewModel(app) {
         lateinit var controller: WizardController
-        var createdId by mutableStateOf<String?>(null)
-        var showAuthorization by mutableStateOf(false)
-        fun open(distro: String, draft: Map<String, String>?) {
+        var createdId: String? = null
+        var onCreated: ((String) -> Unit)? = null
+        var showClient = false
+        var picker: String? = null
+        var editor: String? = null
+
+        fun open(distro: String, saved: Bundle?) {
             if (::controller.isInitialized) return
+            picker = saved?.getString("picker")
+            editor = saved?.getString("editor")
+            val draft = saved?.getBundle(DRAFT)?.let { b ->
+                b.keySet().mapNotNull { k -> b.getString(k)?.let { k to it } }.toMap()
+            }
             controller = WizardController(app, distro, WizardController.Callbacks(
-                onCreated = { createdId = it }, onShowShizukuClient = { showAuthorization = true },
+                onCreated = {
+                    createdId = it
+                    onCreated?.invoke(it)
+                },
+                onShowShizukuClient = { showClient = true },
             ), draft)
         }
+
         override fun onCleared() {
             if (::controller.isInitialized) controller.dispose()
         }
