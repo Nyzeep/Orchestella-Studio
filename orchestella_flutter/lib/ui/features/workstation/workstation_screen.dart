@@ -77,6 +77,51 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
   final _movingTabScrolls = <ScrollableState>{};
   FocusNode? _subpageTriggerFocus;
   FocusNode? _lastScrolledFocus;
+  String? _terminalPage;
+  bool _leavingTerminalPage = false;
+  late final AppLifecycleListener _lifecycle;
+
+  Future<void> _refreshOnResume() async {
+    if (!mounted || widget.viewModel.hasOpenSubpage) return;
+    try {
+      await widget.viewModel.getAppSettings();
+    } on Exception {
+      // The previously verified settings remain usable while the host resumes.
+    }
+  }
+
+  Future<void> _openTerminalPage() async {
+    const entry = MethodChannel('orchestella/workspace_entry/v1');
+    try {
+      final route = await entry.invokeListMethod<String?>('initial');
+      if (!mounted || route == null || route.length != 2) return;
+      final vm = widget.viewModel;
+      final page = route.first;
+      final id = route.last;
+      if (vm.hasOpenSubpage || vm.detailSheetOpen) return;
+      if (page != 'system' &&
+          !(page == 'guest_features' && id != null && id.isNotEmpty)) {
+        return;
+      }
+      _terminalPage = page;
+      vm.openSettingsSubpage(page!, instanceId: id);
+    } on MissingPluginException {
+      // A stand-alone Flutter session has no Android terminal to return to.
+    } on PlatformException {
+      // Leave the normal workstation available.
+    }
+  }
+
+  void _closeSettings() {
+    if (_leavingTerminalPage) return;
+    if (_terminalPage != null &&
+        widget.viewModel.settingsSubpage == _terminalPage) {
+      _leavingTerminalPage = true;
+      SystemNavigator.pop();
+      return;
+    }
+    widget.viewModel.closeSettingsSubpage();
+  }
 
   @override
   void initState() {
@@ -85,6 +130,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     widget.viewModel.addListener(_syncGlassTier);
     _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
     FocusManager.instance.addListener(_onPrimaryFocusChanged);
+    _lifecycle = AppLifecycleListener(onResume: _refreshOnResume);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _openTerminalPage();
+    });
   }
 
   bool _isDescendantOf(FocusNode node, FocusScopeNode scope) {
@@ -220,7 +269,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     } else if (vm.wizardOpen) {
       vm.closeWizard();
     } else if (vm.settingsSubpage != null) {
-      vm.closeSettingsSubpage();
+      _closeSettings();
     } else if (vm.detailInstanceId != null) {
       vm.closeInstanceDetail();
     }
@@ -259,6 +308,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     FocusManager.instance.removeListener(_onPrimaryFocusChanged);
     _tabBodyFocusScope.dispose();
     _hostController.removeListener(_syncHostCapDowngrade);
@@ -290,7 +340,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
               } else if (vm.wizardOpen) {
                 vm.closeWizard();
               } else if (vm.settingsSubpage != null) {
-                vm.closeSettingsSubpage();
+                _closeSettings();
               } else if (vm.detailInstanceId != null) {
                 vm.closeInstanceDetail();
               } else if (vm.detailSheetOpen) {
@@ -358,7 +408,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                   'system' => SettingsSubScreen(
                                     key: const ValueKey('settings_sub_screen'),
                                     viewModel: vm,
-                                    onClose: vm.closeSettingsSubpage,
+                                    onClose: _closeSettings,
                                   ),
                                   'guest_features' => GuestFeaturesScreen(
                                     key: const ValueKey(
@@ -366,7 +416,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                     ),
                                     viewModel: vm,
                                     instanceId: vm.settingsInstanceId,
-                                    onClose: vm.closeSettingsSubpage,
+                                    onReturnToTerminal:
+                                        _terminalPage == 'guest_features'
+                                        ? _closeSettings
+                                        : null,
+                                    onClose: _closeSettings,
                                   ),
                                   'compat' => CompatExplanationScreen(
                                     key: const ValueKey(

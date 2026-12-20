@@ -69,11 +69,13 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private lateinit var instanceStore: InstanceLifecycle.FileStore
     private var bridgeController: FlutterWorkspaceController? = null
     private var flutterApi: OrchestellaFlutterApi? = null
+    private var entryChannel: MethodChannel? = null
     private var recentChannel: MethodChannel? = null
     private var compatChannel: MethodChannel? = null
     private var lanSshChannel: LanSshServer.Binding? = null
     private var dockerServices: DockerServiceChannel? = null
     private var aboutChannel: AboutChannel? = null
+    private var guestDesktopChannel: GuestDesktopChannel? = null
     @Volatile
     private var pendingExportInstanceId: String? = null
 
@@ -483,6 +485,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         ensureHostStoresInitialized(null)
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        entryChannel = WorkstationRoute.attach(messenger, this)
         aboutChannel = AboutChannel(this, messenger)
         if (io.github.nyzeep.orchestella.BuildConfig.DEBUG) {
             val console = Intent().setClassName(this, "io.github.nyzeep.orchestella.compat.CompatConsoleActivity")
@@ -556,6 +559,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             onRestartRequested = ::delegateInstanceRestart,
             onImportArchiveRequested = ::launchArchiveImporter,
         )
+        guestDesktopChannel = GuestDesktopChannel(this, messenger, instanceStore) { id ->
+            port.readGuestFeatures(id).takeIf { page ->
+                page.instanceId == id && page.features.any { it.profileId == "dev-toolchain" && it.available }
+            }?.toolchainCommand
+        }
         val controller = FlutterWorkspaceController(
             hostPort = port,
             nativeInstaller = ::openInstaller,
@@ -575,6 +583,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         // Results can still restore active identity after an engine recreation, but must never answer a detached channel.
+        entryChannel?.setMethodCallHandler(null)
+        entryChannel = null
         recentChannel?.setMethodCallHandler(null)
         recentChannel = null
         compatChannel?.setMethodCallHandler(null)
@@ -585,6 +595,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         dockerServices = null
         aboutChannel?.detach()
         aboutChannel = null
+        guestDesktopChannel?.detach()
+        guestDesktopChannel = null
         installHandoff.detachChannel()
         OrchestellaHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         bridgeController = null

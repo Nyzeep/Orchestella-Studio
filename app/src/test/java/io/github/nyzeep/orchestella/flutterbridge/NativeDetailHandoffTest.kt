@@ -3,10 +3,7 @@ package io.github.nyzeep.orchestella.flutterbridge
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import io.github.nyzeep.orchestella.InstanceDetailActivity
-import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
@@ -35,19 +32,22 @@ class NativeDetailHandoffTest {
                 val result = host.openLegacyRoute(route)
                 assertFalse("unexpected acceptance for '$route'", result.accepted)
                 assertFalse(result.completed)
-                assertEquals("INSTANCE_NOT_FOUND", result.errorCode)
+                assertEquals("ROUTE_RETIRED", result.errorCode)
+                assertNull(host.readInstanceDetail(route.substringAfter(':', "")))
                 assertNull(shadowOf(activity).nextStartedActivity)
             }
         }
     }
 
     class UnavailableActivity : Activity() {
+        var dispatches = 0
         override fun startActivity(intent: Intent) {
+            dispatches++
             throw ActivityNotFoundException("no handler")
         }
     }
 
-    @Test fun rejectedDispatchDoesNotClaimTheDetailWasOpened() {
+    @Test fun retiredRouteNeverAttemptsDispatchEvenForStoredInstances() {
         Robolectric.buildActivity(UnavailableActivity::class.java).setup().use { source ->
             val activity = source.get()
             val files = activity.filesDir.toPath()
@@ -57,11 +57,12 @@ class NativeDetailHandoffTest {
             val result = port(activity, store).openLegacyRoute("instance_detail:${instance.id()}")
             assertFalse(result.accepted)
             assertFalse(result.completed)
-            assertEquals("DETAIL_UNAVAILABLE", result.errorCode)
+            assertEquals("ROUTE_RETIRED", result.errorCode)
+            assertEquals(0, activity.dispatches)
         }
     }
 
-    @Test fun selectedSecondInstanceActuallyRendersInNativeDetail() {
+    @Test fun flutterDetailReadsOnlySelectedInstanceWithoutOpeningANativePage() {
         Robolectric.buildActivity(Activity::class.java).setup().use { source ->
             val activity = source.get()
             val files = activity.filesDir.toPath()
@@ -74,16 +75,15 @@ class NativeDetailHandoffTest {
             val selected = create("detail-second")
             assertNotEquals(first.id(), selected.id())
 
-            val outcome = port(activity, store).openLegacyRoute("instance_detail:${selected.id()}")
-            assertTrue(outcome.accepted)
-            val dispatched = requireNotNull(shadowOf(activity).nextStartedActivity)
-            assertEquals(InstanceDetailActivity::class.java.name, dispatched.component?.className)
-            Robolectric.buildActivity(InstanceDetailActivity::class.java, dispatched).create().start().visible().use {
-                val detail = it.get()
-                assertFalse("the target refused the selected identity", detail.isFinishing)
-                assertEquals("ID: ${selected.id()} · root@detail-second",
-                    detail.findViewById<TextView>(R.id.detail_instance_id).text.toString())
-            }
+            val host = port(activity, store)
+            val outcome = host.openLegacyRoute("instance_detail:${selected.id()}")
+            assertFalse(outcome.accepted)
+            assertEquals("ROUTE_RETIRED", outcome.errorCode)
+            val detail = requireNotNull(host.readInstanceDetail(selected.id()))
+            assertEquals(selected.id(), detail.summary.id)
+            assertEquals("detail-second", detail.summary.hostname)
+            assertEquals("root", detail.defaultUser)
+            assertNull(shadowOf(activity).nextStartedActivity)
         }
     }
 

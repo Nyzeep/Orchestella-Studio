@@ -1,7 +1,11 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/services/secondary_page_service.dart';
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
@@ -125,6 +129,8 @@ class _CompatExplanationScreenState extends State<CompatExplanationScreen> {
                                         ],
                                       ),
                                     ),
+                                  const SizedBox(height: 12),
+                                  const HostPreflight(),
                                   if (_sections.length > 1) ...[
                                     const SizedBox(height: 12),
                                     OpticalSurfaceCard(
@@ -167,6 +173,154 @@ class _CompatExplanationScreenState extends State<CompatExplanationScreen> {
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class HostPreflight extends StatefulWidget {
+  const HostPreflight({super.key});
+
+  @override
+  State<HostPreflight> createState() => _HostPreflightState();
+}
+
+class _HostPreflightState extends State<HostPreflight>
+    with WidgetsBindingObserver {
+  Map<String, dynamic>? _facts;
+  Map<String, dynamic>? _client;
+  String? _feedback;
+  int _epoch = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    secondaryPages.setMethodCallHandler(_changed);
+    unawaited(_read());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_read());
+    } else if (state == AppLifecycleState.paused) {
+      _epoch++;
+      _client = null;
+      _facts = null;
+      unawaited(_close());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    secondaryPages.setMethodCallHandler(null);
+    unawaited(_close());
+    super.dispose();
+  }
+
+  Future<void> _close() async {
+    try {
+      await secondaryPages.invokeMethod<void>('compat.close');
+    } on Exception {
+      // Engine teardown also retires any pending permission observer.
+    }
+  }
+
+  Future<void> _changed(MethodCall call) async {
+    if (mounted &&
+        _facts?['eligible'] == true &&
+        call.method == 'compat.changed') {
+      setState(() {
+        _client = Map<String, dynamic>.from(call.arguments as Map);
+        _feedback = null;
+      });
+    }
+  }
+
+  Future<void> _read() async {
+    final id = ++_epoch;
+    Map<String, dynamic>? data;
+    try {
+      data = await secondaryPages.invokeMapMethod<String, dynamic>(
+        'compat.read',
+      );
+    } on Exception {
+      // The explanatory sections remain available when preflight is unavailable.
+    }
+    if (!mounted || id != _epoch) return;
+    setState(() {
+      _facts = data;
+      if (data?['eligible'] != true) _client = null;
+    });
+  }
+
+  Future<void> _action(String name) async {
+    final id = _epoch;
+    try {
+      await secondaryPages.invokeMethod<void>('compat.$name');
+      if (!mounted || id != _epoch) return;
+      setState(() => _feedback = name == 'copy' ? '已复制 ADB 指令，未执行。' : null);
+    } on Exception {
+      if (!mounted || id != _epoch) return;
+      setState(() => _feedback = '操作未完成，请重新检查连接。');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final facts = _facts;
+    final client = _client;
+    return OpticalSurfaceCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (facts == null)
+            TextButton(onPressed: _read, child: const Text('检查本机虚拟化条件'))
+          else
+            OpticalDisclosure(
+              embedded: true,
+              icon: Icons.memory_outlined,
+              title: '本机虚拟化预检',
+              detail: facts['details'] as String,
+            ),
+          if (facts?['eligible'] == true) ...[
+            TextButton(
+              onPressed: () => _action('check'),
+              child: Text(client == null ? '检查 Shizuku 连接' : '重新检查连接'),
+            ),
+            if (client != null) ...[
+              Semantics(
+                liveRegion: true,
+                child: Text(client['status'] as String),
+              ),
+              const SizedBox(height: 8),
+              Text(facts!['boundary'] as String),
+              if (client['requestable'] == true)
+                OutlinedButton(
+                  onPressed: () => _action('request'),
+                  child: const Text('请求客户端授权'),
+                ),
+              TextButton(
+                onPressed: () => _action('manager'),
+                child: Text(
+                  client['missing'] == true ? '官方安装页面' : '打开 Shizuku',
+                ),
+              ),
+              TextButton(
+                onPressed: () => _action('setup'),
+                child: const Text('官方配对与启动指引'),
+              ),
+              TextButton(
+                onPressed: () => _action('copy'),
+                child: const Text('复制两条 ADB 授权命令'),
+              ),
+            ],
+            if (_feedback != null)
+              Semantics(liveRegion: true, child: Text(_feedback!)),
+          ],
         ],
       ),
     );

@@ -10,6 +10,7 @@
 #define FRAME_MAGIC 0x4f435331u  // OCS1
 #define FILE_REQUEST 0x4f434631u // OCF1
 #define TRANSFER_REQUEST 0x4f435831u // OCX1
+#define PROJECT_REQUEST 0x4f435031u // OCP1
 #define READ_REQUEST 0xffffffffu
 
 static char wc_path[4096];
@@ -41,14 +42,18 @@ static int read_all(char *p, unsigned n) {
 
 // Network byte order. Lengths frame binary output (including NULs), so cat
 // can never inject a command or fake the boundary of the next response.
-static int respond(int status) {
+static int respond_bytes(int status, const char *data, unsigned size) {
     unsigned cwd_size = length(cwd);
     uint32_t header[] = {
         __builtin_bswap32(FRAME_MAGIC), __builtin_bswap32(status),
-        __builtin_bswap32(cwd_size), __builtin_bswap32(used),
+        __builtin_bswap32(cwd_size), __builtin_bswap32(size),
     };
     return write_all(1, (const char *)header, sizeof(header)) == 0 &&
-           write_all(1, cwd, cwd_size) == 0 && write_all(1, output, used) == 0;
+           write_all(1, cwd, cwd_size) == 0 && write_all(1, data, size) == 0;
+}
+
+static int respond(int status) {
+    return respond_bytes(status, output, used);
 }
 
 static int describe_error(int rc) {
@@ -116,29 +121,49 @@ static int transfer_name(const char *name) {
     return 1;
 }
 
-static int list_directory(int fd, int for_transfer) {
+struct Directory {
     _Alignas(struct dirent64) char entries[4096];
+    long pos, count;
+};
+
+// A name remains valid until the next call. All directory consumers check
+// the record boundary and skip only the two kernel navigation entries.
+static int next_name(int fd, struct Directory *d, const char **name) {
     for (;;) {
-        long n = sys(getdents64, fd, entries, sizeof(entries), 0);
-        if (n <= 0) return (int)n;
-        for (long pos = 0; pos < n;) {
-            const struct dirent64 *entry = (const struct dirent64 *)(entries + pos);
-            const long head = offsetof(struct dirent64, name);
-            if (n - pos <= head || entry->size <= head || entry->size > n - pos ||
-                entry->size % _Alignof(struct dirent64)) return -EIO;
-            // Account for kernel record padding; keep the name inside the record.
-            long len = 0;
-            while (len < entry->size - head && entry->name[len]) ++len;
-            if (len >= entry->size - head) return -EIO;
-            if (!equal(entry->name, ".") && !equal(entry->name, "..") &&
-                (!for_transfer || (transfer_name(entry->name) && !check_leaf(fd, entry->name, 0)))) {
-                if (used + (unsigned)len + 1 > sizeof(output)) return -EFBIG;
-                append(entry->name); append("\n");
-            }
-            pos += entry->size;
+        if (d->pos == d->count) {
+            d->count = sys(getdents64, fd, d->entries, sizeof(d->entries), 0);
+            if (d->count <= 0) return (int)d->count;
+            d->pos = 0;
         }
+        const struct dirent64 *entry = (const struct dirent64 *)(d->entries + d->pos);
+        const long head = offsetof(struct dirent64, name);
+        long left = d->count - d->pos;
+        if (left <= head || entry->size <= head || entry->size > left ||
+            entry->size % _Alignof(struct dirent64)) return -EIO;
+        long len = 0;
+        while (len < entry->size - head && entry->name[len]) ++len;
+        if (!len || len >= entry->size - head) return -EIO;
+        d->pos += entry->size;
+        if (equal(entry->name, ".") || equal(entry->name, "..")) continue;
+        *name = entry->name;
+        return (int)len;
     }
 }
+
+static int list_directory(int fd, int for_transfer) {
+    struct Directory d;
+    d.pos = d.count = 0;
+    const char *name;
+    int len;
+    while ((len = next_name(fd, &d, &name)) > 0) {
+        if (for_transfer && (!transfer_name(name) || check_leaf(fd, name, 0))) continue;
+        if (used + (unsigned)len + 1 > sizeof(output)) return -EFBIG;
+        append(name); append("\n");
+    }
+    return len;
+}
+
+#include "compat_projects.h"
 
 static int read_file(int fd) {
     while (used < sizeof(output)) {
@@ -643,6 +668,9 @@ static int file_request(int *status, int transfer) {
     name[n] = 0;
     *status = -EINVAL;
     if (length(name) != n) return 1;
+    *status = sys(flock, root_fd, LOCK_SH, 0, 0);
+    if (*status < 0) return 1;
+    *status = -EINVAL;
     if (transfer) {
         int rc = transfer_file(name, size);
         if (rc) used = 0;
@@ -690,7 +718,9 @@ static int run(int argc, char **argv) {
         unsigned n = __builtin_bswap32(header);
         used = 0;
         rc = 0;
-        if (n == FILE_REQUEST || n == TRANSFER_REQUEST) {
+        if (n == PROJECT_REQUEST) {
+            if (!project_request(&rc)) return 2;
+        } else if (n == FILE_REQUEST || n == TRANSFER_REQUEST) {
             if (!file_request(&rc, n == TRANSFER_REQUEST)) return 2;
         } else {
             if (!n || n > COMMAND_CAP || !read_all(line, n)) return 2;
@@ -698,9 +728,15 @@ static int run(int argc, char **argv) {
             for (unsigned i = 0; i < n; ++i) {
                 if ((unsigned char)line[i] < ' ' && line[i] != '\t') rc = -EINVAL;
             }
+            if (!rc) rc = sys(flock, root_fd, LOCK_SH, 0, 0);
             if (!rc) rc = execute(line);
         }
-        if (!respond(rc < 0 ? describe_error(rc) : rc)) return 1;
+        // Take locks only after consuming a full frame, and never wait for
+        // the phone to drain a reply while holding a cross-session lock.
+        if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) return 1;
+        if (n == PROJECT_REQUEST && !rc) {
+            if (!respond_bytes(0, project_packet, project_reply_size)) return 1;
+        } else if (!respond(rc < 0 ? describe_error(rc) : rc)) return 1;
     }
     return 0;
 }
