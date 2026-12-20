@@ -15,7 +15,7 @@ test "$(stat -c %s "$out/qa/libvulkan_orchestella.so")" -le 262144 || {
 gzip -cn "$out/qa/libvulkan_orchestella.so" > "$out/gfx-window-icd.gz"
 gzip -cn tools/device-validation/gfx_wayland_window.py > "$out/gfx-window-launcher.gz"
 # The optional single-file desktop command carries its own matched driver.
-# Do not add this zipapp to the APK or to the default guest ICD payload.
+# Only W04 may opt in. Never replace the default guest ICD.
 python3 -IB - "$out" <<'PY'
 from pathlib import Path
 import sys
@@ -38,4 +38,5 @@ for artifact in "$out/gfx-window-icd.gz" "$out/gfx-window-launcher.gz" "$out/wl-
         exit 2
     }
 done
+(cd "$out" && sha256sum wl-vk > wl-vk.sha256)
 sha256sum "$out/gfx-window-icd.gz" "$out/gfx-window-launcher.gz" "$out/wl-vk"

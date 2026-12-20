@@ -898,18 +898,16 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     private void stageWindowArtifact(String dir, String name) throws Exception {
         String digest = arguments.getString("window_" + name + "_sha256", "");
-        Path cache = target.getCacheDir().toPath().resolve(
-                "app".equals(name) ? "gfx-window-app.pyz" : "gfx-window-" + name + ".gz");
+        Path cache = target.getCacheDir().toPath().resolve("gfx-window-" + name + ".gz");
         require(digest.matches("[0-9a-f]{64}") && Files.isRegularFile(cache)
                 && !Files.isSymbolicLink(cache) && Files.size(cache) <= 131072, "window_" + name);
         byte[] bytes = Files.readAllBytes(cache);
         require(W04ProcSampler.sha256Hex(bytes).equals(digest), "window_digest_" + name);
-        stageGuestBinaryFile(dir + "/" + ("app".equals(name) ? "wl-vk" : name + ".gz"), bytes, "0644", digest,
+        stageGuestBinaryFile(dir + "/" + name + ".gz", bytes, "0644", digest,
                 dir + "/stage.b64");
     }
 
-    /** Opt-in only. Exercise the exact zipapp as the desktop user before installing
-     * it in that user's home. Never replace a different file, system ICD or profile. */
+    /** Test the actual launcher provided at boot, without writing to the user's home. */
     private JSONObject runWaylandApp() throws Exception {
         stage = "app_preflight";
         long daemon = session.getGpuDaemonPid();
@@ -923,9 +921,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         ViewportAspectCalculator.ViewportMapping mapping = onUi(() ->
                 view.getController().getRenderer().presentedViewport(view.getWidth(), view.getHeight()));
         require(mapping != null, "app_viewport");
-        String dir = "/run/orchestella/w04-window-" + runToken;
-        String file = dir + "/wl-vk";
-        String exe = "python3 -IB " + file;
+        String exe = "/run/orchestella/bin/wl-vk";
         String socket = "$XDG_RUNTIME_DIR/orchestella/orchestella-layers.sock";
         String stop = "$XDG_RUNTIME_DIR/orchestella/wl-vk-stop.sock";
         String hash = arguments.getString("window_app_sha256", "");
@@ -933,12 +929,16 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         W04GuestShell.CommandResult prepared = guestShell.run(
                 "grep -q 'ORCHESTELLA/LAYERS 1' /usr/local/lib/orchestella/display-relay.py "
                         + "&& command -v wlr-randr && command -v python3 && command -v timeout "
-                        + "&& (command -v vkcube-wayland || command -v vkcube) && mkdir -m 0755 " + dir, 5000);
+                        + "&& (command -v vkcube-wayland || command -v vkcube)", 5000);
         require(prepared.completed() && prepared.exitCode() == 0, "app_dependencies");
         boolean launched = false;
         try {
-            stage = "app_stage";
-            stageWindowArtifact(dir, "app");
+            stage = "app_boot_launcher";
+            W04GuestShell.CommandResult boot = guestShell.run(W04GuestShell.asDesktopUser(
+                    "test -x " + exe + " && test ! -L " + exe
+                            + " && test \"$(sha256sum " + exe + " | cut -d' ' -f1)\" = " + hash), 5000);
+            require(boot.completed() && boot.exitCode() == 0, "app_boot_mismatch");
+            requireWaylandOnly();
             HostCompositorBridge.Stats before = bridge.getStats();
             require(before.activeLayers() == 0 && display.setWindowComposition(false), "app_existing_scene");
             stage = "app_start";
@@ -954,6 +954,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             require(display.setWindowComposition(true), "app_connect");
             int changes = new W04WindowSamples(view, mapping).observe(bridge, before.compositeFrames());
             require(changes >= 2 && bridge.getStats().activeLayers() == 1, "app_motion");
+            requireWaylandOnly();
             stage = "app_detach";
             require(display.setWindowComposition(false), "app_disconnect");
             await(() -> bridge.getStats().activeLayers() == 0, 4000, "app_stale_layer");
@@ -977,22 +978,14 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                     && session.getGpuDaemonPid() == daemon && activities.desktop == owner && !activities.desktopPaused
                     && session.hostCompositorBridge() == bridge && display.isShmActive()
                     && !display.wasShmFallbackTriggered(), "app_generation");
-            stage = "app_install";
-            W04GuestShell.CommandResult installed = guestShell.run(W04GuestShell.asDesktopUser(
-                    "umask 077; cd \"$HOME\" || exit 1; test ! -L wl-vk || exit 1; "
-                            + "if [ ! -e wl-vk ]; then tmp=$(mktemp .wl-vk.XXXXXXXX) || exit 1; "
-                            + "trap 'rm -f \"$tmp\"' EXIT; cp " + file + " \"$tmp\" && chmod 0700 \"$tmp\" "
-                            + "&& ln -T \"$tmp\" wl-vk || exit 1; fi; "
-                            + "test -f wl-vk && test -x wl-vk && test \"$(sha256sum wl-vk | cut -d' ' -f1)\" = "
-                            + hash + " && ./wl-vk --check"), 8000);
-            require(installed.completed() && installed.exitCode() == 0, "app_install_conflict_or_unavailable");
-            return new JSONObject().put("installed", true).put("pixel_changes", changes)
+            requireWaylandOnly();
+            return new JSONObject().put("boot_launcher_verified", true).put("wayland_only_checked", true)
+                    .put("pixel_changes", changes)
                     .put("resumed_pixel_changes", resumed).put("final_layers", finished.activeLayers())
                     .put("composite_frames", finished.compositeFrames() - before.compositeFrames())
                     .put("ahb_errors", finished.ahbErrors() - before.ahbErrors());
         } finally {
             if (launched) guestShell.run(W04GuestShell.asDesktopUser(exe + " --stop"), 5000);
-            guestShell.run("rm -f " + file + " " + file + ".next " + dir + "/stage.b64; rmdir " + dir, 5000);
         }
     }
 

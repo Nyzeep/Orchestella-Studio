@@ -481,10 +481,10 @@ public class DesktopActivity extends ComponentActivity
                 new String[]{"接入当前应用", "切回桌面合成", "启动和退出方法"}, which -> {
             if (which == 2) {
                 confirmDesktopAction("启动和退出",
-                        "需先在 QA 实例中安装 wl-vk。在桌面终端输入 ~/wl-vk 运行立方体，"
-                                + "或输入 ~/wl-vk 程序名 启动 Wayland 应用。再选择「接入当前应用」。"
+                        "在桌面终端输入 wl-vk 运行立方体，或输入 wl-vk -- 程序名 启动 Wayland 应用。"
+                                + "再选择「接入当前应用」。若找不到命令，请检查当前 QA 包是否包含启动器。"
                                 + "\n\n立方体可用虚拟按键 Esc 退出。其他应用请正常关闭，"
-                                + "或在另一桌面终端输入 ~/wl-vk --stop 强制结束。"
+                                + "或在另一桌面终端输入 wl-vk --stop 强制结束。"
                                 + "\n\n切回桌面合成会保留应用。仅单屏、无缩放的全屏窗口可接入。",
                         getString(R.string.dialog_close), null, () -> {});
             } else if (which == 0 || which == 1) {
@@ -518,7 +518,7 @@ public class DesktopActivity extends ComponentActivity
                                 || display.hostCompositorBridge() != bridge) return;
                         String message;
                         if (!accepted || (enable && !display.hasSceneStream())) {
-                            message = "未找到图层。请先在桌面终端运行 ~/wl-vk，再接入";
+                            message = "未找到图层。请先在桌面终端运行 wl-vk，再接入";
                         } else if (!enable) {
                             message = "已断开全屏图层，应用继续运行";
                         } else {
