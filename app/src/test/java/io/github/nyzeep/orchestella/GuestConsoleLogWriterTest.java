@@ -76,8 +76,9 @@ public class GuestConsoleLogWriterTest {
         File first = GuestConsoleLogWriter.logFile(dir, "first");
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
         while (first.length() < 2 && System.nanoTime() < deadline) Thread.sleep(5);
-        assertEquals("12", Files.readString(first.toPath()));
-        assertEquals("x", Files.readString(GuestConsoleLogWriter.logFile(dir, "second").toPath()));
+        assertEquals("12", new String(Files.readAllBytes(first.toPath()), StandardCharsets.UTF_8));
+        assertEquals("x", new String(Files.readAllBytes(GuestConsoleLogWriter.logFile(dir, "second").toPath()),
+                StandardCharsets.UTF_8));
     }
 
     @Test
