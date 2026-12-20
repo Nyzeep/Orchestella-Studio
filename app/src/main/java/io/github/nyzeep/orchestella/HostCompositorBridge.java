@@ -312,6 +312,9 @@ public class HostCompositorBridge implements AutoCloseable {
     private volatile Consumer<HostCompositePolicy.ReasonCode> errorListener;
     private volatile Runnable frameAvailableListener;
     private volatile LongConsumer compositePresentedListener;
+    private static final class Scene { volatile long lastCompositeNs; }
+    private volatile Scene scene = new Scene();
+    private int clearingScenes;
     private final AtomicReference<Runnable> firstCompositeListener = new AtomicReference<>();
     private Thread frameWatcherThread;
 
@@ -368,6 +371,23 @@ public class HostCompositorBridge implements AutoCloseable {
     /** Registers a lightweight completion listener invoked with {@link System#nanoTime()} after each drawn composite frame. */
     public void setCompositePresentedListener(LongConsumer listener) {
         this.compositePresentedListener = listener;
+    }
+
+    /** Fresh AHB swaps only. A base repaint or a retired scene cannot prove a visible app. */
+    long lastCompositeNs() {
+        Scene current = scene;
+        return !closed.get() && current != null ? current.lastCompositeNs : 0;
+    }
+
+    // Native clears and renders share the read lock. Retire the whole receipt holder
+    // across the native call so a late swap can write only into its discarded scene.
+    private synchronized void beginSceneClear() {
+        clearingScenes++;
+        scene = null;
+    }
+
+    private synchronized void endSceneClear() {
+        if (--clearingScenes == 0) scene = new Scene();
     }
 
     /**
@@ -613,6 +633,8 @@ public class HostCompositorBridge implements AutoCloseable {
 
     public void applySceneLayers(List<SceneLayer> layers) {
         boolean applied = false;
+        boolean empty = layers != null && layers.isEmpty();
+        if (empty) beginSceneClear();
         nativeRwLock.readLock().lock();
         try {
             long handle = nativeHandle;
@@ -624,6 +646,7 @@ public class HostCompositorBridge implements AutoCloseable {
         } catch (RuntimeException | LinkageError ignored) {
         } finally {
             nativeRwLock.readLock().unlock();
+            if (empty) endSceneClear();
         }
         if (applied) {
             // When the native wake thread is active, nativeApplySceneLayers() already bumped
@@ -642,6 +665,7 @@ public class HostCompositorBridge implements AutoCloseable {
     }
 
     public void clearSceneLayers() {
+        beginSceneClear();
         nativeRwLock.readLock().lock();
         try {
             long handle = nativeHandle;
@@ -652,6 +676,7 @@ public class HostCompositorBridge implements AutoCloseable {
         } catch (RuntimeException | LinkageError ignored) {
         } finally {
             nativeRwLock.readLock().unlock();
+            endSceneClear();
         }
     }
 
@@ -663,6 +688,7 @@ public class HostCompositorBridge implements AutoCloseable {
         if (viewportW <= 0 || viewportH <= 0) {
             return 0;
         }
+        Scene rendering = scene;
         int result;
         nativeRwLock.readLock().lock();
         try {
@@ -681,6 +707,9 @@ public class HostCompositorBridge implements AutoCloseable {
         }
         if (result == REPAINT_ONLY) return 1;
         if (result >= 1) {
+            long stamp = System.nanoTime();
+            if (rendering == null || rendering != scene) return result;
+            rendering.lastCompositeNs = stamp;
             Runnable first = firstCompositeListener.getAndSet(null);
             if (first != null && !closed.get()) {
                 first.run();
@@ -688,7 +717,7 @@ public class HostCompositorBridge implements AutoCloseable {
             LongConsumer listener = compositePresentedListener;
             if (listener != null && !closed.get()) {
                 try {
-                    listener.accept(System.nanoTime());
+                    listener.accept(stamp);
                 } catch (RuntimeException ignored) {
                 }
             }
