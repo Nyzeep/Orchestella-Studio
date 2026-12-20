@@ -40,6 +40,7 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
     private var permission: BroadcastReceiver? = null
     private var ticket: PendingIntent? = null
     private var permissionLimit: Job? = null
+    private var foregroundEpoch = 0L
     private val lifecycle get() = activity.lifecycle
 
     private class Connection(val target: ProjectTarget, val choice: UsbSerialPort.Candidate, val baud: Int) {
@@ -62,14 +63,17 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
 
     init { lifecycle.addObserver(this) }
 
-    override fun onStop(owner: LifecycleOwner) { disconnect() }
+    override fun onStop(owner: LifecycleOwner) {
+        foregroundEpoch++
+        releaseRequest()
+        disconnect()
+    }
     override fun onDestroy(owner: LifecycleOwner) { releaseRequest() }
 
     private fun disconnect() {
         val existing = active ?: return
         existing.open = false
         existing.worker?.cancel()
-        active = null
     }
 
     private fun releaseRequest() {
@@ -84,6 +88,7 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
     fun show(target: ProjectTarget) {
         if (!target.current()) return
         val existing = active
+        if (existing != null && !existing.open) return toast("正在释放串口，请稍后重试。")
         if (existing != null && existing.target.current() && existing.target.bindingKey == target.bindingKey) {
             return status(existing)
         }
@@ -127,6 +132,8 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
         val usb = manager ?: return
         if (!link.target.current() || active != null || permission != null) return
         val action = activity.packageName + ".USB_PERMISSION." + UUID.randomUUID()
+        val epoch = foregroundEpoch
+        val expires = SystemClock.elapsedRealtime() + 60_000
         try {
             if (usb.hasPermission(link.choice.device)) return start(link)
             val receiver = object : BroadcastReceiver() {
@@ -135,6 +142,7 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
                     releaseRequest()
                     activity.lifecycleScope.launch {
                         lifecycle.withResumed {
+                            if (epoch != foregroundEpoch || SystemClock.elapsedRealtime() >= expires) return@withResumed
                             // An immutable PendingIntent needs no mutable broadcast extras.
                             if (link.target.current() && runCatching { link.choice.stillAttached(usb) }.getOrDefault(false)) {
                                 start(link)
@@ -204,7 +212,7 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
             val guest = child?.let { GuestSerialBridge(it.terminalOutput(), it.terminalInput()) }
             val path = guest?.start() ?: "轻量终端"
             check()
-            UsbSerialPort.open(usb, link.choice, link.baud).use { serial ->
+            UsbSerialPort.open(usb, link.choice, link.baud, ::check).use { serial ->
                 check()
                 link.address = path
                 activity.runOnUiThread { if (active === link) status(link) }
@@ -214,7 +222,7 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
                     check()
                     val tx = guest?.exchange(rx) ?: link.writes.poll() ?: byteArrayOf()
                     check()
-                    if (tx.isNotEmpty()) serial.write(tx)
+                    if (tx.isNotEmpty()) serial.write(tx, ::check)
                     link.received += rx.size
                     link.sent += tx.size
                     if (guest == null) link.capture(rx)
@@ -236,10 +244,9 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
             "最近的接收内容\n${preview.ifEmpty { "等待数据" }}"
         } else "Linux 设备 $path\n在当前实例内用 cat $path 读取。返回终端保持连接，离开终端自动断开。"
         host.show(OeDialogSpec("串口已连接", "$header\n\n$hint",
-            items = if (lite) listOf("发送一行文本", "保存最近 4 KiB 到项目") else emptyList(),
-            onItemSelected = { if (it == 0) sendLine(link) else save(link) },
+            items = if (lite) listOf("发送一行文本", "保存最近 4 KiB 到项目", "刷新收发状态") else listOf("刷新收发状态"),
+            onItemSelected = { if (!lite || it == 2) status(link) else if (it == 0) sendLine(link) else save(link) },
             negative = OeDialogAction("断开") { if (active === link) disconnect() },
-            neutral = OeDialogAction("刷新") { status(link) },
             positive = OeDialogAction("返回终端"), modal = true))
     }
 
