@@ -12,7 +12,7 @@ import org.junit.Test;
 
 public final class DoubleBufferedRendererTest {
 
-    private static final class TestPresenter implements DoubleBufferedRenderer.SurfacePresenter {
+    private static class TestPresenter implements DoubleBufferedRenderer.SurfacePresenter {
         static final class PresentationRecord {
             final int[] pixels;
             final int width;
@@ -290,17 +290,88 @@ public final class DoubleBufferedRendererTest {
         renderer.setViewportSize(1920, 1080);
 
         byte[] frameBytes = new byte[64 * 64 * 4];
+        var callbacks = new java.util.IdentityHashMap<Runnable, Boolean>();
+        var mappings = new java.util.IdentityHashMap<ViewportAspectCalculator.ViewportMapping, Boolean>();
 
         // Push and render 1000 frames
         for (int i = 0; i < 1000; i++) {
             renderer.onFrameAvailable(new DisplayChannel.FrameData(
                     64, 64, 64 * 4, DisplayChannel.FrameData.FORMAT_RGBA_8888, frameBytes, i, i * 16_666_666L));
+            callbacks.put(scheduler.registeredCallback, true);
             scheduler.triggerVsync();
+            mappings.put(renderer.presentedViewport(1920, 1080), true);
         }
 
+        System.out.printf("stable geometry: rendered=%d vsync=%d callbacks=%d mappings=%d%n",
+                renderer.getRenderedFrameCount(), scheduler.requestCount, callbacks.size(), mappings.size());
         assertEquals(1000, renderer.getRenderedFrameCount());
         assertEquals(0, renderer.getDroppedFrameCount());
         assertEquals(1000, presenter.presentations.size());
+        assertEquals(1000, scheduler.requestCount);
+        assertEquals(1, mappings.size());
+        assertEquals(1, callbacks.size());
+        assertFalse(mappings.containsKey(null));
+        assertFalse(callbacks.containsKey(null));
+    }
+
+    @Test
+    public void slowSwapDoesNotRequestEmptyVsyncTicksAndStillDeliversTheLastFrame() {
+        java.util.ArrayDeque<Runnable> uploads = new java.util.ArrayDeque<>();
+        TestPresenter presenter = new TestPresenter() {
+            @Override public boolean submitPresentation(Runnable task) { return uploads.offer(task); }
+        };
+        TestVsyncScheduler scheduler = new TestVsyncScheduler();
+        DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(presenter, scheduler);
+        List<Long> presented = new ArrayList<>();
+        renderer.setPresentationObserver(frame -> presented.add(frame.frameId()));
+        for (int id = 1; id <= 12; id++) {
+            renderer.onFrameAvailable(createFrame(2, 2, 1, new byte[16], id));
+            scheduler.triggerVsync(); // EGL stays busy for this entire burst.
+        }
+        assertEquals(1, uploads.size());
+        uploads.removeFirst().run();
+        scheduler.triggerVsync();
+        uploads.removeFirst().run();
+        System.out.printf("busy replay: vsync=%d presented=%s dropped=%d%n",
+                scheduler.requestCount, presented, renderer.getDroppedFrameCount());
+        assertEquals(List.of(1L, 12L), presented);
+        assertEquals(10, renderer.getDroppedFrameCount());
+        assertEquals(2, scheduler.requestCount);
+        assertFalse(renderer.hasNewFrame());
+        assertTrue(uploads.isEmpty());
+        renderer.release();
+    }
+
+    @Test
+    public void cancelledUploadRearmsTheMailboxForTheReplacementStream() {
+        java.util.ArrayDeque<Runnable> uploads = new java.util.ArrayDeque<>();
+        TestPresenter presenter = new TestPresenter() {
+            @Override public boolean submitPresentation(Runnable task) { return uploads.offer(task); }
+        };
+        TestVsyncScheduler scheduler = new TestVsyncScheduler();
+        DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(presenter, scheduler);
+        var pins = new java.util.concurrent.atomic.AtomicInteger();
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                2, 2, 8, DisplayChannel.FrameData.FORMAT_RGBA_8888, new byte[16], 1, 1,
+                0, 0, 2, 2, pins));
+        scheduler.triggerVsync();
+        var retired = (NativeGlesSurfacePresenter.CancellablePresentationTask) uploads.removeFirst();
+        renderer.reset();
+        renderer.onFrameAvailable(DisplayChannel.FrameData.fromOwned(
+                2, 2, 8, DisplayChannel.FrameData.FORMAT_RGBA_8888, new byte[16], 2, 2,
+                1, 1, 1, 1, pins));
+        assertEquals(2, pins.get());
+        assertEquals(null, scheduler.registeredCallback);
+        retired.onCancelled();
+        retired.onCancelled();
+        assertEquals(1, pins.get());
+        assertEquals(2, scheduler.requestCount);
+        scheduler.triggerVsync();
+        uploads.removeFirst().run();
+        assertEquals(2L, renderer.getFrontBuffer().frameId());
+        assertEquals(1, renderer.getRenderedFrameCount());
+        assertEquals(0, pins.get());
+        renderer.release();
     }
 
     @Test
@@ -560,8 +631,23 @@ public final class DoubleBufferedRendererTest {
         assertEquals(600, mapping.viewportHeight());
         assertEquals(null, renderer.presentedViewport(640, 480));
 
-        renderer.reset();
+        renderer.setViewportSize(640, 480);
+        renderer.onFrameAvailable(createFrame(2, 2, 1, pixels, 2));
+        scheduler.triggerVsync();
         assertEquals(null, renderer.presentedViewport(800, 600));
+        assertEquals(640, renderer.presentedViewport(640, 480).viewportWidth());
+        renderer.onFrameAvailable(createFrame(1, 4, 1, pixels, 3));
+        scheduler.triggerVsync();
+        var portrait = renderer.presentedViewport(640, 480);
+        assertEquals(1, portrait.contentWidth());
+        assertEquals(4, portrait.contentHeight());
+        assertTrue(portrait.isPillarbox());
+
+        renderer.reset();
+        assertEquals(null, renderer.presentedViewport(640, 480));
+        renderer.onFrameAvailable(createFrame(1, 4, 1, pixels, 4));
+        scheduler.triggerVsync();
+        org.junit.Assert.assertNotSame(portrait, renderer.presentedViewport(640, 480));
         renderer.release();
     }
 }

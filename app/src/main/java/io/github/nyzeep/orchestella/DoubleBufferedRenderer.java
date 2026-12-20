@@ -165,6 +165,7 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
 
     private final SurfacePresenter presenter;
     private final VsyncScheduler vsyncScheduler;
+    private final Runnable vsyncTick = this::tickVsync;
     private final Object consumerLock = new Object();
 
     private final AtomicInteger viewportWidth = new AtomicInteger(1920);
@@ -184,8 +185,6 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
     // Consumer-only state; guarded exclusively by consumerLock (forceFullFrameNext atomic for reset/submit races).
     private int[] pixelBuffer = null;
     private int pixelBufferCapacity = 0;
-    private int lastPresentedWidth = 0;
-    private int lastPresentedHeight = 0;
     private final AtomicBoolean forceFullFrameNext = new AtomicBoolean(true);
 
     private final AtomicInteger renderedFramesCount = new AtomicInteger(0);
@@ -265,9 +264,7 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
             return;
         }
 
-        if (vsyncRequested.compareAndSet(false, true)) {
-            vsyncScheduler.requestVsync(this::tickVsync);
-        }
+        schedulePendingIfNeeded();
     }
 
     /**
@@ -317,6 +314,7 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
                             pending.frame.releaseRead();
                             forceFullFrameNext.set(true);
                             presentInFlight.set(false);
+                            schedulePendingIfNeeded();
                         }
                     }
                 };
@@ -339,10 +337,12 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
     }
 
     private void schedulePendingIfNeeded() {
+        // The active upload rechecks the mailbox on completion (including cancellation).
+        // A VSYNC while it holds the slot cannot consume any frame.
         if (active.get() && !released.get()
-                && pendingFrame.get() != null
+                && pendingFrame.get() != null && !presentInFlight.get()
                 && vsyncRequested.compareAndSet(false, true)) {
-            vsyncScheduler.requestVsync(this::tickVsync);
+            vsyncScheduler.requestVsync(vsyncTick);
         }
     }
 
@@ -363,11 +363,11 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
 
             int width = frame.width();
             int height = frame.height();
+            PresentedViewport viewport = presentedViewport;
+            boolean contentChanged = viewport == null || viewport.generation() != frameGeneration
+                    || viewport.mapping().contentWidth() != width || viewport.mapping().contentHeight() != height;
             boolean forcedFull = forceFullFrameNext.getAndSet(false);
-            boolean needFullFrame = forcedFull
-                    || pending.fullFrameDirty
-                    || width != lastPresentedWidth
-                    || height != lastPresentedHeight;
+            boolean needFullFrame = forcedFull || pending.fullFrameDirty || contentChanged;
             int dirtyX = needFullFrame ? 0 : pending.dirtyX;
             int dirtyY = needFullFrame ? 0 : pending.dirtyY;
             int dirtyW = needFullFrame ? width : pending.dirtyWidth;
@@ -375,8 +375,12 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
 
             int vw = viewportWidth.get();
             int vh = viewportHeight.get();
-            ViewportAspectCalculator.ViewportMapping mapping =
-                    ViewportAspectCalculator.calculate(width, height, vw, vh);
+            if (contentChanged || viewport.mapping().viewportWidth() != vw
+                    || viewport.mapping().viewportHeight() != vh) {
+                viewport = new PresentedViewport(
+                        frameGeneration, ViewportAspectCalculator.calculate(width, height, vw, vh));
+            }
+            ViewportAspectCalculator.ViewportMapping mapping = viewport.mapping();
 
             if (frame.format() == DisplayChannel.FrameData.FORMAT_RGBA_8888) {
                 if (frame.hasSeqlock() && presenter instanceof NativeGlesSurfacePresenter glesPresenter) {
@@ -431,9 +435,7 @@ public class DoubleBufferedRenderer implements DisplayChannel.FrameListener {
                 return;
             }
 
-            lastPresentedWidth = width;
-            lastPresentedHeight = height;
-            presentedViewport = new PresentedViewport(frameGeneration, mapping);
+            presentedViewport = viewport;
 
             renderedFramesCount.incrementAndGet();
             long nowNs = System.nanoTime();

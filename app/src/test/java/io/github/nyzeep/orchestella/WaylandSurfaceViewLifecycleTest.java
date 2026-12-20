@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import android.view.Choreographer;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayControl;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayListener;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayMode;
@@ -156,6 +157,37 @@ public final class WaylandSurfaceViewLifecycleTest {
                 t.run();
             }
         }
+    }
+
+    @Test
+    public void vsyncCanBePostedByReaderAndCancelledAfterMainLoopDequeuesIt() throws Exception {
+        List<Choreographer.FrameCallback> posted = new ArrayList<>();
+        List<Choreographer.FrameCallback> removed = new ArrayList<>();
+        List<String> delivered = new ArrayList<>();
+        var scheduler = new WaylandSurfaceController.ChoreographerVsyncScheduler(posted::add, removed::add);
+        Thread reader = new Thread(() -> scheduler.requestVsync(() -> delivered.add("old")));
+        reader.start();
+        reader.join(2000L);
+        assertFalse(reader.isAlive());
+        scheduler.requestVsync(() -> delivered.add("duplicate"));
+        assertEquals(1, posted.size());
+        Choreographer.FrameCallback dequeued = posted.remove(0);
+        scheduler.cancel();
+        assertEquals(List.of(dequeued), removed);
+
+        scheduler.requestVsync(() -> {
+            delivered.add("current");
+            scheduler.requestVsync(() -> delivered.add("next"));
+        });
+        dequeued.doFrame(1L); // Already dequeued before cancel. Must not consume new work.
+        assertTrue(delivered.isEmpty());
+        var current = posted.remove(0);
+        current.doFrame(2L);
+        assertEquals(List.of("current"), delivered);
+        assertEquals(List.of(current), posted);
+        posted.remove(0).doFrame(3L);
+        assertEquals(List.of("current", "next"), delivered);
+        assertTrue(posted.isEmpty());
     }
 
     @Test
