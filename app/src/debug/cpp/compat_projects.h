@@ -1,0 +1,287 @@
+#pragma once
+
+// OCP1 uses the same name and body lengths as OCX1. The body starts with
+// a one-byte count, then (parent u8, leaf length u8, size u32 BE, leaf,
+// bytes) records. Parent 0 is the project, other indices refer to earlier
+// directories. No path supplied by the phone is passed to a syscall.
+#define PROJECT_COUNT 64
+#define PROJECT_DEPTH 6
+#define PROJECT_LEAF 60
+#define PROJECT_BYTES (3 * 65536u)
+#define PROJECT_DIR 0xffffffffu
+static char project_packet[1 + PROJECT_COUNT * (6 + PROJECT_LEAF) + PROJECT_BYTES];
+static unsigned project_reply_size;
+
+struct ProjectEntry {
+    char name[PROJECT_LEAF + 1];
+    unsigned parent, depth, size;
+    char *data;
+    int dir;
+    struct stat before;
+};
+
+// A session processes one request at a time. Keep the bounded table and
+// payload out of the command/pipe buffers, which still have a 64 KiB limit.
+static struct ProjectEntry tree[PROJECT_COUNT + 1];
+static unsigned project_count, project_bytes;
+
+static int same_leaf(const char *a, const char *b) {
+    while (*a && fold(*a, 1) == fold(*b, 1)) ++a, ++b;
+    return *a == *b;
+}
+
+static int add_entry(unsigned parent, const char *name, unsigned size, char *data) {
+    if (parent > project_count || tree[parent].size != PROJECT_DIR) return -EINVAL;
+    if (project_count == PROJECT_COUNT || tree[parent].depth == PROJECT_DEPTH) return -EFBIG;
+    if (!transfer_name(name) && !equal(name, ".gitignore") && !equal(name, ".editorconfig"))
+        return -EINVAL;
+    for (unsigned i = 1; i <= project_count; ++i) {
+        if (tree[i].parent == parent && same_leaf(tree[i].name, name)) return -EINVAL;
+    }
+    if (size != PROJECT_DIR) {
+        if (size > sizeof(output) || size > PROJECT_BYTES - project_bytes) return -EFBIG;
+        project_bytes += size;
+    }
+    struct ProjectEntry *entry = &tree[++project_count];
+    unsigned n = length(name);
+    for (unsigned i = 0; i <= n; ++i) entry->name[i] = name[i];
+    entry->parent = parent;
+    entry->depth = tree[parent].depth + 1;
+    entry->size = size;
+    entry->data = data;
+    entry->dir = -1;
+    return 0;
+}
+
+static int decode_project(unsigned size) {
+    if (!size) return -EINVAL;
+    unsigned count = (unsigned char)project_packet[0], pos = 1;
+    if (count > PROJECT_COUNT) return -EFBIG;
+    for (unsigned i = 0; i < count; ++i) {
+        if (size - pos < 6) return -EINVAL;
+        unsigned parent = (unsigned char)project_packet[pos++];
+        unsigned n = (unsigned char)project_packet[pos++];
+        unsigned bytes = 0;
+        for (int j = 0; j < 4; ++j) bytes = (bytes << 8) | (unsigned char)project_packet[pos++];
+        if (!n || n > PROJECT_LEAF || n > size - pos) return -EINVAL;
+        char leaf[PROJECT_LEAF + 1];
+        for (unsigned j = 0; j < n; ++j) leaf[j] = project_packet[pos++];
+        leaf[n] = 0;
+        if (length(leaf) != n || (bytes != PROJECT_DIR && bytes > size - pos)) return -EINVAL;
+        int rc = add_entry(parent, leaf, bytes, project_packet + pos);
+        if (rc) return rc;
+        if (bytes != PROJECT_DIR) pos += bytes;
+    }
+    return pos == size ? 0 : -EINVAL;
+}
+
+static int same_object(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_mode == b->st_mode;
+}
+
+// A file can be replaced or linked between enumeration and open. Compare
+// the pinned object with the no-follow lookup, then recheck the whole tree
+// after reading. Do not export a partial snapshot on any discrepancy.
+static int unchanged(const struct stat *a, const struct stat *b) {
+    return same_object(a, b) && a->st_nlink == b->st_nlink && a->st_size == b->st_size &&
+        a->st_mtime == b->st_mtime && a->st_mtime_nsec == b->st_mtime_nsec &&
+        a->st_ctime == b->st_ctime && a->st_ctime_nsec == b->st_ctime_nsec;
+}
+
+static int read_entry(int parent, const char *name, const struct stat *before) {
+    int is_dir = S_ISDIR(before->st_mode);
+    int flags = is_dir ? DIR_FLAGS : O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    int fd = sys(openat, parent, name, flags, 0);
+    if (fd < 0) return fd;
+    struct ProjectEntry *entry = &tree[project_count];
+    int rc = sys(fstat, fd, &entry->before, 0, 0);
+    if (!rc && !unchanged(before, &entry->before)) rc = -ESTALE;
+    if (!rc && is_dir) {
+        entry->dir = fd;
+        return 0;
+    }
+    if (!rc) rc = check_regular(&entry->before);
+    unsigned pos = 0;
+    while (!rc && pos < entry->size) {
+        long n = read_some(fd, entry->data + pos, entry->size - pos);
+        if (n <= 0) rc = -ESTALE;
+        else pos += n;
+    }
+    char extra;
+    if (!rc && read_some(fd, &extra, 1) != 0) rc = -ESTALE;
+    close_fd(fd);
+    return rc;
+}
+
+static int snapshot_project(int home, const char *root) {
+    int fd = sys(openat, home, root, DIR_FLAGS, 0);
+    if (fd < 0) return fd;
+    tree[0].dir = fd;
+    int rc = sys(fstat, fd, &tree[0].before, 0, 0);
+    if (rc) return rc;
+    unsigned pos = 1;
+    for (unsigned parent = 0; parent <= project_count; ++parent) {
+        int dir = tree[parent].dir;
+        if (dir < 0) continue;
+        struct Directory d;
+        d.pos = d.count = 0;
+        const char *leaf;
+        int n;
+        while ((n = next_name(dir, &d, &leaf)) > 0) {
+            if (n > PROJECT_LEAF) return -EINVAL;
+            struct stat st;
+            rc = sys(newfstatat, dir, leaf, &st, AT_SYMLINK_NOFOLLOW);
+            if (rc) return rc;
+            unsigned size = PROJECT_DIR;
+            if (!S_ISDIR(st.st_mode)) {
+                rc = check_regular(&st);
+                if (rc) return rc;
+                if (st.st_size < 0 || (unsigned long)st.st_size > sizeof(output)) return -EFBIG;
+                size = (unsigned)st.st_size;
+            }
+            unsigned bytes = size == PROJECT_DIR ? 0 : size;
+            if (sizeof(project_packet) - pos < 6u + n + bytes) return -EFBIG;
+            rc = add_entry(parent, leaf, size, project_packet + pos + 6 + n);
+            if (rc) return rc;
+            project_packet[pos++] = (char)parent;
+            project_packet[pos++] = (char)n;
+            for (int shift = 24; shift >= 0; shift -= 8) project_packet[pos++] = (char)(size >> shift);
+            for (int j = 0; j < n; ++j) project_packet[pos++] = leaf[j];
+            rc = read_entry(dir, leaf, &st);
+            if (rc) return rc;
+            pos += bytes;
+        }
+        if (n < 0) return n;
+    }
+    for (int i = (int)project_count; i >= 0; --i) {
+        struct ProjectEntry *entry = &tree[i];
+        struct stat after;
+        int parent = i ? tree[entry->parent].dir : home;
+        rc = sys(newfstatat, parent, i ? entry->name : root, &after, AT_SYMLINK_NOFOLLOW);
+        if (rc || !unchanged(&entry->before, &after)) return -ESTALE;
+    }
+    project_packet[0] = (char)project_count;
+    project_reply_size = pos;
+    return 0;
+}
+
+// Stage a sibling of /home under the read-only VFS root. A terminal
+// cannot modify it, and a crash never exposes an unfinished /home project.
+static int publish_project(int home, const char *root) {
+    static unsigned serial;
+    char temp[64] = ".project-";
+    unsigned prefix = 9 + decimal(temp + 9, sys(getpid, 0, 0, 0, 0));
+    temp[prefix++] = '-';
+    int rc = -EEXIST;
+    for (int i = 0; i < 16 && rc == -EEXIST; ++i) {
+        temp[prefix + decimal(temp + prefix, ++serial)] = 0;
+        rc = sys(mkdirat, root_fd, temp, 0700, 0);
+    }
+    if (rc) return rc;
+    int stage = sys(openat, root_fd, temp, DIR_FLAGS, 0);
+    if (stage < 0) rc = stage;
+    tree[0].dir = stage;
+    unsigned created = 0;
+    for (unsigned i = 1; !rc && i <= project_count; ++i) {
+        struct ProjectEntry *entry = &tree[i];
+        int parent = tree[entry->parent].dir;
+        if (entry->size == PROJECT_DIR) {
+            rc = sys(mkdirat, parent, entry->name, 0700, 0);
+            if (rc) break;
+            created = i;
+            entry->dir = sys(openat, parent, entry->name, DIR_FLAGS, 0);
+            if (entry->dir < 0) rc = entry->dir;
+        } else {
+            int fd = sys(openat, parent, entry->name,
+                         O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) { rc = fd; break; }
+            created = i;
+            rc = write_all(fd, entry->data, entry->size);
+            if (!rc) rc = sys(fstat, fd, &entry->before, 0, 0);
+            if (!rc && (check_regular(&entry->before) || entry->before.st_size != entry->size))
+                rc = -ESTALE;
+            int closed = sys(close, fd, 0, 0, 0);
+            if (!rc) rc = closed;
+        }
+    }
+    // Recheck the source of the rename and all pinned parents, even if
+    // the destination was absent when we enumerated /home.
+    for (int i = (int)created; !rc && i >= 0; --i) {
+        struct ProjectEntry *entry = &tree[i];
+        struct stat named;
+        if (entry->dir >= 0) rc = sys(fstat, entry->dir, &entry->before, 0, 0);
+        int parent = i ? tree[entry->parent].dir : root_fd;
+        if (!rc) rc = sys(newfstatat, parent, i ? entry->name : temp, &named, AT_SYMLINK_NOFOLLOW);
+        if (!rc && !unchanged(&entry->before, &named)) rc = -ESTALE;
+    }
+    if (!rc) rc = sys5(renameat2, root_fd, temp, home, root, RENAME_NOREPLACE);
+    if (rc) {
+        // Remove only the entries exclusively created by this request.
+        while (created) {
+            struct ProjectEntry *entry = &tree[created--];
+            int flags = entry->size == PROJECT_DIR ? AT_REMOVEDIR : 0;
+            sys(unlinkat, tree[entry->parent].dir, entry->name, flags, 0);
+        }
+        sys(unlinkat, root_fd, temp, AT_REMOVEDIR, 0);
+    }
+    return rc;
+}
+
+static int project_transfer(int home, const char *name, int snapshot) {
+    // Also reject aliases a case-insensitive document provider would merge.
+    struct Directory d;
+    d.pos = d.count = 0;
+    int n;
+    const char *other;
+    while ((n = next_name(home, &d, &other)) > 0) {
+        if (same_leaf(other, name) && (!snapshot || !equal(other, name))) return -EEXIST;
+    }
+    if (n < 0) return n;
+    return snapshot ? snapshot_project(home, name) : publish_project(home, name);
+}
+
+static int project_status(int rc) {
+    switch (-rc) {
+        case 0: return 0;
+        case EINVAL: case EPERM: case ELOOP: case ENOTDIR: return 2;
+        case ENOENT: return 3;
+        case EEXIST: return 4;
+        case EFBIG: return 5;
+        case ESTALE: return 6;
+        case ENOSPC: return 7;
+        default: return 1;
+    }
+}
+
+static int project_request(int *status) {
+    uint32_t fields[2];
+    char name[PATH_CAP];
+    if (!read_all((char *)fields, sizeof(fields))) return 0;
+    unsigned n = __builtin_bswap32(fields[0]), size = __builtin_bswap32(fields[1]);
+    int snapshot = size == READ_REQUEST;
+    if (n >= PATH_CAP || (!snapshot && size > sizeof(project_packet))) return 0;
+    if (!read_all(name, n) || (!snapshot && !read_all(project_packet, size))) return 0;
+    name[n] = 0;
+    *status = 2;
+    if (length(name) != n || !transfer_name(name)) return 1;
+    project_count = project_bytes = project_reply_size = 0;
+    tree[0].depth = 0;
+    tree[0].size = PROJECT_DIR;
+    tree[0].dir = -1;
+    int rc = snapshot ? 0 : decode_project(size);
+    // Exclusive against other projects and against ordinary shared command,
+    // editor and OCX1 operations from every other compat session.
+    if (!rc) rc = sys(flock, root_fd, LOCK_EX, 0, 0);
+    if (!rc) {
+        int home = guest_open("/home", DIRECTORY);
+        if (home < 0) rc = home;
+        else {
+            rc = project_transfer(home, name, snapshot);
+            close_fd(home);
+        }
+    }
+    for (unsigned i = 0; i <= project_count; ++i)
+        if (tree[i].dir >= 0) close_fd(tree[i].dir);
+    *status = project_status(rc);
+    return 1;
+}
