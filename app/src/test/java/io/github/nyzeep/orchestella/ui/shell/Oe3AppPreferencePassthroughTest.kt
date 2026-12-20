@@ -88,14 +88,23 @@ class Oe3AppPreferencePassthroughTest {
 
     @Test
     fun floatingNavStyleReservesSixtyTwoPlusTwentyOne() {
-        // Robolectric 里系统底栏 inset 为 0：悬浮 62 + 21 = 83dp。
-        assertEquals(83.dp, probe(navStyle = Oe3NavStyle.Floating).bottomReserve)
+        // W05（afc36004）起 Oe3DockViewport 按真实坞高测量留白（至少 62dp）；
+        // Robolectric 下系统底栏 inset 为 0，悬浮坞总留白 = 坞本体高 + 21dp。
+        val probed = probe(navStyle = Oe3NavStyle.Floating)
+        val bar = compose.onNodeWithTag("shell:nav-bar").fetchSemanticsNode().boundsInRoot
+        assertEquals(true, bar.height >= 62f)
+        assertEquals(bar.height + 21f, probed.bottomReserve.value, 0.5f)
+        assertEquals(rootHeight() - bar.top, probed.bottomReserve.value, 0.5f)
     }
 
     @Test
     fun fixedNavStyleReservesOnlyTheBar() {
-        // 固定坞贴住系统栏：62 + 0 = 62dp，与悬浮态差 21dp。
-        assertEquals(62.dp, probe(navStyle = Oe3NavStyle.Fixed).bottomReserve)
+        // 固定坞贴住系统栏：总留白 = 坞本体高（+ 0 inset），与悬浮态差 21dp。
+        val probed = probe(navStyle = Oe3NavStyle.Fixed)
+        val bar = compose.onNodeWithTag("shell:nav-bar").fetchSemanticsNode().boundsInRoot
+        assertEquals(true, bar.height >= 62f)
+        assertEquals(bar.height, probed.bottomReserve.value, 0.5f)
+        assertEquals(rootHeight() - bar.top, probed.bottomReserve.value, 0.5f)
     }
 
     private fun navBarBottom(): Float =

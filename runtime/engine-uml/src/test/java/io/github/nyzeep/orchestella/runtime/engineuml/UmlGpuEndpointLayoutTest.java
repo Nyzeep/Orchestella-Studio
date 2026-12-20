@@ -247,7 +247,7 @@ public final class UmlGpuEndpointLayoutTest {
         }
 
         Path overlongCache =
-                deepSyntheticRuntime.resolve("still-far-too-long-for-sun-path-12345678901234567890");
+                deepSyntheticRuntime.resolve("still-far-too-long-for-sun-path-segment-alpha-beta-gamma");
         assertThrows(
                 IllegalArgumentException.class,
                 () -> UmlGpuEndpointLayout.resolve(

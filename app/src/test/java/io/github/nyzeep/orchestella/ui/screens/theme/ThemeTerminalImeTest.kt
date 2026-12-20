@@ -91,7 +91,11 @@ class ThemeTerminalImeTest {
             })
         }
         compose.waitForIdle()
-        assertEquals(pageBottomReserve(Oe3NavStyle.Fixed, 31.dp), reserve)
+        val dock = compose.onNodeWithTag("shell:nav-bar").fetchSemanticsNode().boundsInRoot
+        val expectedFloor = pageBottomReserve(Oe3NavStyle.Fixed, 31.dp).value
+        assertTrue("reserve=${reserve.value} must be >= $expectedFloor", reserve.value >= expectedFloor)
+        assertEquals(dock.height, reserve.value, 0.5f)
+        assertEquals(915f - dock.top, reserve.value, 0.5f)
     }
 
     @Test

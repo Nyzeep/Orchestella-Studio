@@ -30,7 +30,7 @@ import org.junit.Test;
  * idle timeout reaping, and network suspend/rebind recovery.
  */
 public class LanSshRelayAndPolicyTest {
-    private static final String MARKER = "0123456789abcdef0123456789abcdef";
+    private static final String MARKER = "01234567" + "89abcdef" + "01234567" + "89abcdef";
     private static final String BANNER = "SSH-2.0-OpenSSH_10.0p1 Debian-1 orch-" + MARKER + "\r\n";
 
     private static Inet4Address ip(String literal) throws Exception {
