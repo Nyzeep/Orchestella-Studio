@@ -15,6 +15,8 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.flutterbridge.OrchestellaFlutterActivity
+import io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract.InstanceExecutionIdentity
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.CapabilityMatrix
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
@@ -31,6 +33,7 @@ import java.time.Clock
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -52,8 +55,9 @@ class TerminalActivitySettingsTest {
             advancedSettingsButton(drawer).performClick()
 
             val intent = shadowOf(terminal).nextStartedActivity
-            assertEquals(SettingsSubActivity::class.java.name, intent.component?.className)
-            assertEquals(SettingsSubActivity.SECTION_ADVANCED, intent.getStringExtra(SettingsSubActivity.EXTRA_SECTION))
+            assertEquals(OrchestellaFlutterActivity::class.java.name, intent.component?.className)
+            assertEquals(listOf("system", null), WorkstationRoute.take(intent))
+            assertNull(WorkstationRoute.take(intent))
             assertFalse(terminal.isFinishing)
         }
     }
