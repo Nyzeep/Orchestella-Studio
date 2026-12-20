@@ -2,44 +2,58 @@ package io.github.nyzeep.orchestella.compat
 
 import android.app.Application
 import android.os.Bundle
-import androidx.activity.compose.BackHandler
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
+import androidx.activity.compose.BackHandler
 import androidx.activity.viewModels
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.*
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.nyzeep.orchestella.CompatTerminalPane
+import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
+import io.github.nyzeep.orchestella.ui.screens.theme.TerminalBackgroundState
+import io.github.nyzeep.orchestella.ui.screens.theme.rememberTerminalBackground
+import io.github.nyzeep.orchestella.ui.shell.setOe3HostContent
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
-/** An internal, non-exported console. No command or path is accepted from an Intent. */
+/** Private activity. Its only input is the user's own terminal or script editor. */
 class CompatConsoleActivity : ComponentActivity() {
     private val console by viewModels<CompatConsoleModel>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF80DDC7))) {
-                Surface(Modifier.fillMaxSize()) {
-                    Console(console, ::finish)
+        setOe3HostContent {
+            val context = LocalContext.current
+            val store = remember(context) { ThemeStore(context) }
+            val wallpaper by rememberTerminalBackground(store.resolvedTerminalWallpaperUri())
+            Surface(Modifier.fillMaxSize()) {
+                Box(Modifier.safeDrawingPadding().imePadding()) {
+                    if (console.editing) {
+                        ScriptEditor(console)
+                    } else {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { CompatTerminalPane(this@CompatConsoleActivity, console) },
+                            onReset = null,
+                            onRelease = { it.release() },
+                            update = { pane ->
+                                pane.refresh(console.frame, (wallpaper as? TerminalBackgroundState.Loaded)?.bitmap)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -47,23 +61,63 @@ class CompatConsoleActivity : ComponentActivity() {
 }
 
 internal class CompatConsoleModel(application: Application) : AndroidViewModel(application) {
+    val buffer = CompatTerminalBuffer()
+    val editor = CompatLineEditor()
     private var session = CompatSession(application)
+    var frame by mutableIntStateOf(0)
+        private set
     var busy by mutableStateOf(false)
         private set
     var disconnected by mutableStateOf(false)
         private set
-    var cwd by mutableStateOf("/home")
-        private set
-    val history = mutableStateListOf<Pair<String, CompatResult>>()
     var editing by mutableStateOf(false)
         private set
     var draft by mutableStateOf(CompatScript.EXAMPLE)
     private var lastLoaded: String? = null
+    private var lastCommand: CompatResult? = null
+    val ready get() = !busy && !disconnected
 
-    init { submit(null) }
+    init { perform(null, null) }
+
+    fun redraw() {
+        if (ready && !editing) buffer.draw(editor)
+        frame++
+    }
+
+    fun handle(event: CompatLineEditor.Event, close: () -> Unit) {
+        when (event) {
+            CompatLineEditor.Edit -> redraw()
+            CompatLineEditor.Eof -> close()
+            CompatLineEditor.Clear -> { buffer.clear(); redraw() }
+            CompatLineEditor.Interrupt -> { buffer.notice("^C"); redraw() }
+            is CompatLineEditor.Rejected -> { buffer.notice(event.message); redraw() }
+            is CompatLineEditor.Submit -> when (event.command.trim()) {
+                "exit" -> close()
+                "clear" -> { buffer.clear(); redraw() }
+                "edit" -> edit()
+                "" -> { buffer.begin(""); buffer.finish(CompatResult(0, "", 0, lastCommand?.cwd ?: "/home")); redraw() }
+                else -> perform(event.command, null)
+            }
+        }
+    }
+
+    fun retry() {
+        if (!disconnected || busy) return
+        editor.reset()
+        lastCommand = null
+        session = CompatSession(getApplication())
+        disconnected = false
+        perform(null, null)
+    }
+
+    private fun disconnect() {
+        session.close()
+        disconnected = true
+        buffer.notice("轻量会话已断开，请点按「重连」。")
+    }
 
     fun edit() {
-        if (busy || disconnected) return
+        if (!ready) return
         if (lastLoaded != null && draft != lastLoaded) {
             editing = true
             return
@@ -76,32 +130,30 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 lastLoaded = draft
                 editing = true
             } catch (_: IOException) {
-                session.close()
-                disconnected = true
+                disconnect()
             } finally {
                 busy = false
+                redraw()
             }
         }
     }
 
-    fun leaveEditor() { editing = false }
+    fun leaveEditor() {
+        editing = false
+        redraw()
+    }
 
     fun runDraft() {
         val write = CompatScript.writeCommand(draft) ?: return
-        if (busy || disconnected) return
+        if (!ready) return
         editing = false
         perform("lua ${CompatScript.PATH}", write)
     }
 
-    fun submit(command: String?) {
-        if (busy || command != null && (disconnected || command.isBlank())) return
-        perform(command, null)
-    }
-
     private fun perform(command: String?, write: String?) {
         busy = true
-        if (disconnected) session = CompatSession(getApplication())
-        disconnected = false
+        if (command != null) buffer.begin(command)
+        frame++
         viewModelScope.launch {
             try {
                 var saved = false
@@ -113,119 +165,52 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                     }
                     if (command == null) session.start() else session.execute(command)
                 }
-                val prompt = when {
-                    command == null -> "Linux ARM64"
-                    write != null && !saved -> "无法保存 ${CompatScript.PATH}"
-                    else -> "$cwd $ $command"
-                }
                 if (saved) lastLoaded = draft
-                history.add(prompt to result)
-                while (history.size > 64) history.removeAt(0)
-                cwd = result.cwd
+                if (command == null) buffer.connected() else {
+                    if (write != null && !saved) buffer.notice("脚本保存失败，未执行。")
+                    buffer.finish(result)
+                    lastCommand = result
+                }
             } catch (_: IOException) {
-                session.close()
-                disconnected = true
+                disconnect()
             } finally {
                 busy = false
+                redraw()
             }
         }
     }
+
+    fun lastResult(): String? = lastCommand?.let { "退出码 " + it.exitCode + " · 往返 " + it.elapsedUs + " µs" }
 
     override fun onCleared() = session.close()
 }
 
 @Composable
-private fun Console(model: CompatConsoleModel, onBack: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    var input by rememberSaveable { mutableStateOf("") }
-    val ready = !model.busy && !model.disconnected
-    val list = rememberLazyListState()
-    val latest = model.history.lastOrNull()
-    LaunchedEffect(latest) {
-        if (latest != null) list.scrollToItem(model.history.lastIndex)
-    }
-    fun send() {
-        if (ready && input.isNotBlank()) {
-            model.submit(input)
-            input = ""
-        }
-    }
-    Column(Modifier.safeDrawingPadding().imePadding().padding(horizontal = 16.dp)) {
-        if (model.editing) {
-            ScriptEditor(model)
-            return@Column
-        }
-        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text("轻量 Linux", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-            TextButton(onClick = model::edit, enabled = ready) { Text("Lua 脚本") }
-            TextButton(onClick = onBack) { Text("关闭会话") }
-        }
-        Text("实验版 · 共享 Android 内核。可运行随包工具和自己的 Lua 脚本，文件保存在应用内。",
-            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list,
-            contentPadding = PaddingValues(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(model.history.size) { index ->
-                val (prompt, result) = model.history[index]
-                Text(prompt, fontFamily = FontFamily.Monospace, color = colors.primary)
-                if (result.output.isNotEmpty()) {
-                    SelectionContainer { Text(result.output, fontFamily = FontFamily.Monospace) }
-                }
-                Text("退出码 ${result.exitCode}  ·  往返 ${result.elapsedUs} µs",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (result.exitCode == 0) colors.onSurfaceVariant else colors.error)
-            }
-        }
-        if (model.disconnected) {
-            Text("会话无法连接，请重新启动。", color = colors.error)
-            Button(onClick = { model.submit(null) }) { Text("重新启动") }
-        } else {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (sample in listOf("help", "lua -v", "ls /", "cat /etc/os-release | wc -w", "bench")) {
-                    AssistChip(onClick = { model.submit(sample) }, enabled = ready,
-                        label = { Text(sample, fontFamily = FontFamily.Monospace) })
-                }
-            }
-            Row(Modifier.padding(bottom = 8.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                OutlinedTextField(input, { if (it.length <= 4096) input = it },
-                    modifier = Modifier.weight(1f).onPreviewKeyEvent {
-                        if (it.type == KeyEventType.KeyDown && it.key == Key.Enter) {
-                            send()
-                            true
-                        } else false
-                    },
-                    singleLine = true, label = { Text(model.cwd) },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send, autoCorrectEnabled = false),
-                    keyboardActions = KeyboardActions(onSend = { send() }))
-                TextButton(onClick = ::send, enabled = ready && input.isNotBlank()) { Text("运行") }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ColumnScope.ScriptEditor(model: CompatConsoleModel) {
+private fun ScriptEditor(model: CompatConsoleModel) {
     BackHandler(onBack = model::leaveEditor)
     val size = model.draft.toByteArray(Charsets.UTF_8).size
     val valid = CompatScript.writeCommand(model.draft) != null
-    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        TextButton(onClick = model::leaveEditor) { Text("返回终端") }
-        Spacer(Modifier.weight(1f))
-        Button(onClick = model::runDraft, enabled = valid) { Text("保存并运行") }
+    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Oe3BackButton(onBack = model::leaveEditor, contentDescription = "返回终端")
+            Spacer(Modifier.weight(1f))
+            Oe3Button(text = "保存并运行", onClick = model::runDraft, enabled = valid)
+        }
+        OutlinedTextField(
+            value = model.draft,
+            onValueChange = { if (it.length <= 65536) model.draft = it },
+            label = { Text(CompatScript.PATH) },
+            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = OeFonts.JetBrainsMono),
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+            isError = !valid && model.draft.isNotEmpty(),
+            modifier = Modifier.fillMaxWidth().weight(1f),
+        )
+        Text(
+            "$size / " + CompatScript.MAX_BYTES + " 字节 · 保存会覆盖此文件。仅运行可信脚本。",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (size > CompatScript.MAX_BYTES) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 8.dp),
+        )
     }
-    OutlinedTextField(
-        value = model.draft,
-        onValueChange = { if (it.length <= 65536) model.draft = it },
-        label = { Text(CompatScript.PATH) },
-        textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-        isError = !valid && model.draft.isNotEmpty(),
-        modifier = Modifier.fillMaxWidth().weight(1f),
-    )
-    Text(
-        "$size / ${CompatScript.MAX_BYTES} 字节 · 保存会覆盖此文件。仅运行可信脚本。",
-        style = MaterialTheme.typography.bodySmall,
-        color = if (size > CompatScript.MAX_BYTES) MaterialTheme.colorScheme.error
-            else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(vertical = 8.dp),
-    )
 }
