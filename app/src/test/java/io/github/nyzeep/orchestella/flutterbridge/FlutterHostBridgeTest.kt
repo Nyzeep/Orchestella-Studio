@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -7,17 +8,25 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
+import io.github.nyzeep.orchestella.InstanceLaunchGuard
+import io.github.nyzeep.orchestella.RuntimeProcessSupervisor.StopResult
 import io.github.nyzeep.orchestella.SettingsManager
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.State
 import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
 import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import java.nio.file.Files
+import java.time.Clock
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.annotation.Config
 
 @RunWith(AndroidJUnit4::class)
@@ -558,6 +567,10 @@ class FlutterHostBridgeTest {
         assertEquals("start", pendingSnap.pendingCommand?.action)
         assertEquals(InstanceStatus.PREPARING, pendingSnap.instances.first { it.id == "inst-debian" }.status)
         assertFalse(pendingSnap.instances.first { it.id == "inst-debian" }.canStop)
+        val prematureReset = controller.resetInstanceState(
+            CommandRequest("req-reset-during-start", "inst-debian", pendingSnap.version, false),
+        )
+        assertEquals("START_IN_PROGRESS", prematureReset.errorCode)
 
         // Rapid second tap with a NEW requestId is still deduplicated while start is pending
         val secondStart = controller.startInstance(
@@ -982,61 +995,83 @@ class FlutterHostBridgeTest {
 
     @Test
     fun offlineStopReconcilerGuardsInFlightLaunchAndResetsDisconnectedAndSuspended() {
-        var reconciled = 0
-        var reset = 0
-        var refreshed = 0
-
-        // Must refuse metadata reset while cold launch is in flight (DW-09 invariant).
-        val inFlight = FlutterLifecycleDelegation.reconcileOfflineStop(
-            loadState = { InstanceLifecycle.State.RUNNING },
-            isLaunchInFlight = { true },
-            reconcileRunningOrSuspended = { reconciled++ },
-            resetInterruptedOrCrashed = { reset++ },
-            onStateReset = { refreshed++ },
-        )
-        assertFalse(inFlight.accepted)
-        assertEquals("LAUNCH_IN_FLIGHT", inFlight.errorCode)
-        assertEquals(0, reconciled)
-        assertEquals(0, refreshed)
-
-        // Missing instance fails cleanly without NPE.
-        val missing = FlutterLifecycleDelegation.reconcileOfflineStop(
-            loadState = { null },
-            isLaunchInFlight = { false },
-            reconcileRunningOrSuspended = { reconciled++ },
-            resetInterruptedOrCrashed = { reset++ },
-            onStateReset = { refreshed++ },
-        )
-        assertFalse(missing.accepted)
+        val root = ApplicationProvider.getApplicationContext<Context>().filesDir.toPath()
+        val store = InstanceLifecycle.FileStore(root.resolve("instances"))
+        val controller = InstanceLifecycle.Controller(store, Clock.systemUTC())
+        val disk = root.resolve("offline.raw")
+        val bytes = byteArrayOf(1, 2, 3)
+        Files.write(disk, bytes)
+        val id = controller.create(InstanceLifecycle.DistroReference("debian", "13"), disk).id()
+        controller.beginProvisioning(id)
+        controller.completeProvisioning(id)
+        val missing = FlutterLifecycleDelegation.reconcileOfflineStop(store, java.util.UUID.randomUUID().toString()) {
+            throw AssertionError("missing target must not be probed")
+        }
         assertEquals("INSTANCE_NOT_FOUND", missing.errorCode)
 
-        // Disconnected RUNNING and SUSPENDED both reconcile atomically to STOPPED.
-        for (state in listOf(InstanceLifecycle.State.RUNNING, InstanceLifecycle.State.SUSPENDED)) {
-            val res = FlutterLifecycleDelegation.reconcileOfflineStop(
-                loadState = { state },
-                isLaunchInFlight = { false },
-                reconcileRunningOrSuspended = { reconciled++ },
-                resetInterruptedOrCrashed = { reset++ },
-                onStateReset = { refreshed++ },
-            )
-            assertTrue(res.accepted)
-            assertTrue(res.completed)
+        for (state in listOf(State.RUNNING, State.SUSPENDED, State.CRASHED, State.INTERRUPTED)) {
+            controller.start(id)
+            when (state) {
+                State.SUSPENDED -> controller.suspend(id)
+                State.CRASHED -> controller.recordCrash(id, 1, null, "exit 1")
+                State.INTERRUPTED -> controller.reconcileAfterHostDeath(id, State.INTERRUPTED)
+                else -> Unit
+            }
+            val refused = FlutterLifecycleDelegation.reconcileOfflineStop(store, id) { StopResult.UNCONFIRMED }
+            assertEquals("STOP_UNCONFIRMED", refused.errorCode)
+            assertFalse(refused.accepted || refused.completed)
+            assertEquals(state, store.load(id).state())
+            val unavailable = FlutterLifecycleDelegation.reconcileOfflineStop(store, id) { throw java.io.IOException() }
+            assertEquals("STOP_UNCONFIRMED", unavailable.errorCode)
+            assertEquals(state, store.load(id).state())
+            val result = FlutterLifecycleDelegation.reconcileOfflineStop(store, id) { StopResult.ALREADY_STOPPED }
+            assertTrue(result.accepted && result.completed)
+            assertEquals(State.STOPPED, store.load(id).state())
+            assertArrayEquals(bytes, Files.readAllBytes(disk))
         }
-        assertEquals(2, reconciled)
-        assertEquals(2, refreshed)
+    }
 
-        // CRASHED resets cleanly via resetToStopped.
-        val crashed = FlutterLifecycleDelegation.reconcileOfflineStop(
-            loadState = { InstanceLifecycle.State.CRASHED },
-            isLaunchInFlight = { false },
-            reconcileRunningOrSuspended = { reconciled++ },
-            resetInterruptedOrCrashed = { reset++ },
-            onStateReset = { refreshed++ },
-        )
-        assertTrue(crashed.accepted)
-        assertTrue(crashed.completed)
-        assertEquals(1, reset)
-        assertEquals(3, refreshed)
+    @Test
+    fun resetRejectsLaunchDuringProbeAndExplicitDetailCannotBypassIt() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { source ->
+            val activity = source.get()
+            val root = activity.filesDir.toPath()
+            val store = InstanceLifecycle.FileStore(root.resolve("instances"))
+            val controller = InstanceLifecycle.Controller(store, Clock.systemUTC())
+            val id = controller.create(InstanceLifecycle.DistroReference("debian", "13"), root.resolve("race.raw")).id()
+            controller.beginProvisioning(id)
+            controller.completeProvisioning(id)
+            controller.start(id)
+            val port = AndroidWorkspaceHostPort(
+                activity, store, { error("unexpected launch") }, { _, _ -> error("unexpected stop") },
+            )
+            val leases = UmlRootReservationRegistry.defaultRegistry()
+            val reservation = leases.acquire(store.load(id).rootVolume(), id, "offline-owner")
+            try {
+                assertEquals("STOP_UNCONFIRMED", port.resetInstanceState(id).errorCode)
+                assertEquals(State.RUNNING, store.load(id).state())
+            } finally {
+                leases.release(reservation)
+            }
+            var generation: String? = null
+            try {
+                val raced = FlutterLifecycleDelegation.reconcileOfflineStop(store, id) {
+                    generation = checkNotNull(InstanceLaunchGuard.begin(id))
+                    StopResult.ALREADY_STOPPED
+                }
+                assertEquals("STOP_UNCONFIRMED", raced.errorCode)
+                assertEquals("LAUNCH_IN_FLIGHT", port.resetInstanceState(id).errorCode)
+                assertEquals(State.RUNNING, store.load(id).state())
+            } finally {
+                generation?.let { InstanceLaunchGuard.end(id, it) }
+            }
+            val changed = FlutterLifecycleDelegation.reconcileOfflineStop(store, id) {
+                controller.suspend(id)
+                StopResult.CONFIRMED
+            }
+            assertEquals("STOP_UNCONFIRMED", changed.errorCode)
+            assertEquals(State.SUSPENDED, store.load(id).state())
+        }
     }
 
     @Test

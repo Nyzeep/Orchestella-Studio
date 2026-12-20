@@ -848,6 +848,7 @@ abstract class OrchestellaHostApi {
 
   CommandResult startInstance(CommandRequest request);
 
+  @TaskQueue(type: TaskQueueType.serialBackgroundThread)
   CommandResult stopInstance(CommandRequest request);
 
   CommandResult openTerminal(CommandRequest request);
@@ -901,10 +902,12 @@ abstract class OrchestellaHostApi {
 
   InstanceDetailData? getInstanceDetail(String instanceId);
 
+  @TaskQueue(type: TaskQueueType.serialBackgroundThread)
   CommandResult restartInstance(CommandRequest request);
 
   CommandResult cloneInstance(CommandRequest request);
 
+  @TaskQueue(type: TaskQueueType.serialBackgroundThread)
   CommandResult resetInstanceState(CommandRequest request);
 
   CommandResult deleteInstance(InstanceDeleteRequest request);
