@@ -318,7 +318,7 @@ class _CreateInstanceWizardScreenState
                                     ),
                                     onPressed: _opening ? null : _open,
                                     child: Text(
-                                      _opening ? '等待原生安装向导返回' : '继续到原生安装向导',
+                                      _opening ? '等待向导返回' : '继续配置',
                                     ),
                                   ),
                                 ),

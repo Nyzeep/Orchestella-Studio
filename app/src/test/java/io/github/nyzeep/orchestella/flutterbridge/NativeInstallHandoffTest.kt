@@ -1,16 +1,11 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
 import android.app.Activity
-import android.content.Context
+import android.app.Application
 import android.content.Intent
-import androidx.compose.ui.test.*
-import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import io.github.nyzeep.orchestella.R
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
@@ -18,21 +13,39 @@ import org.robolectric.annotation.Config
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "zh-rCN-w412dp-h892dp")
 class NativeInstallHandoffTest {
-    @get:Rule val compose = createComposeRule()
-
-    @Test fun noCacheOpensRequestedDistroAndBackReturnsACorrelatedCancellation() {
-        val ctx = ApplicationProvider.getApplicationContext<Context>()
-        val intent = NativeInstallActivity.intent(ctx, "install-first", "debian")
-        ActivityScenario.launchActivityForResult<NativeInstallActivity>(intent).use { screen ->
-            compose.onNodeWithTag("wizard:distro-card").assertExists()
-            compose.onNode(isSelected() and hasAnyAncestor(hasTestTag("wizard:distro-card")))
-                .assert(hasText("Debian Stable", substring = true) or hasAnyDescendant(hasText("Debian Stable", substring = true)))
-            screen.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-            compose.onNodeWithText(ctx.getString(R.string.wizard_exit_confirm_leave)).performClick()
-            val outcome = installResult("install-first", screen.result.resultCode, screen.result.resultData)
-            assertEquals("INSTALL_CANCELLED", outcome.errorCode)
-            assertNull(outcome.createdInstanceId)
+    @Test fun noCacheProjectsRequestedDistroAndRetainsOneControllerForReattachment() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val session = NativeInstallActivity.Session(app)
+        session.open("debian", null)
+        val controller = session.controller
+        try {
+            val first = controller.installationSnapshot(app)
+            assertEquals("debian", first["distro"])
+            assertEquals(0, first["step"])
+            assertFalse(first.keys.any { it.contains("password", ignoreCase = true) || it == "wizardSubmissionId" })
+            var renders = 0
+            controller.onProjectionChanged = { renders++ }
+            controller.onIdentityChange("student", "test-host")
+            controller.onCustomDiskInput("")
+            session.open("ubuntu", null)
+            assertSame(controller, session.controller)
+            val retained = controller.installationSnapshot(app)
+            assertEquals("student", retained["user"])
+            assertEquals("test-host", retained["host"])
+            assertEquals(true, retained["invalidDisk"])
+            assertEquals("", retained["disk"])
+            assertTrue(renders >= 2)
+        } finally {
+            controller.dispose()
         }
+    }
+
+    @Test fun cancellationRequiresTheOriginalRequestId() {
+        val data = Intent().putExtra(NativeInstallActivity.REQUEST, "install-first")
+        val outcome = installResult("install-first", Activity.RESULT_CANCELED, data)
+        assertEquals("INSTALL_CANCELLED", outcome.errorCode)
+        assertNull(outcome.createdInstanceId)
+        assertEquals("INSTALL_RESULT_UNKNOWN", installResult("other", Activity.RESULT_CANCELED, data).errorCode)
     }
 
     @Test fun hostRecreationDetachesWaiterButRetainsOwnershipUntilCorrelatedResult() {
