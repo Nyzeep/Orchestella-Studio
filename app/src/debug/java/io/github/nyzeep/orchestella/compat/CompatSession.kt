@@ -1,0 +1,158 @@
+package io.github.nyzeep.orchestella.compat
+
+import android.content.Context
+import java.io.Closeable
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+data class CompatResult(
+    val exitCode: Int,
+    val output: String,
+    val elapsedUs: Long,
+    val cwd: String,
+)
+
+/**
+ * Debug-only shared-kernel experiment. One child process per session, with
+ * ordinary app permissions. This is not a sandbox for third-party programs.
+ * Call start/execute on a worker thread. close can interrupt a pending read.
+ */
+class CompatSession(context: Context) : Closeable {
+    private val app = context.applicationContext
+    private val process = AtomicReference<Process?>()
+    private val closed = AtomicBoolean()
+    private var cwd = "/home"
+
+    @Synchronized
+    @Throws(IOException::class)
+    fun start(): CompatResult {
+        if (closed.get() || process.get() != null) throw IOException("Session already used")
+        val startNs = System.nanoTime()
+        val dir = app.applicationInfo.nativeLibraryDir ?: throw IOException("No native library directory")
+        val shell = File(dir, "liborchestella_compat.so")
+        val wc = File(dir, "liborchestella_wc.so")
+        val lua = File(dir, "liborchestella_lua.so")
+        if (!shell.isAbsolute || !shell.canExecute() || !wc.canExecute() || !lua.canExecute()) {
+            throw IOException("Packaged arm64 Linux commands are unavailable")
+        }
+        // Only executables installed with this APK. No host shell, PATH lookup,
+        // user-controlled argv, writable executable directory or downloaded code.
+        val child = ProcessBuilder(shell.absolutePath)
+            .directory(app.noBackupFilesDir)
+            .apply { environment().clear() }
+            .start()
+        process.set(child)
+        if (closed.get()) {
+            close()
+            throw IOException("Session closed during startup")
+        }
+        val result = exchange(child, null, startNs)
+        if (result.exitCode != 0) {
+            close()
+            throw IOException("Linux startup failed: " + result.output)
+        }
+        return result
+    }
+
+    @Synchronized
+    @Throws(IOException::class)
+    internal fun editFile(path: String, source: String? = null): CompatResult {
+        val child = process.get() ?: throw IOException("No active session")
+        val frame = CompatScript.frame(path, source)
+            ?: return CompatResult(2, "无效的文件名或文本内容", 0L, cwd)
+        return exchange(child, frame, System.nanoTime(), editorFrame = true)
+    }
+
+    @Synchronized
+    @Throws(IOException::class)
+    fun execute(command: String): CompatResult {
+        val child = process.get() ?: throw IOException("No active session")
+        val startNs = System.nanoTime()
+        val bytes = CompatProtocol.encode(command)
+            ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
+        return exchange(child, bytes, startNs)
+    }
+
+    private fun exchange(
+        child: Process,
+        bytes: ByteArray?,
+        startNs: Long,
+        editorFrame: Boolean = false,
+    ): CompatResult {
+        val done = AtomicBoolean()
+        val timeout = watchdog.schedule({
+            if (done.compareAndSet(false, true)) close()
+        }, 5, TimeUnit.SECONDS)
+        try {
+            if (bytes != null) {
+                DataOutputStream(child.outputStream).apply {
+                    if (!editorFrame) writeInt(bytes.size)
+                    write(bytes)
+                    flush()
+                }
+            }
+            val result = CompatProtocol.read(DataInputStream(child.inputStream), startNs, preserveOutput = editorFrame)
+            if (!done.compareAndSet(false, true)) throw IOException("Session timed out")
+            cwd = result.cwd
+            return result
+        } catch (e: IOException) {
+            close()
+            if (done.get()) throw IOException("Linux command timed out", e)
+            throw IOException("Linux session disconnected", e)
+        } finally {
+            done.set(true)
+            timeout.cancel(false)
+        }
+    }
+
+    override fun close() {
+        closed.set(true)
+        process.getAndSet(null)?.destroyForcibly()
+    }
+
+    private companion object {
+        val watchdog = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "CompatSessionTimeout").apply { isDaemon = true }
+        }.apply {
+            removeOnCancelPolicy = true
+        }
+    }
+}
+
+/** Big-endian lengths mirror compat.c. Reject incorrect sizes before allocation. */
+internal object CompatProtocol {
+    private const val MAGIC = 0x4f435331 // OCS1
+
+    fun encode(command: String): ByteArray? {
+        if (command.length > 4096 || command.isBlank() || command.any { it < ' ' && it != '\t' }) {
+            return null
+        }
+        return command.toByteArray(Charsets.UTF_8).takeIf { it.size <= 4096 }
+    }
+
+    fun read(input: DataInputStream, startNs: Long, preserveOutput: Boolean = false): CompatResult {
+        if (input.readInt() != MAGIC) throw IOException("Unknown session protocol")
+        val code = input.readInt()
+        val cwdSize = input.readInt()
+        val size = input.readInt()
+        if (code !in 0..255 || cwdSize !in 1..1023 || size !in 0..65536) {
+            throw IOException("Invalid session frame")
+        }
+        val cwd = ByteArray(cwdSize).also { input.readFully(it) }.toString(Charsets.UTF_8)
+        if (!cwd.startsWith('/') || cwd.any { it < ' ' }) throw IOException("Invalid session path")
+        val bytes = ByteArray(size).also { input.readFully(it) }
+        val output = bytes.toString(Charsets.UTF_8)
+        if (preserveOutput && code == 0 && ('\u0000' in output || !output.toByteArray().contentEquals(bytes))) {
+            return CompatResult(1, "仅可编辑 UTF-8 文本文件", 0L, cwd)
+        }
+        // The terminal supplies its own line break. In source files every newline is data.
+        val text = if (preserveOutput) output else output.removeSuffix("\n")
+        return CompatResult(code, text, (System.nanoTime() - startNs) / 1000, cwd)
+    }
+}

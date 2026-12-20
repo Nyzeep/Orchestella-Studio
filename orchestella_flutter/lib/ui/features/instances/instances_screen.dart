@@ -9,6 +9,7 @@ import '../../core/motion/optical_breathing_rim.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
 import '../shared/session_commands.dart';
+import '../shared/compat_lab_entry.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../shared/section_masthead.dart';
@@ -481,6 +482,10 @@ class _InstancesScreenState extends State<InstancesScreen> {
       header: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (_catalog.query.isEmpty &&
+              _catalog.status == InstanceFilter.all &&
+              _catalog.distro == null)
+            const CompatLabEntry(standalone: true),
           if (_bannerMessage != null) ...[
             const SizedBox(height: 12),
             if (_bannerIsError)

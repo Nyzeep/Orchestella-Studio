@@ -113,11 +113,46 @@ void main() {
   });
 
   testWidgets(
+    'shared-kernel terminal is optional and never becomes a VM',
+    (tester) async {
+      const channel = MethodChannel('orchestella/compat/v1');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var attempts = 0;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'available') return true;
+        expect(call.method, 'open');
+        expect(call.arguments, isNull);
+        if (++attempts == 1) throw PlatformException(code: 'UNAVAILABLE');
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final bridge = FakeWorkspaceBridgeService(initialSnapshot: _fixture(0));
+      await pumpApp(tester, bridge);
+      tester.view.physicalSize = const Size(320, 840);
+      await tester.pumpAndSettle();
+      await tap(tester, 'dock_item_instances');
+      final entry = key('instances_open_compat');
+      expect(tester.getSize(entry).height, greaterThanOrEqualTo(48));
+      await tap(tester, 'instances_open_compat');
+      expect(key('compat_open_error'), findsOneWidget);
+      await tap(tester, 'instances_open_compat');
+      expect(attempts, 2);
+      expect(key('compat_open_error'), findsNothing);
+      expect(key('instances_empty_create_btn'), findsOneWidget);
+      await tester.enterText(field, 'debian');
+      await tester.pumpAndSettle();
+      expect(entry, findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     '100 rows: search below the fold by name, ID and host; details restore query and filters',
     (tester) async {
       final bridge = FakeWorkspaceBridgeService(initialSnapshot: _fixture(100));
       final boundary = await pumpApp(tester, bridge);
       await tap(tester, 'dock_item_instances');
+      expect(key('instances_open_compat'), findsNothing);
       expect(key('instance_card_lab-99'), findsNothing);
       expect(field.hitTestable(), findsOneWidget);
       await shot(tester, boundary, 'catalog');

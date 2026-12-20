@@ -117,6 +117,14 @@ cd Orchestella-Studio
 
 > Debug builds can assemble without external runtime payloads for UI and host logic development. Running live instances requires verified runtime payloads; see [Changelog](CHANGELOG.md), [Local Release Signing Guide](tools/release/LOCAL-RELEASE-SIGNING.zh-CN.md), and [UML Kernel Build Instructions](research/uml-full/README.md).
 
+### Lightweight Linux Lab
+
+All engines share Orchestella's native terminal canvas, theme, fonts, wallpaper and auxiliary key bar. When adding an engine, reuse `ModernTerminalView`, `TerminalScreenModel` and `MobileAuxiliaryKeyBar` and keep engine-specific behavior in the session and input layers.
+
+- **Lightweight Linux**. Open 轻量 Linux · 实验版 from Instances or Settings in an ARM64 dev or QA debug build. No image download is required. It shares the Android kernel and uses the same native terminal, theme, extra keys and command history. Clearing app data removes the private files.
+  Type `help`, try `printf 'a\nb\na\n' | sort | uniq -c`, or use `edit demo.sh` to write and run a script. The editor accepts up to 64 KiB of UTF-8 text. Pipelines support up to eight stages. `grep` matches fixed strings. The limited `sh` syntax includes variables, loops and conditionals. Run only trusted scripts.
+  Use `cd` to return home, then try `echo 2 7 4 9 5 > plot.txt` followed by `vkview`. This overwrites the file. If it is absent, the bundled Linux Lua interpreter generates a sample. On supported Android 10+ hardware, host Vulkan draws this numeric series into a hardware buffer. Other devices use the fallback chart. Use `lua --license` for Lua and musl notices. This lab does not provide a full distribution, isolation for third-party software or a separate kernel.
+
 ## Roadmap
 
 - **Expand ARM64 UML Eligibility**: Test physical Android devices with 16 KB host pages and additional device models separately before widening access.
