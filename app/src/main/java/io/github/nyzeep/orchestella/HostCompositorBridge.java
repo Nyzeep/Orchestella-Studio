@@ -312,6 +312,8 @@ public class HostCompositorBridge implements AutoCloseable {
     private volatile Consumer<HostCompositePolicy.ReasonCode> errorListener;
     private volatile Runnable frameAvailableListener;
     private volatile LongConsumer compositePresentedListener;
+    private volatile long lastCompositeNs;
+    private volatile long sceneResetNs;
     private final AtomicReference<Runnable> firstCompositeListener = new AtomicReference<>();
     private Thread frameWatcherThread;
 
@@ -368,6 +370,12 @@ public class HostCompositorBridge implements AutoCloseable {
     /** Registers a lightweight completion listener invoked with {@link System#nanoTime()} after each drawn composite frame. */
     public void setCompositePresentedListener(LongConsumer listener) {
         this.compositePresentedListener = listener;
+    }
+
+    /** Fresh AHB swaps only. A base repaint or a retired scene cannot prove a visible app. */
+    long lastCompositeNs() {
+        long stamp = lastCompositeNs;
+        return !closed.get() && stamp > sceneResetNs ? stamp : 0;
     }
 
     /**
@@ -620,6 +628,7 @@ public class HostCompositorBridge implements AutoCloseable {
                 return;
             }
             adapter.applySceneLayers(handle, layers);
+            if (layers.isEmpty()) sceneResetNs = System.nanoTime();
             applied = true;
         } catch (RuntimeException | LinkageError ignored) {
         } finally {
@@ -642,6 +651,7 @@ public class HostCompositorBridge implements AutoCloseable {
     }
 
     public void clearSceneLayers() {
+        sceneResetNs = System.nanoTime();
         nativeRwLock.readLock().lock();
         try {
             long handle = nativeHandle;
@@ -663,6 +673,7 @@ public class HostCompositorBridge implements AutoCloseable {
         if (viewportW <= 0 || viewportH <= 0) {
             return 0;
         }
+        long scene = sceneResetNs;
         int result;
         nativeRwLock.readLock().lock();
         try {
@@ -681,6 +692,8 @@ public class HostCompositorBridge implements AutoCloseable {
         }
         if (result == REPAINT_ONLY) return 1;
         if (result >= 1) {
+            long stamp = System.nanoTime();
+            if (scene == sceneResetNs) lastCompositeNs = stamp;
             Runnable first = firstCompositeListener.getAndSet(null);
             if (first != null && !closed.get()) {
                 first.run();
@@ -688,7 +701,7 @@ public class HostCompositorBridge implements AutoCloseable {
             LongConsumer listener = compositePresentedListener;
             if (listener != null && !closed.get()) {
                 try {
-                    listener.accept(System.nanoTime());
+                    listener.accept(stamp);
                 } catch (RuntimeException ignored) {
                 }
             }

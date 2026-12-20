@@ -545,15 +545,31 @@ public class DesktopActivity extends ComponentActivity
             if (resize.generation() > layoutResizeGeneration && resize.isFirstFramePresented())
                 layoutAwaitingFrame = false;
         }
+        boolean shm = uml != null && uml.isShmActive();
+        boolean rfbFallback = uml != null && uml.wasShmFallbackTriggered()
+                && uml.activeTransport() == UmlDisplaySession.ActiveTransport.RFB;
+        var policy = shm ? uml.presentationPolicyDecision() : null;
+        boolean shmFallback = shm && policy.tier() == HostCompositePolicy.PresentationTier.FALLBACK_SHM
+                && policy.reasonCode() != HostCompositePolicy.ReasonCode.SHM_ACTIVE;
+        long compositeNs = 0;
+        if (shm && policy.tier() == HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE
+                && uml.hasSceneStream()) {
+            HostCompositorBridge bridge = uml.hostCompositorBridge();
+            if (bridge != null && !bridge.isOwnSurfaceAttached() && bridge.hasActiveLayers()) {
+                long stamp = bridge.lastCompositeNs();
+                if (sessionCoordinator.isCurrentComposite(stamp)) compositeNs = stamp;
+            }
+        }
         return new DesktopHudController.Signals(sessionCoordinator.hasCurrentPresentationEvidence(),
                 session instanceof RuntimeOwnedSession r && r.isRuntimeAlive(),
                 session == null ? 0 : session.desktopTransportEpoch(),
                 session == null ? null : session.networkDiagnostic(),
-                uml != null && uml.wasShmFallbackTriggered() && uml.activeTransport() == UmlDisplaySession.ActiveTransport.RFB,
-                uml == null ? null : uml.lastFallbackReason(), events, sessionCoordinator.isWaitingForResizeFrame(),
+                rfbFallback || shmFallback, shmFallback ? "全屏合成中断，可重新接入应用"
+                        : uml == null ? null : uml.lastFallbackReason(), events, sessionCoordinator.isWaitingForResizeFrame(),
                 sessionCoordinator.needsNewDisplayBinding() ? "DISPLAY_CHANNEL_REPLACED"
                         : channel == null ? "NO_DISPLAY_CHANNEL" : channel.state() == DisplayChannel.ConnectionState.ERROR
-                        ? (uml != null ? uml.message() : "DISPLAY_CHANNEL_ERROR") : "DISPLAY_CHANNEL_CLOSED");
+                        ? (uml != null ? uml.message() : "DISPLAY_CHANNEL_ERROR") : "DISPLAY_CHANNEL_CLOSED",
+                compositeNs, shm);
     }
 
     /**

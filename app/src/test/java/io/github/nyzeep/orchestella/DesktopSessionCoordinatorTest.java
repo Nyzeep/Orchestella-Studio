@@ -918,6 +918,46 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     @Test
+    public void renderedPixelsAndCompositesAreHudEvidenceOnlyForTheirOwnStream() throws Exception {
+        FakeSession s = registeredSession();
+        FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;
+        s.requiresVerifiedCaptureGeneration = true;
+        s.desktopTransportEpoch = 4;
+        String status = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready")
+                .replace("1920", "16").replace("1080", "8");
+        ScriptedClient wire = new ScriptedClient(status, status, status);
+        s.client = wire.client;
+        assertTrue(wire.client.handshake(TOKEN).accepted());
+        DirectExecutor executor = new DirectExecutor();
+        executor.deferExecutions = true;
+        var c = coordinator(s, new FakeHost(), new RecordingFailureSink(), executor);
+        c.onForeground();
+        long old = System.nanoTime();
+        c.pollOnce();
+        assertFalse(c.isCurrentComposite(old));
+        assertTrue(c.isCurrentComposite(System.nanoTime()));
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_B));
+        c.confirmFrame(new DisplayChannel.FrameData(16, 8, 64, DisplayChannel.FrameData.FORMAT_RGBA_8888,
+                new byte[512], 1L, System.nanoTime()).withCaptureGeneration(GENERATION_A));
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertTrue(c.hasCurrentPresentationEvidence());
+        assertFalse(c.hasConfirmedPresentation());
+        long composite = System.nanoTime();
+        c.onStreamDiscontinuity();
+        executor.deferredCommands.remove(0).run();
+        assertFalse(c.hasCurrentPresentationEvidence());
+        assertFalse(c.isCurrentComposite(composite));
+        c.pollOnce();
+        assertFalse(c.isCurrentComposite(composite));
+        assertTrue(c.isCurrentComposite(System.nanoTime()));
+        s.desktopTransportEpoch++;
+        assertFalse(c.isCurrentComposite(System.nanoTime()));
+        c.onBackground();
+        assertFalse(c.isCurrentComposite(System.nanoTime()));
+    }
+
+    @Test
     public void verifiedUmlCannotUseZeroEpochEvenWhenItNeverChanges() throws Exception {
         FakeSession s = registeredSession();
         FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;

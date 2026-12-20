@@ -324,6 +324,9 @@ public final class HostCompositorBridgeTest {
             assertTrue(presenter.lastPresentationSucceeded());
             assertEquals(3, presenterTs.size());
             assertEquals("Base repaint must not inflate the AHB rate", 2, compositeTs.size());
+            assertEquals((long) compositeTs.get(1), bridge.lastCompositeNs());
+            bridge.clearSceneLayers();
+            assertEquals(0L, bridge.lastCompositeNs());
 
             // Destroying shared EGL surface must notify bridge before tearing down shared context.
             presenter.onSurfaceDestroyed();
