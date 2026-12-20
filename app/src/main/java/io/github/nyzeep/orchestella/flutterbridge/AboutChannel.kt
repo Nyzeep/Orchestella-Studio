@@ -16,6 +16,9 @@ import io.github.nyzeep.orchestella.update.UpdateCoordinator
 /** Only repository-owned destinations are accepted, never an arbitrary URL from Dart. */
 internal class AboutChannel(private val activity: Activity, messenger: BinaryMessenger) {
     private val channel = MethodChannel(messenger, "orchestella/about/v1")
+    // The engine already owns this attachment for secondary pages. Keep the other
+    // operations on a separate channel and release them at the same detach boundary.
+    private val pages = SecondaryPageChannel(activity, messenger)
     private val center = UpdateCoordinator.center(activity)
     private val settings = SettingsManager(activity.applicationContext)
     private val version = BuildConfig.VERSION_NAME
@@ -86,6 +89,7 @@ internal class AboutChannel(private val activity: Activity, messenger: BinaryMes
 
     fun detach() {
         attached = false
+        pages.detach()
         channel.setMethodCallHandler(null)
     }
 }
