@@ -796,8 +796,11 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
-        if (record.status == InstanceStatus.RUNNING && record.liveSessionAlive) {
+        if (record.liveSessionAlive) {
             return rejectedResult(request.requestId, "LIVE_SESSION_ACTIVE", "运行会话仍在线，请使用正常关机或强制断电")
+        }
+        if (inFlightStarts.containsKey(record.id) || record.status == InstanceStatus.PREPARING) {
+            return rejectedResult(request.requestId, "START_IN_PROGRESS", "实例正在准备或启动，请稍后再复位")
         }
         val outcome = hostPort.resetInstanceState(record.id)
         return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "RESET_FAILED")
