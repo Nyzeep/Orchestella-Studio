@@ -972,6 +972,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
             instanceId: instance.id,
             instanceName: '${instance.name} · ${instance.hostname}',
             hideUnsupported: true,
+            showServiceContainers: instance.engineId == 'user_mode_kernel',
           ),
           const SizedBox(height: 12),
         ],
