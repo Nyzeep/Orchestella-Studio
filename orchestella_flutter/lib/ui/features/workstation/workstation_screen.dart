@@ -78,6 +78,17 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
   FocusNode? _subpageTriggerFocus;
   FocusNode? _lastScrolledFocus;
   String? _terminalPage;
+  bool _leavingTerminalPage = false;
+  late final AppLifecycleListener _lifecycle;
+
+  Future<void> _refreshOnResume() async {
+    if (!mounted || widget.viewModel.hasOpenSubpage) return;
+    try {
+      await widget.viewModel.getAppSettings();
+    } on Exception {
+      // The previously verified settings remain usable while the host resumes.
+    }
+  }
 
   Future<void> _openTerminalPage() async {
     const entry = MethodChannel('orchestella/workspace_entry/v1');
@@ -102,8 +113,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
   }
 
   void _closeSettings() {
+    if (_leavingTerminalPage) return;
     if (_terminalPage != null &&
         widget.viewModel.settingsSubpage == _terminalPage) {
+      _leavingTerminalPage = true;
       SystemNavigator.pop();
       return;
     }
@@ -117,7 +130,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     widget.viewModel.addListener(_syncGlassTier);
     _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
     FocusManager.instance.addListener(_onPrimaryFocusChanged);
-    _openTerminalPage();
+    _lifecycle = AppLifecycleListener(onResume: _refreshOnResume);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _openTerminalPage();
+    });
   }
 
   bool _isDescendantOf(FocusNode node, FocusScopeNode scope) {
@@ -292,6 +308,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
   @override
   void dispose() {
+    _lifecycle.dispose();
     FocusManager.instance.removeListener(_onPrimaryFocusChanged);
     _tabBodyFocusScope.dispose();
     _hostController.removeListener(_syncHostCapDowngrade);

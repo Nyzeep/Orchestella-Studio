@@ -59,7 +59,8 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
   @override
   void initState() {
     super.initState();
-    _selectedInstanceId = widget.viewModel.activeInstance?.id;
+    _selectedInstanceId =
+        widget.viewModel.settingsInstanceId ?? widget.viewModel.activeInstance?.id;
     _load();
     _checkBuild();
   }
