@@ -54,6 +54,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.ConnectionPagesActivity
 import io.github.nyzeep.orchestella.MainActivity
+import io.github.nyzeep.orchestella.flutterbridge.OrchestellaFlutterActivity
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogAction
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
@@ -855,7 +856,14 @@ class Tier1FeatureCoverageTest {
             ConnectionPagesActivity.sshIntent(app),
         ).create()
         try {
-            listOf(main.get(), connections.get()).forEach { activity: Activity ->
+            val launcher = main.get()
+            assertTrue(launcher.isFinishing)
+            assertEquals(OrchestellaFlutterActivity::class.java.name,
+                Shadows.shadowOf(launcher).nextStartedActivity?.component?.className)
+            assertNull(Shadows.shadowOf(launcher).contentView)
+            ThemeApplier.bind(launcher)
+            assertNull("Theme changes cannot install a home view", Shadows.shadowOf(launcher).contentView)
+            listOf(connections.get()).forEach { activity: Activity ->
                 val name = activity.javaClass.simpleName
                 val content = activity.findViewById<ViewGroup>(android.R.id.content)
                 val composeRoot = checkNotNull(content.getChildAt(0))

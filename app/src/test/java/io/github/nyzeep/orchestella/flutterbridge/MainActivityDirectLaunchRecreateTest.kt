@@ -2,15 +2,18 @@ package io.github.nyzeep.orchestella.flutterbridge
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.BuildConfig
+import io.github.nyzeep.orchestella.DesktopActivity
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.ExecutionSession
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.MainActivity
 import io.github.nyzeep.orchestella.TerminalActivity
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -34,8 +37,11 @@ import org.robolectric.shadows.ShadowBuild
 @Config(sdk = [35])
 class MainActivityDirectLaunchRecreateTest {
 
-    private class NoOpSession : ExecutionSession {
+    private class NoOpSession(private val graphics: Boolean = false) : ExecutionSession {
         private val out = ByteArrayOutputStream()
+        override fun capabilityMatrix(): FullLinuxContract.CapabilityMatrix =
+            if (graphics) FullLinuxContract.CapabilityMatrix.softwareVirtualizationWithGraphics()
+            else FullLinuxContract.CapabilityMatrix.softwareVirtualizationBaseline()
         override fun waitFor(): Int = 0
         override fun terminalInput(): OutputStream = out
         override fun terminalOutput(): InputStream = ByteArrayInputStream(ByteArray(0))
@@ -93,42 +99,150 @@ class MainActivityDirectLaunchRecreateTest {
     }
 
     @Test
-    fun explicitLegacyQaFixtureStillMountsNativeContent() {
-        assumeTrue(BuildConfig.IS_ISOLATED_QA_BUILD)
-        ShadowBuild.setFingerprint("test-device")
+    fun noInstanceNotificationDeepLinkAndStaleRoutesOpenOnlyPrism() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val intent = Intent(context, MainActivity::class.java)
-            .putExtra("qa_enable_desktop_entry", false)
-            .putExtra("action_launch_instance_id", "missing-test-instance")
-            .putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
-        val controller = Robolectric.buildActivity(MainActivity::class.java, intent)
+        for (entry in listOf(
+            Intent(),
+            Intent().addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            Intent(Intent.ACTION_VIEW, Uri.parse("orchestella://workspace"))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra("bridgeToken", "ignore"),
+            Intent().putExtra("action_launch_instance_id", "  "),
+            Intent().putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
+                .putExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE, "config"),
+        )) {
+            val controller = Robolectric.buildActivity(MainActivity::class.java, entry.setClass(context, MainActivity::class.java))
+            try {
+                val activity = controller.create().get()
+                assertPrism(activity)
+            } finally {
+                controller.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun policyOnlyRequestsApplyBothEnableAndDisableBeforeOpeningPrism() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        try {
+            for (enabled in listOf(true, false)) {
+                val entry = Intent(context, MainActivity::class.java)
+                    .putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
+                    .putExtra("qa_enable_desktop_entry", enabled)
+                val controller = Robolectric.buildActivity(MainActivity::class.java, entry)
+                try {
+                    val activity = controller.create().get()
+                    assertEquals(enabled && BuildConfig.IS_ISOLATED_QA_BUILD, DesktopEntryPolicy.isQaDesktopEntryEnabled())
+                    assertPrism(activity)
+                } finally {
+                    controller.destroy()
+                }
+            }
+        } finally {
+            DesktopEntryPolicy.setQaDesktopEntryEnabled(false)
+        }
+    }
+
+    @Test
+    fun newIntentCanReplacePendingLaunchWithPolicyOnlyAction() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val entry = Intent(context, MainActivity::class.java).putExtra("action_launch_instance_id", "missing")
+        val controller = Robolectric.buildActivity(MainActivity::class.java, entry)
         try {
             val activity = controller.create().get()
-            assertNotNull(shadowOf(activity).contentView)
-            assertNull(shadowOf(activity).peekNextStartedActivity())
+            controller.newIntent(Intent(context, MainActivity::class.java)
+                .putExtra("qa_enable_experimental_zrle", true)
+                .putExtra("qa_force_raw_fallback", true))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(BuildConfig.IS_ISOLATED_QA_BUILD, DesktopEntryPolicy.isQaExperimentalZrleEnabled())
+            assertEquals(BuildConfig.IS_ISOLATED_QA_BUILD, DesktopEntryPolicy.isQaForceRawFallbackEnabled())
+            assertPrism(activity)
         } finally {
-            runCatching { controller.destroy() }
+            controller.destroy()
+            DesktopEntryPolicy.setQaExperimentalZrleEnabled(false)
+            DesktopEntryPolicy.setQaForceRawFallbackEnabled(false)
         }
     }
 
     @Test
     fun dedicatedQaDesktopIntentKeepsPriorityOverIncidentalInstanceId() {
         assumeTrue(BuildConfig.IS_ISOLATED_QA_BUILD)
-        ShadowBuild.setFingerprint("test-device")
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val intent = Intent(context, MainActivity::class.java)
-            .putExtra("qa_enable_desktop_entry", false)
-            .putExtra("qa_open_desktop_instance_id", "desktop-test-instance")
-            .putExtra("action_launch_instance_id", "incidental-test-instance")
-        val controller = Robolectric.buildActivity(MainActivity::class.java, intent)
+        val files = context.filesDir.toPath()
+        val store = InstanceLifecycle.FileStore(files.resolve("instances"))
+        val instance = InstanceLifecycle.Controller(store, Clock.systemUTC()).create(
+            InstanceLifecycle.DistroReference("debian", "13"), files.resolve("desktop-test.raw"),
+        )
+        ExecutionSessionRegistry.register(instance.id(), NoOpSession(graphics = true))
         try {
-            val activity = controller.create().get()
-            assertNotNull(shadowOf(activity).contentView)
-            assertNull(shadowOf(activity).peekNextStartedActivity())
-            assertTrue(activity.intent.hasExtra("action_launch_instance_id"))
+            for (enabled in listOf(false, true)) {
+                val entry = Intent(context, MainActivity::class.java)
+                    .putExtra("qa_enable_desktop_entry", enabled)
+                    .putExtra("qa_open_desktop_instance_id", instance.id())
+                    .putExtra("action_launch_instance_id", "incidental-test-instance")
+                val controller = Robolectric.buildActivity(MainActivity::class.java, entry)
+                try {
+                    val activity = controller.setup().get()
+                    assertNoNativeUi(activity)
+                    if (enabled) {
+                        val desktop = awaitDestination(activity)
+                        assertEquals(DesktopActivity::class.java.name, desktop.component?.className)
+                        assertEquals(instance.id(), desktop.getStringExtra("instanceId"))
+                        assertTrue(activity.isFinishing)
+                    } else {
+                        assertPrism(activity)
+                    }
+                    assertNull(shadowOf(activity).peekNextStartedActivity())
+                } finally {
+                    runCatching { controller.pause().stop().destroy() }
+                }
+            }
         } finally {
-            runCatching { controller.destroy() }
+            DesktopEntryPolicy.setQaDesktopEntryEnabled(false)
+            ExecutionSessionRegistry.unregister(instance.id())
         }
+    }
+
+    @Test
+    fun missingInstancesAndFailedStandaloneQaRequestsReturnToPrism() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        for (extra in listOf(null, "qa_launch_standalone_uml_alpine", "qa_launch_standalone_uml_debian")) {
+            val entry = Intent(context, MainActivity::class.java)
+                .putExtra("action_launch_instance_id", "missing-test-instance")
+                .putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
+            if (extra != null) entry.putExtra(extra, true)
+            val controller = Robolectric.buildActivity(MainActivity::class.java, entry)
+            try {
+                val activity = controller.setup().get()
+                assertNoNativeUi(activity)
+                assertEquals(OrchestellaFlutterActivity::class.java.name, awaitDestination(activity).component?.className)
+                assertTrue(activity.isFinishing)
+                assertNull(shadowOf(activity).peekNextStartedActivity())
+            } finally {
+                runCatching { controller.pause().stop().destroy() }
+            }
+        }
+    }
+
+    private fun awaitDestination(activity: MainActivity): Intent {
+        val deadline = System.nanoTime() + 3_000_000_000L
+        while (System.nanoTime() < deadline) {
+            shadowOf(Looper.getMainLooper()).idle()
+            shadowOf(activity).nextStartedActivity?.let { return it }
+            Thread.sleep(15)
+        }
+        throw AssertionError("Launch bridge did not finish")
+    }
+
+    private fun assertPrism(activity: MainActivity) {
+        assertNoNativeUi(activity)
+        val started = requireNotNull(shadowOf(activity).nextStartedActivity)
+        assertEquals(OrchestellaFlutterActivity::class.java.name, started.component?.className)
+        assertEquals(FlutterShellConfig.ACTION_OPEN_FLUTTER_WORKSTATION, started.action)
+        assertNull(started.extras)
+        assertNull(started.data)
+        assertEquals(0, started.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        assertNull(shadowOf(activity).peekNextStartedActivity())
+        assertTrue(activity.isFinishing)
     }
 
     @Test
@@ -167,11 +281,13 @@ class MainActivityDirectLaunchRecreateTest {
             files.resolve("recreate-launch.raw"),
         )
         ExecutionSessionRegistry.register(instance.id(), NoOpSession())
+        assertEquals(instance.id(), store.load(instance.id()).id())
 
         val intent = Intent(context, MainActivity::class.java)
             .putExtra("action_launch_instance_id", instance.id())
         if (qa) {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                .putExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, true)
                 .putExtra("qa_enable_desktop_entry", true)
                 .putExtra("qa_enable_experimental_zrle", true)
         }
