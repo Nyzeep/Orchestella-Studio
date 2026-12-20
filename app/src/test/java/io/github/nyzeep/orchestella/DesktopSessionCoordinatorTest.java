@@ -918,6 +918,96 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     @Test
+    public void staticDesktopSurvivesHudSamplingDuringRealStatusReauthentication() throws Exception {
+        FakeSession s = registeredSession();
+        FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;
+        s.requiresVerifiedCaptureGeneration = true;
+        s.desktopTransportEpoch = 4;
+        String status = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready")
+                .replace("1920", "16").replace("1080", "8") + "\n";
+        List<Boolean> sampled = new ArrayList<>();
+        var c = coordinator(s, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        try (var replies = new java.io.PipedInputStream(8192);
+                var guest = new java.io.PipedOutputStream(replies)) {
+            var requests = new ByteArrayOutputStream() {
+                int confirms;
+                @Override public void flush() throws java.io.IOException {
+                    String line = toString("US-ASCII");
+                    reset();
+                    String reply = status;
+                    if (line.startsWith("ORCHESTELLA/HELLO ")) {
+                        if (confirms > 0) {
+                            assertEquals("reauthenticating", s.client.readinessState());
+                            assertFalse(s.client.isReady());
+                            assertFalse(c.hasConfirmedPresentation());
+                            sampled.add(c.hasCurrentPresentationEvidence());
+                        }
+                        reply = "ORCHESTELLA/READY 1\n";
+                    } else if (line.startsWith("ORCHESTELLA/PING")) {
+                        reply = "ORCHESTELLA/PONG 1\n";
+                    } else if (line.contains("CONFIRM-FRAME")) {
+                        confirms++;
+                    }
+                    guest.write(reply.getBytes(StandardCharsets.US_ASCII));
+                    guest.flush();
+                }
+            };
+            s.client = new BridgeClient(replies, requests);
+            s.client.startResponsePump(ignored -> null, 2000);
+            assertTrue(s.client.handshake(TOKEN).accepted());
+            c.onForeground();
+            c.pollOnce();
+            c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+            assertTrue(c.hasConfirmedPresentation());
+            long stamp = System.nanoTime();
+            for (int i = 0; i < 3; i++) c.pollOnce(); // no new pixels on an idle desktop
+            assertTrue("same authenticated desktop lost its only frame", c.hasCurrentPresentationEvidence());
+            assertEquals(List.of(true, true, true), sampled);
+            assertTrue(c.hasConfirmedPresentation());
+            assertTrue(c.isCurrentComposite(stamp));
+            c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+            assertEquals(1, requests.confirms);
+            c.onStreamDiscontinuity();
+            assertFalse(c.hasCurrentPresentationEvidence());
+            assertFalse(c.isCurrentComposite(stamp));
+        }
+    }
+
+    @Test
+    public void newControlBridgeNeedsFreshReadyAndMatchingPixelsEvenOnTheSameDisplay() throws Exception {
+        FakeSession s = registeredSession();
+        FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;
+        s.requiresVerifiedCaptureGeneration = true;
+        s.desktopTransportEpoch = 4;
+        String status = "ORCHESTELLA/OK features " + evidencePayload(GENERATION_A, "ready")
+                .replace("1920", "16").replace("1080", "8");
+        ScriptedClient initial = new ScriptedClient(status, status);
+        ScriptedClient replacement = new ScriptedClient(status);
+        s.client = initial.client;
+        assertTrue(s.client.handshake(TOKEN).accepted());
+        var c = coordinator(s, new FakeHost(), new RecordingFailureSink(), new DirectExecutor());
+        c.onForeground();
+        c.pollOnce();
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertTrue(c.hasConfirmedPresentation());
+        var old = frameOf(16, 8).withCaptureGeneration(GENERATION_A);
+        s.client = replacement.client;
+        assertTrue(s.client.handshake(TOKEN).accepted());
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.pollOnce();
+        c.confirmFrame(old);
+        c.confirmFrame(frameOf(8, 8).withCaptureGeneration(GENERATION_A));
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_B));
+        assertFalse(c.hasCurrentPresentationEvidence());
+        c.confirmFrame(frameOf(16, 8).withCaptureGeneration(GENERATION_A));
+        assertTrue(c.hasCurrentPresentationEvidence());
+        assertFalse(c.hasConfirmedPresentation());
+        assertFalse(replacement.requests().contains("CONFIRM-FRAME"));
+    }
+
+    @Test
     public void renderedPixelsAndCompositesAreHudEvidenceOnlyForTheirOwnStream() throws Exception {
         FakeSession s = registeredSession();
         FakeChannel ch = new FakeChannel(); ch.connected = true; s.channel = ch;
