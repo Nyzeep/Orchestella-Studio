@@ -188,6 +188,16 @@ class _AboutScreenState extends State<AboutScreen> {
                                           label: '目标 ABI',
                                           value: info.architecture,
                                         ),
+                                        OpticalDisclosure(
+                                          embedded: true,
+                                          icon: Icons.info_outline_rounded,
+                                          title: '商标与合规声明',
+                                          detail:
+                                              'Ubuntu、Debian、Alpine、Fedora、'
+                                              'Arch Linux、openSUSE、AlmaLinux 和 '
+                                              'Rocky Linux 的名称与标志归各自权利人所有。'
+                                              '它们用于标明发行版，不代表相关项目认可或赞助本应用。',
+                                        ),
                                       ],
                                     ),
                                   ),
