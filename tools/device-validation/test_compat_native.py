@@ -23,6 +23,12 @@ def request(data):
     return struct.pack(">I", len(data)) + data
 
 
+def editor_request(name, source=None):
+    path = name.encode()
+    size = 0xffffffff if source is None else len(source)
+    return struct.pack(">3I", 0x4f434631, len(path), size) + path + (source or b"")
+
+
 class CompatSourceTest(unittest.TestCase):
     def test_pinned_source_archives(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
@@ -65,7 +71,8 @@ class CompatNativeTest(unittest.TestCase):
         return proc.stdout
 
     def session(self, *commands):
-        data = b"".join(request(command.encode()) for command in commands)
+        data = b"".join(request(command.encode()) if isinstance(command, str) else command
+                        for command in commands)
         raw = self.run_binary(self.shell, data=data)
         replies = []
         for _ in range(1 + len(commands)):
@@ -239,6 +246,28 @@ class CompatNativeTest(unittest.TestCase):
         self.assertEqual(results[-3][2], b"initial\n")
         self.assertEqual(results[-1][2], b"1900\n")
 
+    def test_editor_frames_preserve_text_and_reject_invalid_requests(self):
+        home = self.session("pwd")[0][1]
+        path = home + "/测试 file.lua"
+        code = "print('hello > nope | wc')\r\n--".encode()
+        code += b"x" * (65536 - len(code))
+        replies = self.session(
+            editor_request(path), editor_request(path, code), editor_request(path),
+            "lua '测试 file.lua'", editor_request(path, b"x\0y"), editor_request(path),
+            editor_request(home + "/missing/file"), editor_request("/etc/os-release", b"x"),
+            editor_request(path + "/../foo", b"x"), editor_request(path + "\0x", b"x"),
+            editor_request("relative", b"x"), editor_request(path, b""), editor_request(path), "pwd",
+        )
+        self.assertEqual([r[0] for r in replies], [3, 0, 0, 0, 2, 0, 1, 2, 2, 2, 2, 0, 0, 0])
+        self.assertEqual(replies[2][2], code)
+        self.assertEqual(replies[3][2], b"hello > nope | wc\n")
+        self.assertEqual(replies[5][2], code)
+        self.assertEqual(replies[-2][2], b"")
+        self.assertEqual(replies[-1][2], home.encode())
+        self.run_binary(self.shell, data=editor_request(path, b"x" * 65537), rc=2)
+        self.run_binary(self.shell, data=editor_request(path, b"truncated")[:-1], rc=2)
+        self.assertEqual(self.session(editor_request(path))[0][2], b"")
+
     def test_wc_without_shell_or_android(self):
         # A word spans two reads. Count bytes (not Unicode code points).
         data = b"a" * 9000 + "\t中文\nc\r\n".encode()
@@ -269,6 +298,7 @@ class CompatNativeTest(unittest.TestCase):
         (home / "link").symlink_to(outside)
         (home / "dir").symlink_to(self.base)
         os.link(outside, home / "hardlink")
+        (home / "original").write_bytes(b"keep")
         results = self.session(
             "cat link", "cat dir/outside", "wc hardlink", "echo change > link",
             "echo change > dir/outside", "echo change > hardlink", "cd ../../",
@@ -278,11 +308,34 @@ class CompatNativeTest(unittest.TestCase):
             "lua -e 'print(1)' | wc -l > link", "lua -e 'print(1)' > /etc/os-release",
             "sort link", "grep x dir/outside", "echo change >> hardlink", "echo change >> link",
             "echo change >> dir/outside", "echo change >> /etc/os-release",
+            "mkdir -p dir/escape", "cp link copy", "cp original hardlink", "touch link",
+            "mv original dir/outside", "mv original hardlink", "mv link target", "rm link",
+            "rm hardlink", "rm dir/outside", "rm /etc/os-release", "rmdir dir",
+            "mv /etc/os-release release", "mkdir -p /etc/sub", "rmdir /tmp",
+            "rm original/.", "rm original/test/..", "rm original > out",
+            editor_request("/tmp/../etc/os-release", b"x"),
+            editor_request(self.session("pwd")[0][1] + "/link", b"x"),
+            editor_request(self.session("pwd")[0][1] + "/hardlink"),
         )
         for status, cwd, _ in results:
             self.assertNotEqual(status, 0)
             self.assertEqual(cwd, "/home")
         self.assertEqual(outside.read_bytes(), b"preserve")
+        self.assertEqual((home / "original").read_bytes(), b"keep")
+        self.assertFalse((self.base / "escape").exists())
+
+    def test_regular_file_lifecycle_in_mapped_directories(self):
+        results = self.session(
+            "mkdir -p work/sub", "mkdir -p work/sub", "cd work/sub", "rmdir ../sub",
+            "echo hello > draft", "touch draft", "touch empty", "wc -c empty",
+            "cp draft 'second file'", "cat draft 'second file' > both",
+            "mv both /tmp/published", "rm draft", "rm 'second file'", "cd ..",
+            "rmdir sub", "rm sub/empty", "rmdir sub", "cat /tmp/published", "ls",
+        )
+        self.assertEqual([r[0] for r in results], [0] * 3 + [1] + [0] * 10 + [1] + [0] * 4, results)
+        self.assertEqual(results[7][2], b"0\n")
+        self.assertEqual(results[-2][2], b"hello\nhello\n")
+        self.assertEqual(results[-1][2], b"")
 
     def test_root_must_not_be_a_symlink(self):
         outside = self.base / "elsewhere"

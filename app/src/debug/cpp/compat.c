@@ -8,6 +8,8 @@
 #define COMMAND_CAP 4096
 #define MAX_ARGS 64
 #define FRAME_MAGIC 0x4f435331u  // OCS1
+#define FILE_REQUEST 0x4f434631u // OCF1
+#define READ_REQUEST 0xffffffffu
 
 static char wc_path[4096];
 static char lua_path[4096];
@@ -54,6 +56,9 @@ static int describe_error(int rc) {
         case EINVAL: append("Invalid arguments. Try help."); return 2;
         case ENOENT: append("No such file or directory"); break;
         case ENOTDIR: append("Not a directory"); break;
+        case ENOTEMPTY: append("Directory not empty"); break;
+        case EBUSY: append("Directory in use"); break;
+        case ENOSPC: append("No space left"); break;
         case EEXIST: append("File exists"); break;
         case EFBIG: append("File or output too large"); break;
         case ENAMETOOLONG: append("Path too long"); break;
@@ -127,6 +132,14 @@ static int read_file(int fd) {
     }
     char extra;
     return read_some(fd, &extra, 1) == 0 ? 0 : -EFBIG;
+}
+
+static int read_named(const char *name) {
+    int fd = guest_open(name, READ_FILE);
+    if (fd < 0) return fd;
+    int rc = read_file(fd);
+    close_fd(fd);
+    return rc;
 }
 
 // Resolve only compile-time names beside the APK-installed session ELF.
@@ -219,7 +232,7 @@ static int run_lua(int n, char **args, const char *input, int piped) {
         char path[PATH_CAP];
         int rc = normalize(args[1], path);
         if (rc < 0) return rc;
-        if (!starts_with(path, "/home/") && !starts_with(path, "/tmp/")) return -EPERM;
+        if (!writable(path)) return -EPERM;
         fd = open_normalized(path, READ_FILE);
         if (fd < 0) return fd;
         argv[count++] = "-";
@@ -317,14 +330,16 @@ static int parse(const char *line, struct Pipeline *p, char storage[COMMAND_CAP 
 }
 
 static int save_output(const char *name, int append_mode) {
-    int fd = guest_open(name, append_mode ? APPEND_FILE : WRITE_FILE);
-    if (fd < 0) return fd;
-    int rc = 0;
-    if (append_mode) {
-        struct stat st;
-        rc = sys(fstat, fd, &st, 0, 0);
-        if (!rc && st.st_size > FILE_LIMIT - used) rc = -EFBIG;
+    if (!append_mode) {
+        int rc = replace_file(name, output, used);
+        used = 0;
+        return rc;
     }
+    int fd = guest_open(name, APPEND_FILE);
+    if (fd < 0) return fd;
+    struct stat st;
+    int rc = sys(fstat, fd, &st, 0, 0);
+    if (!rc && st.st_size > FILE_LIMIT - used) rc = -EFBIG;
     if (!rc) rc = write_all(fd, output, used);
     used = 0;
     close_fd(fd);
@@ -350,11 +365,18 @@ static int writehex(const char *path, const char *hex) {
     return save_output(path, 0);
 }
 
+static int mutates(const char *cmd) {
+    return equal(cmd, "cd") || equal(cmd, "mkdir") || equal(cmd, "writehex") ||
+           equal(cmd, "cp") || equal(cmd, "mv") || equal(cmd, "touch") ||
+           equal(cmd, "rm") || equal(cmd, "rmdir");
+}
+
 static int dispatch(int n, char **args) {
     const char *cmd = args[0];
     if (n != 1 && (equal(cmd, "help") || equal(cmd, "pwd") || equal(cmd, "bench"))) return -EINVAL;
     if (equal(cmd, "help")) {
-        append("pwd | cd [DIR] | ls [DIR] | mkdir DIR | cat FILE\n"
+        append("pwd | cd [DIR] | ls [DIR] | mkdir [-p] DIR | cat FILE...\n"
+               "touch FILE | cp FILE FILE (64 KiB) | mv FILE FILE | rm FILE | rmdir DIR\n"
                "echo TEXT [> FILE] | wc [-l|-w|-c] FILE\n"
                "id [-u|-g] | uname [-a|-s|-r|-m|-srm] | bench\n"
                "lua -v | lua --license | lua SCRIPT [ARGS] | lua -e 'CODE'\n"
@@ -378,7 +400,28 @@ static int dispatch(int n, char **args) {
     if (equal(cmd, "bench")) return benchmark();
     if (equal(cmd, "pwd")) { append(cwd); return 0; }
     if (equal(cmd, "cd")) return n > 2 ? -EINVAL : change_directory(n == 2 ? args[1] : "/home");
-    if (equal(cmd, "mkdir")) return n == 2 ? guest_open(args[1], MAKE_DIRECTORY) : -EINVAL;
+    if (equal(cmd, "mkdir")) {
+        if (n == 3 && equal(args[1], "-p")) return guest_open(args[2], MAKE_PARENTS);
+        return n == 2 && !equal(args[1], "-p") ? guest_open(args[1], MAKE_DIRECTORY) : -EINVAL;
+    }
+    if (equal(cmd, "touch")) {
+        if (n != 2) return -EINVAL;
+        int fd = guest_open(args[1], APPEND_FILE);
+        if (fd < 0) return fd;
+        int rc = sys(utimensat, fd, 0, 0, 0);
+        close_fd(fd);
+        return rc;
+    }
+    if (equal(cmd, "mv")) return n == 3 ? remove_or_move(args[1], args[2], 0) : -EINVAL;
+    if (equal(cmd, "rm") || equal(cmd, "rmdir")) {
+        if (n != 2 || args[1][0] == '-') return -EINVAL;
+        return remove_or_move(args[1], NULL, equal(cmd, "rmdir"));
+    }
+    if (equal(cmd, "cp")) {
+        if (n != 3) return -EINVAL;
+        int rc = read_named(args[1]);
+        return rc ? rc : save_output(args[2], 0);
+    }
     if (equal(cmd, "writehex")) return n == 3 ? writehex(args[1], args[2]) : -EINVAL;
     if (equal(cmd, "echo")) {
         for (int i = 1; i < n; ++i) {
@@ -388,12 +431,19 @@ static int dispatch(int n, char **args) {
         append("\n");
         return 0;
     }
-    int ls = equal(cmd, "ls");
-    if (ls || equal(cmd, "cat")) {
-        if ((!ls && n == 1) || n > 2) return -EINVAL;
-        int fd = guest_open(n == 1 ? "." : args[n - 1], ls ? DIRECTORY : READ_FILE);
+    if (equal(cmd, "cat")) {
+        if (n < 2) return -EINVAL;
+        for (int i = 1; i < n; ++i) {
+            int rc = read_named(args[i]);
+            if (rc) return rc;
+        }
+        return 0;
+    }
+    if (equal(cmd, "ls")) {
+        if (n > 2) return -EINVAL;
+        int fd = guest_open(n == 1 ? "." : args[1], DIRECTORY);
         if (fd < 0) return fd;
-        int rc = ls ? list_directory(fd) : read_file(fd);
+        int rc = list_directory(fd);
         close_fd(fd);
         return rc;
     }
@@ -426,17 +476,13 @@ static int stage(struct Pipeline *p, int i) {
         int rc = parse_filter(&filter, n, args, i || input);
         if (rc < 0) return rc;
         if (!i) {
-            int fd = guest_open(input ? input : filter.file, READ_FILE);
-            if (fd < 0) return fd;
-            rc = read_file(fd);
-            close_fd(fd);
+            rc = read_named(input ? input : filter.file);
             if (rc < 0) return rc;
         }
         return apply_filter(&filter);
     }
     if (i || input) return -EINVAL;
-    if ((p->stages > 1 || p->redirect) &&
-        (equal(cmd, "cd") || equal(cmd, "mkdir") || equal(cmd, "writehex"))) return -EINVAL;
+    if ((p->stages > 1 || p->redirect) && mutates(cmd)) return -EINVAL;
     return dispatch(n, args);
 }
 
@@ -450,6 +496,37 @@ static int execute(const char *line) {
         if (rc) return rc;
     }
     return pipeline.redirect ? save_output(pipeline.redirect, pipeline.append) : 0;
+}
+
+// The editor transfers text verbatim, independently of the command parser.
+// An invalid frame size is fatal; a rejected path or payload consumes exactly
+// one frame and leaves the next command synchronized.
+static int editor_request(int *status) {
+    uint32_t fields[2];
+    char name[PATH_CAP], path[PATH_CAP];
+    if (!read_all((char *)fields, sizeof(fields))) return 0;
+    unsigned n = __builtin_bswap32(fields[0]), size = __builtin_bswap32(fields[1]);
+    if (!n || n >= PATH_CAP || (size != READ_REQUEST && size > sizeof(output))) return 0;
+    if (!read_all(name, n) || (size != READ_REQUEST && !read_all(output, size))) return 0;
+    name[n] = 0;
+    *status = -EINVAL;
+    if (name[0] != '/' || length(name) != n) return 1;
+    int rc = normalize(name, path);
+    if (rc || !writable(path) || !equal(name, path)) return 1;
+    if (size != READ_REQUEST) {
+        for (unsigned i = 0; i < size; ++i) if (!output[i]) return 1;
+        *status = replace_file(name, output, size);
+    } else {
+        const char *leaf;
+        int dir = open_parent(path, &leaf, 0);
+        if (dir < 0) { *status = dir; return 1; }
+        rc = check_leaf(dir, leaf, 0);
+        close_fd(dir);
+        // Exit 3 means a new file in an existing directory. A failed read
+        // must never silently replace an existing file with a template.
+        *status = rc == -ENOENT ? 3 : rc ? rc : read_named(name);
+    }
+    return 1;
 }
 
 static int run(int argc, char **argv) {
@@ -472,14 +549,18 @@ static int run(int argc, char **argv) {
     char line[COMMAND_CAP + 1];
     while (read_all((char *)&header, sizeof(header))) {
         unsigned n = __builtin_bswap32(header);
-        if (!n || n > COMMAND_CAP || !read_all(line, n)) return 2;
-        line[n] = 0;
         used = 0;
         rc = 0;
-        for (unsigned i = 0; i < n; ++i) {
-            if ((unsigned char)line[i] < ' ' && line[i] != '\t') rc = -EINVAL;
+        if (n == FILE_REQUEST) {
+            if (!editor_request(&rc)) return 2;
+        } else {
+            if (!n || n > COMMAND_CAP || !read_all(line, n)) return 2;
+            line[n] = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                if ((unsigned char)line[i] < ' ' && line[i] != '\t') rc = -EINVAL;
+            }
+            if (!rc) rc = execute(line);
         }
-        if (!rc) rc = execute(line);
         if (!respond(rc < 0 ? describe_error(rc) : rc)) return 1;
     }
     return 0;

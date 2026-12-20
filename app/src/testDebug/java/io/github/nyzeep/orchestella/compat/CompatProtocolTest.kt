@@ -63,9 +63,25 @@ class CompatProtocolTest {
             val input = DataInputStream(frames.toByteArray().inputStream())
             val draft = CompatProtocol.read(input, System.nanoTime(), preserveOutput = true).output
             assertEquals(source, draft)
-            assertEquals(CompatScript.writeCommand(source), CompatScript.writeCommand(draft))
+            assertTrue(CompatScript.sourceBytes(source)!!.contentEquals(CompatScript.sourceBytes(draft)))
             assertEquals(source.removeSuffix("\n"), CompatProtocol.read(input, System.nanoTime()).output)
             assertEquals(0, input.available())
+        }
+    }
+
+    @Test fun editorRefusesLossyDecodingAndBinaryContent() {
+        for (bytes in listOf(byteArrayOf(0), byteArrayOf(-1), byteArrayOf(-30, -126))) {
+            val frames = ByteArrayOutputStream()
+            DataOutputStream(frames).use { stream ->
+                stream.writeInt(0x4f435331)
+                stream.writeInt(0)
+                stream.writeInt(1)
+                stream.writeInt(bytes.size)
+                stream.writeByte('/'.code)
+                stream.write(bytes)
+            }
+            val input = DataInputStream(frames.toByteArray().inputStream())
+            assertEquals(1, CompatProtocol.read(input, System.nanoTime(), preserveOutput = true).exitCode)
         }
     }
 

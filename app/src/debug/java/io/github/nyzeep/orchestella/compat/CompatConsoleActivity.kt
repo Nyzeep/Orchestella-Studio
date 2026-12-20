@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.AndroidViewModel
@@ -21,6 +22,8 @@ import io.github.nyzeep.orchestella.CompatTerminalPane
 import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3BackButton
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonSize
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3ButtonStyle
 import io.github.nyzeep.orchestella.ui.screens.theme.TerminalBackgroundState
 import io.github.nyzeep.orchestella.ui.screens.theme.rememberTerminalBackground
 import io.github.nyzeep.orchestella.ui.shell.setOe3HostContent
@@ -80,11 +83,14 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     var editing by mutableStateOf(false)
         private set
     var draft by mutableStateOf(CompatScript.EXAMPLE)
-    private var lastLoaded: String? = null
+    var draftPath by mutableStateOf(CompatScript.PATH)
+        private set
+    private var lastLoaded = draft
+    private val drafts = mutableMapOf<String, Pair<String, String>>()
     private var lastCommand: CompatResult? = null
     val ready get() = !busy && !disconnected
 
-    init { perform(null, null) }
+    init { perform(null) }
 
     fun redraw() {
         if (ready && !editing) buffer.draw(editor)
@@ -111,12 +117,12 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 buffer.finish(result)
                 redraw()
             }
-            is CompatLineEditor.Submit -> when (event.command.trim()) {
+            is CompatLineEditor.Submit -> when (val command = event.command.trim()) {
                 "exit" -> close()
                 "clear" -> { buffer.clear(); redraw() }
                 "edit" -> edit()
                 "" -> { buffer.begin(""); buffer.finish(CompatResult(0, "", 0, lastCommand?.cwd ?: "/home")); redraw() }
-                else -> perform(event.command, null)
+                else -> if (command.startsWith("edit ")) edit(command.drop(5)) else perform(event.command)
             }
         }
     }
@@ -127,7 +133,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         lastCommand = null
         session = CompatSession(getApplication())
         disconnected = false
-        perform(null, null)
+        perform(null)
     }
 
     private fun disconnect() {
@@ -136,17 +142,39 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         buffer.notice("轻量会话已断开，请点按「重连」。")
     }
 
-    fun edit() {
+    fun edit(name: String = CompatScript.PATH) {
         if (!ready) return
-        if (lastLoaded != null && draft != lastLoaded) {
+        val path = CompatScript.resolvePath(name, lastCommand?.cwd ?: "/home")
+        if (path == null) {
+            buffer.notice("请输入 /home 或 /tmp 下的文件名。")
+            redraw()
+            return
+        }
+        drafts[path]?.let { (original, pending) ->
+            draftPath = path
+            lastLoaded = original
+            draft = pending
             editing = true
+            return
+        }
+        if (drafts.size >= 8) {
+            buffer.notice("已有 8 份草稿，请先保存一份。\n" + drafts.keys.joinToString("\n"))
+            redraw()
             return
         }
         busy = true
         viewModelScope.launch {
             try {
-                val file = withContext(Dispatchers.IO) { session.readScript() }
-                draft = if (file.exitCode == 0) file.output else CompatScript.EXAMPLE
+                val file = withContext(Dispatchers.IO) { session.editFile(path) }
+                draft = when (file.exitCode) {
+                    0 -> file.output
+                    CompatScript.NEW_FILE -> if (path == CompatScript.PATH) CompatScript.EXAMPLE else ""
+                    else -> {
+                        buffer.notice("无法打开文件 · " + file.output)
+                        return@launch
+                    }
+                }
+                draftPath = path
                 lastLoaded = draft
                 editing = true
             } catch (_: IOException) {
@@ -159,38 +187,45 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     }
 
     fun leaveEditor() {
+        if (draft == lastLoaded) drafts.remove(draftPath)
+        else drafts[draftPath] = lastLoaded to draft
         editing = false
         redraw()
     }
 
-    fun runDraft() {
-        val write = CompatScript.writeCommand(draft) ?: return
-        if (!ready) return
+    fun saveDraft(run: Boolean) {
+        if (!ready || !editing || CompatScript.sourceBytes(draft) == null) return
+        val command = if (run) CompatScript.runCommand(draftPath) ?: return else null
+        drafts[draftPath] = lastLoaded to draft
         editing = false
-        perform("lua ${CompatScript.PATH}", write)
+        perform(command, save = true)
     }
 
-    private fun perform(command: String?, write: String?) {
+    private fun perform(command: String?, save: Boolean = false) {
+        val path = draftPath
+        val source = draft
         busy = true
-        if (command != null) buffer.begin(command)
+        if (save || command != null) buffer.begin(command ?: "edit '$path'")
         frame++
         viewModelScope.launch {
             try {
                 var saved = false
                 val result = withContext(Dispatchers.IO) {
-                    if (write != null) {
-                        val receipt = session.execute(write)
-                        if (receipt.exitCode != 0) return@withContext receipt
+                    if (save) {
+                        val receipt = session.editFile(path, source)
+                        if (receipt.exitCode != 0) return@withContext receipt.copy(
+                            output = "保存失败，草稿已保留。\n" + receipt.output,
+                        )
                         saved = true
+                        if (command == null) return@withContext receipt.copy(output = "已保存 $path")
                     }
                     if (command == null) session.start() else session.execute(command)
                 }
-                if (saved) lastLoaded = draft
-                if (command == null) buffer.connected() else {
-                    if (write != null && !saved) buffer.notice("脚本保存失败，未执行。")
-                    buffer.finish(if (command.trim() == "help" && result.exitCode == 0) {
+                if (saved) drafts.remove(path)
+                if (command == null && !save) buffer.connected() else {
+                    buffer.finish(if (command?.trim() == "help" && result.exitCode == 0) {
                         result.copy(output = result.output +
-                            "\nedit 编辑 Lua 脚本 · vkview 打开 Vulkan 视图\nclear 清屏 · exit 关闭会话")
+                            "\nedit [文件] 编辑文本或 Lua 脚本 · vkview 打开 Vulkan 视图\nclear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result
                 }
@@ -211,27 +246,34 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
 @Composable
 private fun ScriptEditor(model: CompatConsoleModel) {
     BackHandler(onBack = model::leaveEditor)
-    val size = model.draft.toByteArray(Charsets.UTF_8).size
-    val valid = CompatScript.writeCommand(model.draft) != null
+    val size = remember(model.draft) { model.draft.toByteArray().size }
+    val valid = remember(model.draft) { CompatScript.sourceBytes(model.draft) != null }
+    val runnable = CompatScript.runCommand(model.draftPath) != null
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Oe3BackButton(onBack = model::leaveEditor, contentDescription = "返回终端")
             Spacer(Modifier.weight(1f))
-            Oe3Button(text = "保存并运行", onClick = model::runDraft, enabled = valid)
+            Oe3Button(text = "保存", onClick = { model.saveDraft(false) }, enabled = valid,
+                size = Oe3ButtonSize.Compact, style = if (runnable) Oe3ButtonStyle.Text else Oe3ButtonStyle.Pill)
+            if (runnable) {
+                Oe3Button(text = "保存并运行", onClick = { model.saveDraft(true) },
+                    enabled = valid && model.draft.isNotBlank(), size = Oe3ButtonSize.Compact)
+            }
         }
         OutlinedTextField(
             value = model.draft,
             onValueChange = { if (it.length <= 65536) model.draft = it },
-            label = { Text(CompatScript.PATH) },
+            label = { Text(model.draftPath, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = OeFonts.JetBrainsMono),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
             isError = !valid && model.draft.isNotEmpty(),
             modifier = Modifier.fillMaxWidth().weight(1f),
         )
         Text(
-            "$size / " + CompatScript.MAX_BYTES + " 字节 · 保存会覆盖此文件。仅运行可信脚本。",
+            "$size / " + CompatScript.MAX_BYTES + " 字节 · 保存会覆盖此文件。" +
+                if (runnable) "仅运行可信脚本。" else "",
             style = MaterialTheme.typography.bodySmall,
-            color = if (size > CompatScript.MAX_BYTES) MaterialTheme.colorScheme.error
+            color = if (!valid) MaterialTheme.colorScheme.error
                 else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(vertical = 8.dp),
         )
