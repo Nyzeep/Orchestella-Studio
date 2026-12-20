@@ -52,6 +52,16 @@ def mapped():
 
 
 class StateTests(unittest.TestCase):
+    def test_client_and_fallback_do_not_inherit_x11_or_stale_control_descriptors(self):
+        original = dict(DISPLAY=":0", XAUTHORITY="unused", GDK_BACKEND="x11",
+                        WAYLAND_DISPLAY="wayland-2", WAYLAND_SOCKET="8", ORCHESTELLA_QA_WINDOW_FD="9")
+        cleaned = launch.wayland_env(original)
+        for name in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET", "ORCHESTELLA_QA_WINDOW_FD"):
+            self.assertNotIn(name, cleaned)
+        self.assertEqual("wayland-2", cleaned["WAYLAND_DISPLAY"])
+        self.assertEqual("wayland", cleaned["GDK_BACKEND"])
+        self.assertEqual(":0", original["DISPLAY"])
+
     def test_requires_matching_configure_ack_buffer_and_commit(self):
         win, request = scene()
         self.assertEqual(words(9, (12 << 16) | 11, 0), request)

@@ -54,7 +54,7 @@ final class DesktopSetupScriptTest {
         assertTrue(content.contains("--no-cache"), "apk add must use --no-cache");
 
         List<String> alpinePackages = List.of(
-                "labwc", "sfwbar", "foot", "xwayland", "font-noto-cjk",
+                "labwc", "sfwbar", "foot", "font-noto-cjk",
                 "pulseaudio", "pulseaudio-utils", "wl-clipboard",
                 "mesa-dri-gallium", "mesa-va-gallium");
         for (String pkg : alpinePackages) {
@@ -76,9 +76,11 @@ final class DesktopSetupScriptTest {
                 "apt-get must use --no-install-recommends to keep footprint minimal");
 
         List<String> debianPackages = List.of(
-                "labwc", "sfwbar", "foot", "xwayland", "fonts-noto-cjk",
+                "labwc", "sfwbar", "foot", "fonts-noto-cjk",
                 "pulseaudio", "pulseaudio-utils", "wl-clipboard",
-                "libgl1-mesa-dri", "mesa-utils", "glmark2-es2");
+                "libgl1-mesa-dri", "mesa-utils", "glmark2-es2-wayland");
+        assertFalse(content.contains("xwayland"));
+        assertFalse(content.contains("glxinfo"));
         for (String pkg : debianPackages) {
             assertTrue(content.contains(pkg), "Debian package list must include: " + pkg);
         }
@@ -122,6 +124,8 @@ final class DesktopSetupScriptTest {
         assertTrue(content.contains("XDG_RUNTIME_DIR"), "launch script must export XDG_RUNTIME_DIR");
         assertTrue(content.contains("WAYLAND_DISPLAY"), "launch script must export WAYLAND_DISPLAY");
         assertTrue(content.contains("wayland-0"), "launch script must set WAYLAND_DISPLAY to wayland-0");
+        assertTrue(content.contains("unset DISPLAY XAUTHORITY"));
+        assertTrue(content.contains("WLR_XWAYLAND=/bin/false"));
         assertTrue(content.contains("labwc"), "launch script must launch labwc compositor");
     }
 }

@@ -354,8 +354,17 @@ class ExerciseCheckpoint:
         return False
 
 
+def wayland_env(environ):
+    env = dict(environ, XDG_SESSION_TYPE="wayland", GDK_BACKEND="wayland",
+               QT_QPA_PLATFORM="wayland", SDL_VIDEODRIVER="wayland")
+    for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET", "ORCHESTELLA_QA_WINDOW_FD"):
+        env.pop(key, None)
+    return env
+
+
 def run(args):
     os.umask(0o077)
+    base_env = wayland_env(os.environ)
     runtime = os.environ["XDG_RUNTIME_DIR"]
     directory = os.path.join(runtime, "orchestella")
     info = os.stat(directory, follow_symlinks=False)
@@ -385,7 +394,7 @@ def run(args):
             if args.exercise:
                 raise
             stack.close()
-            return subprocess.call(args.command, env=dict(os.environ, ORCHESTELLA_VK_HOST_COMPOSITE="0"))
+            return subprocess.call(args.command, env=dict(base_env, ORCHESTELLA_VK_HOST_COMPOSITE="0"))
         upstream = own(socket.socket(socket.AF_UNIX))
         upstream.settimeout(1)
         upstream.connect(os.path.join(runtime, os.getenv("WAYLAND_DISPLAY", "wayland-0")))
@@ -395,7 +404,7 @@ def run(args):
         control, driver = map(own, socket.socketpair(type=socket.SOCK_SEQPACKET))
         control.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         control.settimeout(0.25)
-        env = dict(os.environ, WAYLAND_SOCKET=str(app.fileno()),
+        env = dict(base_env, WAYLAND_SOCKET=str(app.fileno()),
                    ORCHESTELLA_QA_WINDOW_FD=str(driver.fileno()), ORCHESTELLA_VK_HOST_COMPOSITE="1")
         child = subprocess.Popen(args.command, env=env, pass_fds=(app.fileno(), driver.fileno()),
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -450,7 +459,7 @@ def run(args):
             if args.exercise and overlay.direct and not covered and now >= overlay.direct + 3:
                 terminal = subprocess.Popen(["foot", "--app-id=w04-wayland-cover",
                                              "--window-size-pixels=320x180", "sleep", "28"],
-                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                            env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 stack.callback(stop, terminal)
                 covered = now
             if checkpoint and covered and overlay.fallback is not None:

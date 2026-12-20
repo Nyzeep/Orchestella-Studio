@@ -663,7 +663,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         W04GuestShell.CommandResult eglRes = guestShell.run(
                 asDesktopUserWithGfx(false,
                         "env -u MESA_GL_VERSION_OVERRIDE -u MESA_GLES_VERSION_OVERRIDE GALLIUM_DRIVER=zink "
-                                + "timeout 30 eglinfo -B 2>&1"),
+                                + "timeout 30 eglinfo -B -p wayland 2>&1"),
                 35_000L);
         String eglRaw = sanitizeText(eglRes.output(), MAX_RAW_TEXT_CHARS);
         String eglRenderer = extractFirstGroup(eglRaw, Pattern.compile("OpenGL(?:\\s+ES)?\\s+(?:core\\s+profile\\s+)?renderer(?:\\s+string)?:\\s*([^\\n]+)"));
@@ -679,30 +679,12 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 .put("gles_version", eglGlesVersion)
                 .put("raw_output", eglRaw);
 
-        // Run glxinfo -B with GALLIUM_DRIVER=zink (if XWayland DISPLAY=:0 is up).
-        stage = "driver_truth_glxinfo";
-        W04GuestShell.CommandResult xwCheck = guestShell.run(
-                "[ -S /tmp/.X11-unix/X0 ] && echo XWAYLAND_UP || echo XWAYLAND_ABSENT", 5_000L);
-        boolean xwaylandUp = xwCheck.completed() && xwCheck.output().contains("XWAYLAND_UP");
-        W04GuestShell.CommandResult glxRes = guestShell.run(
-                asDesktopUserWithGfx(false,
-                        "env -u MESA_GL_VERSION_OVERRIDE -u MESA_GLES_VERSION_OVERRIDE GALLIUM_DRIVER=zink "
-                                + "timeout 30 glxinfo -B 2>&1"),
-                35_000L);
-        String glxRaw = sanitizeText(glxRes.output(), MAX_RAW_TEXT_CHARS);
-        String glxRenderer = extractFirstGroup(glxRaw, Pattern.compile("OpenGL\\s+renderer\\s+string:\\s*([^\\n]+)"));
-        String glxGlVersion = extractFirstGroup(glxRaw, Pattern.compile("OpenGL\\s+(?:core\\s+profile\\s+)?version\\s+string:\\s*([^\\n]+)"));
-        String glxGlesVersion = extractFirstGroup(glxRaw, Pattern.compile("OpenGL\\s+ES\\s+profile\\s+version\\s+string:\\s*([^\\n]+)"));
-
+        // Preserve the report schema for older validators. There is no GLX
+        // display in this Wayland session, so never attempt a GLX connection.
         JSONObject glxInfoObj = new JSONObject()
-                .put("completed", glxRes.completed())
-                .put("exit_code", glxRes.exitCode())
-                .put("xwayland_display_available", xwaylandUp)
-                .put("mesa_gl_version_override_unset", true)
-                .put("gl_renderer", glxRenderer)
-                .put("gl_version", glxGlVersion)
-                .put("gles_version", glxGlesVersion)
-                .put("raw_output", glxRaw);
+                .put("completed", false)
+                .put("xwayland_display_available", false)
+                .put("skipped", "wayland_only");
 
         return new JSONObject()
                 .put("gpu_daemon_pid", session.getGpuDaemonPid())
@@ -946,6 +928,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                     10_000);
             require(unpack.completed() && unpack.exitCode() == 0, "window_unpack");
             stage = "window_launch";
+            requireWaylandOnly();
             HostCompositorBridge.Stats before = bridge.getStats();
             require(before.activeLayers() == 0, "window_existing_layers");
             String launch = "umask 077; unset DISPLAY WAYLAND_SOCKET; export VK_ICD_FILENAMES=" + dir + "/icd.json "
@@ -965,6 +948,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             stage = "window_map";
             display.reconnectSceneLayers();
             int changes = new W04WindowSamples(view, mapping).observe(bridge, before.compositeFrames());
+            requireWaylandOnly();
             stage = "window_revoke";
             W04GuestShell.CommandResult live = guestShell.run(W04GuestShell.asDesktopUser(
                     "i=0; while [ $i -lt 150 ]; do grep -Eq '^GFX_(SHM_LIVE|FAIL)' " + output
@@ -1029,7 +1013,9 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                     && session.hostCompositorBridge() == bridge && !activities.desktopPaused
                     && display.isShmActive() && !display.wasShmFallbackTriggered()
                     && finished.ahbErrors() == before.ahbErrors(), "window_exit_generation");
+            requireWaylandOnly();
             return new JSONObject().put("scene_source", "labwc_xdg_fullscreen").put("client", cube)
+                    .put("wayland_only_checked", true)
                     .put("width", w).put("height", h).put("pixel_changes", changes)
                     .put("initial_shm_commits", Integer.parseInt(active.group(3)))
                     .put("unfocused_shm_commits", Integer.parseInt(ok.group(1)))
@@ -3012,6 +2998,13 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         return new JSONObject(res.payload());
     }
 
+    private void requireWaylandOnly() throws Exception {
+        W04GuestShell.CommandResult check = guestShell.run(asDesktopUserWithGfx(false,
+                "test -z \"${DISPLAY:-}\" && test -S \"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY\" || exit 1; "
+                        + "rc=0; pgrep -x 'Xwayland|Xorg|Xvfb' >/dev/null 2>&1 || rc=$?; test \"$rc\" = 1"), 5000);
+        require(check.completed() && check.exitCode() == 0, "window_requires_native_wayland");
+    }
+
     private static String asDesktopUserWithGfx(boolean disableGpu, String innerCommand) {
         StringBuilder sb = new StringBuilder();
         if (disableGpu) {
@@ -3021,7 +3014,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         }
         sb.append("if [ -r /etc/profile.d/10-orchestella-graphics.sh ]; then . /etc/profile.d/10-orchestella-graphics.sh; fi; ");
         sb.append("unset MESA_GL_VERSION_OVERRIDE MESA_GLES_VERSION_OVERRIDE; ");
-        sb.append("if [ -S /tmp/.X11-unix/X0 ]; then export DISPLAY=:0; fi; ");
+        sb.append("unset DISPLAY XAUTHORITY; export EGL_PLATFORM=wayland GDK_BACKEND=wayland "
+                + "QT_QPA_PLATFORM=wayland SDL_VIDEODRIVER=wayland; ");
         sb.append(innerCommand);
         return W04GuestShell.asDesktopUser(sb.toString());
     }

@@ -62,10 +62,7 @@ check_installed() {
             [[ -d "/usr/lib/aarch64-linux-gnu/dri" || -d "/usr/lib/x86_64-linux-gnu/dri" || -d "/usr/lib/dri" ]] || dpkg -s libgl1-mesa-dri >/dev/null 2>&1
             ;;
         mesa-utils)
-            command -v glxinfo >/dev/null 2>&1 || command -v es2_info >/dev/null 2>&1
-            ;;
-        glmark2-es2)
-            command -v glmark2-es2 >/dev/null 2>&1
+            command -v eglinfo >/dev/null 2>&1
             ;;
         *)
             command -v "$pkg" >/dev/null 2>&1
@@ -75,7 +72,7 @@ check_installed() {
 
 # 1. Package installation per distribution
 if [[ "$OS_ID" == "alpine" ]]; then
-    ALPINE_PACKAGES=("labwc" "sfwbar" "foot" "xwayland" "font-noto-cjk" "pulseaudio" "pulseaudio-utils" "wl-clipboard" "mesa-dri-gallium" "mesa-va-gallium")
+    ALPINE_PACKAGES=("labwc" "sfwbar" "foot" "font-noto-cjk" "pulseaudio" "pulseaudio-utils" "wl-clipboard" "mesa-dri-gallium" "mesa-va-gallium")
     if [[ "$CHECK_ONLY" -eq 1 ]]; then
         for pkg in "${ALPINE_PACKAGES[@]}"; do
             if ! check_installed "$pkg"; then
@@ -89,7 +86,7 @@ if [[ "$OS_ID" == "alpine" ]]; then
     printf 'Installing Alpine desktop suite...\n'
     execute_cmd apk add --no-cache "${ALPINE_PACKAGES[@]}"
 elif [[ "$OS_ID" == "debian" || "$OS_ID" == "ubuntu" || "${ID_LIKE:-}" =~ debian ]]; then
-    DEBIAN_PACKAGES=("labwc" "sfwbar" "foot" "xwayland" "fonts-noto-cjk" "pulseaudio" "pulseaudio-utils" "wl-clipboard" "libgl1-mesa-dri" "mesa-utils" "glmark2-es2")
+    DEBIAN_PACKAGES=("labwc" "sfwbar" "foot" "fonts-noto-cjk" "pulseaudio" "pulseaudio-utils" "wl-clipboard" "libgl1-mesa-dri" "mesa-utils" "glmark2-es2-wayland")
     if [[ "$CHECK_ONLY" -eq 1 ]]; then
         for pkg in "${DEBIAN_PACKAGES[@]}"; do
             if ! check_installed "$pkg"; then
