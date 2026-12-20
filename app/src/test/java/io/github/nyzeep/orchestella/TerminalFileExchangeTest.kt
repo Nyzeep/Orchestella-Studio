@@ -15,6 +15,8 @@ import io.github.nyzeep.orchestella.terminal.PtyMultiplexerProtocol as Frames
 import java.io.ByteArrayOutputStream
 import java.io.PipedInputStream
 import java.io.PipedOutputStream
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
@@ -97,6 +99,53 @@ class TerminalFileExchangeTest {
         assertTrue(guest.hub.available())
         assertTrue(ExecutionSessionRegistry.getLiveSession(ID).isAlive)
         assertTrue(model.message().contains("中断"))
+    }
+
+    @Test fun projectsAndUsbUseOnlyTheBoundPrivateChannel() = withGuest { model, guest ->
+        val bound = requireNotNull(model.target)
+        val project = TerminalProjectTarget(bound)
+        assertEquals(ID, project.bindingKey)
+        assertEquals("/mnt/exchange", project.basePath)
+        assertSame(guest.hub, project.bound.privateHub())
+        assertThrows(ProjectProblem::class.java) { project.snapshot("../other") }
+        assertThrows(ProjectProblem::class.java) { project.publish("code", mapOf(".env" to byteArrayOf())) }
+        assertTrue(guest.frames.isEmpty())
+        val port = FutureTask { project.openGuestPort() }
+        Thread(port).start()
+        val create = guest.next(Frames.FRAME_TYPE_CREATE)
+        assertEquals(132, create.resizeColumns())
+        assertEquals(32, create.resizeRows())
+        guest.receive(Frames.encodeFrame(Frames.FRAME_TYPE_CREATE, create.sessionId(), null))
+        port.get(5, TimeUnit.SECONDS).close()
+        assertEquals(create.sessionId(), guest.next(Frames.FRAME_TYPE_CLOSE).sessionId())
+        assertTrue(project.current())
+        val session = ExecutionSessionRegistry.get(ID) as QemuInstanceLauncher.Session
+        val replacement = Guest()
+        try {
+            session.installSecondaryForTest(replacement.hub)
+            assertFalse(project.current())
+            assertNull(bound.privateHub())
+            assertThrows(ProjectProblem::class.java) { project.openGuestPort() }
+            assertTrue(replacement.frames.isEmpty())
+        } finally {
+            replacement.hub.close()
+        }
+    }
+
+    @Test fun lateCreateAfterInstanceSwitchClosesWithoutSendingAnything() = withGuest { model, guest ->
+        val project = TerminalProjectTarget(requireNotNull(model.target))
+        val pending = FutureTask { project.snapshot("demo") }
+        Thread(pending).start()
+        val id = guest.next(Frames.FRAME_TYPE_CREATE).sessionId()
+        model.changedInstance()
+        model.withTarget(project.bound) { fail("stale menu") }
+        assertTrue(model.message().contains("切换"))
+        guest.receive(Frames.encodeFrame(Frames.FRAME_TYPE_CREATE, id, null))
+        val error = assertThrows(ExecutionException::class.java) { pending.get(5, TimeUnit.SECONDS) }
+        assertTrue(error.cause is ProjectProblem)
+        assertEquals(id, guest.next(Frames.FRAME_TYPE_CLOSE).sessionId())
+        assertTrue(guest.hub.available())
+        assertFalse(project.current())
     }
 
     private fun TerminalFileTransfers.message() = (step.value as FileStep.Notice).detail
