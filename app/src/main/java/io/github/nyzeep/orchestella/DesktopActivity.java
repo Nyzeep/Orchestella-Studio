@@ -567,6 +567,26 @@ public class DesktopActivity extends ComponentActivity
                 && desktopSessionForInstance(instanceId) == session && !sessionCoordinator.needsNewDisplayBinding();
     }
 
+    private String waylandLaunchBlocker(UmlInstanceLauncher.Session owner, UmlDisplaySession display,
+            HostCompositorBridge bridge, BridgeClient control) {
+        if (owner.desktopTransportEpoch() <= 0 || !display.isConnected())
+            return "桌面连接尚未就绪，请等待重连或点「刷新 / 重连」。";
+        if (control == null || "failed".equals(control.readinessState()))
+            return "实例控制通道已断开，请返回终端检查会话。";
+        if (!display.isShmActive())
+            return "当前没有使用共享内存显示。请切换到共享内存桌面后重试。";
+        if (sessionCoordinator.isWaitingForResizeFrame())
+            return sessionCoordinator.hasDisplayedPendingResize()
+                    ? "新尺寸已显示，请等待来宾确认后再接入。" : "桌面正在调整分辨率，请等待新尺寸画面。";
+        if (!sessionCoordinator.hasCurrentPresentationEvidence())
+            return "当前连接尚未验证桌面画面，请点「刷新 / 重连」后重试。";
+        if (owner.getGpuDaemonPid() <= 0)
+            return "实例的图形服务未运行，请检查 GPU 设置和运行状态。";
+        if (bridge == null || !bridge.isSocketListening())
+            return "全屏合成服务尚未就绪，请稍后重试或继续使用桌面合成。";
+        return null;
+    }
+
     private boolean runWaylandAction(WindowAction action) {
         if (waylandWorker != null || !desktopForeground || !supportsWaylandActions()
                 || isFinishing() || isDestroyed() || !(observedDisplayChannel instanceof UmlDisplaySession display)
@@ -581,10 +601,9 @@ public class DesktopActivity extends ComponentActivity
             return true;
         }
         boolean attach = action == WindowAction.CUBE || action == WindowAction.ATTACH;
-        if (attach && (epoch <= 0 || !display.isShmActive() || bridge == null || !bridge.isSocketListening()
-                || owner.getGpuDaemonPid() <= 0 || sessionCoordinator.isWaitingForResizeFrame()
-                || !sessionCoordinator.hasCurrentPresentationEvidence())) {
-            reportWayland("请在实例中启用 GPU 和共享内存显示，等待桌面就绪后重试。");
+        String blocker = attach ? waylandLaunchBlocker(owner, display, bridge, control) : null;
+        if (blocker != null) {
+            reportWayland(blocker);
             return true;
         }
         int request = ++windowAction;
@@ -593,6 +612,8 @@ public class DesktopActivity extends ComponentActivity
                 && display == owner.displayChannel() && owner.desktopTransportEpoch() == epoch
                 && owner.bridgeClient() == control && DesktopEntryPolicy.isQaDesktopEntryEnabled()
                 && (!attach || (sessionCoordinator.currentStreamRevision() == revision && display.isShmActive()
+                        && control != null && !"failed".equals(control.readinessState())
+                        && !sessionCoordinator.isWaitingForResizeFrame()
                         && display.hostCompositorBridge() == bridge && bridge.isSocketListening()));
         cubeAction.setEnabled(false);
         cubeAction.setText(action.progress + "…");
@@ -600,7 +621,15 @@ public class DesktopActivity extends ComponentActivity
         waylandWorker = new Thread(() -> {
             String result;
             try {
-                result = performWaylandAction(action, owner, display, bridge, current);
+                // The HUD can retain a static frame during a routine HELLO/PING. A new
+                // action still waits off the UI thread for the original authenticated bridge.
+                if (attach) {
+                    for (int i = 0; i < 80 && current.getAsBoolean()
+                            && "reauthenticating".equals(control.readinessState()); i++) Thread.sleep(25);
+                }
+                result = attach && !control.isReady()
+                        ? "控制通道尚未完成认证，请稍后重试。"
+                        : performWaylandAction(action, owner, display, bridge, current);
             } catch (InterruptedException cancelled) {
                 return;
             } catch (RuntimeException unavailable) {
