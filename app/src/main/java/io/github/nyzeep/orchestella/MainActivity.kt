@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella
 
 import android.app.ActivityManager
+import android.app.Application
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -16,6 +17,7 @@ import android.os.PowerManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.annotation.StringRes
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.Composable
@@ -30,6 +32,8 @@ import androidx.compose.ui.platform.ComposeView
 import androidx.core.content.ContextCompat
 import androidx.core.os.BundleCompat
 import androidx.core.view.doOnAttach
+import androidx.lifecycle.MutableLiveData
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -52,6 +56,8 @@ import io.github.nyzeep.orchestella.ui.screens.wizard.WizardScreen
 import io.github.nyzeep.orchestella.ui.shell.OeBackStack
 import io.github.nyzeep.orchestella.ui.shell.LocalOeBackStack
 import io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig
+import io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.Kind
+import io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.Launch
 import io.github.nyzeep.orchestella.flutterbridge.OrchestellaFlutterActivity
 import io.github.nyzeep.orchestella.ui.shell.Oe3App
 import io.github.nyzeep.orchestella.ui.shell.Oe3Feature
@@ -116,16 +122,202 @@ import java.io.IOException
 import java.time.Clock
 import java.util.concurrent.Executors
 
+/**
+ * Launcher and notification trampoline. No home layout, permission prompt or
+ * navigation stack is installed here. Every workspace entry goes to Prism.
+ */
+class MainActivity : AppCompatActivity() {
+    private val launch by viewModels<MainLaunch>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        ThemeApplier.prepare(this)
+        super.onCreate(savedInstanceState)
+        FlutterShellConfig.retireOptOut(this)
+        if (launch.pending == null) {
+            val saved = savedInstanceState?.getBundle(STATE_HANDOFF)
+            val previousId = savedInstanceState?.getString("pending_direct_launch_instance_id_v1")
+            val request = when {
+                saved != null -> FlutterShellConfig.restore(saved)
+                !previousId.isNullOrBlank() -> Launch(Kind.INSTANCE, previousId)
+                else -> FlutterShellConfig.consume(intent)
+            }
+            dispatch(request)
+        }
+        if (!isFinishing) launch.destination.observe(this) { destination ->
+            if (destination != null && !isFinishing && !isDestroyed) handOff(destination)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatch(FlutterShellConfig.consume(intent))
+    }
+
+    private fun dispatch(request: Launch?) {
+        // Do not replay the original extras after a configuration change.
+        setIntent(Intent(this, MainActivity::class.java))
+        if (request == null || (request.kind == Kind.DESKTOP && !DesktopEntryPolicy.isQaDesktopEntryEnabled())) {
+            openPrismWorkspace()
+            return
+        }
+        window.decorView.setBackgroundColor(ThemeStore(this).resolve().background)
+        launch.start(application, request)
+    }
+
+    private fun handOff(destination: MainDestination) {
+        if (destination is MainDestination.Failed) {
+            Toast.makeText(this, destination.message, Toast.LENGTH_LONG).show()
+            openPrismWorkspace()
+            return
+        }
+        val ready = destination as MainDestination.Ready
+        val nav = ready.navigation
+        val session = ExecutionSessionRegistry.get(nav.instanceId)
+        if (session !== ready.session || (ready.desktop &&
+                (!DesktopEntryPolicy.isQaDesktopEntryEnabled() || !session.capabilityMatrix().supportsRfbDisplay()))) {
+            openPrismWorkspace()
+            return
+        }
+        val target = if (ready.desktop) {
+            DesktopLaunchIntent.create(this, nav.instanceId, nav.bridgeToken, false)
+        } else {
+            Intent(this, TerminalActivity::class.java)
+                .putExtra("bridgeToken", nav.bridgeToken)
+                .putExtra("instanceId", nav.instanceId)
+                .putExtra("hostname", nav.hostname)
+                .putExtra("defaultUser", nav.defaultUser)
+        }
+        try {
+            startActivity(target)
+            finish()
+        } catch (_: RuntimeException) {
+            openPrismWorkspace()
+        }
+    }
+
+    private fun openPrismWorkspace() {
+        if (isFinishing || isDestroyed) return
+        startActivity(OrchestellaFlutterActivity.createIntent(this).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
+        finish()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        launch.pending?.let { outState.putBundle(STATE_HANDOFF, FlutterShellConfig.save(it)) }
+        super.onSaveInstanceState(outState)
+    }
+
+    private companion object {
+        const val STATE_HANDOFF = "prism_handoff_v1"
+    }
+}
+
+internal sealed interface MainDestination {
+    class Ready(
+        val navigation: InstanceLaunchCoordinator.LaunchNavigation,
+        val session: ExecutionSession,
+        val desktop: Boolean,
+    ) : MainDestination
+    class Failed(val message: String) : MainDestination
+}
+
+/** Rotation keeps a single worker and a single pending handoff. Neither the
+ * coordinator nor its long-lived guest watcher holds an Activity reference. */
+internal class MainLaunch : ViewModel() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private val main = Handler(Looper.getMainLooper())
+    val destination = MutableLiveData<MainDestination?>()
+    @Volatile var pending: Launch? = null
+        private set
+
+    fun start(app: Application, request: Launch) {
+        if (pending == request) return
+        pending = request
+        destination.value = null
+        worker.execute {
+            if (pending !== request) return@execute
+            val feedback = Feedback(app, request)
+            try {
+                val store = InstanceLifecycle.FileStore(app.filesDir.toPath().resolve("instances"))
+                val instance = load(app, store, request)
+                if (pending !== request) return@execute
+                if (request.kind == Kind.DESKTOP) {
+                    feedback.runOnUi { feedback.showAttached(instance) }
+                    return@execute
+                }
+                val bindings = AndroidLaunchBindings(app, store, SettingsManager(app)) {
+                    AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(app))
+                }
+                bindings.coordinator(feedback).launch(instance)
+                // The coordinator posts the guarded success or failure first.
+                // A stale generation may intentionally suppress that callback.
+                feedback.runOnUi { feedback.fail() }
+            } catch (_: Exception) {
+                feedback.runOnUi { feedback.fail() }
+            }
+        }
+    }
+
+    private fun load(app: Application, store: InstanceLifecycle.FileStore, request: Launch): InstanceLifecycle.Instance {
+        if (request.kind == Kind.INSTANCE || request.kind == Kind.DESKTOP) {
+            return store.load(requireNotNull(request.id))
+        }
+        check(BuildConfig.IS_ISOLATED_QA_BUILD)
+        val controller = InstanceLifecycle.Controller(store, Clock.systemUTC())
+        val roots = app.filesDir.toPath().resolve("qa-uml-roots")
+        val qa = IsolatedQaExecutionEntry()
+        return when (request.kind) {
+            Kind.ALPINE -> qa.ensureEphemeralAlpineInstance(store, controller, roots, request.id)
+            Kind.DEBIAN -> qa.ensurePersistentDebianInstance(store, controller, roots, request.id)
+            else -> error("Unsupported QA request")
+        }
+    }
+
+    private inner class Feedback(private val app: Application, private val request: Launch) :
+        InstanceLaunchCoordinator.LaunchUi {
+        override fun runOnUi(update: Runnable) {
+            main.post {
+                if (pending === request && destination.value == null) update.run()
+            }
+        }
+
+        override fun showAttached(instance: InstanceLifecycle.Instance) {
+            showLaunchSuccess(InstanceLaunchCoordinator.LaunchNavigation(
+                instance.bridgeToken(), instance.id(), instance.hostname(), instance.defaultUser(),
+            ))
+        }
+
+        override fun showLaunchSuccess(navigation: InstanceLaunchCoordinator.LaunchNavigation) {
+            val session = ExecutionSessionRegistry.get(navigation.instanceId) ?: return fail()
+            destination.value = MainDestination.Ready(navigation, session, request.kind == Kind.DESKTOP)
+        }
+
+        fun fail() = surfaceLaunchFailure(app.getString(R.string.toast_instance_read_failed))
+        override fun surfaceLaunchFailure(message: String) { destination.value = MainDestination.Failed(message) }
+        override fun showLaunchBusyStatus() = surfaceLaunchFailure(app.getString(R.string.workspace_launch_busy))
+        override fun resetCreateButtons() = Unit
+        override fun showStatus(message: String) = Unit
+        override fun showInstances() = Unit
+    }
+
+    override fun onCleared() {
+        pending = null
+        destination.value = null
+        worker.shutdown()
+    }
+}
+
 private val LocalMainThemeStudioHandle = staticCompositionLocalOf<ThemeStudioHandle?> { null }
 
 /**
- * Oe3 shell host (ticket UI3-12): the Activity owns the Compose host, the
+ * Unregistered, abstract backup for the old shell's isolated UI tests.
+ * No production Activity extends this host. It owns the Compose host, the
  * persisted shell preferences and the shared launch infrastructure; the five
  * pages consume [DashboardSnapshot]-driven state and route every action back
  * to the existing Activities, dialogs and SAF flows. There is no legacy XML
  * shell anymore — this class holds no `findViewById` chrome of its own.
  */
-class MainActivity : AppCompatActivity() {
+internal abstract class ArchivedWorkspaceActivity : AppCompatActivity() {
     private val operations: java.util.concurrent.ExecutorService = Executors.newSingleThreadExecutor()
     private lateinit var instanceStore: InstanceLifecycle.FileStore
     private lateinit var launchCoordinator: InstanceLaunchCoordinator
@@ -148,9 +340,6 @@ class MainActivity : AppCompatActivity() {
     private var oe3BackStack: OeBackStack? = null
     private var wizardController: WizardController? = null
     private var fullyDrawnReported = false
-    private var directLaunchActive = false
-    private var launchOnly = false
-    private var pendingDirectLaunchInstanceId: String? = null
 
     // ==================== Oe3 页面状态（Compose 壳层的渲染输入） ====================
     // Activity 持有快照与动作，Compose 只读；所有页面的数据仍来自既有
@@ -234,9 +423,6 @@ class MainActivity : AppCompatActivity() {
         private const val THEME_STUDIO_DESTINATION_KEY = "theme-studio"
         private const val STATE_WIZARD_DRAFT = "creation_draft_v1"
         private const val STATE_SHELL_STACK = "shell_stack_v1"
-        private const val STATE_DIRECT_LAUNCH_ACTIVE = "direct_launch_active_v1"
-        private const val STATE_LAUNCH_ONLY = "launch_only_v1"
-        private const val STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID = "pending_direct_launch_instance_id_v1"
     }
 
     private val dashboardHandler = Handler(Looper.getMainLooper())
@@ -303,7 +489,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         setCreateStatusLine("")
                         Toast.makeText(
-                            this@MainActivity,
+                            this@ArchivedWorkspaceActivity,
                             getString(R.string.import_instance_success, imported.id()),
                             Toast.LENGTH_SHORT
                         ).show()
@@ -313,7 +499,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         setCreateStatusLine(getString(R.string.import_instance_failed, e.message))
                         Toast.makeText(
-                            this@MainActivity,
+                            this@ArchivedWorkspaceActivity,
                             getString(R.string.import_instance_failed, e.message),
                             Toast.LENGTH_LONG
                         ).show()
@@ -353,63 +539,15 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         ThemeApplier.prepare(this)
         super.onCreate(savedInstanceState)
-        val restoredPendingLaunchId = savedInstanceState
-            ?.getString(STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID)
-            ?.takeIf { it.isNotBlank() }
-        pendingDirectLaunchInstanceId = restoredPendingLaunchId
-        directLaunchActive =
-            savedInstanceState?.getBoolean(STATE_DIRECT_LAUNCH_ACTIVE, false) == true ||
-                restoredPendingLaunchId != null ||
-                FlutterShellConfig.hasDirectLaunchExtra(intent)
-        // The native shell exists only for legacy JVM fixtures and explicit
-        // isolated QA scenarios. A terminal shortcut must not expose it on
-        // the way into a session, after a failed launch, or on recreation.
-        val qaFixture = BuildConfig.IS_ISOLATED_QA_BUILD && FlutterShellConfig.hasQaAction(intent)
-        val nativeFixture = FlutterShellConfig.isRobolectricRuntime() || qaFixture
-        // QA policy overrides alone do not make an instance shortcut a visual
-        // fixture. Keep dedicated QA routes and explicitly requested legacy
-        // fixtures on their existing paths.
-        val qaInstanceShortcut = qaFixture &&
-            !FlutterShellConfig.hasSpecializedQaRoute(intent) &&
-            !intent.getBooleanExtra(FlutterShellConfig.EXTRA_FORCE_LEGACY_SHELL, false)
-        val redirect = FlutterShellConfig.shouldRedirectFromMainActivity(this, intent)
-        val hasInstanceTarget = restoredPendingLaunchId != null ||
-            FlutterShellConfig.directLaunchInstanceId(intent) != null
-        launchOnly = savedInstanceState?.getBoolean(STATE_LAUNCH_ONLY, false) == true ||
-            (hasInstanceTarget && (!nativeFixture || qaInstanceShortcut))
-        if (launchOnly && !hasInstanceTarget) {
-            openPrismWorkspace()
-            return
-        }
-        if (!launchOnly && (!nativeFixture || (!directLaunchActive && redirect))) {
-            openPrismWorkspace()
-            return
-        }
         settingsManager = SettingsManager(this)
         themeStore = ThemeStore(this)
-
-        // Android 15/17 Edge-to-Edge display
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false)
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
-
         ensureSharedInfrastructure()
-        if (launchOnly) {
-            intent.removeExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE)
-            window.decorView.setBackgroundColor(themeStore.resolve().background)
-        } else {
-            setContentView(R.layout.activity_main)
-            check(Oe3Feature.enabled())
-            mountOe3Shell(savedInstanceState)
-        }
-        handleLaunchIntent(intent)
-    }
-
-    private fun openPrismWorkspace() {
-        val target = OrchestellaFlutterActivity.createIntent(this)
-        if (launchOnly) target.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-        startActivity(target)
-        finish()
+        setContentView(R.layout.activity_main)
+        check(Oe3Feature.enabled())
+        mountOe3Shell(savedInstanceState)
     }
 
     /**
@@ -1259,7 +1397,7 @@ class MainActivity : AppCompatActivity() {
                         val labels = instances
                             .map { "${it.hostname()} · ${it.id()}" }
                             .toTypedArray()
-                        OeDialogHost.attach(this@MainActivity).show(
+                        OeDialogHost.attach(this@ArchivedWorkspaceActivity).show(
                             OeDialogSpec(
                                 title = getString(R.string.config_choose_instance),
                                 items = labels.toList(),
@@ -1535,7 +1673,7 @@ class MainActivity : AppCompatActivity() {
                             withContext(Dispatchers.Main) {
                                 setCreateStatusLine("检测到残留运行资源，停止未确认，未改写实例状态")
                                 Toast.makeText(
-                                    this@MainActivity,
+                                    this@ArchivedWorkspaceActivity,
                                     R.string.toast_operation_failed,
                                     Toast.LENGTH_LONG,
                                 ).show()
@@ -1568,7 +1706,7 @@ class MainActivity : AppCompatActivity() {
                 // 异常详情只进日志，不进用户文案（voice.md §5；ZD-W2 wave4 P3 漂移）。
                 android.util.Log.w("MainActivity", "instance stop request failed", e)
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MainActivity, R.string.toast_operation_failed, Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@ArchivedWorkspaceActivity, R.string.toast_operation_failed, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1680,7 +1818,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openTerminal(instance: InstanceLifecycle.Instance) {
-        val intent = Intent(this@MainActivity, TerminalActivity::class.java)
+        val intent = Intent(this@ArchivedWorkspaceActivity, TerminalActivity::class.java)
             .putExtra("bridgeToken", instance.bridgeToken())
             .putExtra("instanceId", instance.id())
             .putExtra("hostname", instance.hostname())
@@ -1694,7 +1832,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val intent = DesktopLaunchIntent.create(
-            this@MainActivity,
+            this@ArchivedWorkspaceActivity,
             instance.id(),
             instance.bridgeToken(),
             false
@@ -1722,7 +1860,7 @@ class MainActivity : AppCompatActivity() {
                             controller.delete(instance.id())
                             runOnUiThread {
                                 Toast.makeText(
-                                    this@MainActivity,
+                                    this@ArchivedWorkspaceActivity,
                                     getString(R.string.action_delete_success, instance.id()),
                                     Toast.LENGTH_SHORT
                                 ).show()
@@ -1731,7 +1869,7 @@ class MainActivity : AppCompatActivity() {
                         } catch (e: Exception) {
                             runOnUiThread {
                                 Toast.makeText(
-                                    this@MainActivity,
+                                    this@ArchivedWorkspaceActivity,
                                     getString(R.string.action_delete_failed, e.message),
                                     Toast.LENGTH_LONG
                                 ).show()
@@ -1856,234 +1994,6 @@ class MainActivity : AppCompatActivity() {
         loadDashboardSnapshot()
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        if (launchOnly && FlutterShellConfig.directLaunchInstanceId(intent) == null) {
-            openPrismWorkspace()
-            return
-        }
-        if (launchOnly) intent.removeExtra(FlutterShellConfig.EXTRA_LEGACY_ROUTE)
-        if (FlutterShellConfig.hasDirectLaunchExtra(intent)) directLaunchActive = true
-        handleLaunchIntent(intent)
-    }
-
-    private fun handleLaunchIntent(intent: Intent?) {
-        if (intent != null) {
-            val legacyRoute = intent.getStringExtra(
-                io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_LEGACY_ROUTE,
-            )
-            if (!legacyRoute.isNullOrBlank()) {
-                intent.removeExtra(
-                    io.github.nyzeep.orchestella.flutterbridge.FlutterShellConfig.EXTRA_LEGACY_ROUTE,
-                )
-                when {
-                    legacyRoute == "instances" -> oe3Shell?.select(Oe3Tab.Instances)
-                    legacyRoute == "hardware" -> oe3Shell?.select(Oe3Tab.Hardware)
-                    legacyRoute == "distros" -> oe3Shell?.select(Oe3Tab.Distros)
-                    legacyRoute == "config" -> oe3Shell?.select(Oe3Tab.Config)
-                    legacyRoute.startsWith("launch:") -> {
-                        val targetId = legacyRoute.substringAfter("launch:")
-                        instanceById(targetId) { instance ->
-                            if (instance != null) {
-                                launchInstance(instance) { errorMessage ->
-                                    if (!errorMessage.isNullOrBlank()) {
-                                        Toast.makeText(this, errorMessage, Toast.LENGTH_LONG).show()
-                                    }
-                                    if (!isFinishing && !isDestroyed) {
-                                        finish()
-                                    }
-                                }
-                            } else if (!isFinishing && !isDestroyed) {
-                                finish()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if (BuildConfig.IS_ISOLATED_QA_BUILD && intent != null) {
-            if (intent.hasExtra("qa_enable_desktop_entry")) {
-                DesktopEntryPolicy.setQaDesktopEntryEnabled(
-                    intent.getBooleanExtra("qa_enable_desktop_entry", false),
-                )
-                intent.removeExtra("qa_enable_desktop_entry")
-                if (!launchOnly && ::instanceStore.isInitialized) {
-                    loadDashboardSnapshot()
-                }
-            }
-            if (intent.hasExtra("qa_enable_experimental_zrle")) {
-                DesktopEntryPolicy.setQaExperimentalZrleEnabled(
-                    intent.getBooleanExtra("qa_enable_experimental_zrle", false),
-                )
-                intent.removeExtra("qa_enable_experimental_zrle")
-            }
-            if (intent.hasExtra("qa_force_raw_fallback")) {
-                DesktopEntryPolicy.setQaForceRawFallbackEnabled(
-                    intent.getBooleanExtra("qa_force_raw_fallback", false),
-                )
-                intent.removeExtra("qa_force_raw_fallback")
-            }
-            val targetDesktopId = intent.getStringExtra("qa_open_desktop_instance_id")
-                ?.takeIf { it.isNotBlank() }
-            if (targetDesktopId != null && ::instanceStore.isInitialized) {
-                intent.removeExtra("qa_open_desktop_instance_id")
-                if (DesktopEntryPolicy.isQaDesktopEntryEnabled()) {
-                    val session = ExecutionSessionRegistry.get(targetDesktopId)
-                    if (session?.capabilityMatrix()?.supportsRfbDisplay() == true) {
-                        val store = instanceStore
-                        operations.execute {
-                            val loaded = try {
-                                store.load(targetDesktopId)
-                            } catch (failure: Exception) {
-                                android.util.Log.w("MainActivity", "QA desktop open failed to load instance", failure)
-                                null
-                            }
-                            if (loaded != null) {
-                                runOnUiThread {
-                                    if (isFinishing || isDestroyed) return@runOnUiThread
-                                    val liveSession = ExecutionSessionRegistry.get(loaded.id())
-                                    if (DesktopEntryPolicy.isQaDesktopEntryEnabled() &&
-                                        liveSession?.capabilityMatrix()?.supportsRfbDisplay() == true
-                                    ) {
-                                        startActivity(
-                                            DesktopLaunchIntent.create(
-                                                this@MainActivity,
-                                                loaded.id(),
-                                                loaded.bridgeToken(),
-                                                false,
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                return
-            }
-        }
-        // W3-01 / R-01：仅 `-Porchestella.buildChannel=qa` 构建允许经独立 QA 意图拉起
-        // USER_MODE_KERNEL 闭环实例，不影响正式渠道与既有启动路由。
-        if (handleQaStandaloneUmlIntent(
-                intent = intent,
-                extraKey = "qa_launch_standalone_uml_alpine",
-                label = "Alpine",
-                prepare = { store, controller, qaRootsDir, requestedId ->
-                    IsolatedQaExecutionEntry().ensureEphemeralAlpineInstance(
-                        store = store,
-                        controller = controller,
-                        qaRootsDir = qaRootsDir,
-                        requestedId = requestedId,
-                    )
-                },
-            ) || handleQaStandaloneUmlIntent(
-                intent = intent,
-                extraKey = "qa_launch_standalone_uml_debian",
-                label = "Debian",
-                prepare = { store, controller, qaRootsDir, requestedId ->
-                    IsolatedQaExecutionEntry().ensurePersistentDebianInstance(
-                        store = store,
-                        controller = controller,
-                        qaRootsDir = qaRootsDir,
-                        requestedId = requestedId,
-                    )
-                },
-            )
-        ) {
-            return
-        }
-        // UI3-12：Oe3 恢复 action_launch_instance_id（旧壳同语义：读实例并直接
-        // 启动）；instanceStore 未初始化的守卫保留，避免装配槽未就绪时崩溃。
-        val targetLaunchId = FlutterShellConfig.directLaunchInstanceId(intent)
-            ?: pendingDirectLaunchInstanceId?.takeIf { it.isNotBlank() }
-        if (targetLaunchId != null && ::instanceStore.isInitialized) {
-            intent?.removeExtra("action_launch_instance_id")
-            pendingDirectLaunchInstanceId = targetLaunchId
-            // 主线程卫生（Lane C）：实例元数据读取迁 operations executor；
-            // launchInstance 仍回主线程触发，保持其内部 UI 写入线程不变。
-            val store = instanceStore
-            operations.execute {
-                val loaded = try {
-                    store.load(targetLaunchId)
-                } catch (failure: Exception) {
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        pendingDirectLaunchInstanceId = null
-                        // ZD-W2：用户文案中性化（voice.md §5），异常详情写日志不进 UI；
-                        // toast 与状态条仍共用同一份全文（583ec531 语义，不漂移成短句）。
-                        android.util.Log.w("MainActivity", "instance read failed for launch intent", failure)
-                        val message = getString(R.string.toast_instance_read_failed)
-                        setCreateStatusLine(message)
-                        Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
-                        if (launchOnly) openPrismWorkspace()
-                    }
-                    null
-                }
-                if (loaded != null) {
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        pendingDirectLaunchInstanceId = null
-                        if (launchOnly) {
-                            launchInstance(loaded) { error ->
-                                if (error == null) finish() else openPrismWorkspace()
-                            }
-                        } else {
-                            launchInstance(loaded)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun handleQaStandaloneUmlIntent(
-        intent: Intent?,
-        extraKey: String,
-        label: String,
-        prepare: (
-            InstanceLifecycle.FileStore,
-            InstanceLifecycle.Controller,
-            java.nio.file.Path,
-            String?,
-        ) -> InstanceLifecycle.Instance,
-    ): Boolean {
-        if (!BuildConfig.IS_ISOLATED_QA_BUILD ||
-            intent?.getBooleanExtra(extraKey, false) != true ||
-            !::instanceStore.isInitialized
-        ) {
-            return false
-        }
-        intent.removeExtra(extraKey)
-        val requestedId = intent.getStringExtra("action_launch_instance_id")
-        if (requestedId != null) {
-            intent.removeExtra("action_launch_instance_id")
-        }
-        val store = instanceStore
-        val qaRootsDir = filesDir.toPath().resolve("qa-uml-roots")
-        operations.execute {
-            val controller = InstanceLifecycle.Controller(store, Clock.systemUTC())
-            val prepared = try {
-                prepare(store, controller, qaRootsDir, requestedId)
-            } catch (failure: Exception) {
-                android.util.Log.w("MainActivity", "QA standalone UML ($label) preparation failed", failure)
-                val detail = failure.message?.takeIf { it.isNotBlank() } ?: failure.javaClass.simpleName
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) {
-                        setCreateStatusLine("${getString(R.string.toast_instance_missing)} ($detail)")
-                        toastInstanceMissing()
-                    }
-                }
-                return@execute
-            }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                launchInstance(prepared)
-            }
-        }
-        return true
-    }
-
     // ==================== 生命周期 ====================
 
     /**
@@ -2100,7 +2010,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (launchOnly || isFinishing) return
+        if (isFinishing) return
         getSharedPreferences(ThemeStore.PREFS_NAME, Context.MODE_PRIVATE)
             .registerOnSharedPreferenceChangeListener(surfaceOpacityListener)
         stopAnimatorScaleObserver = Oe3MotionSystem.observeAnimatorScale(this) {
@@ -2129,7 +2039,7 @@ class MainActivity : AppCompatActivity() {
                 Intent.ACTION_BATTERY_CHANGED -> {
                     batteryFacts = BatteryFactProvider.factsFromIntent(
                         intent = intent,
-                        capacityPercent = BatteryFactProvider.capacityPercent(this@MainActivity),
+                        capacityPercent = BatteryFactProvider.capacityPercent(this@ArchivedWorkspaceActivity),
                     )
                     if (oe3HardwareProfile != null) refreshOe3HardwareState()
                 }
@@ -2160,7 +2070,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (launchOnly || isFinishing || !::themeStore.isInitialized) return
+        if (isFinishing || !::themeStore.isInitialized) return
         refreshRuntimeRecommendations()
         oe3GlassGateResumed = true
         // Theme Studio 在壳内做的偏好改动随快照周期生效；返回前台先补一轮判定。
@@ -2210,11 +2120,6 @@ class MainActivity : AppCompatActivity() {
             val draft = Bundle()
             controller.saveDraft().forEach { (key, value) -> draft.putString(key, value) }
             outState.putBundle(STATE_WIZARD_DRAFT, draft)
-        }
-        outState.putBoolean(STATE_DIRECT_LAUNCH_ACTIVE, directLaunchActive)
-        outState.putBoolean(STATE_LAUNCH_ONLY, launchOnly)
-        pendingDirectLaunchInstanceId?.let {
-            outState.putString(STATE_PENDING_DIRECT_LAUNCH_INSTANCE_ID, it)
         }
         super.onSaveInstanceState(outState)
     }
@@ -2374,11 +2279,11 @@ class MainActivity : AppCompatActivity() {
             openTerminal(instance)
         }
         override fun showLaunchBusyStatus() {
-            if (launchOnly) Toast.makeText(this@MainActivity, R.string.workspace_launch_busy, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this@ArchivedWorkspaceActivity, R.string.workspace_launch_busy, Toast.LENGTH_SHORT).show()
             setCreateStatusLine("实例正在启动，请稍后再试")
         }
         override fun showLaunchSuccess(navigation: InstanceLaunchCoordinator.LaunchNavigation) {
-            val intent = Intent(this@MainActivity, TerminalActivity::class.java)
+            val intent = Intent(this@ArchivedWorkspaceActivity, TerminalActivity::class.java)
                 .putExtra("bridgeToken", navigation.bridgeToken)
                 .putExtra("instanceId", navigation.instanceId)
                 .putExtra("hostname", navigation.hostname)
@@ -2387,7 +2292,7 @@ class MainActivity : AppCompatActivity() {
         }
         override fun surfaceLaunchFailure(message: String) {
             setCreateStatusLine(message)
-            Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+            Toast.makeText(this@ArchivedWorkspaceActivity, message, Toast.LENGTH_LONG).show()
         }
         override fun showInstances() {
             loadDashboardSnapshot()

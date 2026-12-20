@@ -3,10 +3,9 @@ package io.github.nyzeep.orchestella.ui.screens.wizard
 import android.content.Context
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import io.github.nyzeep.orchestella.MainActivity
+import io.github.nyzeep.orchestella.launchArchivedShell
 import io.github.nyzeep.orchestella.ui.shell.Oe3Tab
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import org.junit.Assert.*
@@ -35,7 +34,7 @@ class WizardMainActivityViewportTest {
         store.setUiGlassLevel("standard")
         store.setUiGlassMode(mode)
         store.setUiGlassDeviceCap("l0")
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+        launchArchivedShell().use { scenario ->
             scenario.onActivity { activity ->
                 val cfg = activity.resources.configuration
                 assertEquals(480, cfg.densityDpi)
