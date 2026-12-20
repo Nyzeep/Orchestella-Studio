@@ -66,6 +66,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private lateinit var instanceStore: InstanceLifecycle.FileStore
     private var bridgeController: FlutterWorkspaceController? = null
     private var flutterApi: OrchestellaFlutterApi? = null
+    private var entryChannel: MethodChannel? = null
     private var recentChannel: MethodChannel? = null
     private var lanSshChannel: LanSshServer.Binding? = null
     private var aboutChannel: AboutChannel? = null
@@ -478,6 +479,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         ensureHostStoresInitialized(null)
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        entryChannel = WorkstationRoute.attach(messenger, intent)
         aboutChannel = AboutChannel(this, messenger)
         lanSshChannel = LanSshServer.attach(applicationContext, messenger)
         InstanceCrashWatchdog.getInstance().configureAndroid(applicationContext)
@@ -550,6 +552,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         // Results can still restore active identity after an engine recreation, but must never answer a detached channel.
+        entryChannel?.setMethodCallHandler(null)
+        entryChannel = null
         recentChannel?.setMethodCallHandler(null)
         recentChannel = null
         lanSshChannel?.detach()
