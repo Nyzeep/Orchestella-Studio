@@ -26,6 +26,8 @@ import kotlinx.coroutines.withContext
 /** One user-selected document per transfer. A picked URI is never a Linux path. */
 object PhoneDocuments {
     class Document(@JvmField val name: String, @JvmField val data: ByteArray)
+    class TooLarge : IOException("文件超过大小上限")
+    class AccessDenied : IOException("请重新选择文件并授权访问")
 
     @JvmStatic
     fun show(activity: ComponentActivity, detail: String, onImport: Runnable, onExport: Runnable) {
@@ -121,12 +123,14 @@ object PhoneDocuments {
     private fun grantedResolver(context: Context, uri: Uri, mode: Int): ContentResolver {
         if (uri.scheme != ContentResolver.SCHEME_CONTENT || uri.authority.isNullOrEmpty() ||
             context.checkUriPermission(uri, Process.myPid(), Process.myUid(), mode) != PackageManager.PERMISSION_GRANTED
-        ) throw IOException("请重新选择文件并授权访问")
+        ) throw AccessDenied()
         return context.contentResolver
     }
 
     private inline fun <T> fromProvider(block: () -> T): T = try {
         block()
+    } catch (_: SecurityException) {
+        throw AccessDenied()
     } catch (_: RuntimeException) {
         throw IOException("文件服务不可用，请重新选择文件")
     }
@@ -151,7 +155,7 @@ object PhoneDocuments {
             val size = input.read(buffer, 0, minOf(buffer.size, remaining + 1))
             if (size == -1) return output.toByteArray()
             if (size == 0) throw IOException("读取中断，请重试")
-            if (size > remaining) throw IOException("文件超过大小上限")
+            if (size > remaining) throw TooLarge()
             output.write(buffer, 0, size)
         }
     }
