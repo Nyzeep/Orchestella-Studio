@@ -468,7 +468,7 @@ class WorkstationViewModel extends ChangeNotifier {
       _repository.updateAppSettings(settings);
 
   Future<AppSettingsData> restoreDashboardLayout() async {
-    final base = _repository.appSettings ?? await _repository.getAppSettings();
+    final base = await _repository.getAppSettings();
     final normalized = DashboardLayoutConfig.fromSettings(base);
     return _repository.updateAppSettings(
       copyAppSettings(

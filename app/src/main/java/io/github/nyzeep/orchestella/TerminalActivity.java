@@ -418,7 +418,7 @@ public class TerminalActivity extends ComponentActivity {
         OeLegacyViewStyle.action(drawerSettingsButton, ButtonSize.COMPACT);
         drawerSettingsButton.setOnClickListener(v -> {
             drawerLayout.closeDrawer(GravityCompat.END, false);
-            startActivity(WorkstationRoute.advanced(this));
+            startActivity(WorkstationRoute.advanced(this, instanceId));
         });
         LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
