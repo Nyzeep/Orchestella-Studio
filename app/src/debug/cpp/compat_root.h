@@ -3,6 +3,7 @@
 #include "linux_arm64.h"
 #include <asm/stat.h>
 #include <linux/fcntl.h>
+#include <linux/fs.h>
 #include <linux/stat.h>
 
 // This is a cooperative path mapper for our own programs, not a chroot. Keep
@@ -204,12 +205,14 @@ static int remove_or_move(const char *name, const char *dest, int directory) {
 
 // Publish only complete writes. Exclusive creation and rename in the pinned
 // destination directory keep the old contents intact on short writes/ENOSPC.
-static int replace_file(const char *name, const char *data, unsigned size) {
+enum Publish { REPLACE_FILE, CREATE_ONLY };
+
+static int publish_file(const char *name, const char *data, unsigned size, enum Publish mode) {
     char path[PATH_CAP];
     const char *leaf;
     int dir = mutation_parent(name, path, &leaf);
     if (dir < 0) return dir;
-    int rc = check_leaf(dir, leaf, 1);
+    int rc = mode == CREATE_ONLY ? 0 : check_leaf(dir, leaf, 1);
     if (!rc) {
         static unsigned serial;
         char temp[64] = ".compat-";
@@ -225,7 +228,11 @@ static int replace_file(const char *name, const char *data, unsigned size) {
             rc = write_all(fd, data, size);
             int closed = sys(close, fd, 0, 0, 0);
             if (!rc) rc = closed;
-            if (!rc) rc = sys(renameat, dir, temp, dir, leaf);
+            // A second session can create the destination during the write.
+            // Never fall back to replacing it on kernels lacking NOREPLACE.
+            if (!rc) rc = mode == CREATE_ONLY
+                ? sys5(renameat2, dir, temp, dir, leaf, RENAME_NOREPLACE)
+                : sys(renameat, dir, temp, dir, leaf);
             if (rc) sys(unlinkat, dir, temp, 0, 0);
             break;
         }
