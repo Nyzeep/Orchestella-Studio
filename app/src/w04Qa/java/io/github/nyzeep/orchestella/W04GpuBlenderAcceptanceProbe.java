@@ -942,14 +942,39 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             HostCompositorBridge.Stats before = bridge.getStats();
             require(before.activeLayers() == 0 && display.setWindowComposition(false), "app_existing_scene");
             stage = "app_start";
-            W04GuestShell.CommandResult started = guestShell.run(W04GuestShell.asDesktopUser(
-                    "umask 077; unset DISPLAY WAYLAND_SOCKET; test ! -e " + socket + " && test ! -e " + stop
-                            + " && " + exe + " --check || exit 1; "
-                            + "setsid -f timeout -k 3 75 " + exe + " </dev/null >/dev/null 2>&1; "
+            // Wait for the first stable output after Android switches to the
+            // physical viewport. Retry only the read-only probe, never a client.
+            W04GuestShell.CommandResult ready = guestShell.run(asDesktopUserWithGfx(false,
+                    "umask 077; unset DISPLAY WAYLAND_SOCKET; export LC_ALL=C.UTF-8; "
+                            + "test ! -e " + socket + " || exit 31; test ! -e " + stop + " || exit 32; "
+                            + "test -r /run/orchestella/gpu.token || exit 33; "
+                            + "test -S \"$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY\" || exit 34; "
+                            + "i=0; while [ $i -lt 5 ]; do " + exe + " --check && exit 0; "
+                            + "i=$((i+1)); sleep .5; done; "
+                            + "test \"${ORCHESTELLA_GPU_HARDWARE_ACCELERATED:-}\" != 0 || exit 35; "
+                            + "wlr-randr >/dev/null 2>&1 || exit 36; exit 37"), 20_000);
+            require(ready.completed() && ready.exitCode() == 0, switch (ready.exitCode()) {
+                case 31 -> "app_layers_in_use";
+                case 32 -> "app_stop_in_use";
+                case 33 -> "app_gpu_credential";
+                case 34 -> "app_wayland_socket";
+                case 35 -> "app_renderer_fallback";
+                case 36 -> "app_output_unavailable";
+                case 37 -> "app_output_ineligible";
+                default -> "app_preflight_timeout";
+            });
+            W04GuestShell.CommandResult started = guestShell.run(asDesktopUserWithGfx(false,
+                    "umask 077; unset DISPLAY WAYLAND_SOCKET; export LC_ALL=C.UTF-8; "
+                            + "setsid -f timeout -k 3 75 " + exe + " </dev/null >/dev/null 2>&1 || exit 38; "
                             + "i=0; while [ $i -lt 100 ]; do test -S " + socket + " && exit 0; "
-                            + "i=$((i+1)); sleep .1; done; exit 1"), 16_000);
-            require(started.completed() && started.exitCode() == 0, "app_start");
-            launched = true;
+                            + "i=$((i+1)); sleep .1; done; test ! -S " + stop + " || exit 39; exit 40"), 16_000);
+            launched = started.completed() && (started.exitCode() == 0 || started.exitCode() == 39);
+            require(started.completed() && started.exitCode() == 0, switch (started.exitCode()) {
+                case 38 -> "app_spawn";
+                case 39 -> "app_shm_only";
+                case 40 -> "app_no_layers";
+                default -> "app_launch_timeout";
+            });
             stage = "app_attach";
             require(display.setWindowComposition(true), "app_connect");
             int changes = new W04WindowSamples(view, mapping).observe(bridge, before.compositeFrames());

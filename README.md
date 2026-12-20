@@ -100,12 +100,12 @@ flowchart LR
 
 各引擎共用 Orchestella 的原生终端画布、主题、字体、壁纸和辅助键栏。后续接入新引擎时，沿用 `ModernTerminalView`、`TerminalScreenModel` 和 `MobileAuxiliaryKeyBar`，将引擎差异留在会话和输入处理层。
 
-- **轻量 Linux**。在 ARM64 的 dev 或 QA 调试包打开「配置与系统 → 轻量 Linux · 实验版 → Lua 脚本」。可编辑并运行多行脚本，也可在命令行试用 `lua -e 'for n=1,5 do print(n) end' | wc -l`。输入重定向 `<` 将文件内容交给 `input()`，`>` 将结果写入文件。共享 Android 内核，文件保存在应用私有目录，清除数据会删除这些文件。
-  终端内可用方向键翻阅历史、Tab 补全命令。输入 `edit` 或点辅助键栏右侧的「Lua 脚本」打开编辑器，长按该按钮打开会话菜单。编辑器上限为 1,900 个 UTF-8 字节。
-  随包提供独立的 ARM64 Linux `wc` 和基于 musl 的 Lua 5.4.9。用 `lua --license` 查看许可。解释器只接受文本脚本，限制时间、内存与输出，未开放系统命令和任意模块加载。只运行可信代码。此实验不提供通用发行版、第三方二进制隔离或独立内核。
-- **服务器**。实例重启会等待旧会话退出并核验新会话控制连接。TCP 和 UDP 转发默认限本机。显式确认后可在受信任的 Wi-Fi 或有线 IPv4 私网使用，来源限当前子网。切换网络或重启后，保存的局域网规则需重新确认。只向可信设备开放有认证的服务。
-  隔离 QA 的 Debian 13 UML 完整档支持用固定 Alpine 根文件系统验证 Docker，成功不代表 Docker Hub 可达。为已有专用实例执行过受管 Docker 自检后，可用 [W04 服务器测试工具](tools/device-validation/run_w04_server.py) 的 `--service-reboot` 验证一个只读 HTTP 容器及其卷跨冷启动恢复。该测试会关闭并重新启动指定实例，只有加上 `--verify-lan` 才会临时开放测试端口。
-- **Wayland**。[W04 单应用测试](tools/device-validation/gfx-host-composite-design-and-ab-signoff.md) 可向 labwc 请求全屏，根据真实的窗口配置、确认和缓冲区提交来决定是否启用宿主合成，失去激活状态时回退到共享内存。仅覆盖受控单窗口，双图层测试仍使用专门的布局数据。
+- **轻量 Linux**。ARM64 的 dev 或 QA 调试包可从「实例」或「配置与系统」打开「轻量 Linux · 实验版」，无需下载镜像。它共享 Android 内核，使用同一套原生终端、主题、辅助键和命令历史。文件保存在应用私有目录，清除数据会删除这些文件。
+  输入 `help` 查看命令。试用 `printf 'a\nb\na\n' | sort | uniq -c`，或用 `edit demo.sh` 编辑并运行脚本。编辑器支持最大 64 KiB 的 UTF-8 文本。管线最多八段，`grep` 匹配固定文本，`sh` 支持变量、循环和条件判断等有限语法。只运行可信脚本。
+  运行 `cd` 回到主目录，然后输入 `echo 2 7 4 9 5 > plot.txt` 和 `vkview` 查看曲线。该示例会覆盖同名文件。文件不存在时由随包 Linux Lua 生成示例。Android 10 及以上且设备支持时，宿主 Vulkan 将曲线画入硬件缓冲区，其他情况使用兼容绘制。这条路径仅绘制数值序列。可用 `lua --license` 查看 Lua 和 musl 许可。轻量引擎尚不提供完整发行版、第三方程序隔离或独立内核。
+- **服务器**。在工作站运行中的实例点「服务」管理 Docker、SSH 与端口。实例重启会等旧会话退出并核验新控制连接。TCP 和 UDP 默认只监听本机。显式确认后可在受信任的 Wi-Fi 或有线 IPv4 私网使用，来源限当前子网。换网或重启后需重新确认。仅向可信设备开放有认证的服务。局域网 SSH 拒绝 Docker 管理员账号。
+  隔离 QA 的 Debian 13 UML 完整档支持受管 Docker。可用[离线双服务示例](tools/device-validation/run_w04_service_pair.py)和[配置](tools/device-validation/server-compose.yaml)验证带 `io.orchestella.service=true` 标签的受限容器。服务页仅允许启停通过复核的容器。先在专用实例完成 Docker 自检，再用 [W04 服务器工具](tools/device-validation/run_w04_server.py) 的 `--service-reboot` 验证前端启停、内部网络、数据卷及双容器跨冷启动恢复。测试会关机并重启实例，只有 `--verify-lan` 临时开放测试端口。使用校验过的 Alpine 根文件系统不代表 Docker Hub 可达。
+- **Wayland**。在[带启动器的 W04 包](tools/device-validation/gfx-host-composite-design-and-ab-signoff.md)中，启动已配置桌面与 GPU 的 UML 实例，在桌面的 foot 中输入 `wl-vk` 或 `wl-vk -- 程序名 参数`，在 Android 控制条选择「全屏 Vulkan → 接入当前应用」。切回桌面合成保留应用。仅单输出、无缩放、有效的原生全屏 Wayland 窗口可接入。失焦后使用共享内存，新窗口状态和帧确认后才恢复。UML 的 Vulkan 命令仍经客体 ICD 转发，宿主合成可省去符合条件的画面回读。无需运行 X11 或 XWayland。
 
 ## 安装与校验
 
