@@ -260,10 +260,8 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
     private volatile boolean released = false;
     private volatile long nextRecoveryNs;
     private volatile boolean lastSuccess;
-    private volatile HostCompositorBridge hostCompositorBridge;
+    private volatile CompositeWake compositeWake;
     private volatile LongConsumer presentationTimestampListener;
-    private final AtomicBoolean compositeFrameScheduled = new AtomicBoolean(false);
-    private final AtomicBoolean compositeFrameDirty = new AtomicBoolean(false);
     private ByteBuffer stagingDirectBuffer = null;
     private boolean stagingValidForCurrentFrame = false;
     private int stagingWidth = 0;
@@ -276,18 +274,25 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
     }
 
     public void setHostCompositorBridge(HostCompositorBridge bridge) {
-        HostCompositorBridge previous = this.hostCompositorBridge;
-        if (previous != null && previous != bridge) {
-            previous.setFrameAvailableListener(null);
+        CompositeWake current = compositeWake;
+        if (current != null && current.bridge != bridge) {
+            current.bridge.setFrameAvailableListener(null);
+            current = null;
         }
-        this.hostCompositorBridge = bridge;
-        if (bridge != null && !released) {
-            bridge.setFrameAvailableListener(() -> scheduleCompositeFrame(bridge));
+        if (bridge == null || released) {
+            compositeWake = null;
+            return;
         }
+        if (current == null) {
+            current = new CompositeWake(bridge);
+            compositeWake = current;
+        }
+        bridge.setFrameAvailableListener(current::request);
     }
 
     public HostCompositorBridge getHostCompositorBridge() {
-        return hostCompositorBridge;
+        CompositeWake current = compositeWake;
+        return current == null ? null : current.bridge;
     }
 
     /** Registers a lightweight listener receiving {@link System#nanoTime()} after each completed EGL swap. */
@@ -305,19 +310,43 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         }
     }
 
-    private void scheduleCompositeFrame(HostCompositorBridge bridge) {
-        if (released || hostCompositorBridge != bridge || bridge.isOwnSurfaceAttached()) {
-            return;
+    /** Each binding owns its queued work. A retired task cannot drain the next bridge's wake. */
+    private final class CompositeWake implements Runnable {
+        final HostCompositorBridge bridge;
+        private final AtomicBoolean dirty = new AtomicBoolean();
+        private final AtomicBoolean scheduled = new AtomicBoolean();
+
+        CompositeWake(HostCompositorBridge bridge) {
+            this.bridge = bridge;
         }
-        compositeFrameDirty.set(true);
-        if (!compositeFrameScheduled.compareAndSet(false, true)) {
-            return;
+
+        void request() {
+            if (released || compositeWake != this || bridge.isOwnSurfaceAttached()) return;
+            dirty.set(true);
+            postIfNeeded();
         }
-        boolean posted = renderExecutor.post(() -> {
-            HostCompositorBridge rescheduleTarget = null;
+
+        private void postIfNeeded() {
+            if (dirty.get() && scheduled.compareAndSet(false, true) && !renderExecutor.post(this)) {
+                scheduled.set(false);
+            }
+        }
+
+        // A base upload and a queued wake run on the same EGL thread. Claim only work
+        // published before this draw. A new wake during draw/swap must stay pending.
+        int renderWithBase(ViewportAspectCalculator.ViewportMapping mapping) {
+            if (compositeWake != this || bridge.isOwnSurfaceAttached()) return 0;
+            int vw = mapping.viewportWidth();
+            int vh = mapping.viewportHeight();
+            boolean claimed = vw == surfaceWidth && vh == surfaceHeight && dirty.compareAndSet(true, false);
+            int outcome = bridge.renderCompositeFrame(nativeHandle, vw, vh);
+            if (claimed && outcome <= 0) dirty.set(true);
+            return outcome;
+        }
+
+        @Override public void run() {
             try {
-                compositeFrameDirty.set(false);
-                if (released || hostCompositorBridge != bridge || bridge.isOwnSurfaceAttached()) {
+                if (!dirty.getAndSet(false) || released || compositeWake != this || bridge.isOwnSurfaceAttached()) {
                     return;
                 }
                 int vw = surfaceWidth;
@@ -334,29 +363,16 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                     markPresentationFailed();
                 }
             } finally {
-                compositeFrameScheduled.set(false);
-                HostCompositorBridge current = hostCompositorBridge;
-                if (compositeFrameDirty.get()
-                        && !released
-                        && current != null
-                        && !current.isOwnSurfaceAttached()) {
-                    rescheduleTarget = current;
-                }
+                scheduled.set(false);
+                postIfNeeded();
             }
-            if (rescheduleTarget != null) {
-                scheduleCompositeFrame(rescheduleTarget);
-            }
-        });
-        if (!posted) {
-            compositeFrameDirty.set(false);
-            compositeFrameScheduled.set(false);
         }
     }
 
-    private HostCompositorBridge activeDesktopCompositor() {
-        HostCompositorBridge bridge = hostCompositorBridge;
-        if (bridge != null && !bridge.isOwnSurfaceAttached() && bridge.hasActiveLayers()) {
-            return bridge;
+    private CompositeWake activeDesktopCompositor() {
+        CompositeWake current = compositeWake;
+        if (current != null && !current.bridge.isOwnSurfaceAttached() && current.bridge.hasActiveLayers()) {
+            return current;
         }
         return null;
     }
@@ -367,7 +383,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
      * was drawn.
      */
     public boolean renderCompositeFrame(int viewportWidth, int viewportHeight) {
-        HostCompositorBridge bridge = hostCompositorBridge;
+        HostCompositorBridge bridge = getHostCompositorBridge();
         if (bridge == null || released || viewportWidth <= 0 || viewportHeight <= 0) {
             return false;
         }
@@ -537,7 +553,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         lastSuccess = false;
         lastPresentTimeMs = Float.NaN;
         invalidateStaging();
-        HostCompositorBridge bridge = hostCompositorBridge;
+        HostCompositorBridge bridge = getHostCompositorBridge();
         if (bridge != null && !bridge.isOwnSurfaceAttached()) {
             bridge.onSharedGlContextLost();
         }
@@ -577,7 +593,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
         }
         invalidateStaging();
         lastPresentTimeMs = Float.NaN;
-        HostCompositorBridge compositeBridge = activeDesktopCompositor();
+        CompositeWake compositeBridge = activeDesktopCompositor();
         try {
             if (compositeBridge != null) {
                 nativeAdapter.setDeferSwap(nativeHandle, true);
@@ -592,8 +608,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             }
             if (uploaded) {
                 if (compositeBridge != null) {
-                    int compOutcome = compositeBridge.renderCompositeFrame(
-                            nativeHandle, mapping.viewportWidth(), mapping.viewportHeight());
+                    int compOutcome = compositeBridge.renderWithBase(mapping);
                     if (compOutcome >= 1) {
                         recordSuccessfulPresent();
                         return;
@@ -680,7 +695,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                 return;
             }
             lastPresentTimeMs = Float.NaN;
-            HostCompositorBridge compositeBridge = activeDesktopCompositor();
+            CompositeWake compositeBridge = activeDesktopCompositor();
             try {
                 if (compositeBridge != null) {
                     nativeAdapter.setDeferSwap(nativeHandle, true);
@@ -698,8 +713,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
                     }
                 }
                 if (outcome == RESULT_PRESENTED && compositeBridge != null) {
-                    int compOutcome = compositeBridge.renderCompositeFrame(
-                            nativeHandle, mapping.viewportWidth(), mapping.viewportHeight());
+                    int compOutcome = compositeBridge.renderWithBase(mapping);
                     if (compOutcome <= 0) {
                         if (!nativeAdapter.flushDeferredSwap(nativeHandle)) {
                             outcome = nativeAdapter.presentRgbaDirtySeqlock(
@@ -808,7 +822,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             offsetBytes = 0;
         }
 
-        HostCompositorBridge compositeBridge = activeDesktopCompositor();
+        CompositeWake compositeBridge = activeDesktopCompositor();
         try {
             if (compositeBridge != null) {
                 nativeAdapter.setDeferSwap(nativeHandle, true);
@@ -825,8 +839,7 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             }
             if (uploaded) {
                 if (compositeBridge != null) {
-                    int compOutcome = compositeBridge.renderCompositeFrame(
-                            nativeHandle, mapping.viewportWidth(), mapping.viewportHeight());
+                    int compOutcome = compositeBridge.renderWithBase(mapping);
                     if (compOutcome >= 1) {
                         recordSuccessfulPresent();
                         return;
@@ -912,8 +925,8 @@ public class NativeGlesSurfacePresenter implements DoubleBufferedRenderer.Surfac
             this.lastSuccess = false;
             this.lastPresentTimeMs = Float.NaN;
             this.released = true;
-            HostCompositorBridge bridge = this.hostCompositorBridge;
-            this.hostCompositorBridge = null;
+            HostCompositorBridge bridge = getHostCompositorBridge();
+            this.compositeWake = null;
             this.presentationTimestampListener = null;
             if (bridge != null) {
                 bridge.setFrameAvailableListener(null);

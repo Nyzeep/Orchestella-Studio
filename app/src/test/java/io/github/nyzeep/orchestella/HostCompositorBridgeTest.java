@@ -6,6 +6,8 @@ import static org.junit.Assert.assertTrue;
 
 import android.graphics.SurfaceTexture;
 import android.view.Surface;
+import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel.FrameData;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -33,6 +35,7 @@ public final class HostCompositorBridgeTest {
         int surfaceChangedCalls;
         int surfaceDestroyedCalls;
         int sharedGlContextLostCalls;
+        int compositeCalls;
         int clearLayersCalls;
         int destroyCalls;
         final List<HostCompositorBridge.SceneLayer> updatedLayers = new ArrayList<>();
@@ -119,6 +122,7 @@ public final class HostCompositorBridgeTest {
 
         @Override
         public int renderCompositeFrame(long h, long shmPresenterHandle, int viewportW, int viewportH) {
+            compositeCalls++;
             if (renderException != null) {
                 throw renderException;
             }
@@ -503,12 +507,12 @@ public final class HostCompositorBridgeTest {
         }
     }
 
-    @Test
-    public void scheduleCompositeFrameCoalescesWakesArrivingDuringRender() {
-        FakeBridgeAdapter bridgeAdapter = new FakeBridgeAdapter();
-        HostCompositorBridge bridge = new HostCompositorBridge(bridgeAdapter);
-        Surface fakeSurface = new Surface((SurfaceTexture) null);
-        NativeGlesSurfacePresenter.NativeAdapter presenterAdapter =
+    private static final class CompositeQueue implements AutoCloseable {
+        final FakeBridgeAdapter bridgeAdapter = new FakeBridgeAdapter();
+        final HostCompositorBridge bridge = new HostCompositorBridge(bridgeAdapter);
+        final Surface fakeSurface = new Surface((SurfaceTexture) null);
+        int uploadResult = NativeGlesSurfacePresenter.RESULT_PRESENTED;
+        final NativeGlesSurfacePresenter.NativeAdapter presenterAdapter =
                 new NativeGlesSurfacePresenter.NativeAdapter() {
                     @Override public boolean available() { return true; }
                     @Override public boolean isSurfaceValid(Surface candidate) {
@@ -521,25 +525,176 @@ public final class HostCompositorBridgeTest {
                     @Override public void surfaceDestroyed(long handle) {}
                     @Override public boolean present(long h, int[] p, int w, int ht,
                             ViewportAspectCalculator.ViewportMapping m) { return true; }
+                    @Override public boolean presentRgba(long h, ByteBuffer b, int off, int w,
+                            int ht, int stride, ViewportAspectCalculator.ViewportMapping m) { return true; }
+                    @Override public int presentRgbaDirtySeqlock(long h, ByteBuffer b, int off, int w,
+                            int ht, int stride, int x, int y, int dw, int dh,
+                            ViewportAspectCalculator.ViewportMapping m, long address, int offset, long seq) {
+                        return uploadResult;
+                    }
+                    @Override public boolean flushDeferredSwap(long handle) { return true; }
                     @Override public void clear(long handle, int color) {}
                     @Override public float lastPresentTimeMs(long handle) { return 1.0f; }
                 };
 
-        java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
-        NativeGlesSurfacePresenter.RenderExecutor queuedExecutor =
+        final java.util.ArrayDeque<Runnable> queue = new java.util.ArrayDeque<>();
+        final NativeGlesSurfacePresenter.RenderExecutor queuedExecutor =
                 new NativeGlesSurfacePresenter.RenderExecutor() {
                     @Override public boolean post(Runnable task) { queue.addLast(task); return true; }
                     @Override public void runSync(Runnable task) { task.run(); }
                     @Override public boolean isOnRenderThread() { return true; }
                     @Override public void shutdown() { queue.clear(); }
                 };
-        java.util.concurrent.atomic.AtomicInteger renderCalls = new java.util.concurrent.atomic.AtomicInteger(0);
-        NativeGlesSurfacePresenter presenter = new NativeGlesSurfacePresenter(presenterAdapter, queuedExecutor);
-        try {
+        final NativeGlesSurfacePresenter presenter = new NativeGlesSurfacePresenter(presenterAdapter, queuedExecutor);
+        final DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(presenter, Runnable::run);
+        final ByteBuffer pixels = ByteBuffer.allocateDirect(64).asReadOnlyBuffer();
+        int pins;
+        final FrameData.ReadAccess access = new FrameData.ReadAccess() {
+            @Override public boolean tryAcquire() { pins++; return true; }
+            @Override public void release() { pins--; }
+        };
+
+        CompositeQueue() {
             presenter.onSurfaceCreated(fakeSurface);
             presenter.onSurfaceChanged(1280, 720);
             presenter.setHostCompositorBridge(bridge);
-            bridgeAdapter.renderResult = 1;
+            renderer.setViewportSize(1280, 720);
+        }
+
+        void enqueueBase(int id) {
+            renderer.onFrameAvailable(FrameData.fromMappedReadOnly(
+                    4, 4, 16, FrameData.FORMAT_RGBA_8888, pixels, id, id, 0, 0, 4, 4,
+                    access, 8L, 0, 2L * id));
+        }
+
+        void wake(int x) {
+            bridge.applySceneLayers(List.of(new HostCompositorBridge.SceneLayer(
+                    11L, 1, x, 0, 2, 2, 0, 0, 2, 2, 0, 1.0f, true)));
+        }
+
+        @Override public void close() {
+            renderer.release();
+            bridge.close();
+        }
+    }
+
+    /** Fixed-work replay. Count native calls and swaps, independent of host CPU speed. */
+    @Test
+    public void mixedShmAndLayerReplayAvoidsAlreadyPresentedRepaints() {
+        try (CompositeQueue q = new CompositeQueue()) {
+            int frames = 120;
+            List<Long> fresh = new ArrayList<>();
+            List<Long> swaps = new ArrayList<>();
+            q.bridge.setCompositePresentedListener(fresh::add);
+            q.presenter.setPresentationTimestampListener(swaps::add);
+            for (int id = 1; id <= frames; id++) {
+                q.enqueueBase(id);
+                q.wake(id % 2);
+                // The SHM upload was queued first and can already sample the new layer.
+                q.bridgeAdapter.renderResult = 1;
+                q.queue.removeFirst().run();
+                q.bridgeAdapter.renderResult = HostCompositorBridge.REPAINT_ONLY;
+                while (!q.queue.isEmpty()) q.queue.removeFirst().run();
+            }
+            System.out.printf("mixed replay: base=%d fresh=%d draws=%d swaps=%d dropped=%d pins=%d%n",
+                    q.renderer.getRenderedFrameCount(), fresh.size(), q.bridgeAdapter.compositeCalls, swaps.size(),
+                    q.renderer.getDroppedFrameCount(), q.pins);
+            assertEquals(frames, q.renderer.getRenderedFrameCount());
+            assertEquals(frames, fresh.size());
+            assertEquals(0, q.renderer.getDroppedFrameCount());
+            assertEquals(0, q.pins);
+            assertEquals(swaps.size(), q.bridgeAdapter.compositeCalls);
+            assertEquals("A combined swap must consume the earlier layer wake", frames, swaps.size());
+        }
+    }
+
+    @Test
+    public void wakeDuringCombinedSwapStillRepaintsTheRetiredLayer() {
+        try (CompositeQueue q = new CompositeQueue()) {
+            q.enqueueBase(1);
+            q.wake(0);
+            q.bridge.setCompositePresentedListener(ts -> q.bridge.applySceneLayers(List.of()));
+            q.queue.removeFirst().run();
+            assertEquals(0L, q.bridge.lastCompositeNs());
+            q.bridgeAdapter.renderResult = HostCompositorBridge.REPAINT_ONLY;
+            q.queue.removeFirst().run();
+            assertEquals(2, q.bridgeAdapter.compositeCalls);
+            assertEquals(2, q.presenter.getPresentCallCount());
+            assertEquals(0L, q.bridge.lastCompositeNs());
+            assertTrue(q.queue.isEmpty());
+        }
+    }
+
+    @Test
+    public void tornShmAndIdleCompositeBothLeaveIndependentWakeIntact() {
+        try (CompositeQueue q = new CompositeQueue()) {
+            q.uploadResult = NativeGlesSurfacePresenter.RESULT_RETRY_TORN;
+            q.enqueueBase(1);
+            q.wake(0);
+            q.queue.removeFirst().run();
+            assertEquals(0, q.bridgeAdapter.compositeCalls);
+            assertEquals(0, q.pins);
+            assertEquals(1, q.renderer.getDroppedFrameCount());
+            q.queue.removeFirst().run();
+            assertEquals(1, q.bridgeAdapter.compositeCalls);
+
+            q.uploadResult = NativeGlesSurfacePresenter.RESULT_PRESENTED;
+            q.bridgeAdapter.renderResult = 0;
+            q.enqueueBase(2);
+            q.wake(1);
+            q.queue.removeFirst().run();
+            assertEquals(1, q.renderer.getRenderedFrameCount()); // Deferred base flush only.
+            q.bridgeAdapter.renderResult = 1;
+            q.queue.removeFirst().run();
+            assertEquals(3, q.bridgeAdapter.compositeCalls);
+            assertEquals(3, q.presenter.getPresentCallCount());
+            assertTrue(q.queue.isEmpty());
+        }
+    }
+
+    @Test
+    public void resizeAndLastLayerExitStillGetTheirOwnWake() {
+        try (CompositeQueue q = new CompositeQueue()) {
+            q.presenter.onSurfaceChanged(720, 1280);
+            q.enqueueBase(1); // Still using the previous viewport.
+            q.wake(0);
+            q.queue.removeFirst().run();
+            assertEquals(1280, q.bridgeAdapter.lastViewportW);
+            q.queue.removeFirst().run();
+            assertEquals(720, q.bridgeAdapter.lastViewportW);
+
+            q.renderer.setViewportSize(720, 1280);
+            q.enqueueBase(2);
+            q.bridgeAdapter.stats[1] = 0;
+            q.bridge.applySceneLayers(List.of());
+            q.bridgeAdapter.renderResult = HostCompositorBridge.REPAINT_ONLY;
+            q.queue.removeFirst().run();
+            q.queue.removeFirst().run();
+            assertEquals(3, q.bridgeAdapter.compositeCalls);
+            assertEquals(0L, q.bridge.lastCompositeNs());
+            assertTrue(q.queue.isEmpty());
+        }
+    }
+
+    @Test
+    public void queuedWakeBelongsToTheCurrentBridge() {
+        try (CompositeQueue q = new CompositeQueue();
+                HostCompositorBridge next = new HostCompositorBridge(new FakeBridgeAdapter())) {
+            q.wake(0);
+            q.presenter.setHostCompositorBridge(next);
+            next.applySceneLayers(List.of());
+            while (!q.queue.isEmpty()) q.queue.removeFirst().run();
+            assertEquals(0L, q.bridge.lastCompositeNs());
+            assertTrue(next.lastCompositeNs() > 0L);
+        }
+    }
+
+    @Test
+    public void scheduleCompositeFrameCoalescesWakesArrivingDuringRender() {
+        try (CompositeQueue q = new CompositeQueue()) {
+            HostCompositorBridge bridge = q.bridge;
+            java.util.ArrayDeque<Runnable> queue = q.queue;
+            java.util.concurrent.atomic.AtomicInteger renderCalls = new java.util.concurrent.atomic.AtomicInteger(0);
             bridge.setCompositePresentedListener(ts -> {
                 if (renderCalls.incrementAndGet() == 1) {
                     // Simulate 3 bursts arriving while the first composite render is executing.
@@ -556,9 +711,6 @@ public final class HostCompositorBridgeTest {
             queue.removeFirst().run();
             assertEquals("Exactly two renders total (initial + coalesced follow-up)", 2, renderCalls.get());
             assertEquals(0, queue.size());
-        } finally {
-            presenter.release();
-            bridge.close();
         }
     }
 }
