@@ -170,6 +170,10 @@ public class LanSshGuestTest {
         prerequisiteDoesNotGrantForward("server");
     }
 
+    @Test(timeout=10000) public void dockerAdminCannotReceiveAnSshForward() throws Exception {
+        prerequisiteDoesNotGrantForward("docker");
+    }
+
     @Test(timeout=10000) public void missingHostKeyKeepsItsReasonWithoutGranting() throws Exception {
         prerequisiteDoesNotGrantForward("hostkey");
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -42,6 +43,8 @@ class LanSshSessionScriptTests(unittest.TestCase):
         privsep_symlink: bool = False,
         pty_stop: bool = False,
         lose_stop: bool = False,
+        docker_group: bool = False,
+        socket_check: int | None = None,
     ) -> tuple[int, str, str, str, list[str], int | None]:
         with tempfile.TemporaryDirectory(prefix="lan-ssh-test-") as td:
             root = Path(td)
@@ -60,6 +63,17 @@ class LanSshSessionScriptTests(unittest.TestCase):
             (etc_dir / "shadow").write_text("devuser:$6$hash:19000:0:99999:7:::\n", encoding="utf-8")
             (etc_dir / "ssh/ssh_host_ed25519_key").write_text("PRIVATE\n", encoding="utf-8")
             captured_cfg = root / "captured.conf"
+            docker_socket = root / "docker.sock"
+            if socket_check is not None:
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.bind(str(docker_socket))
+                _write_exec(
+                    fake_bin / "setpriv",
+                    "#!/bin/sh\n"
+                    '[ "$*" = "--reuid=devuser --regid=1000 --init-groups --no-new-privs '
+                    f'/usr/bin/test ! -w {docker_socket}" ] || exit 42\n'
+                    f"exit {socket_check}\n",
+                )
 
             # Symlink standard utilities except mocked id / sudo / sshd / ssh-keygen
             for tool in ("awk", "cat", "chmod", "cp", "kill", "mkdir", "mktemp", "mv", "printf", "rm", "rmdir", "sh"):
@@ -67,11 +81,14 @@ class LanSshSessionScriptTests(unittest.TestCase):
                 if found:
                     (fake_bin / tool).symlink_to(found)
 
+            groups = "devuser docker staff" if docker_group else "devuser staff"
             _write_exec(
                 fake_bin / "id",
                 "#!/bin/sh\n"
                 "if [ \"$#\" = 1 ] && [ \"$1\" = -u ]; then echo 0; exit 0; fi\n"
                 "if [ \"$#\" = 2 ] && [ \"$1\" = -u ] && [ \"$2\" = devuser ]; then echo 1000; exit 0; fi\n"
+                'if [ "$*" = "-g devuser" ]; then echo 1000; exit 0; fi\n'
+                f'if [ "$*" = "-Gn devuser" ]; then echo "{groups}"; exit 0; fi\n'
                 "exit 1\n",
             )
             _write_exec(
@@ -125,6 +142,8 @@ class LanSshSessionScriptTests(unittest.TestCase):
                 .replace("/etc/ssh/ssh_host_ed25519_key", str(etc_dir / "ssh/ssh_host_ed25519_key"))
                 .replace("/run/orch-ssh.XXXXXXXX", str(run_dir / "orch-ssh.XXXXXXXX"))
                 .replace("/run/sshd", str(privsep_dir))
+                .replace("/var/run/docker.sock", str(root / "absent.sock"))
+                .replace("/run/docker.sock", str(docker_socket))
             )
             isolated_script = root / "lan-ssh-session.sh"
             if lose_stop:
@@ -183,6 +202,27 @@ class LanSshSessionScriptTests(unittest.TestCase):
         rc, _, err, _, leftovers, _ = self._run_harness(
             ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER], pty_stop=True)
         self.assertEqual(0, rc, err)
+        self.assertEqual([], leftovers)
+
+    def test_docker_admin_and_unknown_socket_permissions_fail_before_key_staging(self) -> None:
+        args = ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER]
+        for group, result in ((True, None), (False, 1), (False, 127)):
+            with self.subTest(group=group, permission_check=result):
+                rc, out, _, config, leftovers, _ = self._run_harness(
+                    args, docker_group=group, socket_check=result)
+                self.assertEqual(1, rc)
+                self.assertIn("ORCHSSH:ERROR:docker", out)
+                self.assertEqual("", config)
+                self.assertEqual([], leftovers)
+
+    def test_ordinary_account_with_docker_keeps_socket_forwarding_disabled(self) -> None:
+        _, out, _, config, leftovers, _ = self._run_harness(
+            ["devuser", TEST_KEY, "127.0.0.1", "25000", TEST_MARKER, "yes", "127.0.0.1:18080"],
+            socket_check=0)
+        self.assertIn("ORCHSSH:HOST:", out)
+        self.assertIn("DenyGroups docker\n", config)
+        self.assertIn("AllowStreamLocalForwarding no\n", config)
+        self.assertIn("PermitOpen 127.0.0.1:18080\n", config)
         self.assertEqual([], leftovers)
 
     def test_lost_stop_expires_after_last_heartbeat_with_pty_still_open(self) -> None:

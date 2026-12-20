@@ -90,6 +90,18 @@ if command -v sudo >/dev/null; then
     unset policy
 fi
 # ORCHSSH_STAGE
+# Docker's system socket grants guest administrator privileges even without
+# sudo. Check as the target identity, including supplementary groups and ACLs.
+# A permission test never connects to or socket-activates the daemon.
+groups=$(id -Gn "$account") || refuse docker
+case " $groups " in *" docker "*) refuse docker ;; esac
+for endpoint in /run/docker.sock /var/run/docker.sock; do
+    [ -S "$endpoint" ] || continue
+    gid=$(id -g "$account") || refuse docker
+    setpriv --reuid="$account" --regid="$gid" --init-groups --no-new-privs \
+        /usr/bin/test ! -w "$endpoint" >/dev/null 2>&1 || refuse docker
+done
+# ORCHSSH_STAGE
 host=/etc/ssh/ssh_host_ed25519_key
 [ -f "$host" ] || refuse hostkey
 fp=$(ssh-keygen -y -P '' -f "$host" | ssh-keygen -l -E sha256 -f - | awk 'NR==1 {print $2}')
@@ -126,6 +138,8 @@ HostKey $host
 PidFile $dir/pid
 VersionAddendum orch-$marker
 AllowUsers $account
+DenyGroups docker
+AllowStreamLocalForwarding no
 StrictModes yes
 PermitRootLogin no
 PermitEmptyPasswords no
