@@ -524,8 +524,8 @@ final class LanSshRelay implements Closeable {
             guest.setSoTimeout(sliceMs);
             client.setSoTimeout(sliceMs);
             client.setTcpNoDelay(true);
-            client.getOutputStream().write(banner);
             tracked.touchActivity();
+            client.getOutputStream().write(banner);
             workers.execute(() -> {
                 try {
                     pump(client, guest, tracked, true);
