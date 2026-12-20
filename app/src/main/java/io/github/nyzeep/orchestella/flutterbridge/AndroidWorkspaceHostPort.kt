@@ -36,6 +36,7 @@ import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.LocalEditorActivity
+import io.github.nyzeep.orchestella.OfflineInstanceStopReset
 import io.github.nyzeep.orchestella.OrchestellaForegroundService
 import io.github.nyzeep.orchestella.PackagedAssetStreams
 import io.github.nyzeep.orchestella.PortForwardingRuleValidator
@@ -582,26 +583,10 @@ class AndroidWorkspaceHostPort(
         }
     }
 
-    override fun resetInstanceState(instanceId: String): HostActionOutcome {
-        return try {
-            val current = instanceStore.load(instanceId)
-                ?: return HostActionOutcome(false, errorCode = "INSTANCE_NOT_FOUND", message = "实例不存在")
-            when (current.state()) {
-                InstanceLifecycle.State.RUNNING,
-                InstanceLifecycle.State.SUSPENDED ->
-                    lifecycleController.reconcileAfterHostDeath(current.id(), InstanceLifecycle.State.STOPPED)
-                else -> lifecycleController.resetToStopped(current.id())
-            }
-            HostActionOutcome(accepted = true, completed = true, message = "实例状态已复位为已停止")
-        } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "RESET_FAILED",
-                message = ex.message ?: "状态复位失败",
-                retryable = true,
-            )
-        }
-    }
+    override fun resetInstanceState(instanceId: String): HostActionOutcome =
+        FlutterLifecycleDelegation.reconcileOfflineStop(
+            instanceStore, instanceId, OfflineInstanceStopReset.androidProbe(appContext.filesDir),
+        )
 
     override fun deleteInstance(instanceId: String): HostActionOutcome {
         return try {
