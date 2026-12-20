@@ -22,10 +22,12 @@ class GuestFeaturesScreen extends StatefulWidget {
     required this.viewModel,
     required this.onClose,
     this.instanceId,
+    this.onReturnToTerminal,
   });
 
   final WorkstationViewModel viewModel;
   final VoidCallback onClose;
+  final VoidCallback? onReturnToTerminal;
   final String? instanceId;
 
   @override
@@ -326,6 +328,11 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                   ),
                                                 ),
                                                 onPressed: () async {
+                                                  final back = widget.onReturnToTerminal;
+                                                  if (back != null && widget.instanceId == id) {
+                                                    back();
+                                                    return;
+                                                  }
                                                   final result = await widget
                                                       .viewModel
                                                       .openTerminalById(id);
