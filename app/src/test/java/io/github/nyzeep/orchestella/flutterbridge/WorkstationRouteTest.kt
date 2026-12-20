@@ -22,5 +22,7 @@ class WorkstationRouteTest {
         assertEquals(listOf("guest_features", "test-guest"), WorkstationRoute.take(intent))
         assertNull(WorkstationRoute.take(intent))
         assertEquals(listOf("system", null), WorkstationRoute.take(WorkstationRoute.advanced(app)))
+        assertEquals(listOf("system", "selected"),
+            WorkstationRoute.take(WorkstationRoute.advanced(app, "selected")))
     }
 }
