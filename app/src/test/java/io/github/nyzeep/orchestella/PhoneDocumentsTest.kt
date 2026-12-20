@@ -42,7 +42,7 @@ class PhoneDocumentsTest {
         assertArrayEquals(bytes, PhoneDocuments.boundedBytes(bytes.inputStream(), bytes.size))
         assertArrayEquals(byteArrayOf(), PhoneDocuments.boundedBytes(byteArrayOf().inputStream(), 1))
         val tooLarge = ByteArrayInputStream(bytes)
-        assertThrows(IOException::class.java) { PhoneDocuments.boundedBytes(tooLarge, 256) }
+        assertThrows(PhoneDocuments.TooLarge::class.java) { PhoneDocuments.boundedBytes(tooLarge, 256) }
         assertEquals(bytes.size - 257, tooLarge.available())
         val stalled = object : InputStream() {
             override fun read() = -1
@@ -65,10 +65,10 @@ class PhoneDocumentsTest {
         shadowOf(app.contentResolver).registerInputStream(picked, data.inputStream())
         shadowOf(app.contentResolver).registerOutputStream(picked, output)
         assertThrows(IOException::class.java) { PhoneDocuments.read(context, Uri.parse("file:///tmp/other"), 5) }
-        assertThrows(IOException::class.java) { PhoneDocuments.write(context, picked, data) }
+        assertThrows(PhoneDocuments.AccessDenied::class.java) { PhoneDocuments.write(context, picked, data) }
         assertArrayEquals(data, PhoneDocuments.read(context, picked, 5).data)
         grant = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        assertThrows(IOException::class.java) { PhoneDocuments.read(context, picked, 5) }
+        assertThrows(PhoneDocuments.AccessDenied::class.java) { PhoneDocuments.read(context, picked, 5) }
         PhoneDocuments.write(context, picked, data)
         assertArrayEquals(data, output.toByteArray())
     }

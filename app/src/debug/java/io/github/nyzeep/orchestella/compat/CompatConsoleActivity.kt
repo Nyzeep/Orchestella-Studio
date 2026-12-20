@@ -272,7 +272,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
             val file = try {
                 runInterruptible(Dispatchers.IO) { PhoneDocuments.read(getApplication(), uri, CompatFiles.LIMIT) }
             } catch (error: IOException) {
-                if (error.message == "文件超过大小上限") {
+                if (error is PhoneDocuments.TooLarge) {
                     return@transfer FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导入。")
                 }
                 return@transfer FileStep.Message("无法导入文件", "请选择不超过 64 KiB 的文件，并授权读取。")
