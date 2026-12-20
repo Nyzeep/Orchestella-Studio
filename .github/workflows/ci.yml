@@ -77,6 +77,13 @@ jobs:
           python3 -B tools/ci/test_check_socket_naming.py
           python3 tools/ci/check_socket_naming.py
 
+      - name: Verify Wayland control and Vulkan layer handoff
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s tools/device-validation -p 'test_gfx_*.py'
+          cc -std=c11 -Wall -Wextra -Werror tools/uml-vk-guest-icd/test_qa_window.c -o "$RUNNER_TEMP/qa-window"
+          "$RUNNER_TEMP/qa-window"
+
       # The harness has two test families: the avf_* unit tests and the dv_*
       # PVM/probe tests. A single 'test_avf*.py' pattern silently skipped the
       # latter. test_terminal_keyboard.py is a device-only script, not a unit

@@ -84,6 +84,7 @@ public class DesktopActivity extends ComponentActivity
     private long layoutResizeGeneration;
     private boolean collapsed;
     private Object activeHostDialog;
+    private volatile int windowAction;
     private boolean desktopForeground;
     private androidx.activity.OnBackPressedCallback tinyBack;
     private record PhysicalKey(int device, int scan, int code) {}
@@ -367,6 +368,10 @@ public class DesktopActivity extends ComponentActivity
         clipboard = addAction(controlsRow, "", this::toggleClipboard);
         updateClipboardLabel();
         addAction(controlsRow, "刷新 / 重连", this::requestRecovery);
+        if (BuildConfig.IS_ISOLATED_QA_BUILD && "io.github.nyzeep.orchestella.qa.w04".equals(getPackageName())
+                && session instanceof UmlInstanceLauncher.Session && DesktopEntryPolicy.isQaDesktopEntryEnabled()) {
+            addAction(controlsRow, "全屏 Vulkan", this::showWaylandActions);
+        }
         addAction(controlsRow, "更多设置", this::showMore);
         addAction(controlsRow, "安全离开", this::leaveDesktop);
 
@@ -468,6 +473,65 @@ public class DesktopActivity extends ComponentActivity
                 setCollapsed(false, false); pill.showKeys = true; pill.requestLayout();
             }
             if (which == 5) setCollapsed(true, false);
+        });
+    }
+
+    private void showWaylandActions() {
+        chooseDesktopAction("全屏 Vulkan · 单个 Wayland 应用",
+                new String[]{"接入当前应用", "切回桌面合成", "启动和退出方法"}, which -> {
+            if (which == 2) {
+                confirmDesktopAction("启动和退出",
+                        "在桌面终端输入 wl-vk 运行立方体，或输入 wl-vk -- 程序名 启动 Wayland 应用。"
+                                + "再选择「接入当前应用」。若找不到命令，请检查当前 QA 包是否包含启动器。"
+                                + "\n\n立方体可用虚拟按键 Esc 退出。其他应用请正常关闭，"
+                                + "或在另一桌面终端输入 wl-vk --stop 强制结束。"
+                                + "\n\n切回桌面合成会保留应用。支持单屏、1 倍或 2 倍桌面缩放的全屏窗口。",
+                        getString(R.string.dialog_close), null, () -> {});
+            } else if (which == 0 || which == 1) {
+                selectWaylandPresentation(which == 0);
+            }
+        });
+    }
+
+    private void selectWaylandPresentation(boolean enable) {
+        if (!desktopForeground || isFinishing() || isDestroyed()
+                || !(observedDisplayChannel instanceof UmlDisplaySession display)
+                || session.displayChannel() != display || desktopSessionForInstance(instanceId) != session) return;
+        int request = ++windowAction;
+        HostCompositorBridge bridge = display.hostCompositorBridge();
+        if (enable && (bridge == null || !display.isShmActive() || !sessionCoordinator.hasCurrentPresentationEvidence())) {
+            Toast.makeText(this, "请先启用实例 GPU，并等待共享内存桌面就绪", Toast.LENGTH_LONG).show();
+            return;
+        }
+        displayEvidence.execute(() -> {
+            if (request != windowAction || display.hostCompositorBridge() != bridge) return;
+            long before = enable ? bridge.getStats().compositeFrames() : 0;
+            boolean accepted = display.setWindowComposition(enable);
+            try {
+                displayEvidence.schedule(() -> {
+                    if (request != windowAction) return;
+                    var stats = enable ? bridge.getStats() : HostCompositorBridge.Stats.ZERO;
+                    uiHandler.post(() -> {
+                        if (request != windowAction || !desktopForeground || isFinishing() || isDestroyed()
+                                || display != observedDisplayChannel || session.displayChannel() != display
+                                || desktopSessionForInstance(instanceId) != session
+                                || display.hostCompositorBridge() != bridge) return;
+                        String message;
+                        if (!accepted || (enable && !display.hasSceneStream())) {
+                            message = "未找到图层。请先在桌面终端运行 wl-vk，再接入";
+                        } else if (!enable) {
+                            message = "已断开全屏图层，应用继续运行";
+                        } else {
+                            message = stats.activeLayers() == 1 && stats.compositeFrames() > before
+                                    ? "已通过 Android 合成全屏 Vulkan 画面"
+                                    : "已连接，尚未收到新的全屏 Vulkan 帧";
+                        }
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                    });
+                }, enable ? 1500 : 0, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.RejectedExecutionException destroyed) {
+                // onActivityDestroyed already shut down this activity's evidence worker.
+            }
         });
     }
 
@@ -703,6 +767,7 @@ public class DesktopActivity extends ComponentActivity
 
     @Override
     protected void onPause() {
+        windowAction++;
         uiHandler.removeCallbacks(idleCollapse);
         if (sessionCoordinator != null) {
             settleWindowKeys();

@@ -2602,7 +2602,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_5A1EB009A8535936
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_99B6378486C6925A' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_A9A3B9F7875322FB' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -2624,7 +2624,7 @@ PACKAGES = {
     # DW-04: pulseaudio belongs to the desktop profile. Without it the audio-relay
     # unit restart-loops against a missing 127.0.0.1:9104 endpoint (PCM=0); the
     # Debian desktop lane (orchestella-desktop-setup.sh) installs the same pair.
-    "desktop-labwc": ("python3", "labwc", "wayvnc", "foot", "waybar", "fonts-dejavu-core", "fonts-noto-core", "dbus-user-session", "pulseaudio", "pulseaudio-utils", "xwayland", "wayland-utils", "grim", "wlr-randr", "wl-clipboard"),
+    "desktop-labwc": ("python3", "labwc", "wayvnc", "foot", "waybar", "fonts-dejavu-core", "fonts-noto-core", "dbus-user-session", "pulseaudio", "pulseaudio-utils", "wayland-utils", "grim", "wlr-randr", "wl-clipboard"),
     "podman": ("python3", "podman", "uidmap", "fuse-overlayfs", "slirp4netns", "passt", "netavark", "aardvark-dns", "dbus-user-session", "libseccomp2", "util-linux"),
     "code-server": ("python3", "ca-certificates", "libc6", "libstdc++6", "dbus-user-session"),
     "docker-cli": ("python3", "docker-cli"),
@@ -3887,6 +3887,12 @@ class Controller:
     def desktop_compositor_unit_body(self, graphics):
         lines = [
             "Environment=WLR_BACKENDS=headless\n",
+            # Debian labwc depends on Xwayland. Disable the lazy X server in
+            # wlroots without removing packages from an existing instance.
+            "UnsetEnvironment=DISPLAY XAUTHORITY\n",
+            "Environment=WLR_XWAYLAND=/bin/false\n",
+            "Environment=XDG_SESSION_TYPE=wayland GDK_BACKEND=wayland QT_QPA_PLATFORM=wayland\n",
+            "Environment=SDL_VIDEODRIVER=wayland MOZ_ENABLE_WAYLAND=1\n",
             "Environment=WLR_RENDERER=%s\n" % graphics["compositor_renderer"],
             "Environment=WLR_HEADLESS_OUTPUTS=1\n",
             "Environment=GALLIUM_DRIVER=%s\n" % graphics["gallium_driver"],
@@ -5463,7 +5469,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_99B6378486C6925A
+ORCHESTELLA_FEATURE_A9A3B9F7875322FB
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
     cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_251B22C0F3EC085C' || return 1
@@ -5730,7 +5736,7 @@ exit "$code"
 ORCHESTELLA_FEATURE_48C73A85707C3E37
     chmod 0755 "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" || return 1
     mv "$1/usr/local/lib/orchestella/bootstrap-python.sh.next" "$1/usr/local/lib/orchestella/bootstrap-python.sh" || return 1
-    cat > "$1/usr/local/lib/orchestella/feature-session.py.next" <<'ORCHESTELLA_FEATURE_41389E2198BE76A7' || return 1
+    cat > "$1/usr/local/lib/orchestella/feature-session.py.next" <<'ORCHESTELLA_FEATURE_D468616E4CBAB0E0' || return 1
 #!/usr/bin/env python3
 """Fixed ordinary-user service executables. Never accepts a shell command."""
 import ipaddress
@@ -5791,6 +5797,13 @@ def wait_wayland(runtime, inherited=False):
 
 def desktop_apps(runtime):
     display = wait_wayland(runtime, inherited=True)
+    # labwc can export a lazy X socket even on a Wayland-only desktop.
+    os.environ.pop("DISPLAY", None)
+    os.environ.pop("XAUTHORITY", None)
+    os.environ.update(XDG_SESSION_TYPE="wayland", GDK_BACKEND="wayland",
+                      QT_QPA_PLATFORM="wayland", SDL_VIDEODRIVER="wayland", MOZ_ENABLE_WAYLAND="1")
+    if os.access("/run/orchestella/bin/wl-vk", os.X_OK):
+        os.environ["PATH"] = "/run/orchestella/bin:" + os.environ.get("PATH", os.defpath)
     stopped = threading.Event()
     def stop(signum, frame):
         stopped.set()
@@ -5978,7 +5991,7 @@ if __name__ == "__main__":
     except (OSError, ValueError, KeyError, IndexError):
         # The service journal must not contain paths, desktop content or credentials.
         sys.exit(1)
-ORCHESTELLA_FEATURE_41389E2198BE76A7
+ORCHESTELLA_FEATURE_D468616E4CBAB0E0
     chmod 0755 "$1/usr/local/lib/orchestella/feature-session.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/feature-session.py.next" "$1/usr/local/lib/orchestella/feature-session.py" || return 1
     cat > "$1/usr/local/lib/orchestella/rootless-probe.py.next" <<'ORCHESTELLA_FEATURE_3B766B91CAA9F153' || return 1
@@ -6094,7 +6107,7 @@ if __name__ == "__main__":
 ORCHESTELLA_FEATURE_3B766B91CAA9F153
     chmod 0755 "$1/usr/local/lib/orchestella/rootless-probe.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/rootless-probe.py.next" "$1/usr/local/lib/orchestella/rootless-probe.py" || return 1
-    cat > "$1/usr/local/lib/orchestella/display-relay.py.next" <<'ORCHESTELLA_FEATURE_C95B152B6A67DB53' || return 1
+    cat > "$1/usr/local/lib/orchestella/display-relay.py.next" <<'ORCHESTELLA_FEATURE_6C2DC4FC378F7D63' || return 1
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Original authenticated private display relay (Python >= 3.9, Linux).
@@ -6148,6 +6161,7 @@ PREAMBLE = b"ORCHESTELLA/DISPLAY 1 "
 SHM_PREAMBLE = b"ORCHESTELLA/DISPLAY-SHM 1 "
 LAYERS_PREAMBLE = b"ORCHESTELLA/LAYERS 1 "
 LAYERS_READY = b"ORCHESTELLA/LAYERS READY 1\n"
+LAYERS_END = b"ORCHESTELLA/LAYERS END 1\n"
 LAYERS_FRAME_PREFIX = b"ORCHESTELLA/LAYERS FRAME "
 LAYERS_SOCKET_NAME = "orchestella-layers.sock"
 MAX_SCENE_LAYERS = 32
@@ -7117,6 +7131,12 @@ def serve_layers_session(read_fd, write_fd, connect_layers_backend, stall_timeou
                 except BlockingIOError:
                     chunk = None
                 if chunk == b"":
+                    # A TCP relay may keep the return path open after the Unix
+                    # producer exits. End this scene explicitly, after its last
+                    # complete frame. Older readers ignore non-FRAME lines.
+                    if not out_buf:
+                        progress = time.monotonic()
+                    out_buf.extend(LAYERS_END)
                     while out_buf:
                         now_inner = time.monotonic()
                         remaining = stall_timeout - (now_inner - progress)
@@ -7679,7 +7699,7 @@ if __name__ == "__main__":
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(0)
-ORCHESTELLA_FEATURE_C95B152B6A67DB53
+ORCHESTELLA_FEATURE_6C2DC4FC378F7D63
     chmod 0755 "$1/usr/local/lib/orchestella/display-relay.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/display-relay.py.next" "$1/usr/local/lib/orchestella/display-relay.py" || return 1
     cat > "$1/usr/local/lib/orchestella/audio-relay.py.next" <<'ORCHESTELLA_FEATURE_8D75225CCDACDDED' || return 1
@@ -8669,7 +8689,7 @@ load-module module-native-protocol-unix
 ORCHESTELLA_FEATURE_30564877BE9430A7
     chmod 0644 "$1/usr/local/lib/orchestella/desktop-pulse-default.pa.next" || return 1
     mv "$1/usr/local/lib/orchestella/desktop-pulse-default.pa.next" "$1/usr/local/lib/orchestella/desktop-pulse-default.pa" || return 1
-    cat > "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" <<'ORCHESTELLA_FEATURE_7D0E6D378BE3524F' || return 1
+    cat > "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" <<'ORCHESTELLA_FEATURE_D10CF7021F69EE1E' || return 1
 #!/usr/bin/env bash
 # Orchestella One-Click Desktop Launch Script
 set -euo pipefail
@@ -8688,6 +8708,8 @@ mkdir -p "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 
 # 2. Export Standard Wayland & Desktop Variables
+unset DISPLAY XAUTHORITY
+export WLR_XWAYLAND=/bin/false
 export WAYLAND_DISPLAY="wayland-0"
 export XDG_CURRENT_DESKTOP="labwc:wlroots"
 export XDG_SESSION_TYPE="wayland"
@@ -8834,7 +8856,7 @@ else
     printf 'Error: neither labwc nor weston is installed. Run orchestella-desktop-setup.sh first.\n' >&2
     exit 127
 fi
-ORCHESTELLA_FEATURE_7D0E6D378BE3524F
+ORCHESTELLA_FEATURE_D10CF7021F69EE1E
     chmod 0755 "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" || return 1
     mv "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh.next" "$1/usr/local/lib/orchestella/orchestella-desktop-launch.sh" || return 1
 }

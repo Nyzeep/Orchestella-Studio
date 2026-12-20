@@ -90,6 +90,10 @@ flowchart LR
 | **AVF / pVM Acceleration** | **Experimental Probe** | Probed honestly at runtime based on actual device/system support; disabled by default and never replaces the primary instance engine. |
 | **UML Desktop Display & GPU** | **Isolated testing (Closed)** | Public UML desktop access and GPU acceleration remain outside this release scope. |
 
+### Fullscreen Wayland and Vulkan in W04
+
+- **Wayland**. In a [W04 build with the launcher](tools/device-validation/build_gfx_wayland_window.sh), use a UML instance with desktop and GPU support. Run `wl-vk` or `wl-vk -- program args` from foot. Choose 全屏 Vulkan → 接入当前应用 on the Android toolbar. Switching back to desktop composition keeps the application open. This requires a single unrotated output at 1× or 2× desktop scale and an active, native fullscreen Wayland window. Focus loss restores shared-memory presentation. A fresh configuration and frame are required to resume. The guest ICD still forwards Vulkan commands. Host composition can avoid reading eligible frames back into the guest. No X11 or XWayland server is required.
+
 ### LAN SSH
 
 General host port forwarding still binds only to `127.0.0.1`. LAN SSH is a separate, opt-in feature available for both **QEMU and UML** instances, off by default. Confirm it for a running instance and use it only on the same private IPv4 subnet over trusted Wi-Fi or Ethernet. The guest needs OpenSSH server and a regular Linux account; if the server is missing in Debian or Ubuntu, the app shows actionable guidance without opening a listener so you can install `openssh-server` from official distribution repositories in the guest terminal. Only Ed25519 public-key authentication is permitted: provide only the `.pub` file, keep the private key on the client, and verify the host fingerprint shown by the app. Closing access, switching networks, or stopping the instance revokes the session and never reopens automatically on boot. Public internet access, password or root login, and general LAN port forwarding remain outside scope.

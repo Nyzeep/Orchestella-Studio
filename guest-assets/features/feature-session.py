@@ -58,6 +58,13 @@ def wait_wayland(runtime, inherited=False):
 
 def desktop_apps(runtime):
     display = wait_wayland(runtime, inherited=True)
+    # labwc can export a lazy X socket even on a Wayland-only desktop.
+    os.environ.pop("DISPLAY", None)
+    os.environ.pop("XAUTHORITY", None)
+    os.environ.update(XDG_SESSION_TYPE="wayland", GDK_BACKEND="wayland",
+                      QT_QPA_PLATFORM="wayland", SDL_VIDEODRIVER="wayland", MOZ_ENABLE_WAYLAND="1")
+    if os.access("/run/orchestella/bin/wl-vk", os.X_OK):
+        os.environ["PATH"] = "/run/orchestella/bin:" + os.environ.get("PATH", os.defpath)
     stopped = threading.Event()
     def stop(signum, frame):
         stopped.set()

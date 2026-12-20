@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella;
 
 import android.view.Surface;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuEndpointLayout;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmDisplayChannel;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
@@ -237,20 +238,19 @@ public class HostCompositorBridge implements AutoCloseable {
 
                 @Override
                 public void applySceneLayers(long handle, List<SceneLayer> layers) {
-                    if (layers == null || layers.isEmpty()) {
+                    if (layers == null) {
                         nativeClearSceneLayers(handle);
                         return;
                     }
+                    if (layers.size() > UmlShmDisplayChannel.MAX_LAYERS_PER_FRAME) return;
                     int count = 0;
                     for (SceneLayer layer : layers) {
                         if (layer != null) {
                             count++;
                         }
                     }
-                    if (count == 0) {
-                        nativeClearSceneLayers(handle);
-                        return;
-                    }
+                    // Zero length is an authoritative scene with no visible windows.
+                    // Only clearSceneLayers() reverts to per-buffer placement.
                     long[] surfaceIds = new long[count];
                     int[] ints = new int[count * 10];
                     float[] alphas = new float[count];

@@ -34,6 +34,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
     public static final String ERROR_PREFIX = "ORCHESTELLA/DISPLAY ERROR ";
     public static final String LAYERS_PREAMBLE_PREFIX = "ORCHESTELLA/LAYERS 1 ";
     public static final String LAYERS_READY_LINE = "ORCHESTELLA/LAYERS READY 1";
+    public static final String LAYERS_END_LINE = "ORCHESTELLA/LAYERS END 1";
     public static final String LAYERS_FRAME_PREFIX = "ORCHESTELLA/LAYERS FRAME ";
     public static final int MAX_LAYERS_PER_FRAME = 32;
     public static final int MAX_LAYERS_LINE_BYTES = 16384;
@@ -1237,6 +1238,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         private final RfbDisplayChannel.StreamConnector connector;
         private final String token;
         private final LayersListener listener;
+        private final Runnable onStreamEnded;
         private final Object lifecycleLock = new Object();
         private volatile boolean closing;
         private volatile RfbDisplayChannel.Streams streams;
@@ -1247,12 +1249,22 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 RfbDisplayChannel.StreamConnector connector,
                 String token,
                 LayersListener listener) {
+            this(connector, token, listener, () -> {});
+        }
+
+        /** Reports remote EOF or a read failure after READY. Explicit close owns its own cleanup. */
+        public LayersClient(
+                RfbDisplayChannel.StreamConnector connector,
+                String token,
+                LayersListener listener,
+                Runnable onStreamEnded) {
             this.connector = Objects.requireNonNull(connector, "connector");
             this.token = Objects.requireNonNull(token, "token");
             if (!UmlGpuEndpointLayout.isValidHexToken(token)) {
                 throw new IllegalArgumentException("layers token must be 64 lowercase hex characters");
             }
             this.listener = Objects.requireNonNull(listener, "listener");
+            this.onStreamEnded = Objects.requireNonNull(onStreamEnded, "onStreamEnded");
         }
 
         public boolean connect() {
@@ -1302,7 +1314,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 byte[] lineBuffer = new byte[MAX_LAYERS_LINE_BYTES];
                 while (!closing && streams == opened) {
                     String line = readBoundedAsciiLine(in, lineBuffer);
-                    if (line == null) {
+                    if (line == null || LAYERS_END_LINE.equals(line)) {
                         break;
                     }
                     if (!line.startsWith(LAYERS_FRAME_PREFIX)) {
@@ -1317,7 +1329,23 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                 }
             } catch (IOException ignored) {
             } finally {
-                opened.close();
+                boolean notify;
+                synchronized (lifecycleLock) {
+                    notify = !closing && streams == opened;
+                    if (streams == opened) streams = null;
+                    if (readerThread == Thread.currentThread()) readerThread = null;
+                }
+                // Never call the owner while holding the client lock. An EOF
+                // may race bridge replacement or arrive before connect returns.
+                if (notify) {
+                    // Retire this generation even if the forwarding transport
+                    // blocks while closing its own read/write endpoints.
+                    try {
+                        onStreamEnded.run();
+                    } finally {
+                        opened.close();
+                    }
+                }
             }
         }
 
