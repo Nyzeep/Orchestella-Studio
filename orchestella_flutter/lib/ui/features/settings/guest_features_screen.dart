@@ -13,6 +13,7 @@ import '../../core/theme/optical_tokens.dart';
 import '../instances/instance_catalog.dart';
 import '../workstation/workstation_view_model.dart';
 import 'docker_engine_card.dart';
+import 'guest_desktop_card.dart';
 
 /// Phase 2 Stage 2C — Guest Features Screen replacing `GuestFeaturesActivity`.
 class GuestFeaturesScreen extends StatefulWidget {
@@ -32,8 +33,10 @@ class GuestFeaturesScreen extends StatefulWidget {
 }
 
 class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
-  late final String? _instanceId =
+  late String? _instanceId =
       widget.instanceId ?? widget.viewModel.activeInstance?.id;
+  int _loadRevision = 0;
+  bool _drafting = false;
   GuestFeaturesSnapshotData? _data;
   bool _loading = true;
   String? _feedback;
@@ -44,14 +47,37 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(GuestFeaturesScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.instanceId != oldWidget.instanceId) {
+      _instanceId = widget.instanceId ?? widget.viewModel.activeInstance?.id;
+      _load();
+    }
+  }
+
+  Future<void> _draft(String id) async {
+    final revision = _loadRevision;
+    setState(() => _drafting = true);
+    final message = await requestToolchainDraft(id);
+    if (!mounted || revision != _loadRevision) return;
+    setState(() {
+      _drafting = false;
+      _feedback = message;
+    });
+  }
+
   Future<void> _load() async {
+    final revision = ++_loadRevision;
     setState(() {
       _loading = true;
+      _data = null;
+      _drafting = false;
       _feedback = null;
     });
     try {
       final snap = await widget.viewModel.getGuestFeatures(_instanceId);
-      if (!mounted) return;
+      if (!mounted || revision != _loadRevision) return;
       setState(() {
         _loading = false;
         // A missing instance can make the host fall back to another guest.
@@ -61,11 +87,11 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
           _data = snap;
         }
       });
-    } catch (e) {
-      if (!mounted) return;
+    } catch (_) {
+      if (!mounted || revision != _loadRevision) return;
       setState(() {
         _loading = false;
-        _feedback = '加载访客特性失败：$e';
+        _feedback = '加载访客特性失败，请重试。';
       });
     }
   }
@@ -89,6 +115,13 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
     final theme = OpticalTheme.of(context);
     final data = _data;
     final displayName = _disambiguatedName(data);
+    // Live controls own desktop state. The initial catalog cannot reflect a
+    // later install, stop or QA opt-in.
+    final features =
+        data?.features
+            .where((item) => item.profileId != 'desktop-labwc')
+            .toList() ??
+        [];
 
     return PopScope(
       canPop: false,
@@ -135,6 +168,15 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                 children: [
                                   if (_feedback != null) ...[
                                     OpticalInfoBanner(message: _feedback!),
+                                    const SizedBox(height: 12),
+                                  ],
+                                  if (data.instanceId case final id?) ...[
+                                    GuestDesktopCard(
+                                      key: ValueKey('guest_desktop_$id'),
+                                      instanceId: id,
+                                      instanceName:
+                                          displayName ?? data.instanceName,
+                                    ),
                                     const SizedBox(height: 12),
                                   ],
                                   if (data.instanceId != null) ...[
@@ -218,6 +260,22 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                 label: const Text('复制命令'),
                                               ),
                                             ),
+                                            if (data.instanceId case final id?)
+                                              OutlinedButton(
+                                                key: const ValueKey(
+                                                  'guest_toolchain_draft_btn',
+                                                ),
+                                                style: OutlinedButton.styleFrom(
+                                                  minimumSize: const Size(
+                                                    48,
+                                                    48,
+                                                  ),
+                                                ),
+                                                onPressed: _drafting
+                                                    ? null
+                                                    : () => _draft(id),
+                                                child: const Text('在终端填入命令'),
+                                              ),
                                             if (data.instanceId != null)
                                               ConstrainedBox(
                                                 constraints:
@@ -234,7 +292,8 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                         .openLocalEditor(
                                                           data.instanceId!,
                                                         );
-                                                    if (mounted) {
+                                                    if (mounted &&
+                                                        _data == data) {
                                                       setState(
                                                         () => _feedback =
                                                             res.message ??
@@ -255,15 +314,38 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                   ),
                                                 ),
                                               ),
+                                            if (data.instanceId case final id?)
+                                              OutlinedButton(
+                                                key: const ValueKey(
+                                                  'guest_return_terminal_btn',
+                                                ),
+                                                style: OutlinedButton.styleFrom(
+                                                  minimumSize: const Size(
+                                                    48,
+                                                    48,
+                                                  ),
+                                                ),
+                                                onPressed: () async {
+                                                  final result = await widget
+                                                      .viewModel
+                                                      .openTerminalById(id);
+                                                  if (mounted &&
+                                                      _data == data) {
+                                                    setState(
+                                                      () => _feedback =
+                                                          result.message,
+                                                    );
+                                                  }
+                                                },
+                                                child: const Text('返回终端'),
+                                              ),
                                           ],
                                         ),
                                       ],
                                     ),
                                   ),
-                                  if (data.features.isNotEmpty ||
-                                      data
-                                          .desktopDisabledReason
-                                          .isNotEmpty) ...[
+                                  if (features.isNotEmpty ||
+                                      data.instanceId == null) ...[
                                     const SizedBox(height: 12),
                                     OpticalSurfaceCard(
                                       key: const ValueKey(
@@ -277,16 +359,16 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                         crossAxisAlignment:
                                             CrossAxisAlignment.stretch,
                                         children: [
-                                          if (data.features.isNotEmpty) ...[
+                                          if (features.isNotEmpty) ...[
                                             OpticalSectionHeading(
                                               icon: Icons.extension_outlined,
                                               title: '可用特性',
                                               summary:
-                                                  '${data.features.where((f) => f.available).length} / ${data.features.length}',
+                                                  '${features.where((f) => f.available).length} / ${features.length}',
                                             ),
                                           ],
                                           const SizedBox(height: 8),
-                                          for (final item in data.features)
+                                          for (final item in features)
                                             OpticalDisclosure(
                                               embedded: true,
                                               key: ValueKey(item.title),
@@ -299,14 +381,11 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                               status: item.statusLabel,
                                               detail: item.description,
                                             ),
-                                          if (data
-                                              .desktopDisabledReason
-                                              .isNotEmpty)
+                                          if (data.instanceId == null)
                                             OpticalDisclosure(
                                               embedded: true,
                                               title: '桌面入口说明',
-                                              detail:
-                                                  data.desktopDisabledReason,
+                                              detail: '请先创建并启动支持图形桌面的实例。',
                                               icon: Icons
                                                   .desktop_windows_outlined,
                                             ),

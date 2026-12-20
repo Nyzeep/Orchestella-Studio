@@ -70,6 +70,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var recentChannel: MethodChannel? = null
     private var lanSshChannel: LanSshServer.Binding? = null
     private var aboutChannel: AboutChannel? = null
+    private var guestDesktopChannel: GuestDesktopChannel? = null
     @Volatile
     private var pendingExportInstanceId: String? = null
 
@@ -533,6 +534,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             onRestartRequested = ::delegateInstanceRestart,
             onImportArchiveRequested = ::launchArchiveImporter,
         )
+        guestDesktopChannel = GuestDesktopChannel(this, messenger, instanceStore) { id ->
+            port.readGuestFeatures(id).takeIf { page ->
+                page.instanceId == id && page.features.any { it.profileId == "dev-toolchain" && it.available }
+            }?.toolchainCommand
+        }
         val controller = FlutterWorkspaceController(
             hostPort = port,
             nativeInstaller = ::openInstaller,
@@ -560,6 +566,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         lanSshChannel = null
         aboutChannel?.detach()
         aboutChannel = null
+        guestDesktopChannel?.detach()
+        guestDesktopChannel = null
         installHandoff.detachChannel()
         OrchestellaHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         bridgeController = null
