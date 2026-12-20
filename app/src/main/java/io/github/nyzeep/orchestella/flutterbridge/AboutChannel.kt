@@ -6,7 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
-import io.github.nyzeep.orchestella.AboutActivity
+import io.github.nyzeep.orchestella.AboutLinks
 import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.ReleaseSelector
@@ -41,8 +41,8 @@ internal class AboutChannel(private val activity: Activity, messenger: BinaryMes
                     }
                     if (!started) reply.success(snapshot("BUSY"))
                 }
-                "author" -> open(AboutActivity.AUTHOR_GITHUB_URL, reply)
-                "project" -> open(AboutActivity.PROJECT_REPO_URL, reply)
+                "author" -> open(AboutLinks.AUTHOR_GITHUB_URL, reply)
+                "project" -> open(AboutLinks.PROJECT_REPO_URL, reply)
                 "releases" -> open(ReleaseSelector.RELEASES_PAGE, reply)
                 "download" -> {
                     // pending() validates SemVer and requires a strictly newer version.
@@ -62,9 +62,9 @@ internal class AboutChannel(private val activity: Activity, messenger: BinaryMes
         val pending = center.pending(version)
         return mapOf(
             "author" to activity.getString(R.string.about_author_name),
-            "authorUrl" to AboutActivity.AUTHOR_GITHUB_URL,
-            "avatarUrl" to AboutActivity.AUTHOR_AVATAR_URL,
-            "projectUrl" to AboutActivity.PROJECT_REPO_URL,
+            "authorUrl" to AboutLinks.AUTHOR_GITHUB_URL,
+            "avatarUrl" to AboutLinks.AUTHOR_AVATAR_URL,
+            "projectUrl" to AboutLinks.PROJECT_REPO_URL,
             "status" to status,
             "version" to pending?.version(),
             "summary" to pending?.summary(),

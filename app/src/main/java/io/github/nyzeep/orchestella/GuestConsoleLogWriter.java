@@ -5,13 +5,13 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Appends guest console chunks to per-instance log files, rotating past
  * {@link #MAX_BYTES}. Deliberately free of Android imports: the writer is
- * invoked from the UI-adjacent output path, so the write itself runs on a
- * background executor (see {@code LogViewerActivity.appendGuestConsole}), and
- * the pure java.io/NIO body stays testable on the host JVM.
+ * invoked from the terminal output path. Logging has no Activity lifetime.
  */
 public final class GuestConsoleLogWriter {
 
@@ -24,6 +24,31 @@ public final class GuestConsoleLogWriter {
     private GuestConsoleLogWriter() {
     }
 
+    private static final ExecutorService WRITES = Executors.newSingleThreadExecutor(runnable -> {
+        Thread worker = new Thread(runnable, "guest-console-log");
+        worker.setDaemon(true);
+        return worker;
+    });
+
+    public static File logFile(File logsDir, String instanceId) {
+        if (logsDir == null || instanceId == null || instanceId.isEmpty()
+                || instanceId.indexOf('/') >= 0 || instanceId.indexOf('\\') >= 0
+                || instanceId.indexOf('\0') >= 0) return null;
+        return new File(logsDir, "console-" + instanceId + ".log");
+    }
+
+    /** Keep all guest chunks ordered off the UI thread, even when the viewer is closed. */
+    public static void enqueue(File logsDir, String instanceId, String chunk) {
+        if (chunk == null || chunk.isEmpty()) return;
+        WRITES.execute(() -> {
+            try {
+                append(logsDir, instanceId, chunk);
+            } catch (IOException | RuntimeException ignored) {
+                // Diagnostics must never break terminal output.
+            }
+        });
+    }
+
     /** Appends one chunk; creates the log (and parent dirs) on first use; rotates a &gt;{@code maxBytes} log to a fresh file. */
     public static void append(File logsDir, String instanceId, String chunk) throws IOException {
         append(logsDir, instanceId, chunk, MAX_BYTES);
@@ -31,14 +56,13 @@ public final class GuestConsoleLogWriter {
 
     /** Same as {@link #append(File, String, String)} with an injectable rotation threshold for tests. */
     public static void append(File logsDir, String instanceId, String chunk, long maxBytes) throws IOException {
-        if (logsDir == null || instanceId == null || instanceId.isEmpty()
-                || chunk == null || chunk.isEmpty()) {
+        File target = logFile(logsDir, instanceId);
+        if (target == null || chunk == null || chunk.isEmpty()) {
             return;
         }
         if (!logsDir.exists()) {
             logsDir.mkdirs();
         }
-        File target = new File(logsDir, "console-" + instanceId + ".log");
         if (target.isFile() && target.length() > maxBytes) {
             target.delete();
             Files.write(target.toPath(), ROTATION_MARKER.getBytes(StandardCharsets.UTF_8));
