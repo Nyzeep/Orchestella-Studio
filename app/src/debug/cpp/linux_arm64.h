@@ -7,18 +7,20 @@
 #include <linux/auxvec.h>
 #include <stdint.h>
 
-static inline long syscall4(long number, long a, long b, long c, long d) {
+static inline long syscall5(long number, long a, long b, long c, long d, long e) {
     register long x8 __asm__("x8") = number;
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
     register long x2 __asm__("x2") = c;
     register long x3 __asm__("x3") = d;
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3)
+    register long x4 __asm__("x4") = e;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4)
                      : "memory", "cc");
     return x0;
 }
 
-#define sys(name, a, b, c, d) syscall4(__NR_##name, (long)(a), (long)(b), (long)(c), (long)(d))
+#define sys5(name, a, b, c, d, e) syscall5(__NR_##name, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
+#define sys(name, a, b, c, d) sys5(name, a, b, c, d, 0)
 
 static inline long read_some(int fd, void *dst, unsigned long capacity) {
     long count;
