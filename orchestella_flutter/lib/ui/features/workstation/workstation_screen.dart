@@ -416,6 +416,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                     ),
                                     viewModel: vm,
                                     instanceId: vm.settingsInstanceId,
+                                    onReturnToTerminal:
+                                        _terminalPage == 'guest_features'
+                                        ? _closeSettings
+                                        : null,
                                     onClose: _closeSettings,
                                   ),
                                   'compat' => CompatExplanationScreen(
