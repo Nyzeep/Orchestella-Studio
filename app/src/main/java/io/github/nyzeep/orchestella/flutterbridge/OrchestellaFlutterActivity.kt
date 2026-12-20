@@ -67,6 +67,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var bridgeController: FlutterWorkspaceController? = null
     private var flutterApi: OrchestellaFlutterApi? = null
     private var recentChannel: MethodChannel? = null
+    private var compatChannel: MethodChannel? = null
     private var lanSshChannel: LanSshServer.Binding? = null
     private var aboutChannel: AboutChannel? = null
     @Volatile
@@ -479,6 +480,25 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         aboutChannel = AboutChannel(this, messenger)
+        if (io.github.nyzeep.orchestella.BuildConfig.DEBUG) {
+            val console = Intent().setClassName(this, "io.github.nyzeep.orchestella.compat.CompatConsoleActivity")
+            if (console.resolveActivityInfo(packageManager, 0)?.enabled == true) {
+                compatChannel = MethodChannel(messenger, "orchestella/compat/v1").also { channel ->
+                    channel.setMethodCallHandler { call, reply ->
+                        when (call.method) {
+                            "available" -> reply.success(true)
+                            "open" -> try {
+                                startActivity(console)
+                                reply.success(null)
+                            } catch (_: android.content.ActivityNotFoundException) {
+                                reply.error("UNAVAILABLE", "轻量引擎未安装", null)
+                            }
+                            else -> reply.notImplemented()
+                        }
+                    }
+                }
+            }
+        }
         lanSshChannel = LanSshServer.attach(applicationContext, messenger)
         InstanceCrashWatchdog.getInstance().configureAndroid(applicationContext)
         // Separate private storage, separate serial IO queue. There is no
@@ -552,6 +572,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         // Results can still restore active identity after an engine recreation, but must never answer a detached channel.
         recentChannel?.setMethodCallHandler(null)
         recentChannel = null
+        compatChannel?.setMethodCallHandler(null)
+        compatChannel = null
         lanSshChannel?.detach()
         lanSshChannel = null
         aboutChannel?.detach()

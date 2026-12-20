@@ -9,6 +9,7 @@ import '../../core/theme/optical_signature.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../instances/instance_catalog.dart';
+import '../shared/compat_lab_entry.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
 
@@ -243,6 +244,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 subtitle: 'UML、QEMU 与 AVF',
                                 onTap: () => vm.openSettingsSubpage('compat'),
                               ),
+                              const CompatLabEntry(),
                             ],
                           ),
                         );
@@ -384,7 +386,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                             'WifiLock：${powerStatus.wifiLockHeld ? '持有中' : '未持有'}\n'
                                             '活跃租约（${powerStatus.activeLeaseCount}）：'
                                             '${powerStatus.activeLeaseSummary.isEmpty ? '无' : powerStatus.activeLeaseSummary}',
-                                  key: const ValueKey('settings_hub_power_summary'),
+                                  key: const ValueKey(
+                                    'settings_hub_power_summary',
+                                  ),
                                   style: Theme.of(context).textTheme.bodySmall
                                       ?.copyWith(
                                         color: OpticalSurfaceCard.inkOnCard(
@@ -398,7 +402,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 key: const ValueKey('settings_hub_battery_btn'),
                                 iconAsset: OrchestellaIconAssets.icSymBolt,
                                 title: '打开系统电池优化设置',
-                                subtitle: powerStatus?.isIgnoringBatteryOptimizations == true
+                                subtitle:
+                                    powerStatus
+                                            ?.isIgnoringBatteryOptimizations ==
+                                        true
                                     ? '当前已加入后台白名单'
                                     : '建议设为不受限制，保障长驻 SSH 与服务稳定',
                                 onTap: () async {

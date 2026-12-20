@@ -117,6 +117,14 @@ cd Orchestella-Studio
 
 > 调试构建允许省略外置运行时载荷以方便界面与逻辑开发；运行真实实例需按 [更新日志](CHANGELOG.md)、[本地签名与构建说明](tools/release/LOCAL-RELEASE-SIGNING.zh-CN.md) 与 [UML 构建说明](research/uml-full/README.md) 准备对应已校验载荷。
 
+### 轻量 Linux 实验版
+
+各引擎共用 Orchestella 的原生终端画布、主题、字体、壁纸和辅助键栏。后续接入新引擎时，沿用 `ModernTerminalView`、`TerminalScreenModel` 和 `MobileAuxiliaryKeyBar`，将引擎差异留在会话和输入处理层。
+
+- **轻量 Linux**。ARM64 的 dev 或 QA 调试包可从「实例」或「配置与系统」打开「轻量 Linux · 实验版」，无需下载镜像。它共享 Android 内核，使用同一套原生终端、主题、辅助键和命令历史。文件保存在应用私有目录，清除数据会删除这些文件。
+  输入 `help` 查看命令。试用 `printf 'a\nb\na\n' | sort | uniq -c`，或用 `edit demo.sh` 编辑并运行脚本。编辑器支持最大 64 KiB 的 UTF-8 文本。管线最多八段，`grep` 匹配固定文本，`sh` 支持变量、循环和条件判断等有限语法。只运行可信脚本。
+  运行 `cd` 回到主目录，然后输入 `echo 2 7 4 9 5 > plot.txt` 和 `vkview` 查看曲线。该示例会覆盖同名文件。文件不存在时由随包 Linux Lua 生成示例。Android 10 及以上且设备支持时，宿主 Vulkan 将曲线画入硬件缓冲区，其他情况使用兼容绘制。这条路径仅绘制数值序列。可用 `lua --license` 查看 Lua 和 musl 许可。轻量引擎尚不提供完整发行版、第三方程序隔离或独立内核。
+
 ## 下一步路线
 
 - **扩大 ARM64 UML 适用范围**：下一阶段单独验证 16 KB Android 宿主页和更多机型；通过对应真机验证前不扩大准入。

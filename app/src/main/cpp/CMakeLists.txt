@@ -79,3 +79,22 @@ target_link_libraries(orchestella_uml_shm
     log
 )
 
+# Opt-in debug experiment. These are standalone, position-independent Linux
+# executables packaged as native libraries for installation in nativeLibraryDir.
+# They have no dynamic loader. musl's rcrt1 handles Lua's relative relocations.
+if(ORCHESTELLA_COMPAT_LAB AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND ANDROID_ABI STREQUAL "arm64-v8a")
+    foreach(tool IN ITEMS compat wc)
+        add_library(orchestella_${tool} SHARED ../../debug/cpp/${tool}.c)
+        target_compile_options(orchestella_${tool} PRIVATE
+            -O2 -Wall -Wextra -Werror -ffreestanding -fstack-protector-strong
+            -mstack-protector-guard=global
+            -fvisibility=hidden -mbranch-protection=standard
+        )
+        target_link_options(orchestella_${tool} PRIVATE
+            -nostdlib -Wl,-e,_start,--as-needed,-z,defs,-z,max-page-size=16384
+        )
+    endforeach()
+    include(../../debug/cpp/userland.cmake)
+    include(../../debug/cpp/vulkan/plot.cmake)
+endif()
+

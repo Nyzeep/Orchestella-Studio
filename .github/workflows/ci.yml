@@ -63,6 +63,11 @@ jobs:
           python3 tools/ci/test_check_ci_module_coverage.py
           python3 tools/ci/check_ci_module_coverage.py
 
+      - name: Verify pinned ARM64 Linux userspace sources
+        run: |
+          set -euo pipefail
+          python3 -B tools/device-validation/test_compat_native.py CompatSourceTest
+
       # Session 26: the README showcase images were referenced but never tracked
       # (`/docs/assets/*` excludes the directory, so the file-level `!` negations
       # were inert) and the published page rendered broken images. This gate fails
@@ -300,6 +305,15 @@ jobs:
           python3 -B tools/release/check_busybox_uml_notice.py \
             --standard "$RUNNER_TEMP/standard-debug.apk" \
             --qa "$audit/target.apk"
+          python3 -B - "$RUNNER_TEMP/standard-debug.apk" "$audit/target.apk" <<'PY'
+          import sys
+          import zipfile
+          binaries = {f"lib/arm64-v8a/liborchestella_{tool}.so" for tool in ("compat", "wc", "lua", "vkplot")}
+          for path, expected in zip(sys.argv[1:], (set(), binaries)):
+              with zipfile.ZipFile(path) as apk:
+                  if binaries.intersection(apk.namelist()) != expected:
+                      raise SystemExit("Linux userspace payload isolation failed")
+          PY
           if [ -x "$ANDROID_HOME/build-tools/36.1.0/apksigner" ] && [ -x "$ANDROID_HOME/build-tools/36.1.0/zipalign" ]; then
             bt_dir="$ANDROID_HOME/build-tools/36.1.0"
           else
