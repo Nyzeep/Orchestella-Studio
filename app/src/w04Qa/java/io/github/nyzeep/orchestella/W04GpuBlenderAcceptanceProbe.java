@@ -105,7 +105,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     private static final Set<String> VALID_PHASES = Set.of(
             "all", "driver_truth", "paired_bench", "blender", "stress_fault",
             "host_present", "host_composite_ab", "host_composite_soak", "host_composite_scene",
-            "host_composite_window");
+            "host_composite_window",
+            "host_composite_recovery");
 
     private static final String[] UML_PROC_MARKERS = {
         "libuml_kernel", "libuml_stub", "libuml_net", "libuml_passt"
@@ -264,8 +265,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 runHostPresent(results);
             } else if ("host_composite_scene".equals(phase)) {
                 results.put(phase, runHostCompositeScene());
-            } else if ("host_composite_window".equals(phase)) {
-                results.put(phase, runHostCompositeWindow());
+            } else if ("host_composite_window".equals(phase) || "host_composite_recovery".equals(phase)) {
+                results.put(phase, runHostCompositeWindow("host_composite_recovery".equals(phase)));
             } else if ("host_composite_ab".equals(phase)) {
                 runHostCompositeAb(results, payload);
             } else if ("host_composite_soak".equals(phase)) {
@@ -908,7 +909,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
     /** One unmodified application. labwc supplies the fullscreen configure and focus changes.
      * Only this launch sees the temporary driver. The installed guest ICD is left untouched. */
-    private JSONObject runHostCompositeWindow() throws Exception {
+    private JSONObject runHostCompositeWindow(boolean recover) throws Exception {
         stage = "window_preflight";
         long daemon = session.getGpuDaemonPid();
         HostCompositorBridge bridge = session.hostCompositorBridge();
@@ -947,16 +948,18 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             stage = "window_launch";
             HostCompositorBridge.Stats before = bridge.getStats();
             require(before.activeLayers() == 0, "window_existing_layers");
-            String launch = "umask 077; export VK_ICD_FILENAMES=" + dir + "/icd.json "
+            String launch = "umask 077; unset DISPLAY WAYLAND_SOCKET; export VK_ICD_FILENAMES=" + dir + "/icd.json "
                     + "VK_DRIVER_FILES=" + dir + "/icd.json; "
-                    + "setsid -f timeout -k 3 55 python3 -IB " + dir + "/window.py --exercise "
+                    + "setsid -f timeout -k 3 90 python3 -IB " + dir + "/window.py "
+                    + (recover ? "--recover " : "") + "--exercise "
                     + "w04-window-" + runToken + ".ack "
                     + w + " " + h + " " + cube + " --width " + w + " --height " + h
                     + " </dev/null >" + output + " 2>&1; "
                     + "i=0; while [ $i -lt 100 ]; do grep -q '^GFX_READY' " + output + " && exit 0; "
                     + "grep -q '^GFX_FAIL' " + output + " && break; i=$((i+1)); sleep .1; done; "
                     + "tail -c 256 " + output + "; exit 1";
-            W04GuestShell.CommandResult started = guestShell.run(asDesktopUserWithGfx(false, launch), 20_000);
+            W04GuestShell.CommandResult started = guestShell.run(W04GuestShell.asDesktopUser(
+                    "unset DISPLAY; . /etc/profile.d/10-orchestella-graphics.sh; " + launch), 20_000);
             require(started.completed() && started.exitCode() == 0,
                     "window_start_" + sceneFailureCode(started.output()));
             stage = "window_map";
@@ -995,21 +998,47 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             stage = "window_ack";
             W04GuestShell.CommandResult done = guestShell.run(W04GuestShell.asDesktopUser(
                     "umask 077; (set -C; : > " + ack + ") || exit 1; "
-                            + "i=0; while [ $i -lt 65 ]; do grep -Eq '^GFX_(WINDOW_OK|FAIL)' " + output
-                            + " && break; i=$((i+1)); sleep .1; done; tail -c 512 " + output), 10_000);
+                            + "i=0; while [ $i -lt 90 ]; do grep -Eq '^GFX_("
+                            + (recover ? "RESUMED" : "WINDOW_OK") + "|FAIL)' " + output
+                            + " && break; i=$((i+1)); sleep .1; done; tail -c 512 " + output), 13_000);
+            int restoredChanges = 0;
+            long restoredFrames = 0;
+            if (recover) {
+                stage = "window_recovery";
+                require(done.completed() && done.exitCode() == 0 && done.output().contains("GFX_RESUMED"),
+                        "window_resume_" + sceneFailureCode(done.output()));
+                restoredChanges = new W04WindowSamples(view, mapping).observe(bridge, lastComposite);
+                HostCompositorBridge.Stats restored = bridge.getStats();
+                restoredFrames = restored.compositeFrames() - lastComposite;
+                require(restoredChanges >= 2 && restoredFrames >= 4 && restored.activeLayers() == 1
+                        && restored.ahbCacheHits() > after.ahbCacheHits()
+                        && restored.ahbErrors() == before.ahbErrors(), "window_no_fresh_ahb");
+                stage = "window_exit";
+                done = guestShell.run(W04GuestShell.asDesktopUser(
+                        "rm -f " + ack + " || exit 1; i=0; while [ $i -lt 65 ]; do "
+                                + "grep -Eq '^GFX_(WINDOW_OK|FAIL)' " + output
+                                + " && break; i=$((i+1)); sleep .1; done; tail -c 512 " + output), 10_000);
+            }
             Matcher ok = Pattern.compile("GFX_WINDOW_OK (\\d+)").matcher(done.output());
             require(done.completed() && done.exitCode() == 0 && ok.find()
                             && Integer.parseInt(ok.group(1)) > Integer.parseInt(resumed.group(1)),
                     "window_ack_" + sceneFailureCode(done.output()));
+            await(() -> bridge.getStats().activeLayers() == 0, 3000, "window_exit_stale_layer");
+            HostCompositorBridge.Stats finished = bridge.getStats();
+            require(session.getGpuDaemonPid() == daemon && activities.desktop == owner
+                    && session.hostCompositorBridge() == bridge && !activities.desktopPaused
+                    && display.isShmActive() && !display.wasShmFallbackTriggered()
+                    && finished.ahbErrors() == before.ahbErrors(), "window_exit_generation");
             return new JSONObject().put("scene_source", "labwc_xdg_fullscreen").put("client", cube)
                     .put("width", w).put("height", h).put("pixel_changes", changes)
                     .put("initial_shm_commits", Integer.parseInt(active.group(3)))
                     .put("unfocused_shm_commits", Integer.parseInt(ok.group(1)))
                     .put("live_desktop_frames", liveFrames).put("live_fallback_confirmed", true)
-                    .put("final_layers", after.activeLayers())
-                    .put("composite_frames", after.compositeFrames() - before.compositeFrames())
-                    .put("ahb_cache_hits", after.ahbCacheHits() - before.ahbCacheHits())
-                    .put("ahb_errors", after.ahbErrors() - before.ahbErrors());
+                    .put("resumed_composite_frames", restoredFrames).put("resumed_pixel_changes", restoredChanges)
+                    .put("final_layers", finished.activeLayers())
+                    .put("composite_frames", finished.compositeFrames() - before.compositeFrames())
+                    .put("ahb_cache_hits", finished.ahbCacheHits() - before.ahbCacheHits())
+                    .put("ahb_errors", finished.ahbErrors() - before.ahbErrors());
         } finally {
             bridge.clearSceneLayers();
             guestShell.run("rm -f " + dir + "/icd.gz " + dir + "/launcher.gz " + dir + "/icd.so "

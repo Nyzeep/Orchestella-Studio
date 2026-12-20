@@ -133,14 +133,57 @@ class LocalSocketTests(unittest.TestCase):
         self.assertEqual([dict(surface_id=self.sid, z_order=1, x=0, y=0, w=1280, h=720)], content["layers"])
         self.assertEqual(self.sid, struct.unpack("=QQ", self.icd.recv(16))[0])
 
-    def test_focus_loss_hides_layer_and_stops_grants_permanently(self):
+    def test_focus_loss_requires_fresh_id_and_live_reactivated_commit(self):
         self.start()
         configure(self.win, 2)
         self.overlay.update(self.win, self.pid, [], 11)
+        self.assertEqual(dict(generation=3, layers=[]), json.loads(self.relay.recv(512)))
+        self.assertEqual((self.sid, 0), struct.unpack("=QQ", self.icd.recv(16)))
+        self.win.request(7, 1, words(12, 0, 0))
+        self.win.request(7, 6, b"")
+        self.icd.send(self.offer(sid=self.sid + 1))
+        self.overlay.update(self.win, self.pid, [self.control], 12)
+        configure(self.win, 2, 4)
+        self.win.request(8, 4, words(42))
+        self.win.request(7, 6, b"")  # no new buffer after activation
+        self.overlay.update(self.win, self.pid, [], 13)
+        self.assertFalse(self.overlay.direct)
+        self.win.request(7, 1, words(12, 0, 0))
+        self.win.request(7, 6, b"")
+        self.overlay.update(self.win, self.pid, [], 14)
+        active = json.loads(self.relay.recv(512))
+        self.assertEqual(4, active["generation"])
+        self.assertEqual(self.sid + 1, active["layers"][0]["surface_id"])
+        self.assertEqual(self.sid + 1, struct.unpack("=QQ", self.icd.recv(16))[0])
+
+    def test_no_reactivation_from_replayed_offer(self):
+        self.start()
+        configure(self.win, 2)
+        self.overlay.update(self.win, self.pid, [], 11)
+        self.icd.recv(16)
+        self.relay.recv(512)
+        self.icd.send(self.offer())
+        self.overlay.update(mapped(), self.pid, [self.control], 12)
+        self.assertFalse(self.overlay.direct)
+        self.assertEqual(b"", self.icd.recv(16))
+
+    def test_same_size_swapchain_replacement_hides_previous_until_new_commit(self):
+        self.start()
+        self.win.request(11, 0, words(17, 0, 1280, 720, 5120, 1))
+        new = self.offer(sid=self.sid + 1)[:-4] + words(17)
+        self.icd.send(new)
+        self.overlay.update(self.win, self.pid, [self.control], 11)
+        self.assertEqual([], json.loads(self.relay.recv(512))["layers"])
+        self.assertFalse(self.overlay.direct)
+        self.win.request(7, 1, words(17, 0, 0))
+        self.win.request(7, 6, b"")
+        self.overlay.update(self.win, self.pid, [], 12)
+        self.assertEqual(self.sid + 1, json.loads(self.relay.recv(512))["layers"][0]["surface_id"])
+        self.assertEqual(self.sid + 1, struct.unpack("=QQ", self.icd.recv(16))[0])
+        self.win.request(5, 2, words(30, 31))
+        self.overlay.update(self.win, self.pid, [], 13)
         self.assertEqual([], json.loads(self.relay.recv(512))["layers"])
         self.assertEqual(b"", self.icd.recv(16))
-        self.overlay.update(mapped(), self.pid, [], 12)
-        self.assertEqual(b"", self.relay.recv(512))
 
     def test_wrong_sender_display_or_record_fails_closed(self):
         for packet, pid in ((self.offer(sid=7), self.pid), (self.offer(inode=124), self.pid),
@@ -150,7 +193,7 @@ class LocalSocketTests(unittest.TestCase):
                 launch.receive_offer(self.control, pid, 123)
 
     def test_no_grant_for_different_role_or_dimensions(self):
-        for packet in (self.offer(width=1281), self.offer(wl_id=8)):
+        for packet in (self.offer(width=1281), self.offer(sid=self.sid + 1, wl_id=8)):
             self.icd.send(packet)
             self.overlay.update(self.win, self.pid, [self.control], 10)
             self.assertFalse(self.overlay.direct)

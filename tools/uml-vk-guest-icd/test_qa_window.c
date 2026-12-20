@@ -54,20 +54,30 @@ static void check_lease(void) {
     assert(send(pair[1], &msg, sizeof(msg), 0) == sizeof(msg));
     assert(qa_window_allowed(&window, 7));
     assert(qa_window_allowed(&window, 7)); /* a second frame on the same lease */
+    QaWindowLease pause = {7, 0};
+    assert(send(pair[1], &pause, sizeof(pause), 0) == sizeof(pause));
+    assert(!qa_window_allowed(&window, 7) && !window.granted_ns);
+    assert(send(pair[1], &msg, sizeof(msg), 0) == sizeof(msg));
+    assert(!qa_window_allowed(&window, 7)); /* stale renewal cannot undo pause */
+    window = (QaWindow){.fd = pair[0], .offered = true};
+    assert(qa_window_allowed(&window, 7));
     assert(send(pair[1], &msg, sizeof(msg), 0) == sizeof(msg));
     assert(!qa_window_allowed(&window, 8));
     assert(send(pair[1], &msg, sizeof(msg) - 1, 0) == sizeof(msg) - 1);
     assert(!qa_window_allowed(&window, 7));
     uint64_t wrong_times[] = {0, ns - 750000001u, ns + 1000000000u};
     for (size_t i = 0; i < 3; ++i) {
+        window = (QaWindow){.fd = pair[0], .offered = true};
         msg.granted_ns = wrong_times[i];
         assert(send(pair[1], &msg, sizeof(msg), 0) == sizeof(msg));
         assert(!qa_window_allowed(&window, 7));
     }
     msg.granted_ns = ns;
+    window = (QaWindow){.fd = pair[0], .offered = true};
     for (int i = 0; i < 16; ++i)
         assert(send(pair[1], &msg, sizeof(msg), 0) == sizeof(msg));
     assert(!qa_window_allowed(&window, 7)); /* excessive backlog */
+    window = (QaWindow){.fd = pair[0], .offered = true};
     assert(send(pair[1], &msg, sizeof(msg), 0) == sizeof(msg));
     close(pair[1]);
     assert(!qa_window_allowed(&window, 7)); /* EOF takes precedence over queued grants */
