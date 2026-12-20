@@ -78,9 +78,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class AboutActivity : AppCompatActivity() {
 
     companion object {
-        const val AUTHOR_GITHUB_URL = "https://github.com/Nyzeep"
-        const val AUTHOR_AVATAR_URL = "https://avatars.githubusercontent.com/Nyzeep?size=256"
-        const val PROJECT_REPO_URL = "https://github.com/Nyzeep/Orchestella-Studio"
+        const val AUTHOR_GITHUB_URL = AboutLinks.AUTHOR_GITHUB_URL
+        const val AUTHOR_AVATAR_URL = AboutLinks.AUTHOR_AVATAR_URL
+        const val PROJECT_REPO_URL = AboutLinks.PROJECT_REPO_URL
         private const val AVATAR_CACHE_FILE = "avatar_cache.png"
         private const val AVATAR_CONNECT_TIMEOUT_MS = 8000
         private const val AVATAR_READ_TIMEOUT_MS = 12000
