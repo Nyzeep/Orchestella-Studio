@@ -2114,7 +2114,18 @@ public class TerminalActivity extends ComponentActivity {
 
     private void showCommandEntryDialog() { showCommandEntryDialog(null); }
 
+    /** The folder bridge belongs to a single tab. An old dialog cannot submit
+     * a setting to a different guest or after the share has been disconnected. */
+    void offerPhoneSetup(String draft, java.util.function.BooleanSupplier connected) {
+        if (!terminalResumed || !connected.getAsBoolean()) return;
+        showCommandEntryDialog(draft, connected);
+    }
+
     private void showCommandEntryDialog(String draft) {
+        showCommandEntryDialog(draft, () -> true);
+    }
+
+    private void showCommandEntryDialog(String draft, java.util.function.BooleanSupplier connected) {
         if (!terminalConnected) return;
         final var commandSession = attachedHolder;
         final int commandGeneration = bindingGeneration;
@@ -2131,7 +2142,7 @@ public class TerminalActivity extends ComponentActivity {
                 true,
                 text -> {
                     if (!terminalConnected || attachedHolder != commandSession
-                            || bindingGeneration != commandGeneration || text.isEmpty()) return;
+                            || bindingGeneration != commandGeneration || text.isEmpty() || !connected.getAsBoolean()) return;
                     TerminalInputConnection connection = terminalView.getCurrentInputConnection();
                     if (connection != null && connection.pasteText(text))
                         terminalView.sendTerminalKey(android.view.KeyEvent.KEYCODE_ENTER);

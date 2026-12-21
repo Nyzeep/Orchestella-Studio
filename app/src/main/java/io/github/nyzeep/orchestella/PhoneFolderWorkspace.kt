@@ -40,6 +40,10 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
     private var pending: ProjectTarget? = null
     private var session: Session? = null
     private var worker: Job? = null
+    // Never persist this URI. Reopening requires an active tab and starts in read-only mode.
+    private class Recent(val target: ProjectTarget, val uri: Uri, val expires: Long)
+    private var recent: Recent? = null
+    private val ProjectTarget.uml get() = (this as? TerminalProjectTarget)?.bound?.umlSerial == true
 
     private inner class Session(val target: ProjectTarget, val uri: Uri, val canCreate: Boolean) {
         @Volatile var open = true
@@ -103,10 +107,26 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
             current.target.bindingKey == target.bindingKey) return connected(current)
         stop()
         if (pending != null) return
+        val last = recent?.takeIf {
+            target.uml && it.target.bindingKey == target.bindingKey && it.target.current() &&
+                SystemClock.elapsedRealtime() < it.expires
+        }
+        recent = null
         host.show(OeDialogSpec("按需打开手机目录",
             "选择手机或已挂载 U 盘中的一个文件夹，默认只读。完整 Linux 可另行申请新建文件。" +
                 "隐藏项和不安全名称不显示。请选择不含秘密的可信目录。不会更改同步关联。",
             positive = OeDialogAction("选择文件夹") { pick(target) },
+            neutral = last?.let { previous ->
+                OeDialogAction("重新打开上次目录") {
+                    if (!target.current() || !previous.target.current() || SystemClock.elapsedRealtime() >= previous.expires) {
+                        return@OeDialogAction fail("会话已变化，请重新选择文件夹。")
+                    }
+                    val next = Session(target, previous.uri, canCreate = false)
+                    if (!next.authorized()) return@OeDialogAction fail("目录授权已失效，请重新选择文件夹。")
+                    session = next
+                    browse(next, "", 0)
+                }
+            },
             negative = OeDialogAction("取消"), modal = true))
     }
 
@@ -126,7 +146,13 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
         }
     }
 
-    override fun onStop(owner: LifecycleOwner) = stop()
+    override fun onStop(owner: LifecycleOwner) {
+        val previous = session
+        stop()
+        recent = previous?.takeIf { it.command != null && it.target.uml }?.let {
+            Recent(it.target, it.uri, SystemClock.elapsedRealtime() + 5 * 60_000L)
+        }
+    }
 
     private fun stop() {
         val previous = session
@@ -261,7 +287,7 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
                         } catch (_: IOException) {
                             "" // Keep the command client available without the optional adapter.
                         }
-                        val file = bridge.start(adapter, writing)
+                        val file = bridge.start(adapter, writing, checkout = s.target.uml)
                         s.check()
                         s.mount = bridge.mountPoint
                         s.command = "python3 -I $file"
@@ -290,9 +316,21 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
         val write = if (!s.writing) "" else "\n\n新建文件（同名会失败）\n" +
             (if (point != null) "cp local.txt \"\$PHONE_DIR/new.txt\"" else "phone put new.txt < local.txt") +
             "\n另存新版本并显示新文件名\nphone version new.txt < local.txt"
+        val terminal = (activity as? TerminalActivity)?.takeIf { s.target.uml }
+        val editable = if (terminal == null) "" else
+            "\n\n在 Linux 当前目录创建可编辑副本\nphone checkout\n" +
+            "最多 128 MiB、1024 项，不含隐藏项。副本可离线修改，不自动写回手机。"
         host.show(OeDialogSpec(if (s.writing) "终端共享中 · 可新建" else "终端只读共享中",
-            "先在当前终端运行\n$setup\n\n$read$write\n\n" +
-            "运行 phone 查看命令。返回此菜单可断开，离开终端后自动断开。",
+            "先在当前终端运行\n$setup\n\n$read$write$editable\n\n" +
+            "运行 phone 查看命令。离开终端后自动断开。" +
+                if (terminal != null) "5 分钟内可在原终端尝试重新打开，需再次确认共享。" else "",
+            items = if (terminal == null) emptyList() else listOf("填入设置命令…"),
+            onItemSelected = {
+                terminal?.offerPhoneSetup(setup) {
+                    session === s && s.open && s.target.current() &&
+                        activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                }
+            },
             positive = OeDialogAction("复制设置命令") {
                 if (session === s && s.target.current()) {
                     activity.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("目录", setup))
