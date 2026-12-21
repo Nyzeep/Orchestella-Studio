@@ -82,6 +82,20 @@ final class DebianSetup {
             probe() { if "$@" </dev/null >/dev/null 2>&1; then bits=$bits'1'; else bits=$bits'0'; fi; }
             reply "BASE $(df -Pm / | awk 'NR==2 {print $4}')"
             """;
+    // Exercise a real interpreter in a throwaway venv. No project files, Git hooks or pip downloads.
+    private static final String DEV_CHECK = """
+            python3 -ISB -c '
+            import os, signal, subprocess, tempfile, venv
+            signal.signal(signal.SIGHUP, signal.default_int_handler)
+            with tempfile.TemporaryDirectory(prefix="oe-check-", dir="/tmp") as root:
+                os.environ.update(HOME=root, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+                subprocess.run(["git", "init", "--quiet", "--template=", root], check=True, timeout=10)
+                venv.EnvBuilder(symlinks=True, with_pip=False).create(root + "/env")
+                subprocess.run([root + "/env/bin/python", "-IB", "-c",
+                                "import sys; sys.exit(sys.prefix == sys.base_prefix)"], check=True, timeout=10)
+            ' </dev/null >/dev/null || fail PROJECT_ERROR
+            reply VERIFIED
+            """;
     // No proxy, redirects, socket activation of Docker, LAN leases, or user notebook content.
     private static final String SERVICES = """
             api=UNKNOWN
@@ -153,6 +167,7 @@ final class DebianSetup {
     }
 
     private Report report(Profile profile, long freeMiB, List<String> missing) throws IOException {
+        if (profile == Profile.DEVELOPMENT && missing.isEmpty()) request(DEV_CHECK, "VERIFIED");
         String services = profile == Profile.SERVER
                 ? request(SERVICES, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [01]{2}") : "SERVICES UNKNOWN 00";
         long bytes = missing.isEmpty() ? 0 : estimate(missing);
@@ -285,6 +300,7 @@ final class DebianSetup {
         switch (line) {
             case "OE_ENV:DISTRO" -> throw new Problem("仅支持完整 UML 的 Debian 13。请核对实例发行版。");
             case "OE_ENV:BASE_ERROR" -> throw new Problem("基础系统尚未就绪。请等待实例初始化完成后重试。");
+            case "OE_ENV:PROJECT_ERROR" -> throw new Problem("工具已安装，但试建 Git 仓库或运行虚拟环境失败。请检查 /tmp 权限和可用空间。");
             case "OE_ENV:AUTH" -> throw new Problem("安装需要实例内现有的管理员权限和 APT。请检查实例配置。");
             case "OE_ENV:TRUST" -> throw new Problem("软件源配置无法验证。请先恢复 Debian 的签名源设置。");
             case "OE_ENV:INDEX" -> throw new Problem("无法刷新并验证软件源索引。请检查实例网络、时间和软件源，再重试。");

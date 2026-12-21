@@ -22,9 +22,17 @@ public class DebianSetupTest {
     }
 
     @Test public void readyDeveloperChecksLocallyWithoutApt() throws Exception {
-        DebianSetup.Report state = guest("OE_ENV:TOOLS 1111\n").inspect(DebianSetup.Profile.DEVELOPMENT);
+        DebianSetup.Report state = guest("OE_ENV:TOOLS 1111\nOE_ENV:VERIFIED\n")
+                .inspect(DebianSetup.Profile.DEVELOPMENT);
         assertEquals(List.of(), state.missing);
         assertEquals(2048, state.freeMiB);
+        assertFalse(sent.toString(US_ASCII).contains("apt-get"));
+    }
+
+    @Test public void installedCommandsAloneCannotConfirmAWorkingProject() {
+        var error = assertThrows(DebianSetup.Problem.class, () ->
+                guest("OE_ENV:TOOLS 1111\nOE_ENV:PROJECT_ERROR\n").inspect(DebianSetup.Profile.DEVELOPMENT));
+        assertTrue(error.getMessage().contains("Git"));
         assertFalse(sent.toString(US_ASCII).contains("apt-get"));
     }
 
@@ -48,7 +56,7 @@ public class DebianSetupTest {
         assertFalse(sent.toString(US_ASCII).contains("--yes"));
         sent.reset();
         DebianSetup.Report done = guest("OE_ENV:TOOLS 1101\nOE_ENV:PLAN 4000\nOE_ENV:SAFE\n"
-                + "OE_ENV:UPDATED\nOE_ENV:INSTALLED\nOE_ENV:TOOLS 1111\n").install(approval);
+                + "OE_ENV:UPDATED\nOE_ENV:INSTALLED\nOE_ENV:TOOLS 1111\nOE_ENV:VERIFIED\n").install(approval);
         assertTrue(done.missing.isEmpty());
         String wire = sent.toString(US_ASCII);
         assertTrue(wire.contains("--yes --no-remove --no-install-recommends install python3-venv\n"));
