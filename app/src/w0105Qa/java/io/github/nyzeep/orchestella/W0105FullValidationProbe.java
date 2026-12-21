@@ -8,6 +8,11 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.StructStat;
+import androidx.test.uiautomator.By;
+import androidx.test.uiautomator.StaleObjectException;
+import androidx.test.uiautomator.UiObject2;
+import io.github.nyzeep.orchestella.W0204FlutterEvidence.State;
+import io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute;
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator;
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
@@ -34,6 +39,7 @@ import io.github.nyzeep.orchestella.runtime.instance.GatewaySlotArbiter;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
+import io.github.nyzeep.orchestella.runtime.instance.features.GuestFeatureStatus;
 import io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry;
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager;
 import java.io.ByteArrayInputStream;
@@ -987,11 +993,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
     private static final String W0204_EVIDENCE_DIR = "w0204-evidence";
     private static final String W0204_STATE_FILE = "w0204-state.properties";
-    private static final String W0204_DOCKER_CARD_TITLE = "Docker Engine · systemd 守护进程与容器闭环";
-    private static final String W0204_FEATURE_ENTRY_LABEL = "功能控制面";
+    private static final String W0204_DOCKER_PANEL = "guest_docker_panel";
+    private static final String W0204_FEATURE_ENTRY_LABEL = "访客增强特性";
     private static final String W0204_ALPINE_DIGEST =
             "docker.io/library/alpine@sha256:24bb3511a0db7b5114a4aee033c65a8a4148f39b7b80a398e548546db967a36f";
-    private static final String W0204_CREATE_CTA = "创建实例";
     private static final String W0204_USERNAME = "orchdev";
     private static final String W0204_HOSTNAME = "orchestella";
     private static final long W0204_UI_TIMEOUT_MS = 45_000L;
@@ -1042,12 +1047,31 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
     private static void w0204OpenDetailActivity(Context target, UiDeviceRef ui, String instanceId) {
         W0204UiDriver.wakeAndUnlockDevice(ui.device);
-        Intent detail = new Intent(target, InstanceDetailActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                .putExtra(InstanceDetailActivity.EXTRA_INSTANCE_ID, instanceId);
-        target.startActivity(detail);
-        require(W0204UiDriver.awaitRes(ui.device, target.getPackageName(), "btn_detail_desktop",
-                W0204_UI_TIMEOUT_MS) != null, "instance detail did not open for " + instanceId);
+        target.startActivity(WorkstationRoute.instanceDetail(target, instanceId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        W0204UiDriver.requireNode(ui.device, By.desc("概览").selected(true), W0204_UI_TIMEOUT_MS);
+        W0204UiDriver.requireNode(ui.device, W0204UiDriver.button("诊断"), W0204_UI_TIMEOUT_MS);
+    }
+
+    private static UiObject2 featureEntry(UiDeviceRef ui) {
+        W0204UiDriver.click(ui.device, "诊断", W0204_UI_TIMEOUT_MS);
+        return W0204UiDriver.scrollTo(ui.device,
+                W0204UiDriver.button(W0204_FEATURE_ENTRY_LABEL), W0204_UI_TIMEOUT_MS);
+    }
+
+    private static void requireUmlFeatureBoundary(UiDeviceRef ui) {
+        // W02 does not admit a desktop. A build with the explanatory card must
+        // explicitly report unsupported. Builds with only Docker have no desktop card.
+        W0204UiDriver.requireNode(ui.device, By.desc(Pattern.compile("Wayland 桌面|Docker Engine")),
+                W0204_UI_TIMEOUT_MS);
+        if (W0204UiDriver.await(ui.device, By.desc("Wayland 桌面"), 500L) != null) {
+            W0204UiDriver.requireNode(ui.device, By.descContains("当前实例不支持此组件"), W0204_UI_TIMEOUT_MS);
+        }
+        require(W0204UiDriver.await(ui.device, By.desc(Pattern.compile(
+                "安装 labwc|启动桌面|打开桌面|启用并打开 QA 桌面|清理并重试安装|(?:Rootless )?Podman|code-server|Docker CLI"))
+                .enabled(true), 500L) == null, "unverified UML feature actions exposed");
+        W0204UiDriver.scrollTo(ui.device,
+                By.desc("Docker Engine").hasAncestor(By.res(W0204_DOCKER_PANEL)), W0204_UI_TIMEOUT_MS);
     }
 
     /** UiAutomator throws StaleObjectException when a list row is recycled mid-tap; one retry settles it. */
@@ -1121,11 +1145,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 inst = store.load(instanceId);
             }
             w0204OpenDetailActivity(target, ui, instanceId);
-            androidx.test.uiautomator.UiObject2 startBtn =
-                    W0204UiDriver.awaitText(ui.device, "开机", W0204_UI_TIMEOUT_MS);
-            require(startBtn != null && startBtn.isEnabled(),
-                    "start button (开机) missing or disabled on detail screen");
-            startBtn.click();
+            W0204UiDriver.click(ui.device, "启动实例", W0204_UI_TIMEOUT_MS);
             reportStage(stagePrefix + "_starting");
         }
 
@@ -1161,13 +1181,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
             String instanceId,
             org.json.JSONObject evidence) {
         w0204OpenDetailActivity(target, ui, instanceId);
-        androidx.test.uiautomator.UiObject2 entryBtn = W0204UiDriver.awaitRes(
-                ui.device, target.getPackageName(), "btn_detail_desktop", W0204_UI_TIMEOUT_MS);
-        require(entryBtn != null && entryBtn.isEnabled(),
-                "feature control plane entry button disabled or missing");
-        String btnText = entryBtn.getText();
-        require(btnText != null && btnText.contains(W0204_FEATURE_ENTRY_LABEL),
-                "unexpected feature button label for UML Debian QA: " + btnText);
+        UiObject2 entryBtn = featureEntry(ui);
+        String btnText = entryBtn.getContentDescription();
         if (evidence != null) {
             try {
                 evidence.put("feature_entry_label", btnText);
@@ -1175,12 +1190,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             }
         }
         entryBtn.click();
-        require(W0204UiDriver.awaitTextContains(ui.device, W0204_DOCKER_CARD_TITLE, W0204_UI_TIMEOUT_MS) != null,
-                "Docker Engine feature card not rendered in GuestFeaturesActivity");
-        List<String> texts = W0204UiDriver.visibleTexts(ui.device, 80);
-        require(texts.stream().noneMatch(t -> t.contains("labwc") || t.contains("Rootless Podman")
-                        || t.contains("code-server") || t.contains("Docker CLI")),
-                "non-UML feature cards leaked into UML GuestFeaturesActivity: " + texts);
+        requireUmlFeatureBoundary(ui);
     }
 
     private void w0204StopViaDetailUi(
@@ -1192,11 +1202,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
         ExecutionSession current = ExecutionSessionRegistry.get(instanceId);
         if (current != null || store.load(instanceId).state() != InstanceLifecycle.State.STOPPED) {
             w0204OpenDetailActivity(target, ui, instanceId);
-            if (W0204UiDriver.awaitText(ui.device, "电源管理", 10_000L) != null) {
-                W0204UiDriver.clickText(ui.device, "电源管理", W0204_UI_TIMEOUT_MS);
-                W0204UiDriver.clickText(ui.device, "正常关机 (Graceful)", 30_000L);
-                reportStage(stageLabel);
-            }
+            // Flutter's detail action calls stopInstanceById with force=false.
+            W0204UiDriver.scrollAndClick(ui.device, "停止", W0204_UI_TIMEOUT_MS);
+            reportStage(stageLabel);
         }
         long stopDeadline = SystemClock.elapsedRealtime() + 180_000L;
         while (SystemClock.elapsedRealtime() < stopDeadline) {
@@ -1396,17 +1404,51 @@ public final class W0105FullValidationProbe extends Instrumentation {
     /** Single-slot holder so helper methods can pass the UiDevice around cleanly. */
     private static final class UiDeviceRef {
         final androidx.test.uiautomator.UiDevice device;
-        final Instrumentation instrumentation;
         UiDeviceRef(Instrumentation instrumentation) {
-            this.instrumentation = instrumentation;
             this.device = W0204UiDriver.deviceFor(instrumentation);
         }
+    }
+
+    private TerminalActivity resumedTerminal;
+
+    @Override public void callActivityOnResume(Activity activity) {
+        super.callActivityOnResume(activity);
+        if (activity instanceof TerminalActivity terminal) resumedTerminal = terminal;
+    }
+
+    @Override public void callActivityOnPause(Activity activity) {
+        if (activity == resumedTerminal) resumedTerminal = null;
+        super.callActivityOnPause(activity);
+    }
+
+    /** Android can expose ModernTerminalView as its ScrollView base class. Check the
+     * attached holder on the UI thread before tapping and sending real key events. */
+    private void focusTerminal(UiDeviceRef ui, ExecutionSessionRegistry.LiveSession live) {
+        long deadline = SystemClock.elapsedRealtime() + W0204_UI_TIMEOUT_MS;
+        boolean tapped = false;
+        while (SystemClock.elapsedRealtime() < deadline) {
+            android.graphics.Rect bounds = new android.graphics.Rect();
+            AtomicBoolean focused = new AtomicBoolean();
+            runOnMainSync(() -> {
+                ModernTerminalView terminal = resumedTerminal == null ? null
+                        : resumedTerminal.attachedTerminalView(live.holder());
+                if (terminal != null && terminal.hasWindowFocus() && terminal.getGlobalVisibleRect(bounds)) {
+                    focused.set(terminal.hasFocus());
+                } else {
+                    bounds.setEmpty();
+                }
+            });
+            if (tapped && focused.get()) return;
+            if (!tapped && !bounds.isEmpty()) tapped = ui.device.click(bounds.centerX(), bounds.centerY());
+            SystemClock.sleep(300L);
+        }
+        throw new AssertionError("native terminal did not focus the expected live session");
     }
 
     /**
      * W02·04 action 1: real-click wizard creation of a Debian 13 full-profile
      * instance, real UI launch, real terminal typing, and instance detail
-     * inspection. Leaves the session running for the feature actions.
+     * inspection. Shuts the instance down before the next probe.
      */
     private void runW0204WizardCreate(Context target, Bundle out) throws Exception {
         reportStage("w0204_wizard_init");
@@ -1425,230 +1467,17 @@ public final class W0105FullValidationProbe extends Instrumentation {
         List<String> before = w0204ListInstanceIds(storeDir);
         evidence.put("instances_before", before.size());
 
-        // Real App UI: launch the shell, walk to the 发行版 tab and open the
-        // wizard via the Debian card CTA (production entry, no test hooks).
-        // First launches surface system permission dialogs; dismiss them with
-        // user-equivalent taps before walking the shell tabs.
-        Intent main = new Intent(target, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        target.startActivity(main);
-        W0204UiDriver.dismissPermissionDialogs(ui.device, 6);
-        long tabDeadline = SystemClock.elapsedRealtime() + W0204_UI_TIMEOUT_MS;
-        while (SystemClock.elapsedRealtime() < tabDeadline) {
-            try {
-                if (ui.device.findObject(androidx.test.uiautomator.By.text("发行版")) != null) {
-                    break;
-                }
-            } catch (androidx.test.uiautomator.StaleObjectException stale) {
-                // Tree updated under us; re-query on the next poll.
-            }
-            W0204UiDriver.dismissPermissionDialogs(ui.device, 1);
-            SystemClock.sleep(500L);
-        }
-        W0204UiDriver.clickText(ui.device, "发行版", W0204_UI_TIMEOUT_MS);
-        // The distro grid is an accordion: the first real tap expands the
-        // Debian card, which composes the 创建实例 CTA inside it.
-        W0204UiDriver.clickText(ui.device, "Debian", W0204_UI_TIMEOUT_MS);
-        SystemClock.sleep(900L);
-        W0204UiDriver.clickChildByText(
-                W0204UiDriver.cardScope(ui.device, "Debian", W0204_CREATE_CTA, W0204_UI_TIMEOUT_MS),
-                W0204_CREATE_CTA);
-        // The shell destination title is "新建实例" (wizard_page_title).
-        require(W0204UiDriver.awaitTextContains(ui.device, "新建实例", W0204_UI_TIMEOUT_MS) != null,
-                "wizard did not open");
-        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-open"));
-        evidence.put("wizard_open_texts", w0204UiSnapshot(ui));
-
-        // Steps 1–3: choose the official mirror and verify the projected default CPU allocation.
-        for (String step : new String[]{"存储与挂载", "网络与镜像源", "硬件配额分配"}) {
-            require(W0204UiDriver.awaitTextContains(ui.device, step, W0204_UI_TIMEOUT_MS) != null,
-                    "wizard step not visible: " + step);
-            if (step.equals("网络与镜像源")) {
-                SystemClock.sleep(600L);
-                W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-enter");
-                androidx.test.uiautomator.UiObject2 officialChip = null;
-                String scrollMethod = "direct_visible";
-                String a11yDiag = "";
-                int attempt = 0;
-                long chipDeadline = SystemClock.elapsedRealtime() + 25_000L;
-                while (SystemClock.elapsedRealtime() < chipDeadline) {
-                    try {
-                        officialChip = ui.device.findObject(
-                                androidx.test.uiautomator.By.textContains("官方上游默认源"));
-                        if (officialChip != null) {
-                            officialChip.click();
-                            break;
-                        }
-                        if (attempt < 2) {
-                            scrollMethod = "ui_scroll";
-                            androidx.test.uiautomator.UiObject2 container =
-                                    W0204UiDriver.scrollContainerOf(ui.device, "包管理器镜像软件源");
-                            if (container == null) {
-                                container = W0204UiDriver.scrollContainerOf(ui.device, "网络看板与镜像软件源");
-                            }
-                            if (container != null) {
-                                container.scroll(androidx.test.uiautomator.Direction.DOWN, 0.85f);
-                                SystemClock.sleep(300L);
-                                officialChip = ui.device.findObject(
-                                        androidx.test.uiautomator.By.textContains("官方上游默认源"));
-                                if (officialChip != null) {
-                                    officialChip.click();
-                                    break;
-                                }
-                                android.graphics.Rect cb = container.getVisibleBounds();
-                                int sx = cb.centerX();
-                                int sy = Math.max(cb.top + 80, cb.bottom - 80);
-                                int ey = Math.min(cb.bottom - 80, cb.top + 80);
-                                if (sy > ey) {
-                                    ui.device.swipe(sx, sy, sx, ey, 25);
-                                }
-                            } else {
-                                W0204UiDriver.swipeUp(ui.device);
-                            }
-                            for (int settle = 0; settle < 4 && SystemClock.elapsedRealtime() < chipDeadline; settle++) {
-                                SystemClock.sleep(300L);
-                                officialChip = ui.device.findObject(
-                                        androidx.test.uiautomator.By.textContains("官方上游默认源"));
-                                if (officialChip != null) {
-                                    officialChip.click();
-                                    break;
-                                }
-                            }
-                            if (officialChip != null) {
-                                break;
-                            }
-                        } else if (attempt == 2) {
-                            W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-after-ui-scroll");
-                            scrollMethod = "a11y_scroll";
-                            a11yDiag = W0204UiDriver.scrollTargetIntoViewViaA11y(
-                                    this, "包管理器镜像软件源", "官方上游默认源");
-                        } else {
-                            if (attempt % 2 == 1) {
-                                W0204UiDriver.swipeUp(ui.device);
-                            } else {
-                                a11yDiag = W0204UiDriver.scrollTargetIntoViewViaA11y(
-                                        this, "包管理器镜像软件源", "官方上游默认源");
-                            }
-                        }
-                        attempt++;
-                    } catch (androidx.test.uiautomator.StaleObjectException ignored) {
-                        // Retry after Compose recomposition settles.
-                    }
-                    SystemClock.sleep(600L);
-                }
-                if (officialChip == null) {
-                    W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-fail");
-                }
-                require(officialChip != null,
-                        "official mirror chip not found after scroll; method=" + scrollMethod
-                                + "; a11y=" + a11yDiag
-                                + "; visible=" + W0204UiDriver.visibleTexts(ui.device, 80));
-                evidence.put("step2_scroll_method", scrollMethod);
-                evidence.put("step2_a11y_diag", a11yDiag);
-                long previewDeadline = SystemClock.elapsedRealtime() + 5_000L;
-                boolean switched = false;
-                while (SystemClock.elapsedRealtime() < previewDeadline) {
-                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
-                    boolean hasDebian = vis.stream().anyMatch(t -> t.contains("deb.debian.org"));
-                    boolean hasAliyun = vis.stream().anyMatch(t -> t.contains("mirrors.aliyun.com"));
-                    if (hasDebian && !hasAliyun) {
-                        switched = true;
-                        break;
-                    }
-                    SystemClock.sleep(300L);
-                }
-                if (!switched) {
-                    W0204UiDriver.clickIfPresent(
-                            ui.device, androidx.test.uiautomator.By.textContains("官方上游默认源"));
-                    SystemClock.sleep(600L);
-                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
-                    switched = vis.stream().anyMatch(t -> t.contains("deb.debian.org"))
-                            && vis.stream().noneMatch(t -> t.contains("mirrors.aliyun.com"));
-                }
-                require(switched,
-                        "mirror preview did not switch to deb.debian.org without mirrors.aliyun.com; visible="
-                                + W0204UiDriver.visibleTexts(ui.device, 80));
-                evidence.put("mirror_source_selected", "OFFICIAL");
-                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-network-official"));
-            }
-            if (step.equals("硬件配额分配")) {
-                ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight umlPreflight =
-                        StandaloneUmlPreflightProbe.forAndroid(
-                                target,
-                                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-                                "debian",
-                                false).probe();
-                evidence.put("wizard_uml_preflight_status", umlPreflight.status().name());
-                evidence.put("wizard_uml_preflight_detail", umlPreflight.detail());
-                w0204RequireDefaultSmpVcpus(ui);
-                evidence.put("hardware_texts", w0204UiSnapshot(ui));
-                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-hardware"));
-            }
-            androidx.test.uiautomator.UiObject2 next = W0204UiDriver.awaitText(ui.device, "下一步", 20_000L);
-            require(next != null, "下一步 button missing on step: " + step);
-            next.click();
-            SystemClock.sleep(600L);
-        }
-
-        // Step 4: set the ordinary-user identity (the default draft is root and
-        // profilectl refuses root identity), then start creation.
-        require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
-                "startup step not visible");
-        W0204UiDriver.requireWizardStrategySelected(
-                ui.device, FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, W0204_UI_TIMEOUT_MS);
-        evidence.put("uml_strategy_selected", true);
-        // Compose inputs expose no resource ids; the default draft renders as
-        // the literal text "root" inside the username field. Set the ordinary
-        // user through the accessibility set-text action (a single recorded
-        // edit; every other interaction in this action is a real tap).
-        androidx.test.uiautomator.UiObject2 draft =
-                W0204UiDriver.tryScrollToText(ui.device, "root", 15_000L);
-        boolean setViaA11y = false;
-        if (draft != null) {
-            try {
-                // UiObject2.setText is void in uiautomator 2.3.0; verify by
-                // reading the node back after the accessibility set-text.
-                draft.setText(W0204_USERNAME);
-                SystemClock.sleep(300L);
-                CharSequence applied = draft.getText();
-                setViaA11y = W0204_USERNAME.equals(applied == null ? null : applied.toString());
-            } catch (UnsupportedOperationException | androidx.test.uiautomator.StaleObjectException ignored) {
-                setViaA11y = false;
-            }
-        }
-        if (!setViaA11y) {
-            // Fallback: focus the labeled field and retype through the IME
-            // bridge (click-to-focus, DEL from the end, then sendStringSync).
-            // No pressBack here: with no IME open it arms the wizard exit
-            // confirmation and hides the create button.
-            W0204UiDriver.scrollToAndClickText(
-                    ui.device, "Linux 用户与主机名", "Linux 用户名", 30_000L);
-            SystemClock.sleep(400L);
-            for (int i = 0; i < 4; i++) {
-                ui.device.pressKeyCode(android.view.KeyEvent.KEYCODE_DEL);
-            }
-            W0204UiDriver.typeText(this, W0204_USERNAME);
-        }
-        SystemClock.sleep(300L);
-        evidence.put("username_typed", W0204_USERNAME);
-        evidence.put("username_set_via_a11y", setViaA11y);
-        evidence.put("hostname_kept", W0204_HOSTNAME);
-        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "wizard-identity"));
-
-        String createLabel = W0204UiDriver.awaitTextContains(ui.device, "立即创建", 30_000L) == null
-                ? null : "立即创建";
-        require(createLabel != null, "create button missing on startup step");
-        W0204UiDriver.clickTextContains(ui.device, "立即创建", 20_000L);
+        configureUmlWizard(target, ui, "debian", "Debian", evidence, shots, shotsDir);
+        W0204UiDriver.click(ui.device, "确认部署", W0204_UI_TIMEOUT_MS);
         reportStage("w0204_wizard_creating");
-        // Seed staged → the download fast-path skips fetching; provisioning
-        // (tee verify + sparse volume) takes tens of seconds. Wait for the
-        // shell to pop back to the instance list.
+        // Observe the new instance in the real store before addressing it by ID.
         long deadline = SystemClock.elapsedRealtime() + 900_000L;
         String createdCard = null;
         while (SystemClock.elapsedRealtime() < deadline) {
             List<String> now = w0204ListInstanceIds(storeDir);
             List<String> added = new ArrayList<>(now);
             added.removeAll(before);
+            require(added.size() <= 1, "Debian wizard created multiple instances");
             if (!added.isEmpty()) {
                 createdCard = added.get(0);
                 break;
@@ -1680,13 +1509,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
         w0204SaveState(target, "instance_id", createdCard);
         out.putString("w0204_created_instance", createdCard);
 
-        // Real UI launch: the card's primary action for a stopped instance is
-        // 启动 ("name：启动" description), then the shell opens the terminal.
-        W0204UiDriver.awaitText(ui.device, "实例", W0204_UI_TIMEOUT_MS);
-        androidx.test.uiautomator.UiObject2 launch =
-                W0204UiDriver.awaitDescContains(ui.device, "：启动", W0204_UI_TIMEOUT_MS);
-        require(launch != null, "instance launch button missing");
-        launch.click();
+        w0204OpenDetailActivity(target, ui, createdCard);
+        W0204UiDriver.click(ui.device, "启动实例", W0204_UI_TIMEOUT_MS);
         reportStage("w0204_wizard_first_boot");
         long bootDeadline = SystemClock.elapsedRealtime() + 900_000L;
         ExecutionSession session = null;
@@ -1744,15 +1568,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
         // Real terminal typing: focus the canvas terminal and type through the
         // IME bridge; verify the echo on the same PTY via the bridge stream.
-        SystemClock.sleep(2_000L);
-        androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
-                ui.device,
-                androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
-                W0204_UI_TIMEOUT_MS);
-        if (terminal != null) {
-            terminal.click();
-            SystemClock.sleep(600L);
-        }
+        focusTerminal(ui, live);
         final StringBuilder typedCapture = new StringBuilder();
         final CountDownLatch typedLatch = new CountDownLatch(1);
         live.setOutputListener(chunk -> {
@@ -1775,16 +1591,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
         evidence.put("terminal_typed_echo", true);
         shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "terminal-typed"));
 
-        // Instance detail via real UI: verify feature control plane entry is enabled and labelled 功能控制面.
         w0204OpenDetailActivity(target, ui, createdCard);
-        androidx.test.uiautomator.UiObject2 detailEntry = W0204UiDriver.awaitRes(
-                ui.device, target.getPackageName(), "btn_detail_desktop", W0204_UI_TIMEOUT_MS);
-        require(detailEntry != null && detailEntry.isEnabled()
-                        && detailEntry.getText() != null
-                        && detailEntry.getText().contains(W0204_FEATURE_ENTRY_LABEL),
-                "instance detail did not expose 功能控制面 for UML Debian");
+        UiObject2 detailEntry = featureEntry(ui);
         evidence.put("detail_open", true);
-        evidence.put("detail_feature_label", detailEntry.getText());
+        evidence.put("detail_feature_label", detailEntry.getContentDescription());
         evidence.put("detail_texts", w0204UiSnapshot(ui));
         shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "instance-detail"));
 
@@ -1795,40 +1605,99 @@ public final class W0105FullValidationProbe extends Instrumentation {
         out.putString("w0105_summary", "w0204_wizard_create_ui_ok");
     }
 
-    private void w0204RequireDefaultSmpVcpus(UiDeviceRef ui) {
-        String expected = "虚拟 CPU：([" + UmlLaunchSpec.MIN_SMP_VCPUS + "-9]|[1-9]\\d+) 核.*";
-        require(W0204UiDriver.await(ui.device,
-                androidx.test.uiautomator.By.text(java.util.regex.Pattern.compile(expected)), 15_000L) != null,
-                "UML default vCPU allocation did not reach " + UmlLaunchSpec.MIN_SMP_VCPUS);
+    /** Follow the same catalog, installer steps and deployment confirmation for every W02 distro. */
+    private void configureUmlWizard(Context target, UiDeviceRef ui, String distroId, String title,
+            org.json.JSONObject evidence, List<Path> shots, Path shotsDir) throws Exception {
+        boolean candidate = evidence == null;
+        boolean ubuntu = distroId.equals("ubuntu");
+        String prefix = ubuntu ? "w0205-" : "";
+        W0204UiDriver.wakeAndUnlockDevice(ui.device);
+        target.startActivity(new Intent(target, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        W0204UiDriver.openCatalogue(ui.device, W0204_UI_TIMEOUT_MS);
+        W0204UiDriver.clickInPanel(ui.device, "distro_card_" + distroId, "配置", W0204_UI_TIMEOUT_MS);
+        W0204UiDriver.requireNode(ui.device, By.desc(title).selected(true), W0204_UI_TIMEOUT_MS);
+        W0204UiDriver.scrollAndClick(ui.device, "继续配置", W0204_UI_TIMEOUT_MS);
+        requireWizardStep(ui, 1);
+        if (!candidate) {
+            shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, prefix + "wizard-open"));
+            evidence.put("wizard_open_texts", w0204UiSnapshot(ui));
+        }
+
+        W0204UiDriver.click(ui.device, "下一步", W0204_UI_TIMEOUT_MS);
+        requireWizardStep(ui, 2);
+        if (candidate) {
+            // Only candidate distros explicitly opt in. Wait for preflight to offer UML.
+            UiObject2 uml = W0204UiDriver.requireNode(ui.device, W0204UiDriver.button("UML"), W0204_UI_TIMEOUT_MS);
+            if (!uml.isSelected()) uml.click();
+        } else {
+            ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight preflight =
+                    StandaloneUmlPreflightProbe.forAndroid(target,
+                            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, distroId, false).probe();
+            evidence.put("wizard_uml_preflight_status", preflight.status().name());
+            evidence.put("wizard_uml_preflight_detail", preflight.detail());
+            if (ubuntu) require(preflight.status() == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                    "Ubuntu UML preflight not READY: " + preflight.detail());
+        }
+        // Debian and Ubuntu must project UML and the default SMP allocation without assistance.
+        W0204UiDriver.requireNode(ui.device, By.descContains("（完整档 SMP）"), W0204_UI_TIMEOUT_MS);
+        UiObject2 quota = W0204UiDriver.scrollTo(ui.device,
+                By.desc(Pattern.compile("[1-9]\\d* vCPU")), W0204_UI_TIMEOUT_MS);
+        int cores = Integer.parseInt(quota.getContentDescription().split(" ")[0]);
+        if (candidate && cores < UmlLaunchSpec.MIN_SMP_VCPUS) {
+            W0204UiDriver.click(ui.device, "增加 vCPU", W0204_UI_TIMEOUT_MS);
+        }
+        W0204UiDriver.requireNode(ui.device,
+                By.desc(Pattern.compile("([" + UmlLaunchSpec.MIN_SMP_VCPUS + "-9]|[1-9]\\d+) vCPU")), 15_000L);
+        if (candidate) {
+            lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
+        } else {
+            evidence.put("uml_strategy_selected", true);
+            evidence.put("hardware_texts", w0204UiSnapshot(ui));
+            shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, prefix + "wizard-hardware"));
+        }
+
+        W0204UiDriver.click(ui.device, "下一步", W0204_UI_TIMEOUT_MS);
+        requireWizardStep(ui, 3);
+        W0204UiDriver.scrollAndClick(ui.device, "指定镜像", W0204_UI_TIMEOUT_MS);
+        String official = DistroMirrorProvisioner.MirrorSource.OFFICIAL.displayName();
+        W0204UiDriver.scrollAndClick(ui.device, official, W0204_UI_TIMEOUT_MS);
+        W0204UiDriver.requireNode(ui.device, By.desc(official).selected(true), W0204_UI_TIMEOUT_MS);
+        if (!candidate) {
+            String host = ubuntu ? "ports.ubuntu.com" : "deb.debian.org";
+            UiObject2 preview = W0204UiDriver.scrollTo(ui.device, By.descContains(host), W0204_UI_TIMEOUT_MS);
+            require(W0204FlutterEvidence.matchesMirror(distroId, preview.getContentDescription()),
+                    "unexpected official mirror preview for " + distroId);
+            evidence.put("mirror_source_selected", "OFFICIAL");
+            shots.add(W0204UiDriver.screenshot(ui.device, shotsDir,
+                    ubuntu ? "w0205-wizard-network" : "wizard-network-official"));
+        }
+
+        W0204UiDriver.click(ui.device, "下一步", W0204_UI_TIMEOUT_MS);
+        requireWizardStep(ui, 4);
+        UiObject2 username = W0204UiDriver.scrollTo(ui.device,
+                By.clazz("android.widget.EditText").text("root"), W0204_UI_TIMEOUT_MS);
+        username.setText(W0204_USERNAME);
+        W0204UiDriver.requireNode(ui.device,
+                By.clazz("android.widget.EditText").text(W0204_USERNAME), 10_000L);
+        if (!candidate) {
+            evidence.put("username_typed", W0204_USERNAME);
+            evidence.put("username_set_via_a11y", true);
+            shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, prefix + "wizard-identity"));
+        }
+        W0204UiDriver.click(ui.device, "创建实例", W0204_UI_TIMEOUT_MS);
+        // Check the actual summary before submitting. The earlier preview may have been superseded.
+        String summary = W0204UiDriver.requireNode(ui.device,
+                By.descContains("用户  " + W0204_USERNAME + " · "), W0204_UI_TIMEOUT_MS).getContentDescription();
+        require(summary.startsWith(title) && summary.contains("（完整档 SMP）")
+                        && summary.contains("软件源  " + official) && summary.contains("主机  " + W0204_HOSTNAME),
+                "deployment summary no longer matches the selected distro, strategy, mirror or identity");
+        if (!candidate) evidence.put("hostname_kept", W0204_HOSTNAME);
     }
 
-    /** Ensures the vCPU stepper reaches the minimum before opting into a candidate profile. */
-    private void w0204EnsureVcpuAtLeastTwo(UiDeviceRef ui) {
-        androidx.test.uiautomator.UiObject2 info =
-                W0204UiDriver.awaitTextContains(ui.device, "虚拟 CPU：", 15_000L);
-        require(info != null, "vcpu info text missing");
-        int guard = 0;
-        while (guard++ < 4) {
-            String text = info.getText();
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("虚拟 CPU：(\\d+) 核").matcher(text == null ? "" : text);
-            if (!m.find()) {
-                throw new IllegalStateException("vcpu info unparsable: " + text);
-            }
-            int cores = Integer.parseInt(m.group(1));
-            if (cores >= UmlLaunchSpec.MIN_SMP_VCPUS) {
-                return;
-            }
-            // The stepper is the closest sibling row after the slider; click the
-            // first visible "+" under the same scroll container.
-            androidx.test.uiautomator.UiObject2 plus = W0204UiDriver.awaitText(ui.device, "+", 10_000L);
-            require(plus != null, "vcpu stepper + not found");
-            plus.click();
-            SystemClock.sleep(500L);
-            info = W0204UiDriver.awaitTextContains(ui.device, "虚拟 CPU：", 10_000L);
-            require(info != null, "vcpu info text vanished after +");
-        }
-        throw new IllegalStateException("vcpu stepper did not reach 2 cores");
+    private static void requireWizardStep(UiDeviceRef ui, int step) {
+        W0204UiDriver.requireNode(ui.device, By.descContains("新建实例 · 第 " + step + " 步，共 4 步"),
+                W0204_UI_TIMEOUT_MS);
     }
 
     /** Best-effort session cleanup on W02·04 action exit so a failed action never leaves state=RUNNING. */
@@ -1887,47 +1756,53 @@ public final class W0105FullValidationProbe extends Instrumentation {
         require(bridge.ping().accepted(), "bridge ping failed before feature install");
 
         w0204OpenFeaturesViaDetailUi(target, ui, instanceId, evidence);
-        androidx.test.uiautomator.UiObject2 scope =
-                W0204UiDriver.statusScope(ui.device, W0204_DOCKER_CARD_TITLE, W0204_UI_TIMEOUT_MS);
-        String initialStatus = w0204CardStatus(scope);
-        evidence.put("initial_status", initialStatus);
+        W0204FlutterEvidence initial = awaitDocker(ui, W0204_UI_TIMEOUT_MS, State.PLANNED, State.FAILED);
+        evidence.put("initial_status", initial.rendered());
         shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "features-initial"));
 
         // Real click: INSTALL (product path → profilectl install → online apt).
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "安装/重试", W0204_UI_TIMEOUT_MS);
+        clickDocker(ui, initial.state() == State.FAILED ? "重试安装" : "安装");
         reportStage("w0204_feature_installing");
-        String statusAfterInstall = w0204AwaitStatusContains(ui, "状态：installed", 900_000L);
-        require(statusAfterInstall != null, "feature install never reached installed");
-        evidence.put("status_after_install", statusAfterInstall);
-        require(statusAfterInstall.contains("版本："),
-                "feature card did not render package versions: " + statusAfterInstall);
+        W0204FlutterEvidence installed = awaitDocker(ui, W0204_STATUS_POLL_TIMEOUT_MS,
+                State.INSTALLED, State.ACTIVE, State.STOPPED);
+        require(!installed.version().isEmpty(), "Docker card did not render a package version");
+        evidence.put("status_after_install", installed.rendered());
         shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "features-installed"));
 
-        // Background/foreground resilience: pressHome and return to GuestFeaturesActivity, verifying persisted state & versions.
-        ui.device.pressHome();
+        // Reopen with a fresh one-use route. Neither credentials nor guest commands go in extras.
+        require(ui.device.pressHome(), "could not background the feature page");
         SystemClock.sleep(1_500L);
-        target.startActivity(new Intent(target, GuestFeaturesActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra("instanceId", instanceId)
-                .putExtra("bridgeToken", inst.bridgeToken()));
-        String bgStatus = w0204AwaitStatusContains(ui, "状态：installed", 30_000L);
-        require(bgStatus != null && bgStatus.contains("版本："),
-                "installed status/versions lost across background->foreground: " + bgStatus);
+        target.startActivity(WorkstationRoute.guestFeatures(target, instanceId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        requireUmlFeatureBoundary(ui);
+        W0204FlutterEvidence resumed = awaitDocker(ui, 30_000L, State.INSTALLED, State.ACTIVE, State.STOPPED);
+        require(installed.version().equals(resumed.version()), "Docker version changed after resume");
         evidence.put("bg_fg_persisted", true);
 
         // Real click: START (product path → start_docker_engine → registry pull).
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
+        clickDocker(ui, "启动");
         reportStage("w0204_feature_starting");
-        String readyStatus = w0204AwaitStatusContains(ui, "状态：ready", 900_000L);
-        require(readyStatus != null, "feature start never reached ready");
-        evidence.put("status_ready", readyStatus);
+        W0204FlutterEvidence ready = awaitDocker(ui, W0204_STATUS_POLL_TIMEOUT_MS, State.READY);
+        evidence.put("status_ready", ready.rendered());
         shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "features-ready"));
 
-        // Idempotent START check: re-clicking START on an already-ready service remains ready.
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
-        SystemClock.sleep(2_000L);
-        String idempotentReady = w0204AwaitStatusContains(ui, "状态：ready", 60_000L);
-        require(idempotentReady != null, "idempotent START did not stay ready");
+        // Ready cards deliberately have no second Start button. Exercise the same authenticated
+        // guest's idempotence and re-read the real UI, recording the two paths separately.
+        require(ExecutionSessionRegistry.get(instanceId) == umlSession, "Docker session changed");
+        BridgeClient.Result before = bridge.feature("STATUS", "docker-engine");
+        require(before.accepted(), "unable to verify Docker before repeated START");
+        GuestFeatureStatus running = GuestFeatureStatus.parse(before.payload());
+        require("docker-engine".equals(running.profile()) && running.ready(), "Docker not ready before repeated START");
+        BridgeClient.Result repeated = bridge.feature("START", "docker-engine");
+        require(repeated.accepted(), "idempotent Docker START was rejected");
+        GuestFeatureStatus repeatedStatus = GuestFeatureStatus.parse(repeated.payload());
+        require("docker-engine".equals(repeatedStatus.profile()) && repeatedStatus.ready()
+                        && running.generation().equals(repeatedStatus.generation())
+                        && ExecutionSessionRegistry.get(instanceId) == umlSession,
+                "idempotent Docker START changed the job, boot or ready state");
+        clickDocker(ui, "刷新状态");
+        awaitDocker(ui, 60_000L, State.READY);
+        evidence.put("start_idempotent_path", "authenticated_bridge_then_ui_refresh");
         evidence.put("start_idempotent", true);
 
         // Runtime facts through the same session bridge (diagnostic depth).
@@ -1953,17 +1828,14 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 "pinned digest not present after FEATURE registry pull: " + digestRes);
         evidence.put("registry_digest", "docker.io/library/alpine@sha256:24bb3511");
 
-        // Exercise STOP -> START -> CANCEL safe control transitions on UI.
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "停止", W0204_UI_TIMEOUT_MS);
-        String stoppedStatus = w0204AwaitStatusContains(ui, "状态：installed", 60_000L);
-        require(stoppedStatus != null, "online feature STOP did not return to installed");
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
-        String restartedStatus = w0204AwaitStatusContains(ui, "状态：ready", 300_000L);
-        require(restartedStatus != null, "online feature re-START did not return to ready");
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "取消任务", W0204_UI_TIMEOUT_MS);
-        SystemClock.sleep(1_500L);
-        require(w0204AwaitStatusContains(ui, "状态：", 30_000L) != null,
-                "feature card vanished or crashed after CANCEL");
+        // Cancel while the job is running, then require an actual successful restart.
+        clickDocker(ui, "停止");
+        awaitDocker(ui, 60_000L, State.STOPPED);
+        clickDocker(ui, "启动");
+        clickDocker(ui, "取消任务");
+        evidence.put("cancelled_status", awaitDocker(ui, 90_000L, State.CANCELLED).rendered());
+        clickDocker(ui, "启动");
+        evidence.put("restarted_status", awaitDocker(ui, 300_000L, State.READY).rendered());
         evidence.put("stop_start_cancel_cycle", true);
 
         w0204StopViaDetailUi(target, ui, store, instanceId, "w0204_feature_ui_stop");
@@ -2005,12 +1877,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
         require(live != null, "offline leg missing LiveSession");
         ensureBridgeReady(umlSession, inst.bridgeToken());
 
-        // 1. Open feature control plane and STOP feature (bridge-local control works offline).
+        // A new boot invalidates the previous runtime proof. A stopped service has no
+        // Stop action. Exercise that action below after the real offline workload.
         w0204OpenFeaturesViaDetailUi(target, ui, instanceId, evidence);
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "停止", W0204_UI_TIMEOUT_MS);
-        String stoppedStatus = w0204AwaitStatusContains(ui, "状态：installed", 60_000L);
-        require(stoppedStatus != null, "feature stop did not settle");
-        evidence.put("offline_feature_stop", stoppedStatus.replace("\n", "|"));
+        evidence.put("instance_id", instanceId);
+        W0204FlutterEvidence initial = awaitDocker(ui, W0204_UI_TIMEOUT_MS,
+                State.INSTALLED, State.ACTIVE, State.STOPPED, State.READY);
+        if (initial.state() == State.ACTIVE || initial.state() == State.READY) {
+            clickDocker(ui, "停止");
+            awaitDocker(ui, 60_000L, State.STOPPED);
+        }
 
         // 2. Offline honesty: with Wi-Fi down, the default signed sources must
         // fail closed (no silent unauthenticated fallback), while the locally
@@ -2055,11 +1931,14 @@ public final class W0105FullValidationProbe extends Instrumentation {
         evidence.put("offline_workload", "digest-image run+limits+volume ok (offline)");
         evidence.put("volume_sha", volSha);
 
-        // 4. Accurate offline START failure: the product path stops at
-        // the container DNS/TLS boundary and the card reports it without crashing.
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
-        String failedStatus = w0204AwaitStatusContains(ui, "状态：failed", 240_000L);
-        require(failedStatus != null, "offline START did not surface the expected failure");
+        clickDocker(ui, "刷新状态");
+        awaitDocker(ui, W0204_UI_TIMEOUT_MS, State.ACTIVE, State.READY);
+        clickDocker(ui, "停止");
+        evidence.put("offline_feature_stop", awaitDocker(ui, 60_000L, State.STOPPED).rendered());
+
+        // The product START must now fail specifically at the network boundary.
+        clickDocker(ui, "启动");
+        String failedStatus = awaitDocker(ui, 240_000L, State.FAILED).rendered();
         require(failedStatus.contains("container-network-failed"),
                 "offline START failed for the wrong reason: " + failedStatus);
         evidence.put("offline_failed_status", failedStatus.replace("\n", "|"));
@@ -2105,15 +1984,26 @@ public final class W0105FullValidationProbe extends Instrumentation {
         UmlInstanceLauncher.Session firstSession =
                 w0204OpenDetailAndStartUi(target, ui, store, instanceId, "w0204_recovery");
 
-        // 1. Recover the failed feature via reinstall/retry, then start and verify ready.
+        // profilectl reconciles a failed but installed service on a new boot.
+        // Accept that path only for the same instance and the verified offline failure.
+        org.json.JSONObject offline = new org.json.JSONObject(new String(Files.readAllBytes(
+                w0204EvidenceDir(target).resolve("w0204_offline_leg.json")), StandardCharsets.UTF_8));
+        require(instanceId.equals(offline.getString("instance_id"))
+                        && expectedVolSha.equals(offline.getString("volume_sha"))
+                        && offline.getString("offline_failed_status").contains("container-network-failed"),
+                "recovery requires the matching offline Docker failure");
         w0204OpenFeaturesViaDetailUi(target, ui, instanceId, evidence);
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "清理并重试安装", W0204_UI_TIMEOUT_MS);
+        W0204FlutterEvidence retry = awaitDocker(ui, W0204_UI_TIMEOUT_MS,
+                State.FAILED, State.ACTIVE, State.STOPPED);
         reportStage("w0204_recovery_feature_retry");
-        String retryInstalled = w0204AwaitStatusContains(ui, "状态：installed", 600_000L, true);
-        require(retryInstalled != null, "feature did not reach installed after cleanup retry");
-        W0204UiDriver.clickCardAction(ui.device, W0204_DOCKER_CARD_TITLE, "启动", W0204_UI_TIMEOUT_MS);
-        String readyStatus = w0204AwaitStatusContains(ui, "状态：ready", 600_000L, true);
-        require(readyStatus != null, "feature did not return to ready after retry start");
+        evidence.put("recovery_initial_status", retry.rendered());
+        if (retry.state() == State.FAILED) {
+            require(retry.status().contains("container-network-failed"), "unexpected Docker failure");
+            clickDocker(ui, "重试安装");
+            awaitDocker(ui, 600_000L, State.INSTALLED, State.ACTIVE, State.STOPPED);
+        }
+        clickDocker(ui, "启动");
+        String readyStatus = awaitDocker(ui, 600_000L, State.READY).rendered();
         evidence.put("feature_retry_status", readyStatus.replace("\n", "|"));
 
         // 2. UI stop of the whole instance from the detail screen.
@@ -2134,7 +2024,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
         // 4. UI start of the same volume (ASSEMBLED_REBOOT without seed).
         w0204OpenDetailActivity(target, ui, instanceId);
-        W0204UiDriver.clickText(ui.device, "开机", 30_000L);
+        W0204UiDriver.click(ui.device, "启动实例", W0204_UI_TIMEOUT_MS);
         reportStage("w0204_recovery_reboot");
         long bootDeadline = SystemClock.elapsedRealtime() + 600_000L;
         ExecutionSession bootSession = null;
@@ -2165,15 +2055,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
         // 5. Real terminal typing again, then verify Docker and the volume
         // payload survived on the same root disk.
-        SystemClock.sleep(2_000L);
-        androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
-                ui.device,
-                androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
-                W0204_UI_TIMEOUT_MS);
-        if (terminal != null) {
-            terminal.click();
-            SystemClock.sleep(600L);
-        }
+        focusTerminal(ui, bootLive);
         final StringBuilder cap2 = new StringBuilder();
         final CountDownLatch latch2 = new CountDownLatch(1);
         bootLive.setOutputListener(chunk -> {
@@ -2424,148 +2306,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
         List<String> before = w0204ListInstanceIds(storeDir);
         evidence.put("instances_before", before.size());
 
-        Intent main = new Intent(target, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        target.startActivity(main);
-        W0204UiDriver.dismissPermissionDialogs(ui.device, 6);
-        long tabDeadline = SystemClock.elapsedRealtime() + W0204_UI_TIMEOUT_MS;
-        while (SystemClock.elapsedRealtime() < tabDeadline) {
-            try {
-                if (ui.device.findObject(androidx.test.uiautomator.By.text("发行版")) != null) {
-                    break;
-                }
-            } catch (androidx.test.uiautomator.StaleObjectException ignored) {
-            }
-            W0204UiDriver.dismissPermissionDialogs(ui.device, 1);
-            SystemClock.sleep(500L);
-        }
-        W0204UiDriver.clickText(ui.device, "发行版", W0204_UI_TIMEOUT_MS);
-        W0204UiDriver.clickText(ui.device, "Ubuntu", W0204_UI_TIMEOUT_MS);
-        SystemClock.sleep(900L);
-        W0204UiDriver.clickChildByText(
-                W0204UiDriver.cardScope(ui.device, "Ubuntu", W0204_CREATE_CTA, W0204_UI_TIMEOUT_MS),
-                W0204_CREATE_CTA);
-        require(W0204UiDriver.awaitTextContains(ui.device, "新建实例", W0204_UI_TIMEOUT_MS) != null,
-                "ubuntu wizard did not open");
-        shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-open"));
-
-        for (String step : new String[]{"存储与挂载", "网络与镜像源", "硬件配额分配"}) {
-            require(W0204UiDriver.awaitTextContains(ui.device, step, W0204_UI_TIMEOUT_MS) != null,
-                    "wizard step not visible: " + step);
-            if ("网络与镜像源".equals(step)) {
-                SystemClock.sleep(600L);
-                androidx.test.uiautomator.UiObject2 officialChip = null;
-                long chipDeadline = SystemClock.elapsedRealtime() + 25_000L;
-                int attempt = 0;
-                while (SystemClock.elapsedRealtime() < chipDeadline) {
-                    try {
-                        officialChip = ui.device.findObject(
-                                androidx.test.uiautomator.By.textContains("官方上游默认源"));
-                        if (officialChip != null) {
-                            officialChip.click();
-                            break;
-                        }
-                        if (attempt < 2) {
-                            androidx.test.uiautomator.UiObject2 container =
-                                    W0204UiDriver.scrollContainerOf(ui.device, "包管理器镜像软件源");
-                            if (container == null) {
-                                container = W0204UiDriver.scrollContainerOf(ui.device, "网络看板与镜像软件源");
-                            }
-                            if (container != null) {
-                                container.scroll(androidx.test.uiautomator.Direction.DOWN, 0.85f);
-                            } else {
-                                W0204UiDriver.swipeUp(ui.device);
-                            }
-                        } else {
-                            W0204UiDriver.scrollTargetIntoViewViaA11y(
-                                    this, "包管理器镜像软件源", "官方上游默认源");
-                        }
-                        attempt++;
-                    } catch (androidx.test.uiautomator.StaleObjectException ignored) {
-                    }
-                    SystemClock.sleep(500L);
-                }
-                require(officialChip != null, "official mirror chip missing in Ubuntu wizard");
-                long previewDeadline = SystemClock.elapsedRealtime() + 6_000L;
-                boolean switched = false;
-                while (SystemClock.elapsedRealtime() < previewDeadline) {
-                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
-                    boolean hasUbuntu = vis.stream().anyMatch(t -> t.contains("ports.ubuntu.com"));
-                    boolean hasDebian = vis.stream().anyMatch(t -> t.contains("deb.debian.org"));
-                    boolean hasAliyun = vis.stream().anyMatch(t -> t.contains("mirrors.aliyun.com"));
-                    if (hasUbuntu && !hasDebian && !hasAliyun) {
-                        switched = true;
-                        break;
-                    }
-                    SystemClock.sleep(300L);
-                }
-                if (!switched) {
-                    W0204UiDriver.clickIfPresent(
-                            ui.device, androidx.test.uiautomator.By.textContains("官方上游默认源"));
-                    SystemClock.sleep(600L);
-                    List<String> vis = W0204UiDriver.visibleTexts(ui.device, 80);
-                    switched = vis.stream().anyMatch(t -> t.contains("ports.ubuntu.com"))
-                            && vis.stream().noneMatch(t -> t.contains("deb.debian.org"))
-                            && vis.stream().noneMatch(t -> t.contains("mirrors.aliyun.com"));
-                }
-                require(switched, "Ubuntu mirror preview did not isolate ports.ubuntu.com: "
-                        + W0204UiDriver.visibleTexts(ui.device, 80));
-                evidence.put("mirror_source_selected", "OFFICIAL");
-                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-network"));
-            }
-            if ("硬件配额分配".equals(step)) {
-                ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight umlPreflight =
-                        StandaloneUmlPreflightProbe.forAndroid(
-                                target,
-                                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-                                "ubuntu",
-                                false).probe();
-                require(umlPreflight.status()
-                                == ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
-                        "Ubuntu UML preflight not READY: " + umlPreflight.detail());
-                evidence.put("wizard_uml_preflight_status", umlPreflight.status().name());
-                evidence.put("wizard_uml_preflight_detail", umlPreflight.detail());
-                w0204RequireDefaultSmpVcpus(ui);
-                shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-wizard-hardware"));
-            }
-            androidx.test.uiautomator.UiObject2 next = W0204UiDriver.awaitText(ui.device, "下一步", 20_000L);
-            require(next != null, "下一步 missing on step: " + step);
-            next.click();
-            SystemClock.sleep(600L);
-        }
-
-        require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
-                "startup step not visible");
-        W0204UiDriver.requireWizardStrategySelected(
-                ui.device, FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, W0204_UI_TIMEOUT_MS);
-        evidence.put("uml_strategy_selected", true);
-        androidx.test.uiautomator.UiObject2 draft =
-                W0204UiDriver.tryScrollToText(ui.device, "root", 15_000L);
-        boolean setViaA11y = false;
-        if (draft != null) {
-            try {
-                draft.setText(W0204_USERNAME);
-                SystemClock.sleep(300L);
-                CharSequence applied = draft.getText();
-                setViaA11y = W0204_USERNAME.equals(applied == null ? null : applied.toString());
-            } catch (UnsupportedOperationException | androidx.test.uiautomator.StaleObjectException ignored) {
-                setViaA11y = false;
-            }
-        }
-        if (!setViaA11y) {
-            W0204UiDriver.scrollToAndClickText(
-                    ui.device, "Linux 用户与主机名", "Linux 用户名", 30_000L);
-            SystemClock.sleep(400L);
-            for (int i = 0; i < 4; i++) {
-                ui.device.pressKeyCode(android.view.KeyEvent.KEYCODE_DEL);
-            }
-            W0204UiDriver.typeText(this, W0204_USERNAME);
-        }
-        SystemClock.sleep(300L);
-        require(W0204UiDriver.awaitTextContains(ui.device, "立即创建", 30_000L) != null,
-                "立即创建 missing on startup step");
+        configureUmlWizard(target, ui, "ubuntu", "Ubuntu", evidence, shots, shotsDir);
         long tCreateStart = SystemClock.elapsedRealtime();
-        W0204UiDriver.clickTextContains(ui.device, "立即创建", 20_000L);
+        W0204UiDriver.click(ui.device, "确认部署", W0204_UI_TIMEOUT_MS);
         reportStage("w0205_wizard_creating");
 
         long createDeadline = SystemClock.elapsedRealtime() + 900_000L;
@@ -2574,6 +2317,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             List<String> now = w0204ListInstanceIds(storeDir);
             List<String> added = new ArrayList<>(now);
             added.removeAll(before);
+            require(added.size() <= 1, "Ubuntu wizard created multiple instances");
             if (!added.isEmpty()) {
                 createdId = added.get(0);
                 break;
@@ -2619,11 +2363,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
         out.putString("w0205_created_instance", createdId);
 
         try {
-            // Launch from real UI instance card.
-            W0204UiDriver.awaitText(ui.device, "实例", W0204_UI_TIMEOUT_MS);
-            androidx.test.uiautomator.UiObject2 launchBtn =
-                    W0204UiDriver.awaitDescContains(ui.device, "：启动", W0204_UI_TIMEOUT_MS);
-            require(launchBtn != null, "Ubuntu instance launch button missing");
+            w0204OpenDetailActivity(target, ui, createdId);
+            UiObject2 launchBtn = W0204UiDriver.requireNode(ui.device,
+                    W0204UiDriver.button("启动实例"), W0204_UI_TIMEOUT_MS);
             long tLaunch = SystemClock.elapsedRealtime();
             launchBtn.click();
             reportStage("w0205_ubuntu_first_boot");
@@ -2727,15 +2469,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             evidence.put("bridge_auth_verified", true);
 
             // Real IME typing on ModernTerminalView.
-            SystemClock.sleep(2_000L);
-            androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
-                    ui.device,
-                    androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
-                    W0204_UI_TIMEOUT_MS);
-            if (terminal != null) {
-                terminal.click();
-                SystemClock.sleep(600L);
-            }
+            focusTerminal(ui, live);
             final StringBuilder typedCap = new StringBuilder();
             final CountDownLatch typedLatch = new CountDownLatch(1);
             live.setOutputListener(chunk -> {
@@ -2878,10 +2612,16 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
             // Open detail UI, verify honest capability projection (no unverified container/desktop button enabled), then stop.
             w0204OpenDetailActivity(target, ui, createdId);
-            androidx.test.uiautomator.UiObject2 detailEntry = W0204UiDriver.awaitRes(
-                    ui.device, target.getPackageName(), "btn_detail_desktop", W0204_UI_TIMEOUT_MS);
-            require(detailEntry != null && !detailEntry.isEnabled(),
-                    "Ubuntu UML detail screen unexpectedly enabled unverified feature/desktop control");
+            W0204UiDriver.requireNode(ui.device, W0204UiDriver.button("续接原生终端"), W0204_UI_TIMEOUT_MS);
+            require(W0204UiDriver.await(ui.device, W0204UiDriver.button("桌面"), 500L) == null,
+                    "Ubuntu UML detail exposed an unverified desktop");
+            featureEntry(ui).click();
+            requireUmlFeatureBoundary(ui);
+            W0204FlutterEvidence unsupported = awaitDocker(ui, W0204_UI_TIMEOUT_MS, State.UNSUPPORTED);
+            require(W0204UiDriver.await(ui.device, By.clickable(true).enabled(true)
+                    .hasAncestor(By.res(W0204_DOCKER_PANEL)), 500L) == null,
+                    "unsupported Ubuntu UML Docker panel exposed actions");
+            evidence.put("docker_projection", unsupported.status());
             evidence.put("honest_feature_projection_disabled", true);
             shots.add(W0204UiDriver.screenshot(ui.device, shotsDir, "w0205-instance-detail"));
 
@@ -3477,7 +3217,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
     }
 
     private String w0207CreateArchViaWizard(Context target, UiDeviceRef ui, Path storeDir) throws Exception {
-        return createDistroViaWizard(target, ui, storeDir, W0207_DISTRO_CARD, "Arch");
+        return createDistroViaWizard(target, ui, storeDir, "arch", W0207_DISTRO_CARD, "Arch");
     }
 
     /**
@@ -3550,7 +3290,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
         try {
             reportStage(profile.stagePrefix() + distroId + "_wizard");
             long createStart = SystemClock.elapsedRealtime();
-            originalId = createDistroViaWizard(target, ui, storeDir, profile.distroCard(), display);
+            originalId = createDistroViaWizard(target, ui, storeDir, distroId, profile.distroCard(), display);
             InstanceLifecycle.Instance original = store.load(originalId);
             require(distroId.equals(original.distro().id()) && gate.version().equals(original.distro().version()),
                     "wizard selected the wrong " + display + " flavor: created " + original.distro().id()
@@ -3801,41 +3541,11 @@ public final class W0105FullValidationProbe extends Instrumentation {
      * {@code label} only shapes diagnostics so a failure names the distro under test.
      */
     private String createDistroViaWizard(
-            Context target, UiDeviceRef ui, Path storeDir, String distroCard, String label) throws Exception {
+            Context target, UiDeviceRef ui, Path storeDir, String distroId, String distroCard, String label)
+            throws Exception {
         List<String> before = w0204ListInstanceIds(storeDir);
-        W0204UiDriver.wakeAndUnlockDevice(ui.device);
-        target.startActivity(new Intent(target, MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
-        W0204UiDriver.dismissPermissionDialogs(ui.device, 6);
-        W0204UiDriver.clickText(ui.device, "发行版", W0204_UI_TIMEOUT_MS);
-        // The distros card uses the UI3-03 brand table name, which is shorter than the manifest.
-        W0204UiDriver.clickText(ui.device, distroCard, W0204_UI_TIMEOUT_MS);
-        W0204UiDriver.clickChildByText(
-                W0204UiDriver.cardScope(ui.device, distroCard, W0204_CREATE_CTA, W0204_UI_TIMEOUT_MS),
-                W0204_CREATE_CTA);
-        require(W0204UiDriver.awaitTextContains(ui.device, "新建实例", W0204_UI_TIMEOUT_MS) != null,
-                label + " creation wizard did not open");
-        for (String step : List.of("存储与挂载", "网络与镜像源", "硬件配额分配")) {
-            require(W0204UiDriver.awaitTextContains(ui.device, step, W0204_UI_TIMEOUT_MS) != null,
-                    label + " wizard step missing: " + step);
-            if ("网络与镜像源".equals(step)) {
-                W0204UiDriver.scrollToAndClickTextContains(ui.device, "官方上游默认源", 25_000L);
-            }
-            if ("硬件配额分配".equals(step)) {
-                w0204EnsureVcpuAtLeastTwo(ui);
-                lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
-            }
-            W0204UiDriver.clickText(ui.device, "下一步", 20_000L);
-            SystemClock.sleep(600L);
-        }
-        require(W0204UiDriver.awaitTextContains(ui.device, "启动任务与部署", W0204_UI_TIMEOUT_MS) != null,
-                label + " wizard startup step missing");
-        W0204UiDriver.selectWizardStrategy(
-                ui.device, FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL, W0204_UI_TIMEOUT_MS);
-        androidx.test.uiautomator.UiObject2 username = W0204UiDriver.tryScrollToText(ui.device, "root", 15_000L);
-        require(username != null, label + " wizard username input missing");
-        username.setText(W0204_USERNAME);
-        W0204UiDriver.clickTextContains(ui.device, "立即创建", 20_000L);
+        configureUmlWizard(target, ui, distroId, distroCard, null, null, null);
+        W0204UiDriver.click(ui.device, "确认部署", W0204_UI_TIMEOUT_MS);
         long deadline = SystemClock.elapsedRealtime() + 480_000L;
         while (SystemClock.elapsedRealtime() < deadline) {
             List<String> added = w0204ListInstanceIds(storeDir);
@@ -4042,15 +3752,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             out.putLong("w0205_reboot_prompt_ms", rebootPromptMs);
 
             // Terminal echo after seedless reboot.
-            SystemClock.sleep(1_500L);
-            androidx.test.uiautomator.UiObject2 terminal = W0204UiDriver.await(
-                    ui.device,
-                    androidx.test.uiautomator.By.clazz("io.github.nyzeep.orchestella.ModernTerminalView"),
-                    W0204_UI_TIMEOUT_MS);
-            if (terminal != null) {
-                terminal.click();
-                SystemClock.sleep(500L);
-            }
+            focusTerminal(ui, live);
             final StringBuilder cap = new StringBuilder();
             final CountDownLatch latch = new CountDownLatch(1);
             live.setOutputListener(chunk -> {
@@ -5146,52 +4848,35 @@ public final class W0105FullValidationProbe extends Instrumentation {
         }
     }
 
-    /** Reads the current card status text (状态：… line) from a feature card scope. */
-    private static String w0204CardStatus(androidx.test.uiautomator.UiObject2 scope) {
-        androidx.test.uiautomator.UiObject2 status =
-                W0204UiDriver.findDescendantByTextContains(scope, "状态：");
-        return status == null ? "" : status.getText();
+    private static void clickDocker(UiDeviceRef ui, String action) {
+        W0204UiDriver.clickInPanel(ui.device, W0204_DOCKER_PANEL, action, W0204_UI_TIMEOUT_MS);
+        if (action.equals("安装") || action.equals("重试安装") || action.equals("停止")) {
+            String confirm = action.equals("停止") ? "停止" : "安装";
+            W0204UiDriver.requireNode(ui.device, By.desc(confirm + " Docker Engine"), W0204_UI_TIMEOUT_MS);
+            W0204UiDriver.click(ui.device, confirm, W0204_UI_TIMEOUT_MS);
+        }
     }
 
-    /**
-     * Polls the Docker feature card until its status contains {@code fragment};
-     * null on timeout. The card scope is re-resolved on every poll because
-     * Compose recomposition invalidates cached UiObject2 references.
-     */
-    private String w0204AwaitStatusContains(UiDeviceRef ui, String fragment, long timeoutMs) {
-        return w0204AwaitStatusContains(ui, fragment, timeoutMs, !fragment.contains("failed"));
-    }
-
-    private String w0204AwaitStatusContains(
-            UiDeviceRef ui, String fragment, long timeoutMs, boolean failFastOnFailed) {
+    private static W0204FlutterEvidence awaitDocker(UiDeviceRef ui, long timeoutMs, State... expected) {
+        Set<State> accepted = Set.of(expected);
         long deadline = SystemClock.elapsedRealtime() + timeoutMs;
-        boolean sawNonFailed = false;
-        String lastObserved = "";
+        List<String> last = List.of();
+        boolean progressed = false;
         while (SystemClock.elapsedRealtime() < deadline) {
             try {
-                androidx.test.uiautomator.UiObject2 scope = W0204UiDriver.statusScope(
-                        ui.device, W0204_DOCKER_CARD_TITLE, 5_000L);
-                String status = w0204CardStatus(scope);
-                if (status != null && !status.isEmpty()) {
-                    lastObserved = status;
-                    if (!status.contains("状态：failed")) {
-                        sawNonFailed = true;
-                    }
-                    if (status.contains(fragment)) {
-                        return status;
-                    }
-                    if (failFastOnFailed && sawNonFailed && status.contains("状态：failed")) {
-                        throw new AssertionError(
-                                "feature entered failed state while awaiting '" + fragment + "': " + status);
-                    }
+                last = W0204UiDriver.panelLabels(ui.device, W0204_DOCKER_PANEL);
+                W0204FlutterEvidence current = W0204FlutterEvidence.read(last);
+                if (accepted.contains(current.state())) return current;
+                if (current.state() == State.UNSUPPORTED || (progressed && current.state() == State.FAILED)) {
+                    throw new AssertionError("Docker did not reach " + accepted + ": " + current.status());
                 }
-            } catch (IllegalStateException stale) {
-                // The card tree is mid-recomposition; keep polling.
+                if (!last.isEmpty() && current.state() != State.FAILED) progressed = true;
+            } catch (StaleObjectException stale) {
+                // A refresh can replace every node in the card.
             }
-            SystemClock.sleep(2_000L);
+            SystemClock.sleep(1_000L);
         }
-        throw new AssertionError(
-                "timed out awaiting '" + fragment + "'; lastObserved=" + lastObserved);
+        throw new AssertionError("Docker timed out awaiting " + accepted + ", last card: " + last);
     }
 
     /** Re-authenticates the bridge only when the session is not already ready. */
