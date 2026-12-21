@@ -11,7 +11,18 @@ final class TerminalProjectShell {
                     command -v "$tool" >/dev/null || { echo OE_PROJECT:ETOOLS; exit 1; }
                 done
                 echo OE_PROJECT:LOAD
-                script=$(dd bs=%LENGTH% iflag=fullblock count=1 status=none | base64 -d) || exit 1
+                exec 3>&1
+                script=$(
+                    pos=0
+                    while [ "$pos" -lt %LENGTH% ]; do
+                        if [ "$pos" -gt 0 ]; then echo "OE_PROJECT:PART $pos" >&3 || exit 1; fi
+                        width=$((%LENGTH%-pos))
+                        if [ "$width" -gt %UPLOAD% ]; then width=%UPLOAD%; fi
+                        dd bs="$width" iflag=fullblock count=1 status=none || exit 1
+                        pos=$((pos+width))
+                    done | base64 -d
+                ) || exit 1
+                exec 3>&-
                 hash=$(printf %s "$script" | sha256sum) || exit 1
                 [ "${hash%% *}" = %SUM% ] || exit 1
                 exec /bin/sh -c "$script" sh "$1"
@@ -175,7 +186,7 @@ final class TerminalProjectShell {
                 # reads, so accumulate exactly one window before granting more credit.
                 while [ "$pos" -lt "$size" ]; do
                     width=$((size-pos))
-                    if [ "$width" -gt %WINDOW% ]; then width=%WINDOW%; fi
+                    if [ "$width" -gt %UPLOAD% ]; then width=%UPLOAD%; fi
                     reply "NEXT $pos" || exit 1
                     dd bs="$width" count=1 iflag=fullblock status=none || fail IO
                     pos=$((pos+width))

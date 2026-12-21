@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
 import java.io.BufferedInputStream;
+import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -13,7 +14,10 @@ import java.security.NoSuchAlgorithmException;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Timer;
+import java.util.TimerTask;
 import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 /** One bounded project per private PTY. ProjectRules validates both sides of this adapter. */
@@ -21,6 +25,9 @@ final class TerminalProjectProtocol {
     // At most 32 full 4 KiB mux frames in flight, out of 128 shared writer slots
     // and 256 receive slots per child. Never queue a whole project on the hub.
     static final int WINDOW = 128 * 1024;
+    // UML ttyS1 can stop accepting input after N_TTY throttles at ~4 KiB.
+    // The guest must consume each burst before the next one, including the loader.
+    static final int UML_WINDOW = 2048;
     private static final int MAX_PATH = ProjectRules.DEPTH * 61 - 1;
     private static final int MAX_PACKET = ProjectRules.TOTAL + ProjectRules.COUNT * (8 + MAX_PATH);
     private static final String PREFIX = "OE_PROJECT:";
@@ -40,18 +47,49 @@ final class TerminalProjectProtocol {
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/sh -s -- /mnt 2>/dev/null; fi; "
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -ISBu -c \"$1\" /mnt 2>/dev/null' sh '"
             + "import base64,hashlib,sys; print(\"\\nOE_PROJECT:\"+\"BOOT\"); "
-            + "code=base64.b64decode(sys.stdin.buffer.read(%LENGTH%),validate=True); "
+            + "n=%LENGTH%; w=%UPLOAD%; "
+            + "part=lambda p: (print(\"OE_PROJECT:PART \"+str(p)) if p else None) "
+            + "or sys.stdin.buffer.read(min(w,n-p)); "
+            + "code=base64.b64decode(b\"\".join(part(p) for p in range(0,n,w)),validate=True); "
             + "hashlib.sha256(code).hexdigest()==\"%SUM%\" or sys.exit(1); exec(code)'\r";
 
     private final DataInputStream input;
     private final OutputStream output;
     private final BooleanSupplier current;
+    private final int uploadWindow;
+    private volatile long progress = System.nanoTime();
+    private volatile boolean timedOut;
     private int remaining = 16384;
 
     TerminalProjectProtocol(InputStream input, OutputStream output, BooleanSupplier current) {
+        this(input, output, current, false);
+    }
+
+    TerminalProjectProtocol(InputStream input, OutputStream output, BooleanSupplier current, boolean uml) {
         this.input = new DataInputStream(new BufferedInputStream(input));
         this.output = output;
         this.current = current;
+        this.uploadWindow = uml ? UML_WINDOW : WINDOW;
+    }
+
+    // A lost serial wakeup may leave a blocking read with no EOF. Close only
+    // this private child. Never replay an unconfirmed PUT or PUBLISH.
+    Closeable watchStall(long idleMillis, Runnable closeChild) {
+        Timer timer = new Timer("project-pty-timeout", true);
+        timer.schedule(new TimerTask() {
+            @Override public void run() {
+                if (System.nanoTime() - progress >= TimeUnit.MILLISECONDS.toNanos(idleMillis)) {
+                    timedOut = true;
+                    cancel();
+                    closeChild.run();
+                }
+            }
+        }, idleMillis, Math.min(idleMillis, 5000L));
+        return timer::cancel;
+    }
+
+    boolean timedOut() {
+        return timedOut;
     }
 
     void publish(String name, Map<String, byte[]> entries) throws IOException {
@@ -104,7 +142,7 @@ final class TerminalProjectProtocol {
         private int sent;
 
         Sender(int size) {
-            block = ByteBuffer.allocate(Math.min(WINDOW, size));
+            block = ByteBuffer.allocate(Math.min(uploadWindow, size));
         }
 
         void append(byte[] bytes) throws IOException {
@@ -174,9 +212,10 @@ final class TerminalProjectProtocol {
     }
 
     private void begin(String method, String name, String meta) throws IOException {
-        byte[] code = TerminalProjectGuest.PROGRAM.getBytes(US_ASCII);
+        String width = Integer.toString(uploadWindow);
+        byte[] code = TerminalProjectGuest.PROGRAM.replace("%UPLOAD%", width).getBytes(US_ASCII);
         String program = Base64.getEncoder().encodeToString(code);
-        send(PREPARE.replace("%LENGTH%", Integer.toString(program.length()))
+        send(PREPARE.replace("%UPLOAD%", width).replace("%LENGTH%", Integer.toString(program.length()))
                 .replace("%SUM%", digest(code)));
         String boot;
         do {
@@ -184,15 +223,21 @@ final class TerminalProjectProtocol {
             // larger lines only until BOOT/SHELL, still within 16 KiB in total.
             boot = line(4096);
         } while (!boot.equals(PREFIX + "BOOT") && !boot.equals(PREFIX + "SHELL"));
-        remaining = 16384; // Control lines only. Binary data has its own exact byte budget.
+        // Keep the login bound separate. A full UML upload needs over 4,096
+        // strictly ordered NEXT lines, each at most 25 bytes including CRLF.
+        remaining = 16384 + 32 * ((MAX_PACKET + uploadWindow - 1) / uploadWindow);
         if (boot.equals(PREFIX + "SHELL")) {
-            code = TerminalProjectShell.PROGRAM.trim().getBytes(US_ASCII);
+            code = TerminalProjectShell.PROGRAM.trim().replace("%UPLOAD%", width).getBytes(US_ASCII);
             program = Base64.getEncoder().encodeToString(code);
-            send(TerminalProjectShell.LOADER.replace("%LENGTH%", Integer.toString(program.length()))
+            send(TerminalProjectShell.LOADER.replace("%UPLOAD%", width)
+                    .replace("%LENGTH%", Integer.toString(program.length()))
                     .replace("%SUM%", digest(code)));
             expect("LOAD");
         }
-        send(program);
+        for (int pos = 0; pos < program.length(); pos += uploadWindow) {
+            if (pos != 0) expect("PART " + pos);
+            send(program.substring(pos, Math.min(program.length(), pos + uploadWindow)));
+        }
         expect("READY");
         String request = method + " " + name;
         // Bind the byte count too. A damaged count must fail before either peer
@@ -211,7 +256,8 @@ final class TerminalProjectProtocol {
     }
 
     private void checkCurrent() throws IOException {
-        if (Thread.currentThread().isInterrupted() || !current.getAsBoolean()) throw new ProjectProblem(CHANGED);
+        if (timedOut || Thread.currentThread().isInterrupted() || !current.getAsBoolean()) throw new ProjectProblem(CHANGED);
+        progress = System.nanoTime();
     }
 
     private void send(String text) throws IOException {
