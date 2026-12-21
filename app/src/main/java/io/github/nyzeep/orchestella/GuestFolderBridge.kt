@@ -1,23 +1,25 @@
 package io.github.nyzeep.orchestella
 
 import java.io.BufferedInputStream
+import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.file.FileAlreadyExistsException
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.zip.CRC32
 
-/** One foreground terminal, one read-only directory, no TCP listener or stored access token.
- * The client can request only a listing or the current bytes of a document. */
+/** One foreground terminal and one directory. No TCP listener or stored access token.
+ * The optional create capability is supplied only after separate user consent. */
 internal class GuestFolderBridge(
     source: InputStream,
     sink: OutputStream,
     private val check: () -> Unit,
 ) {
-    private val input = BufferedInputStream(source)
+    private val input = DataInputStream(BufferedInputStream(source))
     private val out = DataOutputStream(sink)
 
     fun start(): String {
@@ -67,24 +69,89 @@ internal class GuestFolderBridge(
         throw IOException()
     }
 
+    private fun reply(code: Int) {
+        check()
+        out.writeInt(code)
+        out.flush()
+    }
+
+    /** Receive the whole bounded upload before touching SAF. Each positive reply grants
+     * exactly one row, then the sender must explicitly commit the checked transfer. */
+    private fun receive(path: String, size: Int, digest: String): ByteArray? {
+        val bytes = ByteArray(size)
+        var ack = 1
+        for (offset in bytes.indices step FRAME) {
+            reply(ack++)
+            input.readFully(bytes, offset, minOf(FRAME, size - offset))
+        }
+        val hash = MessageDigest.getInstance("SHA-256")
+        hash.update(path.toByteArray())
+        hash.update(0)
+        if (Base64.getEncoder().encodeToString(hash.digest(bytes)) != digest) return null
+        reply(ack)
+        return when (line(16)) {
+            "OEF6:COMMIT" -> bytes
+            "OEF6:SKIP" -> null
+            else -> throw IOException()
+        }
+    }
+
     /** One block in flight bounds memory even when a Linux reader is paused. */
-    fun serve(open: (Boolean, String) -> InputStream) {
+    fun serve(create: ((String, ByteArray) -> Unit)? = null, open: (Boolean, String) -> InputStream) {
         val buf = ByteArray(FRAME)
         val header = ByteBuffer.wrap(buf)
+        var attempts = MAX_FILES
+        var remaining = MAX_TOTAL
         while (true) {
             check()
-            val request = line(8192).split(' ', limit = 3)
-            if (request.size != 3 || request[0] != "OEF6" || request[1] !in setOf("ls", "cat")) throw IOException()
+            val request = line(FRAME).split(' ', limit = 5)
+            if (request.size < 3 || request[0] != "OEF6") throw IOException()
+            val put = request[1] == "put"
+            if (put && request.size != 5 || !put && (request.size != 3 || request[1] !in setOf("ls", "cat"))) {
+                throw IOException()
+            }
             val raw = Base64.getDecoder().decode(request[2])
             val path = raw.decodeToString(throwOnInvalidSequence = true)
-            val source = try {
+            try {
                 PhoneFolder.components(path)
+                if (put && path.isEmpty()) throw IOException()
+            } catch (_: IOException) {
+                reply(-1)
+                continue
+            }
+            if (put) {
+                val size = request[3].toIntOrNull() ?: throw IOException()
+                if (create == null) {
+                    reply(READ_ONLY)
+                } else if (attempts <= 0 || size !in 0..minOf(MAX_FILE, remaining)) {
+                    reply(LIMIT)
+                } else {
+                    val bytes = receive(path, size, request[4])
+                    if (bytes == null) {
+                        reply(-1)
+                        continue
+                    }
+                    check()
+                    // Also charge failed provider calls: they can leave a new document.
+                    attempts--
+                    remaining -= size
+                    val status = try {
+                        create(path, bytes)
+                        0
+                    } catch (_: FileAlreadyExistsException) {
+                        EXISTS
+                    } catch (_: IOException) {
+                        UNVERIFIED
+                    }
+                    reply(status)
+                }
+                continue
+            }
+            val source = try {
                 check()
                 open(request[1] == "ls", path)
             } catch (_: IOException) {
-                check()
-                out.writeInt(-1)
-                out.flush()
+                reply(-1)
                 continue
             }
             source.use {
@@ -105,8 +172,7 @@ internal class GuestFolderBridge(
                     }
                 }
             }
-            out.writeInt(0)
-            out.flush()
+            reply(0)
         }
     }
 
@@ -114,28 +180,59 @@ internal class GuestFolderBridge(
         internal const val FRAME = 2048
         private const val HEADER = 8
         internal const val BODY = FRAME - HEADER
+        internal const val MAX_FILE = 4 * 1024 * 1024
+        internal const val MAX_TOTAL = 16 * 1024 * 1024
+        internal const val MAX_FILES = 32
+        private const val READ_ONLY = -2
+        private const val EXISTS = -3
+        private const val UNVERIFIED = -4
+        private const val LIMIT = -5
         private val AGENT = """
             import base64,os,select,signal,socket,struct,tempfile,zlib
             client = r'''#!/usr/bin/python3 -I
             import os,signal,socket,sys,struct
             signal.signal(signal.SIGPIPE,signal.SIG_DFL)
             args=sys.argv[1:]
-            if not (args and args[0] in ("ls","cat") and (len(args)==2 or args==["ls"])):
-                sys.exit("usage: phone ls [dir] | phone cat file")
-            path=args[1] if len(args)==2 else ""
+            if not (args and args[0] in ("ls","cat","put") and (len(args)==2 or args==["ls"])):
+                sys.exit("usage: phone ls [dir] | phone cat file | phone put NEW_FILE < local_file")
+            path=args[1].encode("utf-8") if len(args)==2 else b""
+            if len(path)>1440: sys.exit("path too long")
+            data=sys.stdin.buffer.read($MAX_FILE+1) if args[0]=="put" else b""
+            if len(data)>$MAX_FILE: sys.exit("maximum upload is 4 MiB")
+            errors={$READ_ONLY:"read-only share",$EXISTS:"name already exists",
+                $UNVERIFIED:"create unverified; check the destination before retrying",
+                $LIMIT:"share limit reached", -1:"unavailable file or directory"}
             with socket.socket(socket.AF_UNIX) as conn:
-                conn.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)),"pipe"))
-                conn.sendall(args[0].encode()+b" "+path.encode("utf-8"))
-                conn.shutdown(socket.SHUT_WR)
-                with conn.makefile("rb") as f:
-                    while True:
-                        size=struct.unpack("!i",f.read(4))[0]
-                        if size==0: break
-                        if not 0<size<=$BODY: sys.exit("unavailable file or directory")
-                        payload=f.read(size)
-                        if len(payload)!=size: sys.exit("incomplete data")
-                        sys.stdout.buffer.write(payload)
+                try:
+                    conn.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)),"pipe"))
+                    conn.sendall(struct.pack("!3sHI",args[0].encode(),len(path),len(data))+path)
+                    conn.sendall(data)
+                    with conn.makefile("rb") as f:
+                        while True:
+                            size=struct.unpack("!i",f.read(4))[0]
+                            if size==0: break
+                            if size in errors: sys.exit(errors[size])
+                            if not 0<size<=$BODY or args[0]=="put": raise ValueError()
+                            payload=f.read(size)
+                            if len(payload)!=size: raise ValueError()
+                            sys.stdout.buffer.write(payload)
+                except (OSError,ValueError,struct.error): sys.exit("share interrupted; check the destination")
             '''
+            def upload(conn,arg,data):
+                digest=hashlib.sha256(arg+b"\0"+data).digest()
+                print("OEF6 put",base64.b64encode(arg).decode(),len(data),base64.b64encode(digest).decode())
+                ack=1
+                for offset in range(0,len(data),$FRAME):
+                    status=struct.unpack("!i",exact(4))[0]
+                    if status<0: return status
+                    if status!=ack: raise ValueError()
+                    sys.stdout.buffer.write(data[offset:offset+$FRAME])
+                    ack+=1
+                status=struct.unpack("!i",exact(4))[0]
+                if status<0: return status
+                if status!=ack: raise ValueError()
+                print("OEF6:SKIP" if select.select([conn],[],[],0)[0] else "OEF6:COMMIT")
+                return struct.unpack("!i",exact(4))[0]
             def stop(*args): raise SystemExit(0)
             signal.signal(signal.SIGHUP,stop)
             signal.signal(signal.SIGTERM,stop)
@@ -153,9 +250,19 @@ internal class GuestFolderBridge(
                         conn.settimeout(15)
                         try:
                             with conn.makefile("rb") as request:
-                                command,sep,arg=request.read(4097).partition(b" ")
-                        except OSError: continue
-                        if not sep or command not in (b"ls",b"cat") or len(arg)>4092: continue
+                                command,n,size=struct.unpack("!3sHI",request.read(9))
+                                command=command.rstrip(b"\0")
+                                if command not in (b"ls",b"cat",b"put") or n>1440 or size>$MAX_FILE: continue
+                                arg=request.read(n)
+                                data=request.read(size)
+                                if len(arg)!=n or len(data)!=size: continue
+                                arg.decode("utf-8")
+                        except (OSError,ValueError,struct.error): continue
+                        if command==b"put":
+                            status=upload(conn,arg,data)
+                            try: conn.sendall(struct.pack("!i",status))
+                            except OSError: pass
+                            continue
                         print("OEF6",command.decode(),base64.b64encode(arg).decode())
                         while True:
                             header=exact(4)

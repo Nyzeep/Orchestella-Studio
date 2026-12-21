@@ -2,16 +2,20 @@ package io.github.nyzeep.orchestella
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
+import android.webkit.MimeTypeMap
 import java.io.IOException
 import java.io.InputStream
+import java.nio.file.FileAlreadyExistsException
 import java.util.Locale
 
-/** A live, read-only SAF view. Only resolve the requested chain, never build paths from document IDs. */
+/** A live SAF view. Only resolve the requested chain, never build paths from document IDs. */
 internal class PhoneFolder(
     private val resolver: ContentResolver,
     private val tree: Uri,
+    private val authorizeCreate: (() -> Unit)? = null,
     private val validate: () -> Unit,
 ) {
     data class Entry(val name: String, val directory: Boolean, val bytes: Long?, val uri: Uri)
@@ -29,13 +33,12 @@ internal class PhoneFolder(
         }
     }
 
-    private fun children(uri: Uri): List<Entry> {
+    private fun children(uri: Uri, knownIds: MutableSet<String> = hashSetOf()): List<Entry> {
         validate()
         val query = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(uri))
         val cursor = resolver.query(query, COLUMNS, null, null, null) ?: throw IOException()
         return cursor.use {
             val cols = COLUMNS.map(it::getColumnIndexOrThrow)
-            val ids = hashSetOf<String>()
             val names = hashSetOf<String>()
             val result = mutableListOf<Entry>()
             var count = 0
@@ -43,13 +46,14 @@ internal class PhoneFolder(
                 validate()
                 if (++count > 4096) throw ProjectProblem("此层条目超过 4096 个，请直接选择子目录。")
                 val name = it.getString(cols[1]) ?: throw IOException()
-                if (!safeName(name)) continue
                 val id = it.getString(cols[0]) ?: throw IOException()
-                if (id.isEmpty() || id.length > 4096 || !ids.add(id) || !names.add(name.lowercase(Locale.ROOT))) {
+                // Hidden entries also reserve their IDs. A second, visible alias must not expose them.
+                if (id.isEmpty() || id.length > 4096 || !knownIds.add(id) || !names.add(name.lowercase(Locale.ROOT))) {
                     throw ProjectProblem("文件提供方返回了重复或不明确的条目。")
                 }
                 val child = DocumentsContract.buildDocumentUriUsingTree(tree, id)
                 if (child == uri || child == root) throw IOException()
+                if (!safeName(name)) continue
                 result += Entry(name, it.getString(cols[2]) == Document.MIME_TYPE_DIR,
                     if (it.isNull(cols[3])) null else it.getLong(cols[3]).takeIf { n -> n >= 0 }, child)
             }
@@ -82,6 +86,60 @@ internal class PhoneFolder(
         if (file.directory || (expected != null && file != expected)) throw ProjectProblem("文件已变化，请刷新后重新选择。")
         validate()
         return resolver.openInputStream(file.uri) ?: throw IOException()
+    }
+
+    /** Create only through SAF. Never open an existing path for writing, rename over it,
+     * truncate it, or use delete for cleanup. A broken provider can leave a new partial file. */
+    fun create(path: String, bytes: ByteArray) {
+        val permit = authorizeCreate ?: throw IOException()
+        fun checkWrite() { validate(); permit() }
+        checkWrite()
+        val name = components(path).lastOrNull() ?: throw IOException()
+        if (bytes.size > GuestFolderBridge.MAX_FILE || name.endsWith('.') ||
+            name.any { it in ":*?\"<>|" } || name.toByteArray().size > 255) throw IOException()
+        val parent = resolve(path.substringBeforeLast('/', ""))
+        if (!parent.directory) throw IOException()
+        val known = hashSetOf<String>()
+        val before = children(parent.uri, known)
+        if (before.any { it.name.equals(name, ignoreCase = true) }) throw FileAlreadyExistsException(name)
+        if (known.size >= 4096) throw IOException()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+            name.substringAfterLast('.', "").lowercase(Locale.ROOT)) ?: "application/octet-stream"
+        checkWrite()
+        val created = DocumentsContract.createDocument(resolver, parent.uri, mime, name) ?: throw IOException()
+        checkWrite()
+        val id = DocumentsContract.getDocumentId(created)
+        if (id in known || created == root || created == parent.uri ||
+            created != DocumentsContract.buildDocumentUriUsingTree(tree, id)) throw IOException()
+        // Providers can silently uniquify names. Require an exact new, empty child,
+        // including after a concurrent change to any ancestor.
+        val fresh = resolve(path)
+        if (fresh.uri != created || fresh.directory || fresh.bytes != 0L) throw IOException()
+        checkWrite()
+        val descriptor = resolver.openFileDescriptor(created, "wa") ?: throw IOException()
+        ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { output ->
+            if (descriptor.statSize != 0L) throw IOException()
+            for (offset in bytes.indices step 65536) {
+                checkWrite()
+                output.write(bytes, offset, minOf(65536, bytes.size - offset))
+            }
+        }
+        checkWrite()
+        val saved = resolve(path)
+        if (saved.uri != created || saved.directory || saved.bytes != bytes.size.toLong()) throw IOException()
+        val buffer = ByteArray(8192)
+        (resolver.openInputStream(created) ?: throw IOException()).use { input ->
+            var offset = 0
+            while (offset < bytes.size) {
+                validate()
+                val n = input.read(buffer, 0, minOf(buffer.size, bytes.size - offset))
+                if (n <= 0) throw IOException()
+                for (i in 0 until n) if (buffer[i] != bytes[offset + i]) throw IOException()
+                offset += n
+            }
+            if (input.read() != -1) throw IOException()
+        }
+        checkWrite()
     }
 
     fun stream(listing: Boolean, path: String): InputStream {

@@ -2,8 +2,11 @@ package io.github.nyzeep.orchestella
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
+import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -23,11 +26,52 @@ class GuestFolderBridgeTest {
 
     @Test fun invalidPathsAndUnknownVerbsCannotOpenFiles() {
         val payload = Base64.getEncoder().encodeToString("../outside".toByteArray())
-        val input = "OEF6 cat $payload\nOEF6 put YQ==\n"
+        val input = "OEF6 cat $payload\nOEF6 rm YQ==\n"
         val output = ByteArrayOutputStream()
         val bridge = GuestFolderBridge(input.byteInputStream(), output) {}
         assertThrows(IOException::class.java) { bridge.serve { _, _ -> error("unexpected open") } }
         assertArrayEquals(ByteArray(4) { -1 }, output.toByteArray())
+    }
+
+    private fun uploadHeader(data: ByteArray, path: String = "new.dat"): ByteArray {
+        val hash = MessageDigest.getInstance("SHA-256").digest(path.toByteArray() + 0.toByte() + data)
+        val b64 = Base64.getEncoder()
+        val name = b64.encodeToString(path.toByteArray())
+        val digest = b64.encodeToString(hash)
+        val size = data.size
+        return "OEF6 put $name $size $digest\n".toByteArray()
+    }
+
+    @Test fun uploadRequiresConsentAcksIntegrityAndExplicitCommit() {
+        val bytes = ByteArray(2 * GuestFolderBridge.FRAME + 17) { it.toByte() }
+        val header = uploadHeader(bytes)
+        val received = mutableListOf<ByteArray>()
+        val create = { path: String, data: ByteArray ->
+            assertEquals("new.dat", path)
+            received += data
+        }
+        fun transfer(input: ByteArray, enabled: Boolean = true, stopAfter: Int? = null): List<Int> {
+            val output = ByteArrayOutputStream()
+            val bridge = GuestFolderBridge(input.inputStream(), output) {
+                if (stopAfter != null && output.size() >= stopAfter * 4) throw IOException()
+            }
+            assertThrows(IOException::class.java) {
+                bridge.serve(if (enabled) create else null) { _, _ -> error("unexpected open") }
+            }
+            val reply = DataInputStream(output.toByteArray().inputStream())
+            return List(output.size() / 4) { reply.readInt() }
+        }
+        val full = header + bytes + "OEF6:COMMIT\n".toByteArray()
+        assertEquals(listOf(-2), transfer(header, enabled = false))
+        assertEquals(listOf(-1), transfer(uploadHeader(bytes, ".ssh/key")))
+        assertEquals(listOf(1, 2), transfer(header + bytes.copyOf(2049)))
+        assertEquals(listOf(1, 2), transfer(full, stopAfter = 2))
+        assertEquals(listOf(1, 2, 3, -1), transfer(header + bytes.reversedArray()))
+        assertEquals(listOf(1, 2, 3, 4), transfer(header + bytes))
+        assertEquals(listOf(1, 2, 3, 4, -1), transfer(header + bytes + "OEF6:SKIP\n".toByteArray()))
+        assertTrue(received.isEmpty())
+        assertEquals(listOf(1, 2, 3, 4, 0), transfer(full))
+        assertArrayEquals(bytes, received.single())
     }
 
     @Test fun cancellingOneReaderDoesNotDrainTheSourceOrEndSharing() {
@@ -76,10 +120,14 @@ class GuestFolderBridgeTest {
             val command = bridge.start()
             val bytes = ByteArray(9 * 1024 * 1024 + 7) { it.toByte() }
             val reads = AtomicInteger()
+            val created = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
             val service = exec.submit {
                 try {
-                    bridge.serve { list, path ->
+                    bridge.serve({ path, data ->
+                        if (created.putIfAbsent(path, data) != null) throw FileAlreadyExistsException(path)
+                    }) { list, path ->
                         when {
+                            path in created.keys -> created.getValue(path).inputStream()
                             list && path == "" -> "bin.dat\n".byteInputStream()
                             path == "large" -> bytes.inputStream()
                             path != "bin.dat" -> throw IOException()
@@ -104,6 +152,22 @@ class GuestFolderBridgeTest {
             assertArrayEquals(bytes, run(true, "cat", "bin.dat"))
             assertEquals("new bytes", run(true, "cat", "bin.dat").decodeToString())
             assertEquals(2, reads.get())
+            fun put(path: String, input: ByteArray, success: Boolean) {
+                val proc = ProcessBuilder("/usr/bin/python3", "-I", command, "put", path).start()
+                proc.outputStream.use { it.write(input) }
+                assertEquals(proc.errorStream.bufferedReader().readText(), success, proc.waitFor() == 0)
+            }
+            val name = "目录/binary data.bin"
+            val data = bytes.copyOf(GuestFolderBridge.MAX_FILE)
+            put(name, data, true)
+            put(".env", data.copyOf(20), false)
+            put("../outside", byteArrayOf(), false)
+            put(name, "bad".toByteArray(), false)
+            put("overflow", data + 0.toByte(), false)
+            put("empty", byteArrayOf(), true)
+            assertEquals(setOf(name, "empty"), created.keys.toSet())
+            assertArrayEquals(data, run(true, "cat", name))
+            assertArrayEquals(byteArrayOf(), run(true, "cat", "empty"))
             child.outputStream.close()
             if (!child.waitFor(2, TimeUnit.SECONDS)) child.destroy()
             service.get(6, TimeUnit.SECONDS)
