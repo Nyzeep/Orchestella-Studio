@@ -506,8 +506,11 @@ class LicenseCheckTests(unittest.TestCase):
         self.assertEqual(0, res_packaged.returncode, res_packaged.stdout + res_packaged.stderr)
         window_check = ("PASS  project source carries GPL-3.0-or-later SPDX: "
                         "tools/uml-vk-guest-icd/src/uml_vk_qa_window.h")
+        blend_check = ("PASS  project source carries GPL-3.0-or-later SPDX: "
+                       "tools/uml-vk-guest-icd/src/uml_desktop_blend.c")
         self.assertIn(window_check, res_packaged.stdout)
-        self.assertIn("SUMMARY: 128 passed, 0 failed", res_packaged.stdout)
+        self.assertIn(blend_check, res_packaged.stdout)
+        self.assertIn("SUMMARY: 129 passed, 0 failed", res_packaged.stdout)
         self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
                       res_packaged.stdout)
         self.assertIn("PASS  UML source receipt udp_relay_guest_source matches raw source bytes",
@@ -529,7 +532,8 @@ class LicenseCheckTests(unittest.TestCase):
         )
         self.assertEqual(0, res_cand.returncode, res_cand.stdout + res_cand.stderr)
         self.assertIn(window_check, res_cand.stdout)
-        self.assertIn("SUMMARY: 128 passed, 0 failed", res_cand.stdout)
+        self.assertIn(blend_check, res_cand.stdout)
+        self.assertIn("SUMMARY: 129 passed, 0 failed", res_cand.stdout)
         self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
                       res_cand.stdout)
         self.assertIn("PASS  UML source receipt udp_relay_guest_source matches raw source bytes",
