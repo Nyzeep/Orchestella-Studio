@@ -28,6 +28,8 @@ ICD = "/etc/orchestella/vulkan/orchestella_icd.json"
 BRIDGE = "Orchestella Virtual Vulkan GPU (Host NDK)"
 RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"swapchain=(?:wayland|overlay|headless)|waiting=(?:fence|semaphore)|"
+                     r"submit=(?:legacy|sync2) timeline=[01] result=-?[0-9]{1,11}|"
+                     r"timeline target=[0-9]{1,20} current=[0-9]{1,20} count=[0-9]{1,10}|"
                      r"wayland=(?:flat|mixed|failed))")
 CONFIG = """xwayland-satellite { off; }
 hotkey-overlay { skip-at-startup; }
@@ -299,7 +301,7 @@ def configured(env, prefix, native, qt_gl=False):
     return env
 
 
-def prepare_profile(folder, env):
+def prepare_profile(folder, env, icd=None):
     # DMS independently runs "niri validate" without -c. Point that check and
     # the compositor at the same private config, never the user's own profile.
     config = folder / "config"
@@ -310,6 +312,16 @@ def prepare_profile(folder, env):
     env.update(OE_SESSION=str(folder), XDG_CONFIG_HOME=str(config),
                XDG_CACHE_HOME=str(folder / "cache"), XDG_STATE_HOME=str(folder / "state"))
     env.pop("NIRI_CONFIG", None)
+    if icd is not None:
+        # A local test build must not overwrite the installed guest driver.
+        library = icd.resolve(strict=True)
+        if not library.is_file() or library.name != "libvulkan_orchestella.so":
+            raise ValueError("Expected a trusted local libvulkan_orchestella.so")
+        manifest = folder / "orchestella_icd.json"
+        with manifest.open("x", encoding="utf-8") as stream:
+            json.dump({"file_format_version": "1.0.0",
+                       "ICD": {"library_path": str(library), "api_version": "1.3.0"}}, stream)
+        env.update(VK_DRIVER_FILES=str(manifest), VK_ICD_FILENAMES=str(manifest))
     return cfg
 
 
@@ -329,8 +341,11 @@ def main():
     parser.add_argument("--fit", action="store_true", help="request a full-screen nested window")
     parser.add_argument("--qt-gl", action="store_true", help="try Qt Quick GL for DMS effects")
     parser.add_argument("--driver", action="store_true", help="try Niri on UML Zink with Wayland presentation")
+    parser.add_argument("--icd", type=Path, help="trusted local libvulkan_orchestella.so for --driver only")
     parser.add_argument("--check", action="store_true", help="check setup and requested driver without rendering")
     args = parser.parse_args()
+    if args.icd and not args.driver:
+        parser.error("--icd requires --driver")
     if not sys.platform.startswith("linux"):
         parser.error("Run this utility in a Linux Wayland session.")
     if os.geteuid() == 0:
@@ -350,7 +365,10 @@ def main():
             parser.error(f"Missing {name}. Install trusted packages before starting.")
     with tempfile.TemporaryDirectory(prefix="oe-niri-", dir=runtime) as temp:
         folder = Path(temp)
-        cfg = prepare_profile(folder, env)
+        try:
+            cfg = prepare_profile(folder, env, args.icd)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         sp.run(["niri", "validate", "-c", str(cfg)], check=True, env=env, timeout=15)
         if args.driver:
             try:

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import io
+import json
 import os
 import signal
 import subprocess
@@ -95,6 +96,25 @@ class NestedDesktopTest(unittest.TestCase):
             self.assertIn("Mod+Right { focus-column-right; }", cfg)
             self.assertIn("Mod+F { maximize-column; }", cfg)
             self.assertIn("Mod+Shift+F { fullscreen-window; }", cfg)
+
+    def test_private_icd_applies_only_to_the_explicit_driver_session(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            library = root / "libvulkan_orchestella.so"
+            library.write_bytes(b"local test fixture")
+            env = session.configured(dict(WAYLAND_DISPLAY="wayland-0"), None, True)
+            session.prepare_profile(root, env, library)
+            manifest = Path(env["VK_DRIVER_FILES"])
+            self.assertEqual(manifest.parent, root)
+            self.assertEqual(env["VK_ICD_FILENAMES"], str(manifest))
+            self.assertEqual(json.loads(manifest.read_text())["ICD"]["library_path"], str(library.resolve()))
+            self.assertNotIn("VK_DRIVER_FILES", session.dms_environment(env))
+            self.assertNotIn("VK_DRIVER_FILES", session.configured(env, None, False, True))
+
+    def test_submission_and_counter_receipts_exclude_arbitrary_strings(self):
+        self.assertTrue(session.RECEIPT.fullmatch("[uml-vk] timeline target=18 current=17 count=1"))
+        self.assertTrue(session.RECEIPT.fullmatch("[uml-vk] submit=legacy timeline=1 result=-2"))
+        self.assertFalse(session.RECEIPT.fullmatch("[uml-vk] submit=legacy timeline=1 result=-2 extra"))
 
     def test_zink_virtual_name_alone_cannot_distinguish_lavapipe_beyond_the_bridge(self):
         summary = ("GPU0:\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"

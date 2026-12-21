@@ -74,6 +74,7 @@ typedef struct MockHostState {
     bool            kill_on_next_submit;
     atomic_bool     timeline_wait_started;
     uint64_t        timeline_value;
+    bool            reject_signal_submit;
     uint32_t        last_submit_wait_count;
     uint32_t        last_comp_present_wait_count;
     uint32_t        next_comp_slot;
@@ -768,6 +769,7 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         return VK_SUCCESS;
     }
     case OP_QUEUE_SUBMIT: {
+        if (m->reject_signal_submit) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         m->seen_queue_submit++;
         (void)rr_u64(&r); (void)rr_u64(&r);
         uint32_t scnt = rr_u32(&r);
@@ -789,6 +791,8 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         }
         return VK_SUCCESS;
     }
+    case OP_QUEUE_SUBMIT2:
+        return m->reject_signal_submit ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
     case OP_COMPOSITOR_SURFACE_CTRL: {
         m->seen_compositor_surface_ctrl++;
         (void)rr_u64(&r); /* dev_id */
@@ -1697,7 +1701,7 @@ static void *signal_during_wait(void *arg) {
     return NULL;
 }
 
-static void test_concurrent_timeline_signal(MockHostState *mock, VkDevice dev, PFN_vkGetDeviceProcAddr get) {
+static void test_concurrent_timeline_signal(MockHostState *mock, VkDevice dev, VkQueue queue, PFN_vkGetDeviceProcAddr get) {
     PFN_vkCreateSemaphore create = (PFN_vkCreateSemaphore)get(dev, "vkCreateSemaphore");
     PFN_vkDestroySemaphore destroy = (PFN_vkDestroySemaphore)get(dev, "vkDestroySemaphore");
     PFN_vkWaitSemaphores wait = (PFN_vkWaitSemaphores)get(dev, "vkWaitSemaphores");
@@ -1717,6 +1721,24 @@ static void test_concurrent_timeline_signal(MockHostState *mock, VkDevice dev, P
     assert(wait(dev, &wi, 500000000u) == VK_SUCCESS);
     assert(pthread_join(thread, NULL) == 0);
     assert(wait(dev, &wi, UINT64_MAX) == VK_SUCCESS);
+    /* A rejected signal must be reported to the submitting thread, never
+     * discarded in an unrelated later batch before its consumer waits. */
+    value = 2;
+    mock->reject_signal_submit = true;
+    VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &value};
+    VkSubmitInfo submit_info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &timeline,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &worker.semaphore};
+    PFN_vkQueueSubmit submit = (PFN_vkQueueSubmit)get(dev, "vkQueueSubmit");
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    VkSemaphoreSubmitInfo signal = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = worker.semaphore, .value = value, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkSubmitInfo2 submit_info2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal};
+    PFN_vkQueueSubmit2 submit2 = (PFN_vkQueueSubmit2)get(dev, "vkQueueSubmit2");
+    assert(submit2(queue, 1, &submit_info2, VK_NULL_HANDLE) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    mock->reject_signal_submit = false;
+    assert(wait(dev, &wi, 0) == VK_TIMEOUT);
     destroy(dev, worker.semaphore, NULL);
     puts("PASS test_concurrent_timeline_signal");
 }
@@ -1828,7 +1850,7 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     assert(fn_wf(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(mock.seen_mem_write == 2u);
 
-    test_concurrent_timeline_signal(&mock, dev, fn_gdpa);
+    test_concurrent_timeline_signal(&mock, dev, q, fn_gdpa);
 
     /* Destroy/Free queued and flushed on DeviceWaitIdle / DestroyDevice */
     fn_um(dev, mem);
