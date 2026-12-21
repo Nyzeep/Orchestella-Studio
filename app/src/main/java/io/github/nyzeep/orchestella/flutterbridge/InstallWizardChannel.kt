@@ -28,7 +28,7 @@ internal class InstallWizardChannel(
     private val activity: Activity,
     messenger: BinaryMessenger,
     private val session: NativeInstallActivity.Session,
-    private val pick: (String) -> Unit,
+    private val pickArchive: () -> Unit,
     private val leave: (Boolean) -> Unit,
 ) {
     private val controller = session.controller
@@ -188,7 +188,6 @@ internal class InstallWizardChannel(
             }
             "disk" -> if (step == 2) controller.onCustomDiskInput(value as String)
             "checkDisk" -> if (step == 2) controller.revalidateStorage()
-            "folder" -> if (step == 2 && (storage.sharedDirPath != null || state.sharedDirNotice != null)) pick("folder")
             "mirror" -> if (step == 2) controller.selectMirror(value as Int)
             "network", "speed" -> if (step == 2 && state.network.testResult != NetworkTestResult.Testing) {
                 if (call.method == "speed") controller.runMirrorSpeedTest() else controller.testNetworkConnectivity()
@@ -214,7 +213,7 @@ internal class InstallWizardChannel(
                 when {
                     hw.badge is HardwareBadge.Error -> controller.jumpToHardwareStep()
                     !state.canProceed -> Unit
-                    call.method == "archive" -> pick("archive")
+                    call.method == "archive" -> pickArchive()
                     else -> controller.startCreation()
                 }
             }
