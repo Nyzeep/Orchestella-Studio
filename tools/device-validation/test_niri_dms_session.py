@@ -115,6 +115,12 @@ class NestedDesktopTest(unittest.TestCase):
         self.assertTrue(session.RECEIPT.fullmatch("[uml-vk] timeline target=18 current=17 count=1"))
         self.assertTrue(session.RECEIPT.fullmatch("[uml-vk] submit=legacy timeline=1 result=-2"))
         self.assertFalse(session.RECEIPT.fullmatch("[uml-vk] submit=legacy timeline=1 result=-2 extra"))
+        history = "[uml-vk] queue seq=12 wait=11 signal=12 same=1 commands=1 result=0"
+        captured = io.StringIO()
+        with patch.object(sys, "stdout", captured):
+            session.monitor(io.BytesIO((history + "\n" + history + " private\n").encode()), [])
+        self.assertIn(history, captured.getvalue())
+        self.assertNotIn("private", captured.getvalue())
 
     def test_zink_virtual_name_alone_cannot_distinguish_lavapipe_beyond_the_bridge(self):
         summary = ("GPU0:\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"

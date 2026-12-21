@@ -26,6 +26,8 @@ import time
 APP = "orchestella-nested"
 ICD = "/etc/orchestella/vulkan/orchestella_icd.json"
 BRIDGE = "Orchestella Virtual Vulkan GPU (Host NDK)"
+QUEUE_RECEIPT = re.compile(r"\[uml-vk\] queue seq=[0-9]{1,10} wait=[0-9]{1,20} signal=[0-9]{1,20} "
+                           r"same=[01] commands=[0-9]{1,10} result=-?[0-9]{1,11}")
 RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"swapchain=(?:wayland|overlay|headless)|waiting=(?:fence|semaphore)|"
                      r"submit=(?:legacy|sync2) timeline=[01] result=-?[0-9]{1,11}|"
@@ -98,6 +100,9 @@ def monitor(stream, evidence):
             if len(evidence) >= 32:
                 continue
             line = raw.decode(errors="replace").strip()
+            if QUEUE_RECEIPT.fullmatch(line):
+                print(f"Niri {line}", flush=True)
+                continue
             if RECEIPT.fullmatch(line) and line not in evidence:
                 evidence.append(line)
                 print(f"Niri {line}", flush=True)
