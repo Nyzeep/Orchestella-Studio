@@ -78,11 +78,9 @@ object ThemeApplier {
     private var registration: Registration? = null
 
     @JvmStatic
-    internal fun isComposeOnlyHost(activity: Activity): Boolean =
+    internal fun ownsWindowTheme(activity: Activity): Boolean =
         activity is io.github.nyzeep.orchestella.MainActivity ||
-            activity is io.github.nyzeep.orchestella.ConnectionPagesActivity ||
-            activity is io.github.nyzeep.orchestella.AboutActivity ||
-            activity is io.github.nyzeep.orchestella.GuestFeaturesActivity
+            activity is io.flutter.embedding.android.FlutterFragmentActivity
 
     /** Safe to call repeatedly. Uses only application context and existing appearance preferences. */
     @JvmStatic
@@ -90,7 +88,7 @@ object ThemeApplier {
         val app = context.applicationContext as? Application ?: return
         if (registration?.app === app) return
         registration = Registration(app).also { it.start() }
-        if (context is Activity && !isComposeOnlyHost(context)) {
+        if (context is Activity && !ownsWindowTheme(context)) {
             val reference = WeakReference(context)
             main.post { reference.get()?.takeUnless { it.isDestroyed }?.let(::bind) }
         }
@@ -107,7 +105,7 @@ object ThemeApplier {
     @JvmStatic
     fun bind(activity: Activity) {
         install(activity)
-        if (isComposeOnlyHost(activity)) return
+        if (ownsWindowTheme(activity)) return
         registration?.bind(activity)
     }
 
@@ -233,7 +231,7 @@ object ThemeApplier {
         }
 
         fun bind(activity: Activity) {
-            if (activity.isDestroyed || isComposeOnlyHost(activity)) return
+            if (activity.isDestroyed || ownsWindowTheme(activity)) return
             // Live changes only repaint: changing the delegate here would recreate in-flight editors/wizards.
             val content = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
             val theme = store.resolve(app)
