@@ -224,11 +224,11 @@ require_apk = sys.argv[4] == '1'
 
 lock_path = repo / 'tools/qemu-android/qemu-jni.lock'
 manifest_path = repo / 'app/src/main/AndroidManifest.xml'
-activity_path = repo / 'app/src/main/java/io/github/nyzeep/orchestella/MainActivity.kt'
+verification_path = repo / 'app/src/main/java/io/github/nyzeep/orchestella/startup/RuntimeVerification.kt'
 app_build_path = repo / 'app/build.gradle.kts'
 native_manifest_path = repo / 'runtime/engine-qemu/src/main/java/io/github/nyzeep/orchestella/runtime/engineqemu/RuntimeArtifactManifest.java'
 
-for req in (lock_path, manifest_path, activity_path, app_build_path, native_manifest_path):
+for req in (lock_path, manifest_path, verification_path, app_build_path, native_manifest_path):
     if not req.is_file():
         fail(f'required policy input missing: {req}')
 
@@ -255,8 +255,10 @@ else:
 if not re.search(r'^\s*useLegacyPackaging\s*=\s*true\s*$', app_build_text, re.M):
     fail('AGP must explicitly use installer-extracted native-library packaging')
 
-if 'applicationInfo.nativeLibraryDir' not in activity_path.read_text(encoding='utf-8'):
-    fail('runtime does not read the installed nativeLibraryDir')
+verification = verification_path.read_text(encoding='utf-8')
+if ('context.applicationInfo.nativeLibraryDir' not in verification or
+        'manifest.requireVerifiedInstalledQemu(Paths.get(nativeLibraryDirectory))' not in verification):
+    fail('runtime does not verify QEMU from the installed nativeLibraryDir')
 
 merged_checked = 0
 if merged_arg:
@@ -319,14 +321,6 @@ def check_qemu_probe(code):
     if count_matches(r'\bProcessBuilder\b', code) != 1:
         fail('QemuDeviceModelProbe must contain exactly one ProcessBuilder site')
 
-def check_log_viewer(code):
-    if re.search(r'\bProcessBuilder\b', code) or SHELL_RE.search(code):
-        fail('LogViewerActivity must not use ProcessBuilder or a shell')
-    exec_calls = re.findall(r'Runtime\.getRuntime\(\)\.exec\(\s*new String\[\]\s*\{\s*"logcat"', code)
-    total_exec = count_matches(r'Runtime\.getRuntime\(\)\.exec\(', code)
-    if total_exec != 2 or len(exec_calls) != 2:
-        fail(f'LogViewerActivity must contain exactly 2 fixed logcat array exec calls (found total={total_exec}, logcat={len(exec_calls)})')
-
 def check_android_workspace_host_port(code):
     if re.search(r'\bProcessBuilder\b', code) or SHELL_RE.search(code):
         fail('AndroidWorkspaceHostPort must not use ProcessBuilder or a shell')
@@ -369,7 +363,6 @@ reviewed_exec_sites = {
     'app/src/main/java/io/github/nyzeep/orchestella/QemuInstanceLauncher.java': check_qemu_launcher,
     'runtime/engine-qemu/src/main/java/io/github/nyzeep/orchestella/runtime/engineqemu/QemuProcessLauncher.java': check_qemu_seam,
     'runtime/engine-qemu/src/main/java/io/github/nyzeep/orchestella/runtime/engineqemu/QemuDeviceModelProbe.java': check_qemu_probe,
-    'app/src/main/java/io/github/nyzeep/orchestella/LogViewerActivity.java': check_log_viewer,
     'app/src/main/java/io/github/nyzeep/orchestella/NetworkGatewayDaemon.java': check_network_gateway,
     'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceLauncher.java': check_uml_face_launcher,
     'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceWiring.kt': check_uml_face_wiring,
