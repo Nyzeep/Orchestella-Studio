@@ -11,6 +11,9 @@ import unittest
 
 
 BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
+EACH = 4 * 1024 * 1024
+COUNT = 192
+MAX_BODY = 1 + COUNT * 66 + 2 * EACH
 
 
 def transfer(name=b"", data=None):
@@ -168,18 +171,72 @@ class CompatProjectsTest(CompatSessionCase):
         self.assertEqual(self.session(project(b"Demo")), [replies[12]])  # persistent after reconnect
 
     def test_exact_limits_include_directories_and_binary_bytes(self):
-        data = bytes(range(256)) * 256
+        data = bytes(range(256)) * (EACH // 256)
         records = [(i, b"d" * 60, None) for i in range(5)]
-        records += [(5, bytes([i]) * 60, data if i < 68 else b"") for i in range(65, 91)]
-        records += [(0, str(i).encode().zfill(60), None) for i in range(64 - len(records))]
+        records += [(5, bytes([i]) * 60, data if i < 67 else b"") for i in range(65, 91)]
+        records += [(0, str(i).encode().zfill(60), None) for i in range(COUNT - len(records) - 1)]
+        records += [(COUNT - 1, b"z" * 60, b"")]
         root = b"x" * 60
         created, snapshot, pwd = self.session(project(root, records), project(root), command(b"pwd"))
         self.assertEqual((created, snapshot[0], pwd), ((0, b""), 0, (0, b"/home")))
-        self.assertEqual(len(snapshot[1]), 1 + 64 * 66 + 196608)
+        self.assertEqual(len(snapshot[1]), MAX_BODY)
         entries = unpack(snapshot[1])
-        self.assertEqual(len(entries), 64)
+        self.assertEqual(len(entries), COUNT)
         self.assertEqual(entries[(b"d" * 60 + b"/") * 5 + b"B" * 60], data)
+        (self.home / root.decode() / "extra").write_bytes(b"x")
+        self.assertEqual(self.session(project(root)), [(5, b"")])
         self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(0, b""), (0, b"\x00")])
+
+    def test_large_binary_is_usable_by_linux_after_reconnect_and_ordinary_io_stays_bounded(self):
+        data = bytes(range(256)) * 8192 + b"\0OCP1\xff\n"
+        size = str(len(data)).encode() + b"\n"
+        self.assertEqual(self.session(transfer(b"old", b"ok"), project(b"Demo", [(0, b"src", data)])),
+                         [(0, b""), (0, b"")])
+        replies = self.session(
+            command(b"cd Demo"), command(b"wc -c src"), command(b"cp src out"), command(b"wc -c out"),
+            command(b"cat out"), project(b"Demo"), command(b"cp out ../large"),
+            transfer(b"large"), transfer(b"old"), transfer(b"new", b"done"), transfer(b"new"),
+        )
+        self.assertEqual(replies[:4], [(0, b""), (0, size), (0, b""), (0, size)])
+        self.assertNotEqual(replies[4][0], 0)
+        self.assertEqual(unpack(replies[5][1]), {b"src": data, b"out": data})
+        self.assertEqual(replies[6:], [(0, b""), (5, b""), (0, b"ok"), (0, b""), (0, b"done")])
+        self.assertEqual((self.home / "large").read_bytes(), data)
+
+    def test_incomplete_project_never_publishes_or_blocks_other_sessions(self):
+        frame = project(b"p", [(0, b"large", bytes(EACH))])
+        with subprocess.Popen([self.shell], cwd=self.base, env={}, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            proc.stdin.write(frame[:1048577])
+            proc.stdin.flush()
+            try:
+                self.assertEqual(self.session(transfer(b"unrelated", b"ok")), [(0, b"")])
+            finally:
+                proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 2)
+        self.assertFalse((self.home / "p").exists())
+        self.assertEqual(self.session(frame, transfer(b"unrelated")), [(0, b""), (0, b"ok")])
+
+    def test_copy_budget_and_source_limits_preserve_destination(self):
+        (self.home / "src").write_bytes(bytes(EACH))
+        (self.home / "big").write_bytes(bytes(EACH + 1))
+        script = b"cp src first; cp src second; cp src keep"
+        results = self.session(transfer(b"keep", b"prior"), transfer(b"loop.sh", script),
+                               command(b"sh loop.sh"), command(b"cp big keep"), transfer(b"keep"),
+                               command(b"cp src fresh"), command(b"wc -c fresh"))
+        self.assertEqual([code for code, _ in results], [0, 0, 1, 1, 0, 0, 0])
+        self.assertEqual(results[4][1], b"prior")
+        self.assertEqual(results[-1][1], b"4194304\n")
+        self.assertFalse(list(self.home.glob(".compat-*")))
+
+    def test_total_limit_is_separate_from_frame_size_and_file_count(self):
+        data = bytes(EACH)
+        records = [(0, b"a", data), (0, b"b", data)]
+        replies = self.session(project(b"bad", records + [(0, b"c", b"x")]),
+                               project(b"good", records), command(b"echo x > good/c"), project(b"good"),
+                               command(b"pwd"))
+        self.assertEqual(replies, [(5, b""), (0, b""), (0, b""), (5, b""), (0, b"/home")])
+        self.assertFalse((self.home / "bad").exists())
 
     def test_invalid_packets_never_publish_or_desynchronize(self):
         bad = [b"", b".", b"..", b".git", b".ssh", b".env", b".config", b"a..b", b"a.", b"a/b",
@@ -190,16 +247,18 @@ class CompatProjectsTest(CompatSessionCase):
             [(1, b"self", None)], [(2, b"child", b""), (0, b"late", None)],
             [(0, b"regular", b""), (1, b"child", b"")],
             [(0, b"file", None), (0, b"file", b"")], [(0, b"ReadMe", b""), (0, b"README", None)],
-            [(i, b"dir", None) for i in range(7)], [(0, str(i).encode(), b"") for i in range(65)],
-            [(0, b"file", bytes(65537))], [(0, str(i).encode(), bytes(49153)) for i in range(4)],
+            [(i, b"dir", None) for i in range(7)], [(0, str(i).encode(), b"") for i in range(COUNT + 1)],
+            [(0, b"file", bytes(EACH + 1))],
         ):
             rejected.append(project(b"p", records))
         valid = project(b"p", [(0, b"one", b"1")])
         rejected.extend([valid[:13] + bytes([count]) + valid[14:] for count in (0, 2)])
-        for status, data in self.session(*rejected):
+        replies = self.session(*rejected, command(b"pwd"))
+        self.assertEqual(replies[-1], (0, b"/home"))
+        for status, data in replies[:-1]:
             self.assertNotEqual(status, 0)
             self.assertEqual(data, b"")
-        for frame in (valid[:-1], valid[:11], struct.pack(">3I", 0x4f435031, 1, 200834)):
+        for frame in (valid[:-1], valid[:11], struct.pack(">3I", 0x4f435031, 1, MAX_BODY + 1)):
             self.session(frame, rc=2)
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertEqual(sorted(p.name for p in self.home.parent.iterdir()), ["etc", "home", "tmp"])
@@ -223,7 +282,7 @@ class CompatProjectsTest(CompatSessionCase):
         bad = root / "sub" / "bad"
         for make in (lambda: bad.symlink_to(other), lambda: bad.symlink_to(other / "keep"),
                      lambda: bad.hardlink_to(other / "keep"), lambda: os.mkfifo(bad),
-                     lambda: bad.write_bytes(bytes(65537))):
+                     lambda: bad.write_bytes(bytes(EACH + 1))):
             make()
             status, data = self.session(project(b"project"))[0]
             self.assertNotEqual(status, 0)
@@ -235,7 +294,7 @@ class CompatProjectsTest(CompatSessionCase):
             (root / name).rmdir()
         self.assertEqual((other / "keep").read_bytes(), b"keep")
         self.assertEqual(self.session(project(b"project"))[0][0], 0)
-        for i in range(63):
+        for i in range(COUNT - 1):
             (root / str(i)).touch()
         self.assertEqual(self.session(project(b"project")), [(5, b"")])
 

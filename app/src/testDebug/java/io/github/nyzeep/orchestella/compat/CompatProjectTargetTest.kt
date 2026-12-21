@@ -1,9 +1,12 @@
 package io.github.nyzeep.orchestella.compat
 
+import io.github.nyzeep.orchestella.ProjectRules
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -12,8 +15,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompatProjectTargetTest {
-    private fun reply(bytes: ByteArray = byteArrayOf(), code: Int = 0) =
-        CompatProtocol.Reply(code, bytes, 0, "/tmp")
+    private fun header(size: Int, code: Int = 0) = packet {
+        writeInt(0x4f435331)
+        writeInt(code)
+        writeInt(4)
+        writeInt(size)
+        writeBytes("/tmp")
+    }
+
+    private fun CompatProjectTarget.Request.reply(bytes: ByteArray = byteArrayOf(), code: Int = 0) =
+        readFrom(DataInputStream((header(bytes.size, code) + bytes).inputStream()))
 
     private fun packet(block: DataOutputStream.() -> Unit): ByteArray =
         ByteArrayOutputStream().apply { DataOutputStream(this).use(block) }.toByteArray()
@@ -38,31 +49,35 @@ class CompatProjectTargetTest {
             item(2, "sub", null)
             item(4, "data", binary)
         }
-        val target = CompatProjectTarget({ true }) { frame, snapshot ->
+        var snapshot = false
+        val target = CompatProjectTarget({ true }) { request ->
+            val frame = packet { request.writeTo(this) }
             val input = DataInputStream(frame.inputStream())
             assertEquals(0x4f435031, input.readInt())
             assertEquals(4, input.readInt())
             assertEquals(if (snapshot) -1 else body.size, input.readInt())
             assertArrayEquals("Demo".toByteArray(), ByteArray(4).also(input::readFully))
             assertArrayEquals(if (snapshot) byteArrayOf() else body, input.readBytes())
-            if (snapshot) reply(body) else reply()
+            if (snapshot) request.reply(body) else request.reply()
         }
         assertEquals("lite", target.bindingKey)
         assertEquals("/home", target.basePath)
         target.publish("Demo", files)
+        snapshot = true
         val read = target.snapshot("Demo")
         assertEquals(files.keys, read.keys)
         files.forEach { (name, bytes) -> assertArrayEquals(name, bytes, read[name]) }
     }
 
     @Test fun emptyAndMaximumSizeProjectsHaveDifferentBodiesFromReadRequests() {
-        val data = ByteArray(65536) { it.toByte() }
-        val large = (1..64).associate { it.toString().padStart(60, '0') to if (it <= 3) data else null }
+        val data = ByteArray(ProjectRules.EACH) { it.toByte() }
+        val large = (1..ProjectRules.COUNT).associate { it.toString().padStart(60, '0') to if (it <= 2) data else null }
         var body = byteArrayOf()
-        val target = CompatProjectTarget({ true }) { frame, snapshot ->
-            if (snapshot) reply(body) else {
+        val target = CompatProjectTarget({ true }) { request ->
+            val frame = packet { request.writeTo(this) }
+            if (frame.size == 13) request.reply(body) else {
                 body = frame.copyOfRange(13, frame.size)
-                reply()
+                request.reply()
             }
         }
         target.publish("p", emptyMap())
@@ -78,17 +93,17 @@ class CompatProjectTargetTest {
     @Test fun rejectsBadPathsBeforeTransportAndStaleSessionsBeforeAndAfterTransfer() {
         var calls = 0
         var live = true
-        val target = CompatProjectTarget({ live }) { _, _ ->
+        val target = CompatProjectTarget({ live }) { request ->
             calls++
             live = false
-            reply()
+            request.reply()
         }
         for (name in listOf("", ".gitignore", ".editorconfig", "../p", "p/a", "x\u0000", "p > out")) {
             assertThrows(IOException::class.java) { target.publish(name, emptyMap()) }
             assertThrows(IOException::class.java) { target.snapshot(name) }
         }
         for (bad in listOf(mapOf("a/b" to null), mapOf("a" to null, "A" to null), mapOf(".env" to null),
-            mapOf("invalid" to ByteArray(65537)), mapOf("a" to byteArrayOf(), "a/b" to null))) {
+            mapOf("invalid" to ByteArray(ProjectRules.EACH + 1)), mapOf("a" to byteArrayOf(), "a/b" to null))) {
             assertThrows(IOException::class.java) { target.publish("p", bad) }
         }
         assertEquals(0, calls)
@@ -101,7 +116,7 @@ class CompatProjectTargetTest {
     @Test fun corruptSnapshotCannotMergeNamesInjectPathsOrReturnPartialFiles() {
         val good = packet { writeByte(1); item(0, "x", byteArrayOf(0)) }
         val bad = listOf(
-            byteArrayOf(), byteArrayOf(65), good.copyOf(good.size - 1), good + byteArrayOf(0),
+            byteArrayOf(), byteArrayOf((ProjectRules.COUNT + 1).toByte()), good.copyOf(good.size - 1), good + byteArrayOf(0),
             packet { writeByte(1); item(1, "x", null) },
             packet { writeByte(2); item(0, "a", byteArrayOf()); item(1, "x", null) },
             packet { writeByte(2); item(0, "a", null); item(0, "a", byteArrayOf()) },
@@ -110,35 +125,65 @@ class CompatProjectTargetTest {
             packet { writeByte(7); repeat(7) { item(it, "a", null) } },
             packet { writeByte(1); item(0, ".ssh", null) },
             packet { writeByte(1); item(0, "\u00ff", null) },
-            packet { writeByte(1); item(0, "x", ByteArray(65537)) },
+            packet { writeByte(1); item(0, "x", ByteArray(ProjectRules.EACH + 1)) },
         )
         for (bytes in bad) {
-            val target = CompatProjectTarget({ true }) { _, _ -> reply(bytes) }
+            val target = CompatProjectTarget({ true }) { it.reply(bytes) }
             assertThrows(IOException::class.java) { target.snapshot("p") }
         }
         for (status in listOf(1, 2, 3, 4, 5, 6, 7, 255)) {
-            val target = CompatProjectTarget({ true }) { _, _ -> reply(good, status) }
+            val target = CompatProjectTarget({ true }) { it.reply(code = status) }
             assertThrows(IOException::class.java) { target.snapshot("p") }
             assertThrows(IOException::class.java) { target.publish("p", emptyMap()) }
         }
     }
 
     @Test fun onlySuccessfulProjectSnapshotsCanExceedTheOriginalReplyLimit() {
-        fun read(size: Int, snapshot: Boolean, code: Int = 0) = CompatProtocol.readReply(
-            DataInputStream(packet {
-                writeInt(0x4f435331)
-                writeInt(code)
-                writeInt(1)
-                writeInt(size)
-                writeBytes("/")
-                write(ByteArray(size))
-            }.inputStream()), 0, projectSnapshot = snapshot,
-        )
-        val max = CompatProjectTarget.MAX_BODY
-        assertEquals(max, read(max, true).data.size)
-        assertThrows(IOException::class.java) { read(max + 1, true) }
-        assertThrows(IOException::class.java) { read(65537, true, 1) }
-        assertThrows(IOException::class.java) { read(65537, false) }
+        fun read(size: Int, code: Int = 0) = DataInputStream(header(size, code).inputStream())
+        val snapshot = CompatProjectTarget.Request("p", null)
+        val publish = CompatProjectTarget.Request("p", emptyMap())
+        assertThrows(IOException::class.java) { snapshot.readFrom(read(CompatProjectTarget.MAX_BODY + 1)) }
+        assertThrows(IOException::class.java) { snapshot.readFrom(read(65537, 1)) }
+        assertThrows(IOException::class.java) { publish.readFrom(read(1)) }
+        assertThrows(IOException::class.java) { CompatProtocol.readReply(read(65537), 0) }
+    }
+
+    @Test fun fragmentedBinaryReadsStopExactlyAtFrameBoundaryWithoutAvailable() {
+        val data = ByteArray(1048579) { it.toByte() }
+        val body = packet { writeByte(1); item(0, "x", data) }
+        val raw = header(body.size) + body + header(0)
+        val input = DataInputStream(object : ByteArrayInputStream(raw) {
+            override fun available() = 0
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                assertTrue(len <= 65536)
+                return super.read(b, off, minOf(len, 107))
+            }
+        })
+        val target = CompatProjectTarget({ true }) { it.readFrom(input) }
+        assertArrayEquals(data, target.snapshot("p")["x"])
+        assertEquals(0, CompatProtocol.readReply(input, 0).exitCode)
+        assertEquals(-1, input.read())
+    }
+
+    @Test fun interruptedPublishStopsBetweenChunks() {
+        val data = ByteArray(ProjectRules.EACH)
+        val sink = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                assertTrue(len <= 65536)
+                super.write(b, off, len)
+                if (size() > 65536) Thread.currentThread().interrupt()
+            }
+        }
+        val target = CompatProjectTarget({ true }) { request ->
+            request.writeTo(DataOutputStream(sink))
+            request.reply()
+        }
+        try {
+            assertThrows(InterruptedIOException::class.java) { target.publish("p", mapOf("x" to data)) }
+            assertTrue(sink.size() in 65537..131072)
+        } finally {
+            Thread.interrupted()
+        }
     }
 
     @Test fun projectShortcutRequiresExplicitSubmission() {

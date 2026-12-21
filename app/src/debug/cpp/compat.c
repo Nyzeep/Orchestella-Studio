@@ -482,7 +482,7 @@ static int dispatch(int n, char **args) {
     if (n != 1 && (equal(cmd, "help") || equal(cmd, "pwd") || equal(cmd, "bench"))) return -EINVAL;
     if (equal(cmd, "help")) {
         append("pwd | cd [DIR] | ls [DIR] | mkdir [-p] DIR | cat FILE...\n"
-               "touch FILE | cp FILE FILE (64 KiB) | mv FILE FILE | rm FILE | rmdir DIR\n"
+               "touch FILE | cp FILE FILE (4 MiB each, 8 MiB per script) | mv FILE FILE | rm FILE | rmdir DIR\n"
                "echo TEXT [> FILE] | wc [-l|-w|-c] FILE\n"
                "printf FORMAT [ARGS] (%s, %%, \\n, \\r, \\t, \\\\)\n"
                "id [-u|-g] | uname [-a|-s|-r|-m|-srm] | bench\n"
@@ -530,8 +530,11 @@ static int dispatch(int n, char **args) {
     }
     if (equal(cmd, "cp")) {
         if (n != 3) return -EINVAL;
-        int rc = read_named(args[1]);
-        return rc ? rc : save_output(args[2], 0);
+        int fd = guest_open(args[1], READ_FILE);
+        if (fd < 0) return fd;
+        int rc = publish_content(args[2], NULL, 0, REPLACE_FILE, fd);
+        close_fd(fd);
+        return rc;
     }
     if (equal(cmd, "writehex")) return n == 3 ? writehex(args[1], args[2]) : -EINVAL;
     if (equal(cmd, "printf")) return print_format(n, args);
@@ -628,6 +631,7 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
 }
 
 static int execute(const char *line) {
+    copy_budget = PROJECT_BYTES;
     struct Pipeline pipeline;
     char storage[COMMAND_CAP + 1];
     int rc = sys(clock_gettime, CLOCK_MONOTONIC, &command_start, 0, 0);
@@ -719,7 +723,9 @@ static int run(int argc, char **argv) {
         used = 0;
         rc = 0;
         if (n == PROJECT_REQUEST) {
-            if (!project_request(&rc)) return 2;
+            rc = project_request();
+            if (rc) return rc;
+            continue;
         } else if (n == FILE_REQUEST || n == TRANSFER_REQUEST) {
             if (!file_request(&rc, n == TRANSFER_REQUEST)) return 2;
         } else {
@@ -734,9 +740,7 @@ static int run(int argc, char **argv) {
         // Take locks only after consuming a full frame, and never wait for
         // the phone to drain a reply while holding a cross-session lock.
         if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) return 1;
-        if (n == PROJECT_REQUEST && !rc) {
-            if (!respond_bytes(0, project_packet, project_reply_size)) return 1;
-        } else if (!respond(rc < 0 ? describe_error(rc) : rc)) return 1;
+        if (!respond(rc < 0 ? describe_error(rc) : rc)) return 1;
     }
     return 0;
 }

@@ -10,6 +10,8 @@
 // Android's working directory fixed and never pass a command path to execve.
 #define PATH_CAP 1024
 #define FILE_LIMIT (16 * 1024 * 1024)
+#define PROJECT_EACH (4u * 1024 * 1024)
+#define PROJECT_BYTES (8u * 1024 * 1024)
 #define DIR_FLAGS (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 
 static int root_fd;
@@ -108,6 +110,13 @@ static int check_regular(const struct stat *st) {
     return st->st_size > FILE_LIMIT ? -EFBIG : 0;
 }
 
+static int unchanged(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_mode == b->st_mode &&
+        a->st_nlink == b->st_nlink && a->st_size == b->st_size &&
+        a->st_mtime == b->st_mtime && a->st_mtime_nsec == b->st_mtime_nsec &&
+        a->st_ctime == b->st_ctime && a->st_ctime_nsec == b->st_ctime_nsec;
+}
+
 static int open_normalized(char path[PATH_CAP], enum Access access) {
     if (access != READ_FILE && access != DIRECTORY && !writable(path)) return -EROFS;
     const char *part;
@@ -203,11 +212,36 @@ static int remove_or_move(const char *name, const char *dest, int directory) {
     return rc;
 }
 
+// One budget for a whole command, including all loop iterations in sh.
+static unsigned copy_budget;
+
+static int copy_contents(int source, int dest) {
+    struct stat before, after;
+    int rc = sys(fstat, source, &before, 0, 0);
+    if (!rc) rc = check_regular(&before);
+    if (rc) return rc;
+    if (before.st_size < 0 || before.st_size > PROJECT_EACH || before.st_size > copy_budget)
+        return -EFBIG;
+    unsigned left = (unsigned)before.st_size;
+    copy_budget -= left;
+    char chunk[16384];
+    while (left) {
+        long n = read_some(source, chunk, left < sizeof(chunk) ? left : sizeof(chunk));
+        if (n <= 0) return n < 0 ? (int)n : -ESTALE;
+        rc = write_all(dest, chunk, n);
+        if (rc) return rc;
+        left -= n;
+    }
+    rc = sys(fstat, source, &after, 0, 0);
+    if (rc) return rc;
+    return unchanged(&before, &after) ? 0 : -ESTALE;
+}
+
 // Publish only complete writes. Exclusive creation and rename in the pinned
 // destination directory keep the old contents intact on short writes/ENOSPC.
 enum Publish { REPLACE_FILE, CREATE_ONLY };
 
-static int publish_file(const char *name, const char *data, unsigned size, enum Publish mode) {
+static int publish_content(const char *name, const char *data, unsigned size, enum Publish mode, int source) {
     char path[PATH_CAP];
     const char *leaf;
     int dir = mutation_parent(name, path, &leaf);
@@ -225,7 +259,7 @@ static int publish_file(const char *name, const char *data, unsigned size, enum 
             if (equal(temp, leaf)) continue;
             int fd = sys(openat, dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (fd < 0) { rc = fd; continue; }
-            rc = write_all(fd, data, size);
+            rc = source >= 0 ? copy_contents(source, fd) : write_all(fd, data, size);
             int closed = sys(close, fd, 0, 0, 0);
             if (!rc) rc = closed;
             // A second session can create the destination during the write.
@@ -239,6 +273,10 @@ static int publish_file(const char *name, const char *data, unsigned size, enum 
     }
     close_fd(dir);
     return rc;
+}
+
+static int publish_file(const char *name, const char *data, unsigned size, enum Publish mode) {
+    return publish_content(name, data, size, mode, -1);
 }
 
 static int init_root(void) {
