@@ -111,7 +111,7 @@ public class DesktopActivity extends ComponentActivity
         final Oe3GlassLevel level;
         Boolean lastSolid;
         boolean pointerInside;
-        boolean compact, tiny, showKeys, side, shortSide;
+        boolean compact, tiny, showKeys, side, shortSide, singleTarget;
         int insetBottom;
         DesktopGlassControlPill() {
             super(DesktopActivity.this);
@@ -225,6 +225,12 @@ public class DesktopActivity extends ComponentActivity
     }
 
     private void setCollapsed(boolean value, boolean keyboardFocus) {
+        if (pill != null && pill.singleTarget && !value) {
+            var controller = ViewCompat.getWindowInsetsController(pill);
+            if (controller != null) controller.hide(WindowInsetsCompat.Type.ime());
+            showMore();
+            return;
+        }
         collapsed = value;
         if (pill == null) return;
         pill.showKeys = false;
@@ -302,7 +308,8 @@ public class DesktopActivity extends ComponentActivity
         @Override protected void onMeasure(int width, int height) {
             int w = MeasureSpec.getSize(width), h = MeasureSpec.getSize(height);
             int available = h - safe.top - safe.bottom;
-            boolean side = w > h && w - safe.left - safe.right >= dp(480) && available >= dp(96);
+            boolean side = w > h && w - safe.left - safe.right >= dp(480) && available >= dp(48);
+            pill.singleTarget = side && available < dp(48) * 2;
             boolean shortSide = side && available <= dp(480);
             int railWidth = dp(shortSide ? 48 : 68);
             var canvas = (LayoutParams) surfaceController.view().getLayoutParams();
@@ -317,6 +324,7 @@ public class DesktopActivity extends ComponentActivity
                 pill.shortSide = shortSide;
                 if (!pill.showKeys) setCollapsed(shortSide || beforeShortSide, false);
             }
+            if (pill.singleTarget && !collapsed) setCollapsed(true, false);
             boolean rail = side && !pill.showKeys;
             int edge = rail ? railWidth : 0;
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
@@ -371,7 +379,7 @@ public class DesktopActivity extends ComponentActivity
                 pendingResize -> pill.material(pendingResize || layoutAwaitingFrame));
         hudController.hudContainer().setOnClickListener(v -> {
             setCollapsed(!collapsed, false);
-            if (collapsed) surface.requestFocus();
+            if (collapsed && activeHostDialog == null) surface.requestFocus();
         });
         // If the IME leaves less than one real target, the canvas stays unobstructed.
         ViewCompat.addAccessibilityAction(surface, "收拢桌面控制", (v, args) -> { setCollapsed(true, false); return true; });
@@ -630,7 +638,9 @@ public class DesktopActivity extends ComponentActivity
         options.put("恢复详情", this::showDesktopStatus);
         options.put("刷新 / 重连", this::requestRecovery);
         options.put("窗口快捷键", this::showWindowLayout);
-        options.put("虚拟按键", this::showGuestKeys);
+        if (pill.singleTarget)
+            options.put("屏幕键盘", () -> inputController.virtualKeyBar().toggleSoftKeyboard());
+        else options.put("虚拟按键", this::showGuestKeys);
         options.put("切换触控模式（当前为" + touchMode.getText() + "）", () -> touchMode.performClick());
         options.put("触控板灵敏度", () -> touchMode.performLongClick());
         if (pointerCapture.isEnabled() && pointerCapture.getVisibility() == View.VISIBLE)
