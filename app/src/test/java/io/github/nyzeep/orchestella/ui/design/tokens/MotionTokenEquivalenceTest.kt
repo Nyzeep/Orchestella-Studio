@@ -6,7 +6,6 @@ import io.github.nyzeep.orchestella.ui.design.components.OeSliderSpec
 import io.github.nyzeep.orchestella.ui.motion.OrchestellaMotion
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Motion
 import io.github.nyzeep.orchestella.ui.oe3.tokens.OeSpring
-import io.github.nyzeep.orchestella.ui.shell.nav.Oe3NavPillSpec
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -298,10 +297,9 @@ class MotionTokenEquivalenceTest {
     }
 
     @Test
-    fun oe3ControlsAndNavBarConsumeTheV2Tokens() {
-        // 组件文件不再私藏数字：Oe3NavPillSpec.PRESS_SCALE 是 OeMotion 的
-        // 编译期别名；pressSpring 必须就是 OeSpring.Press 单例。
-        assertEquals(OeMotion.NAV_PRESS_SCALE, Oe3NavPillSpec.PRESS_SCALE, 0.0001f)
-        assertSame(OeSpring.Press, Oe3NavPillSpec.pressSpring(Oe3Motion.standard()))
+    fun segmentedControlUsesSharedSelectionAndTravelSprings() {
+        assertSame(OeSpring.Pill, Oe3Motion.standard().navSelectionSpring)
+        assertEquals(OeMotion.SPRING_DAMPING, OeSpring.LensTravel.dampingRatio, 0.0001f)
+        assertEquals(OeMotion.LENS_TRAVEL_STIFFNESS, OeSpring.LensTravel.stiffness, 0.0001f)
     }
 }
