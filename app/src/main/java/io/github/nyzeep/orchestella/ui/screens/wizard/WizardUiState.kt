@@ -29,7 +29,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
  * UI-12 步骤 0：四步创建向导的**只读投影**。
  *
  * 模型层（[InstanceCreationWizardModel] / `WizardDraft`）保持业务逻辑不动；
- * 本文件把「UI 渲染需要的一切判定」收敛为一个不可变快照，Compose 视图只
+ * 本文件把「UI 渲染需要的一切判定」收敛为一个不可变快照，Flutter 桥接层只
  * 读它，绝不直接持有模型引用。任何 UI 判定绕过投影去摸模型，都等于重新
  * 打开旧 Activity 的十一条手工同步通道——契约测试（`WizardUiStateContractTest`）
  * 锁定这一点。
@@ -57,7 +57,6 @@ data class WizardUiState(
     val deviceFloorRefusal: String? = null,
     val distroVersion: String = "",
     val availability: DecisionAvailability = DecisionAvailability.unknown(),
-    val sharedDirNotice: String? = null,
     val submissionNotice: String? = null,
 ) {
 
@@ -99,7 +98,6 @@ data class WizardUiState(
                 totalSteps = model.totalSteps,
                 distroVersion = manifestOrNull(model, strategyProjection.strategyUi)?.version() ?: model.distroVersion,
                 availability = availability(model, facts, strategyProjection, storageUi, hardwareUi),
-                sharedDirNotice = facts.sharedDirNotice,
                 submissionNotice = facts.submissionNotice,
                 storage = storageUi,
                 network = networkUi(model, facts),
@@ -176,7 +174,6 @@ data class WizardUiState(
                 } else null,
                 minimumDiskGb = (rootMinimum ushr 30).toInt(),
                 mountSharedDir = model.mountHostSharedDirectory,
-                sharedDirPath = model.hostSharedDirectoryPath,
             )
         }
 
@@ -927,7 +924,6 @@ data class CreationStatusFacts(
  */
 data class WizardFacts(
     val inputs: Map<String, VerificationState> = emptyMap(),
-    val sharedDirNotice: String? = null,
     val submissionNotice: String? = null,
     val availableBytes: Long = 0L,
     val existingCommittedBytes: Long = 0L,
@@ -969,7 +965,6 @@ data class StorageUi(
     val selectedPresetGb: Int?,
     val gate: StorageGate,
     val mountSharedDir: Boolean,
-    val sharedDirPath: String?,
     val budgetKnown: Boolean = true,
     val recoveryDiskGb: Int? = null,
     val minimumDiskGb: Int = 0,

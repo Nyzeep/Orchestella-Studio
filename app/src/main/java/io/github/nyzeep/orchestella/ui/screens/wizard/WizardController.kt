@@ -7,7 +7,6 @@ import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -80,22 +79,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
- * 四步创建向导的编排层（UI-12）：持有 [InstanceCreationWizardModel] 与
- * Android 侧事实（StatFs / 网络 / AVF / 下载进度），把模型 + 事实折算成
- * [WizardUiState] 只读投影供 Compose 渲染；所有用户输入以命令进入，经
- * 模型自身的 mutator 落账——模型层业务逻辑零改动。
- *
- * 与旧 `SetupWizardActivity` 的逐段对应：
- *  - onCreate/bind* → 属性初始化 + [init]（探测 + RAM 建议值 + 初始渲染）；
- *  - renderDraftFields/captureDraftFromViews 的双向 widget 同步 → 消失
- *    （Compose 单向流，模型恒为真值，不再有 widget 与模型的漂移）；
- *  - startDownloadAndInitialize 流水线 → [startCreation]（IO 协程）；
- *  - 5 处 android.app.AlertDialog → [AuthDialog] 相机 + 退出确认（视图层
- *    Compose AlertDialog，32dp）；
- *  - onSaveInstanceState 草稿 → [saveDraft] / [restore]（语义不变）。
- *
- * 旧代码的既有文案字面量原样保留（防文案漂移）；新增界面文案走 strings.xml。
- * 事实变量一律走 Compose 快照状态：下载回调在引擎线程写入，重组在主线程读取。
+ * 持有 [InstanceCreationWizardModel] 和 Android 侧探测结果，向 Flutter 提供 [WizardUiState]。
+ * 通过 [saveDraft] 恢复安全配置，提交收据防止重建后重复部署。
  */
 class WizardController internal constructor(
     private val context: Context,
@@ -107,11 +92,10 @@ class WizardController internal constructor(
     constructor(context: Context, targetDistroId: String, callbacks: Callbacks, savedDraft: Map<String, String>? = null) :
         this(context, targetDistroId, callbacks, savedDraft, AndroidWizardReceipts(context))
 
-    /** 宿主接线点：由 MainActivity 提供（壳内导航回跳与既有系统对话框复用）。 */
     data class Callbacks(
-        /** 创建成功：壳层 popAll + 切到实例页并刷新（旧 startActivity(MainActivity) 语义）。 */
+        /** 安装完成后向工作站返回新实例 ID。 */
         val onCreated: (String) -> Unit,
-        /** 复用既有 ShizukuClientDialog（DialogFragment，能力授权客户端入口）。 */
+        /** 在 Flutter 授权页面展示 Shizuku 客户端。 */
         val onShowShizukuClient: () -> Unit,
     )
 
@@ -134,7 +118,6 @@ class WizardController internal constructor(
     private val draftId = restoredId ?: UUID.randomUUID().toString()
     private val receipt = WizardSubmissionReceipt()
     private var inputFacts = emptyMap<String, DistroCreatabilityProjection.VerificationState>()
-    private var sharedNotice: String? = null
     private var submissionNotice: String? = null
     private var activeDeployment: WizardDeployment? = null
     private val owner = Any()
@@ -261,7 +244,6 @@ class WizardController internal constructor(
 
     private fun currentFacts(): WizardFacts = WizardFacts(
         inputs = inputFacts,
-        sharedDirNotice = sharedNotice,
         submissionNotice = submissionNotice,
         storageKnown = lastAvailableBytes >= 0 && lastCommittedBytes >= 0L,
         availableBytes = lastAvailableBytes,
@@ -336,45 +318,6 @@ class WizardController internal constructor(
             storageCheckPending = false
         }
         render()
-    }
-
-    // ------------------------------------------------------------------
-    // 命令：共享目录
-    // ------------------------------------------------------------------
-
-    /** 旧 chkMountSharedDir 监听：取消勾选清路径；勾选且无路径 → 拉 SAF 选择器。 */
-    override fun onSharedDirToggled(checked: Boolean) {
-        if (model.isCreating) return
-        if (!checked) model.setHostSharedDirectoryPath(null)
-        model.setMountHostSharedDirectory(checked)
-        // 勾选且无既往路径时由视图层发起 SAF 选择器（launcher 在组合内）。
-        render(suggestRam = true)
-    }
-
-    /** 旧 OpenDocumentTree 回调（含取消腿与 takePersistableUriPermission 尽力语义）。 */
-    override fun onSharedDirPicked(uri: Uri?) {
-        if (model.isCreating) return
-        sharedNotice = null
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
-                )
-            } catch (_: Exception) {
-                sharedNotice = "目录授权未保存。可重新授权，或不使用共享目录。"
-                render()
-                return
-            }
-            val displayPath = uri.lastPathSegment ?: uri.path ?: uri.toString()
-            model.setMountHostSharedDirectory(true)
-            model.setHostSharedDirectoryPath(displayPath)
-        } else if (model.hostSharedDirectoryPath == null) {
-            // 无既往路径的取消：勾选框与模型重新对齐。
-            model.setMountHostSharedDirectory(false)
-            sharedNotice = "已取消目录选择，其他设置保留。"
-        }
-        render(suggestRam = true)
     }
 
     // ------------------------------------------------------------------
