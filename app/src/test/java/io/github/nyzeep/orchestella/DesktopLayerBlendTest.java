@@ -73,4 +73,16 @@ public class DesktopLayerBlendTest {
         assertEquals(8, output.size());
         assertEquals(0, client.applied());
     }
+
+    @Test public void lateAckAfterGenerationChangeCannotPromoteNewDesktop() throws Exception {
+        var client = new DesktopLayerBlend();
+        var output = new ByteArrayOutputStream();
+        exchange(client, request(7, 1, 1, 7), output, (data, n) -> {
+            client.reset();
+            return true;
+        });
+        assertEquals(8, output.size());
+        assertEquals(0, client.applied());
+        assertEquals(0, client.pixels());
+    }
 }

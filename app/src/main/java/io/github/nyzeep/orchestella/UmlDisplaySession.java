@@ -61,6 +61,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private boolean layersPaused;
     private volatile HostCompositorBridge hostCompositorBridge;
     private volatile DesktopLayerBlend desktopBlend;
+    private boolean desktopGpuEnabled;
     private volatile FrameData latestFrame;
     private volatile long shmDimensions;
     private volatile String expectedGeneration;
@@ -684,8 +685,6 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             HostCompositorBridge previous = this.hostCompositorBridge;
             this.hostCompositorBridge = bridge;
             if (previous != bridge) {
-                stopDesktopBlendLocked();
-                startDesktopBlendLocked();
                 if (previous != null) {
                     previous.setFirstCompositeListener(null);
                     previous.setErrorListener(null);
@@ -730,9 +729,14 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         return hostCompositorBridge;
     }
 
+    synchronized void setDesktopGpuEnabled(boolean enabled) {
+        desktopGpuEnabled = enabled;
+        if (enabled) startDesktopBlendLocked();
+        else stopDesktopBlendLocked();
+    }
+
     private void startDesktopBlendLocked() {
-        if (closed || desktopBlend != null || !isShmActive() || layersConnector == null
-                || hostCompositorBridge == null || !hostCompositorBridge.isSocketListening()
+        if (closed || !desktopGpuEnabled || desktopBlend != null || !isShmActive() || layersConnector == null
                 || !HostCompositorBridge.isNativeAvailable()) return;
         DesktopLayerBlend blend = new DesktopLayerBlend();
         desktopBlend = blend;

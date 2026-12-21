@@ -226,7 +226,11 @@ struct Blend {
 extern "C" JNIEXPORT jlong JNICALL
 Java_io_github_nyzeep_orchestella_DesktopLayerBlend_nativeCreate(JNIEnv *, jclass) {
     auto *gpu = new(std::nothrow) Blend();
-    if (gpu && gpu->init()) return reinterpret_cast<jlong>(gpu);
+    // Warm up the driver before connecting to labwc. This synthetic pair never
+    // enters the display stream and cannot increment the applied layer count.
+    uint32_t check[] = {0x8000007f, 0xff00ff00};
+    if (gpu && gpu->init() && gpu->apply(check, 1) && check[0] == 0xff007f7f)
+        return reinterpret_cast<jlong>(gpu);
     delete gpu;
     return 0;
 }

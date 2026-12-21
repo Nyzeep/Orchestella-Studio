@@ -828,7 +828,6 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         }
     }
 
-    /** Guest-owned LAYERS stream, two Wayland swapchains and sampled output. No screenshot files. */
     /** Only these packaged scripts need refreshing on a pre-existing W04 image. No apt or network. */
     private int syncDesktopBlendScripts() throws Exception {
         GuestFeatureBundleExtractor.Bundle bundle;
@@ -850,9 +849,9 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
             byte[] packed = bytes.toByteArray();
             try {
                 stageGuestBinaryFile(temp + ".gz", packed, "0600", W04ProcSampler.sha256Hex(packed), temp + ".b64");
-                var install = guestShell.run("umask 077; gzip -dc " + temp + ".gz > " + temp
+                var install = guestShell.run("(umask 077; gzip -dc " + temp + ".gz > " + temp
                         + " && test \"$(sha256sum " + temp + " | cut -d' ' -f1)\" = " + file.sha256()
-                        + " && chmod 0755 " + temp + " && mv -f " + temp + " " + destination, 10000L);
+                        + " && chmod 0755 " + temp + " && mv -f " + temp + " " + destination + ")", 10000L);
                 require(install.completed() && install.exitCode() == 0, "desktop_blend_script_digest");
                 updated++;
             } finally {
@@ -897,11 +896,13 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         int gpuFrames = renderer.getRenderedFrameCount() - beforeFrames;
         stage = "desktop_blend_fallback";
         blend.close();
+        long stoppedAt = blend.applied();
         int baseFrames = renderer.getRenderedFrameCount();
         var fallback = guestShell.run(W04GuestShell.asDesktopUser(terminal), 16000L);
         require(fallback.completed() && fallback.exitCode() == 0, "desktop_blend_fallback_terminal");
         await(() -> renderer.getRenderedFrameCount() > baseFrames, 3000L, "desktop_blend_fallback_frame");
-        require(display.isShmActive() && display.desktopVulkanBlends() == 0 && blend.applied() == before + applied
+        require(display.isShmActive() && display.desktopBlend() == blend && display.desktopVulkanBlends() == 0
+                && blend.applied() == stoppedAt
                 && session.getGpuDaemonPid() > 0, "desktop_blend_fallback");
         requireWaylandOnly();
         return new JSONObject().put("base_renderer", "pixman").put("host_blend", "vulkan_compute")
@@ -911,6 +912,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 .put("fallback_gpu_blends", display.desktopVulkanBlends());
     }
 
+    /** Guest-owned LAYERS stream, two Wayland swapchains and sampled output. No screenshot files. */
     private JSONObject runHostCompositeScene() throws Exception {
         stage = "scene_preflight";
         long daemon = session.getGpuDaemonPid();
