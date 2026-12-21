@@ -105,11 +105,13 @@ internal class TerminalProjectTarget(internal val bound: TerminalFileTarget) : P
         }
     }
 
-    override fun openGuestPort(): ExecutionSession {
+    override fun openGuestPort(): ExecutionSession = openPort(transfer = false)
+
+    private fun openPort(transfer: Boolean): ExecutionSession {
         checkCurrent()
         val hub = bound.privateHub() ?: throw ProjectProblem(CHANNEL)
         val child = try {
-            hub.open(132, 32, 5000)
+            if (transfer) hub.openTransfer(132, 32) else hub.open(132, 32, 5000)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw ProjectProblem(INTERRUPTED)
@@ -138,7 +140,7 @@ internal class TerminalProjectTarget(internal val bound: TerminalFileTarget) : P
     }
 
     private fun <T> transfer(action: (TerminalProjectProtocol) -> T): T {
-        val child = openGuestPort()
+        val child = openPort(transfer = true)
         try {
             val wire = TerminalProjectProtocol(child.terminalOutput(), child.terminalInput(), ::current)
             return action(wire).also { checkCurrent() }

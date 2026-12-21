@@ -3,8 +3,7 @@ package io.github.nyzeep.orchestella;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 
 import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -19,7 +18,9 @@ import java.util.function.BooleanSupplier;
 
 /** One bounded project per private PTY. ProjectRules validates both sides of this adapter. */
 final class TerminalProjectProtocol {
-    private static final int WIDTH = 1024;
+    // At most 32 full 4 KiB mux frames in flight, out of 128 shared writer slots
+    // and 256 receive slots per child. Never queue a whole project on the hub.
+    static final int WINDOW = 128 * 1024;
     private static final int MAX_PATH = ProjectRules.DEPTH * 61 - 1;
     private static final int MAX_PACKET = ProjectRules.TOTAL + ProjectRules.COUNT * (8 + MAX_PATH);
     private static final String PREFIX = "OE_PROJECT:";
@@ -31,7 +32,7 @@ final class TerminalProjectProtocol {
     // Only the fixed helper with this build's digest can run. No project data, names or
     // credentials in shell arguments. Split the marker so login-shell echo cannot match it.
     private static final String PREPARE = "exec /bin/sh -c 'PATH=/usr/bin:/bin; export PATH; "
-            + "if ! stty -echo -echonl icanon icrnl || [ ! -x /usr/bin/env ]; then "
+            + "if ! stty -echo -echonl raw -iexten -ixoff min 1 time 0 || [ ! -x /usr/bin/env ]; then "
             + "printf \"\\n%s%s\\n\" OE_PROJECT: ETOOLS; exit 1; fi; "
             + "if [ ! -x /usr/bin/python3 ] || ! /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "
             + "/usr/bin/python3 -ISB -c \"import base64,hashlib,ctypes,fcntl,re,signal,stat,struct; "
@@ -39,26 +40,41 @@ final class TerminalProjectProtocol {
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/sh -s -- /mnt 2>/dev/null; fi; "
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -ISBu -c \"$1\" /mnt 2>/dev/null' sh '"
             + "import base64,hashlib,sys; print(\"\\nOE_PROJECT:\"+\"BOOT\"); "
-            + "read=lambda: print(\"OE_PROJECT:NEXT\") or sys.stdin.buffer.readline(1026); "
-            + "code=base64.b64decode(b\"\".join(read() for _ in range(%ROWS%))); "
+            + "code=base64.b64decode(sys.stdin.buffer.read(%LENGTH%),validate=True); "
             + "hashlib.sha256(code).hexdigest()==\"%SUM%\" or sys.exit(1); exec(code)'\r";
 
-    private final InputStream input;
+    private final DataInputStream input;
     private final OutputStream output;
     private final BooleanSupplier current;
     private int remaining = 16384;
 
     TerminalProjectProtocol(InputStream input, OutputStream output, BooleanSupplier current) {
-        this.input = new BufferedInputStream(input);
+        this.input = new DataInputStream(new BufferedInputStream(input));
         this.output = output;
         this.current = current;
     }
 
     void publish(String name, Map<String, byte[]> entries) throws IOException {
-        byte[] packet = encode(entries);
-        String digest = digest(packet);
-        begin("PUT", name, " " + packet.length + " " + digest);
-        sendRows(Base64.getEncoder().encodeToString(packet));
+        ProjectRules.INSTANCE.checkRoot(name);
+        ProjectRules.INSTANCE.check(entries);
+        Map<String, byte[]> sorted = new TreeMap<>(entries);
+        String digest = ProjectRules.INSTANCE.digest(sorted);
+        int size = 0;
+        for (var entry : sorted.entrySet()) {
+            size += 8 + entry.getKey().length() + (entry.getValue() == null ? 0 : entry.getValue().length);
+        }
+        begin("PUT", name, " " + size + " " + digest);
+        // ProjectRules.digest uses sorted network-order records. Coalesce even tiny
+        // records so a directory-heavy tree cannot fill the hub with small frames.
+        Sender sender = new Sender(size);
+        for (var entry : sorted.entrySet()) {
+            byte[] path = entry.getKey().getBytes(US_ASCII);
+            byte[] data = entry.getValue();
+            sender.append(ByteBuffer.allocate(8).putInt(path.length).putInt(data == null ? -1 : data.length).array());
+            sender.append(path);
+            if (data != null) sender.append(data);
+        }
+        sender.drain();
         expect("VERIFIED " + digest);
         send("PUBLISH\n");
         expect("DONE");
@@ -66,106 +82,132 @@ final class TerminalProjectProtocol {
     }
 
     Map<String, byte[]> snapshot(String name) throws IOException {
+        ProjectRules.INSTANCE.checkRoot(name);
         begin("GET", name, "");
         String[] header = line().split(" ", -1);
         if (header.length != 3 || !header[0].equals(PREFIX + "DATA")
-                || !header[1].matches("0|[1-9][0-9]{0,5}") || !header[2].matches("[0-9a-f]{64}")) {
+                || !header[1].matches("0|[1-9][0-9]{0,6}") || !header[2].matches("[0-9a-f]{64}")) {
             throw new ProjectProblem(INVALID);
         }
         int size = Integer.parseInt(header[1]);
         if (size > MAX_PACKET) throw new ProjectProblem(INVALID);
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream(size);
-        while (bytes.size() < size) {
-            send("NEXT\n");
-            String row = line();
-            byte[] part;
-            try {
-                part = Base64.getDecoder().decode(row);
-            } catch (IllegalArgumentException badRow) {
-                throw new ProjectProblem(VERIFY);
-            }
-            if (part.length != Math.min(WIDTH / 4 * 3, size - bytes.size())
-                    || !Base64.getEncoder().encodeToString(part).equals(row)) throw new ProjectProblem(VERIFY);
-            bytes.write(part);
-        }
-        byte[] packet = bytes.toByteArray();
-        if (!digest(packet).equals(header[2])) throw new ProjectProblem(VERIFY);
-        Map<String, byte[]> entries = decode(packet);
+        Map<String, byte[]> entries = new Receiver(size).decode();
+        if (!ProjectRules.INSTANCE.digest(entries).equals(header[2])) throw new ProjectProblem(VERIFY);
         send("CHECK\n");
         expect("DONE");
         checkCurrent();
         return entries;
     }
 
-    // Same sorted, network-order records as ProjectRules.digest: two i32 lengths
-    // (-1 = directory), ASCII path, bytes. The hash covers the entire hierarchy.
-    private static byte[] encode(Map<String, byte[]> entries) throws IOException {
-        ProjectRules.INSTANCE.check(entries);
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        DataOutputStream out = new DataOutputStream(bytes);
-        for (var entry : new TreeMap<>(entries).entrySet()) { // parents before children
-            String path = entry.getKey();
-            byte[] data = entry.getValue();
-            out.writeInt(path.length());
-            out.writeInt(data == null ? -1 : data.length);
-            out.writeBytes(path);
-            if (data != null) out.write(data);
+    private final class Sender {
+        private final ByteBuffer block;
+        private int sent;
+
+        Sender(int size) {
+            block = ByteBuffer.allocate(Math.min(WINDOW, size));
         }
-        return bytes.toByteArray();
+
+        void append(byte[] bytes) throws IOException {
+            for (int pos = 0; pos < bytes.length;) {
+                int count = Math.min(block.remaining(), bytes.length - pos);
+                block.put(bytes, pos, count);
+                pos += count;
+                if (!block.hasRemaining()) drain();
+            }
+        }
+
+        void drain() throws IOException {
+            if (block.position() == 0) return;
+            expect("NEXT " + sent);
+            checkCurrent();
+            output.write(block.array(), 0, block.position());
+            output.flush();
+            sent += block.position();
+            block.clear();
+        }
     }
 
-    private static Map<String, byte[]> decode(byte[] packet) throws IOException {
-        Map<String, byte[]> entries = new LinkedHashMap<>();
-        ByteBuffer in = ByteBuffer.wrap(packet);
-        while (in.hasRemaining()) {
-            if (in.remaining() < 8 || entries.size() == ProjectRules.COUNT) throw new ProjectProblem(INVALID);
-            int length = in.getInt();
-            int size = in.getInt();
-            if (length < 1 || length > MAX_PATH || size < -1 || size > ProjectRules.EACH
-                    || length + Math.max(0, size) > in.remaining()) throw new ProjectProblem(INVALID);
-            byte[] path = new byte[length];
-            in.get(path);
-            String key = new String(path, US_ASCII);
-            // Never let an exact duplicate disappear into Map before ProjectRules checks it.
-            if (entries.containsKey(key)) throw new ProjectProblem(INVALID);
-            byte[] data = size < 0 ? null : new byte[size];
-            if (data != null) in.get(data);
-            entries.put(key, data);
+    private final class Receiver {
+        private final int size;
+        private int pos;
+
+        Receiver(int size) { this.size = size; }
+
+        // Read directly into the final arrays. A record, even its header, may
+        // straddle a credit boundary. Never interpret file contents as control lines.
+        private void fill(byte[] bytes) throws IOException {
+            for (int offset = 0; offset < bytes.length;) {
+                if (pos % WINDOW == 0) send("NEXT " + pos + "\n");
+                int count = Math.min(bytes.length - offset, WINDOW - pos % WINDOW);
+                input.readFully(bytes, offset, count);
+                offset += count;
+                pos += count;
+            }
         }
-        ProjectRules.INSTANCE.check(entries);
-        return entries;
+
+        Map<String, byte[]> decode() throws IOException {
+            Map<String, byte[]> entries = new LinkedHashMap<>();
+            String previous = "";
+            int total = 0;
+            while (pos < size) {
+                if (size - pos < 8 || entries.size() == ProjectRules.COUNT) throw new ProjectProblem(INVALID);
+                ByteBuffer header = ByteBuffer.allocate(8);
+                fill(header.array());
+                int length = header.getInt();
+                int count = header.getInt();
+                if (length < 1 || length > MAX_PATH || count < -1 || count > ProjectRules.EACH
+                        || length + Math.max(0, count) > size - pos) throw new ProjectProblem(INVALID);
+                total += Math.max(0, count);
+                if (total > ProjectRules.TOTAL) throw new ProjectProblem(INVALID);
+                byte[] path = new byte[length];
+                fill(path);
+                String key = new String(path, US_ASCII);
+                // Keep the wire order canonical for ProjectRules.digest and reject duplicates.
+                if (key.compareTo(previous) <= 0) throw new ProjectProblem(INVALID);
+                previous = key;
+                byte[] data = count < 0 ? null : new byte[count];
+                if (data != null) fill(data);
+                entries.put(key, data);
+            }
+            return entries;
+        }
     }
 
     private void begin(String method, String name, String meta) throws IOException {
-        ProjectRules.INSTANCE.checkRoot(name);
         byte[] code = TerminalProjectGuest.PROGRAM.getBytes(US_ASCII);
         String program = Base64.getEncoder().encodeToString(code);
-        send(PREPARE.replace("%ROWS%", Integer.toString((program.length() + WIDTH - 1) / WIDTH))
+        send(PREPARE.replace("%LENGTH%", Integer.toString(program.length()))
                 .replace("%SUM%", digest(code)));
         String boot;
         do {
-            // A login shell may emit OSC 133 with the base64-encoded command before
-            // BOOT/SHELL. It is not a data row. Keep the 16 KiB total bootstrap limit.
+            // The OSC 133 login marker can exceed the control line limit. Allow
+            // larger lines only until BOOT/SHELL, still within 16 KiB in total.
             boot = line(4096);
         } while (!boot.equals(PREFIX + "BOOT") && !boot.equals(PREFIX + "SHELL"));
-        remaining = MAX_PACKET * 2;
+        remaining = 16384; // Control lines only. Binary data has its own exact byte budget.
         if (boot.equals(PREFIX + "SHELL")) {
             code = TerminalProjectShell.PROGRAM.trim().getBytes(US_ASCII);
             program = Base64.getEncoder().encodeToString(code);
-            send(TerminalProjectShell.LOADER.replace("%ROWS%", Integer.toString((program.length() + WIDTH - 1) / WIDTH))
+            send(TerminalProjectShell.LOADER.replace("%LENGTH%", Integer.toString(program.length()))
                     .replace("%SUM%", digest(code)));
+            expect("LOAD");
         }
-        sendRows(program);
+        send(program);
         expect("READY");
         String request = method + " " + name;
-        send(request + " " + digest(request.getBytes(US_ASCII)) + meta + "\n");
+        // Bind the byte count too. A damaged count must fail before either peer
+        // can wait for a credit or data the other peer will never send.
+        send(request + " " + digest((request + meta).getBytes(US_ASCII)) + meta + "\n");
     }
 
-    private void sendRows(String data) throws IOException {
-        for (int start = 0; start < data.length(); start += WIDTH) {
-            expect("NEXT");
-            send(data.substring(start, Math.min(start + WIDTH, data.length())) + "\n");
-        }
+    static String limits(String script) {
+        return script.replace("%WINDOW%", Integer.toString(WINDOW))
+                .replace("%COUNT%", Integer.toString(ProjectRules.COUNT))
+                .replace("%EACH%", Integer.toString(ProjectRules.EACH))
+                .replace("%TOTAL%", Integer.toString(ProjectRules.TOTAL))
+                .replace("%DEPTH%", Integer.toString(ProjectRules.DEPTH))
+                .replace("%MAX_PATH%", Integer.toString(MAX_PATH))
+                .replace("%MAX_PACKET%", Integer.toString(MAX_PACKET));
     }
 
     private void checkCurrent() throws IOException {
@@ -183,7 +225,7 @@ final class TerminalProjectProtocol {
     }
 
     private String line() throws IOException {
-        return line(WIDTH + 1);
+        return line(1025);
     }
 
     private String line(int limit) throws IOException {
@@ -204,7 +246,9 @@ final class TerminalProjectProtocol {
                 case "EEXISTS" -> "Linux 已有同名项目、文件或链接。请换一个项目名。";
                 case "EMISSING" -> "未找到 Linux 项目。请检查 /mnt/exchange 下的目录名和大小写。";
                 case "EUNSAFE" -> "请检查目录权限、名称和大小写冲突。项目不能含 .git、.ssh、.env、链接或特殊文件。";
-                case "ESIZE" -> "项目最多 64 项、6 层路径。单文件最多 64 KiB，文件合计最多 192 KiB。";
+                case "ESIZE" -> "项目最多 " + ProjectRules.COUNT + " 项、" + ProjectRules.DEPTH
+                        + " 层路径。单文件最多 " + ProjectRules.EACH / 1048576 + " MiB，文件合计最多 "
+                        + ProjectRules.TOTAL / 1048576 + " MiB。";
                 case "EVERIFY" -> VERIFY;
                 case "EIO" -> "Linux 读写失败。请检查权限、可用空间和文件系统的原子重命名支持。";
                 default -> INVALID;

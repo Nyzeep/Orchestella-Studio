@@ -264,4 +264,61 @@ public class TerminalPtyHubTest {
         assertEquals(id, expect(FRAME_TYPE_CLOSE).sessionId());
         assertTrue(host.isEmpty());
     }
+
+    @Test(timeout=8000) public void bulkWaitsForSpaceWithoutBlockingInputCloseOrCancellation() throws Exception {
+        announce();
+        var pending = request();
+        String id = expect(FRAME_TYPE_CREATE).sessionId();
+        receive(encodeFrame(FRAME_TYPE_CREATE, id, null));
+        var terminal = pending.get(2, TimeUnit.SECONDS);
+        var bulk = new FutureTask<>(() -> hub.openTransfer(80, 24));
+        new Thread(bulk).start();
+        String other = expect(FRAME_TYPE_CREATE).sessionId();
+        receive(encodeFrame(FRAME_TYPE_CREATE, other, null));
+        var transfer = bulk.get(2, TimeUnit.SECONDS);
+
+        writerGate = new CountDownLatch(1);
+        try {
+            terminal.terminalInput().write('x');
+            expect(FRAME_TYPE_DATA);
+            for (int i = 0; i < 64; i++) terminal.terminalInput().write(i);
+            var send = new FutureTask<>(() -> {
+                transfer.terminalInput().write('A');
+                return true;
+            });
+            Thread worker = new Thread(send);
+            worker.start();
+            waitForSpace(worker);
+            terminal.terminalInput().write('y');
+            worker.interrupt();
+            assertTrue(assertThrows(ExecutionException.class,
+                    () -> send.get(1, TimeUnit.SECONDS)).getCause() instanceof IOException);
+
+            var retry = new FutureTask<>(() -> {
+                transfer.terminalInput().write('B');
+                return true;
+            });
+            worker = new Thread(retry);
+            worker.start();
+            waitForSpace(worker);
+            terminal.close();
+            writerGate.countDown();
+            assertTrue(retry.get(2, TimeUnit.SECONDS));
+            for (int i = 0; i < 64; i++) assertEquals(id, expect(FRAME_TYPE_DATA).sessionId());
+            assertEquals("y", expect(FRAME_TYPE_DATA).payloadAsString());
+            assertEquals(id, expect(FRAME_TYPE_CLOSE).sessionId());
+            assertEquals("B", expect(FRAME_TYPE_DATA).payloadAsString());
+            transfer.close();
+            assertEquals(other, expect(FRAME_TYPE_CLOSE).sessionId());
+            assertTrue(hub.available());
+        } finally {
+            writerGate.countDown();
+        }
+    }
+
+    private static void waitForSpace(Thread worker) throws Exception {
+        long limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (worker.getState() != Thread.State.WAITING && System.nanoTime() < limit) Thread.sleep(5);
+        assertEquals(Thread.State.WAITING, worker.getState());
+    }
 }
