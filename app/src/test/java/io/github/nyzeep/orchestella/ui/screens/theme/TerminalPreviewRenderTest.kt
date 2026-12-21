@@ -18,12 +18,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import java.io.File
 
-/**
- * The Theme Studio preview feeds a [FakeTerminalShell] transcript into the real
- * [ModernTerminalView] session model. These tests lock the two things the user
- * sees: ANSI colour survives the ingestion and a broken background URI is a
- * clean fallback rather than a crash.
- */
+/** Native terminal ANSI rendering and bounded background loading. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "w412dp-h9000dp-mdpi")
 class TerminalPreviewRenderTest {
@@ -31,18 +26,18 @@ class TerminalPreviewRenderTest {
     private val context: Context = ApplicationProvider.getApplicationContext()
 
     @Test
-    fun themeCommandKeepsSixteenAnsiColoursInSessionMode() {
+    fun sessionOutputKeepsAllSixteenAnsiColours() {
         val theme = ThemeCatalog.constructivistWorkstation
         applyTerminalPalette(theme)
-        val shell = FakeTerminalShell()
-        shell.submit("theme", theme)
+        val sample = buildString {
+            for (code in (30..37) + (90..97)) append("\u001b[").append(code).append("m#")
+            append("\u001b[0m\r\nuser@orchestella:~$ ")
+        }
 
         val view = ModernTerminalView(context)
         val model = TerminalScreenModel(80, 24)
         view.setSessionScreen(model)
-        // The preview owns this model, so it writes through the session entry point;
-        // appendOutput is a repaint-only tick on session screens (live PTY contract).
-        view.appendSessionOutput(shell.render(theme))
+        view.appendSessionOutput(sample)
 
         val snapshot = model.displaySnapshot()
         val colours = snapshot.spans.map { it.effectiveForegroundColor }.distinct()

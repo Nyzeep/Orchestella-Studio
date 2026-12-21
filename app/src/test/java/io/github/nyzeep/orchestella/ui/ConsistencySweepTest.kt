@@ -96,7 +96,10 @@ class ConsistencySweepTest {
 
     @Test
     fun noZeroCornerRadiusInLayouts() {
-        val hits = offenders(files("res/layout", ".xml")) {
+        val layouts = files("res", ".xml").filter {
+            it.parentFile.name == "layout" || it.parentFile.name.startsWith("layout-")
+        }
+        val hits = offenders(layouts) {
             it.contains("cornerRadius=\"0dp\"") || it.contains("cardCornerRadius=\"0dp\"")
         }
         assertTrue("0dp corners must be gone (hairline dividers excepted): $hits", hits.isEmpty())
@@ -104,8 +107,7 @@ class ConsistencySweepTest {
 
     @Test
     fun noPlatformDialogApisOutsideExemptActivities() {
-        // 工单豁免：About / InstanceDetail / Desktop 只做圆角与配色对齐，不重写。
-        val exempt = setOf("AboutActivity.kt", "DesktopActivity.java", "InstanceDetailActivity.kt")
+        val exempt = setOf("DesktopActivity.java")
         val hits = (files("java", ".kt") + files("java", ".java"))
             .filter { it.name !in exempt }
             .flatMap { file ->
@@ -117,7 +119,7 @@ class ConsistencySweepTest {
                     }
                     .map { (index, line) -> "${file.name}:${index + 1}: ${line.trim()}" }
             }
-        assertTrue("platform dialog APIs must be gone outside the 3 exempt activities: $hits", hits.isEmpty())
+        assertTrue("platform dialog APIs must be gone outside the desktop surface: $hits", hits.isEmpty())
     }
 
     @Test
@@ -126,8 +128,6 @@ class ConsistencySweepTest {
             line.trimStart().startsWith("import android.widget.SeekBar") ||
                 line.trimStart().startsWith("import com.google.android.material.slider.Slider")
         }
-        // OeSliderView 的 a11y className（android.widget.SeekBar::class.java.name）是
-        // 无障碍元数据，不是控件使用；这里只禁 import 与实例化。
         assertTrue("SeekBar / Material Slider must not be used: $hits", hits.isEmpty())
     }
 
@@ -140,7 +140,7 @@ class ConsistencySweepTest {
     }
 
     @Test
-    fun legacySettingsActivityAndItsLayoutAreGone() {
+    fun retiredWorkstationPagesAndLayoutsCannotBeReactivated() {
         val main = sourceRoot()
         listOf(
             File(main, "java/io/github/nyzeep/orchestella/SettingsActivity.kt"),
@@ -149,7 +149,17 @@ class ConsistencySweepTest {
             assertFalse("UI-15 deleted ${file.relativeTo(main)}", file.exists())
         }
         val manifest = File(main, "AndroidManifest.xml").readText()
-        assertFalse("manifest must not register SettingsActivity", manifest.contains(".SettingsActivity"))
+        for (name in listOf("Settings", "SettingsSub", "CompatExplanation", "GuestFeatures",
+                "LogViewer", "InstanceDetail", "About", "ConnectionPages")) {
+            val activity = name + "Activity"
+            assertFalse("retired route $activity", manifest.contains(".$activity"))
+            for (suffix in listOf(".kt", ".java")) {
+                assertFalse(File(main, "java/io/github/nyzeep/orchestella/$activity$suffix").exists())
+            }
+        }
+        assertTrue(manifest.contains(".flutterbridge.OrchestellaFlutterActivity"))
+        assertTrue(manifest.contains(".flutterbridge.NativeInstallActivity"))
+        assertFalse(File(main, "res/layout/activity_main.xml").exists())
     }
 
     @Test

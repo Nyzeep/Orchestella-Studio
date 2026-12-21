@@ -99,6 +99,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       final page = route.first;
       final id = route.last;
       if (vm.hasOpenSubpage || vm.detailSheetOpen) return;
+      if (page == 'instance_detail' && id != null && id.isNotEmpty) {
+        vm.openInstanceDetail(id);
+        return;
+      }
       if (page != 'system' &&
           !(page == 'guest_features' && id != null && id.isNotEmpty)) {
         return;

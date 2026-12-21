@@ -4,7 +4,7 @@ import androidx.compose.runtime.Immutable
 import io.github.nyzeep.orchestella.DraculaPalette
 import io.github.nyzeep.orchestella.ui.theme.AppTheme
 
-/** The terminal slots the preview paints; the ANSI list is always 16 entries. */
+/** The terminal always exposes sixteen ANSI slots. */
 @Immutable
 data class TerminalPalette(
     val background: Int,
@@ -21,8 +21,8 @@ fun terminalPalette(theme: AppTheme): TerminalPalette = TerminalPalette(
 
 /**
  * Installs the theme in the shared parser/view palette. ModernTerminalView's
- * spans resolve through DraculaPalette at parse time, so the Theme Studio must
- * refresh this override before replaying its sample transcript.
+ * spans resolve through DraculaPalette at parse time, so install the override
+ * before feeding any session output.
  */
 fun applyTerminalPalette(theme: AppTheme) {
     val palette = terminalPalette(theme)

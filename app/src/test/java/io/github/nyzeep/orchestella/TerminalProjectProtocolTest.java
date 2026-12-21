@@ -24,8 +24,14 @@ import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
+@RunWith(Parameterized.class)
 public class TerminalProjectProtocolTest {
+    @Parameterized.Parameters(name = "withoutPython={0}")
+    public static Object[] modes() { return new Object[]{false, true}; }
+    @Parameterized.Parameter public boolean withoutPython;
     @Rule public TemporaryFolder temp = new TemporaryFolder();
     private final ByteArrayOutputStream sent = new ByteArrayOutputStream();
 
@@ -78,7 +84,7 @@ public class TerminalProjectProtocolTest {
         assertTrue(sent.toString(US_ASCII).endsWith("PUBLISH\n"));
     }
 
-    // Exercise the actual guest mux, forkpty, shell login and isolated Python helper.
+    // Exercise the actual guest mux, forkpty, shell login and both isolated helpers.
     // The fixed mount argument must be redirected before a command is allowed through.
     private interface Edit { String apply(String row) throws IOException; }
 
@@ -91,7 +97,8 @@ public class TerminalProjectProtocolTest {
 
         Guest() throws Exception {
             Assume.assumeTrue(Files.isExecutable(Path.of("/usr/bin/cc")) &&
-                    Files.isExecutable(Path.of("/usr/bin/python3")) && Files.isExecutable(Path.of("/bin/bash")));
+                    (withoutPython || Files.isExecutable(Path.of("/usr/bin/python3"))) &&
+                    Files.isExecutable(Path.of("/bin/bash")));
             Path source = Path.of("guest-assets/agent/terminal-pty.c");
             if (!Files.exists(source)) source = Path.of("..").resolve(source);
             Assume.assumeTrue(Files.isRegularFile(source));
@@ -122,7 +129,9 @@ public class TerminalProjectProtocolTest {
                         String row = new String(bytes, US_ASCII);
                         if (first) {
                             assertTrue(row.contains("\"$1\" /mnt "));
-                            row = row.replace("\"$1\" /mnt ", "\"$1\" ./mnt ");
+                            assertTrue(row.contains("-s -- /mnt "));
+                            row = row.replace(" /mnt ", " ./mnt ");
+                            if (withoutPython) row = row.replace("/usr/bin/python3", "/no-python-for-test");
                             first = false;
                         }
                         child.terminalInput().write(edit.apply(row).getBytes(US_ASCII));
@@ -148,6 +157,88 @@ public class TerminalProjectProtocolTest {
         @Override public void close() throws Exception {
             hub.close();
             if (!server.waitFor(2, TimeUnit.SECONDS)) server.destroyForcibly();
+        }
+    }
+
+    @Test(timeout = 30000) public void linuxRunsActualTextLabOnlyOnExplicitRequest() throws Exception {
+        try (Guest guest = new Guest()) {
+            ProjectTemplate sample = ProjectTemplates.INSTANCE.available(false).stream()
+                    .filter(t -> t.getName().equals("text-lab")).findFirst().orElseThrow();
+            boolean[] shell = {false};
+            guest.exchange("text-lab", sample.getFiles(), row -> {
+                if (row.startsWith("load() {")) shell[0] = true;
+                return row;
+            }, () -> true);
+            assertEquals(withoutPython, shell[0]);
+            Path dir = guest.base.resolve("text-lab");
+            assertFalse(Files.exists(dir.resolve("result.txt")));
+            Process run = new ProcessBuilder("/bin/sh", "run.sh").directory(dir.toFile()).start();
+            assertEquals(0, run.waitFor());
+            Map<String, byte[]> back = guest.get("text-lab");
+            assertEquals(Integer.toString(sample.getFiles().get("data/input.txt").length),
+                    new String(back.get("result.txt"), US_ASCII).trim());
+            assertNull(back.get("data"));
+            assertEquals(sample.getFiles().size() + 1, back.size());
+            sample.getFiles().forEach((path, data) -> assertArrayEquals(data, back.get(path)));
+        }
+    }
+
+    @Test(timeout = 20000) public void linuxUnusableInterpreterFallsBackBeforeAnyProjectRequest() throws Exception {
+        try (Guest guest = new Guest()) {
+            boolean[] booted = {false};
+            Edit broken = row -> {
+                if (row.startsWith("exec /bin/sh")) {
+                    // Exists and is executable, but cannot run the required standard library.
+                    return row.replace("/usr/bin/python3", "/bin/false").replace("/no-python-for-test", "/bin/false");
+                }
+                if (row.startsWith("load() {")) booted[0] = true;
+                if (row.startsWith("PUT ") || row.startsWith("GET ")) assertTrue(booted[0]);
+                return row;
+            };
+            Map<String, byte[]> sample = new LinkedHashMap<>();
+            sample.put("src", null);
+            sample.put("src/note.txt", "hi".getBytes(US_ASCII));
+            sample.put("empty", null);
+            sample.put("zero", new byte[0]);
+            guest.exchange("project", sample, broken, () -> true);
+            booted[0] = false;
+            Map<String, byte[]> files = guest.exchange("project", null, broken, () -> true);
+            assertEquals(sample.keySet(), files.keySet());
+            sample.forEach((key, bytes) -> assertArrayEquals(bytes, files.get(key)));
+        }
+    }
+
+    @Test(timeout = 20000) public void linuxOneOfTwoPrivatePtysWinsAndNestedLinkSwapCannotEscape() throws Exception {
+        try (Guest guest = new Guest()) {
+            byte[] winner = {3, 4};
+            Map<String, byte[]> other = new LinkedHashMap<>();
+            other.put("nested", null);
+            other.put("nested/file", new byte[]{1, 2});
+            assertThrows(IOException.class, () -> guest.exchange("work", other, row -> {
+                if (row.equals("PUBLISH\n")) {
+                    try {
+                        guest.put("work", Map.of("first", winner));
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                }
+                return row;
+            }, () -> true));
+            assertArrayEquals(winner, guest.get("work").get("first"));
+            Path outside = Files.createDirectory(guest.root.resolve("outside"));
+            Files.write(outside.resolve("file"), winner);
+            guest.put("sample", other);
+            Path nested = guest.base.resolve("sample/nested");
+            assertThrows(IOException.class, () -> guest.exchange("sample", null, row -> {
+                if (row.equals("CHECK\n")) {
+                    Files.move(nested, guest.root.resolve("original"));
+                    Files.createSymbolicLink(nested, outside);
+                }
+                return row;
+            }, () -> true));
+            assertTrue(Files.isSymbolicLink(nested));
+            assertThrows(IOException.class, () -> guest.get("sample"));
+            assertArrayEquals(winner, Files.readAllBytes(outside.resolve("file")));
         }
     }
 

@@ -2,9 +2,6 @@ package io.github.nyzeep.orchestella.ui.screens.config
 
 import android.content.Context
 import android.content.SharedPreferences
-import androidx.annotation.StringRes
-import androidx.compose.runtime.Immutable
-import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.SettingsManager
 
 /**
@@ -40,11 +37,11 @@ class SharedPreferencesConfigStore(context: Context) : ConfigStore {
     }
 }
 
-/** The user-picked entry motion for settings sub-pages and the config groups. */
-enum class SectionMotion(val key: String, @StringRes val labelRes: Int) {
-    Standard("standard", R.string.config_motion_standard),
-    Reduced("reduced", R.string.config_motion_reduced),
-    Off("off", R.string.config_motion_off);
+/** Stored section motion setting shared with Prism. */
+enum class SectionMotion(val key: String) {
+    Standard("standard"),
+    Reduced("reduced"),
+    Off("off");
 
     companion object {
         /** Unknown or missing values fall back to the shipped behaviour. */
@@ -58,11 +55,11 @@ enum class SectionMotion(val key: String, @StringRes val labelRes: Int) {
  * names, so the mirror page can map the stored value onto its spinner without
  * a second enum table.
  */
-enum class DefaultMirror(val key: String, @StringRes val labelRes: Int) {
-    MultiTier("MULTI_TIER", R.string.config_mirror_multi_tier),
-    Tuna("TUNA", R.string.config_mirror_tuna),
-    Ustc("USTC", R.string.config_mirror_ustc),
-    Aliyun("ALIYUN", R.string.config_mirror_aliyun);
+enum class DefaultMirror(val key: String) {
+    MultiTier("MULTI_TIER"),
+    Tuna("TUNA"),
+    Ustc("USTC"),
+    Aliyun("ALIYUN");
 
     companion object {
         /** Unknown or missing values fall back to the existing multi-tier default. */
@@ -71,8 +68,7 @@ enum class DefaultMirror(val key: String, @StringRes val labelRes: Int) {
     }
 }
 
-/** Immutable snapshot of the four playability options shown on the config page. */
-@Immutable
+/** Snapshot of the shared configuration keys. */
 data class ConfigOptions(
     val sectionMotion: SectionMotion = SectionMotion.Standard,
     val defaultMirror: DefaultMirror = DefaultMirror.MultiTier,

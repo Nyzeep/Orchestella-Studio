@@ -211,7 +211,7 @@ class _DockerEngineCardState extends State<DockerEngineCard>
       );
     }
 
-    return OpticalSurfaceCard(
+    final card = OpticalSurfaceCard(
       key: const ValueKey('guest_docker_panel'),
       padding: const EdgeInsets.all(16),
       child: Column(
@@ -309,6 +309,12 @@ class _DockerEngineCardState extends State<DockerEngineCard>
           ],
         ],
       ),
+    );
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      identifier: 'guest_docker_panel',
+      child: card,
     );
   }
 }

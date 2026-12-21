@@ -56,9 +56,8 @@ def main():
             'tools/qemu-android/qemu-jni.lock',
             'app/src/main/AndroidManifest.xml',
             'app/build.gradle.kts',
-            'app/src/main/java/io/github/nyzeep/orchestella/MainActivity.kt',
+            'app/src/main/java/io/github/nyzeep/orchestella/startup/RuntimeVerification.kt',
             'app/src/main/java/io/github/nyzeep/orchestella/QemuInstanceLauncher.java',
-            'app/src/main/java/io/github/nyzeep/orchestella/LogViewerActivity.java',
             'app/src/main/java/io/github/nyzeep/orchestella/NetworkGatewayDaemon.java',
             'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceLauncher.java',
             'app/src/main/java/io/github/nyzeep/orchestella/UmlFaceWiring.kt',
@@ -120,13 +119,12 @@ def main():
         assert res.returncode != 0 and 'RogueExec.java' in res.stderr, res.stdout + res.stderr
         rogue.unlink()
 
-        # Negative 6: reviewed site introduces /bin/sh
-        lv = fixture / 'app/src/main/java/io/github/nyzeep/orchestella/LogViewerActivity.java'
-        orig_lv = lv.read_text(encoding='utf-8')
-        lv.write_text(orig_lv.replace('"logcat", "-c"', '"/bin/sh", "-c"'), encoding='utf-8')
+        # Negative 6: the removed XML viewer must not become an unreviewed execution site.
+        viewer = fixture / 'app/src/main/java/io/github/nyzeep/orchestella/LogViewerActivity.java'
+        viewer.write_text('class LogViewerActivity { void read() throws Exception { Runtime.getRuntime().exec(new String[]{"logcat", "-d"}); } }', encoding='utf-8')
         res = run_policy(fixture)
-        assert res.returncode != 0, res.stdout + res.stderr
-        lv.write_text(orig_lv, encoding='utf-8')
+        assert res.returncode != 0 and 'LogViewerActivity.java' in res.stderr, res.stdout + res.stderr
+        viewer.unlink()
 
         # Negative 7: --require-apk without --apk fails closed
         res = run_policy(fixture, ['--require-apk'])
