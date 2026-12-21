@@ -24,6 +24,7 @@ import io.github.nyzeep.orchestella.ui.design.components.OeDialogAction
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogInput
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec
+import java.io.IOException
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -44,21 +45,33 @@ internal class DebianWorkspace(
         val started = SystemClock.elapsedRealtime()
     }
 
+    private enum class Relay(val result: String) {
+        UNAVAILABLE("实例转发通道不可用"),
+        FAILED("转发未通过核验，可在网络详情中重试"),
+        LOCAL("转发正常 · 手机离线"),
+        NO_DNS("转发正常 · 缺少 IPv4 DNS"),
+        READY("转发通道核验通过"),
+    }
+
     private var dialog: OeDialogHost.Handle? = null
     private var running: Demo? = null
     private var watcher: Job? = null
     private var interruptedGeneration: String? = null
     private var reportTarget: TerminalProjectTarget? = null
     private var job: Job? = null
+    @Volatile private var foreground = false
 
     init { activity.lifecycle.addObserver(this) }
 
     override fun onDestroy(owner: LifecycleOwner) = release()
 
     override fun onResume(owner: LifecycleOwner) {
+        foreground = true
         // Do not silently probe a port after time away. A different service could own it now.
         expireReport()
     }
+
+    override fun onPause(owner: LifecycleOwner) { foreground = false }
 
     fun release() {
         dialog?.dismiss()
@@ -117,7 +130,7 @@ internal class DebianWorkspace(
         val detail = if (profile == Profile.DEVELOPMENT) {
             "检查 Git、Python 3、venv 和终端编辑器。工具齐全时会在临时目录试建 Git 仓库并运行虚拟环境，完成后清理。"
         } else {
-            "检查 Python 3、SQLite、curl、ss 和服务状态。向实例内 127.0.0.1:8001 发送一次 GET /health。不会启动服务或开放端口。"
+            "检查 Python 3、SQLite、curl、ss 和服务状态。向实例内 127.0.0.1:8001 发送一次 GET /health，核验手机与实例间的转发通道。不会启动服务或开放端口。"
         }
         confirm("检查${title(profile)}？", detail, "开始检测") { check(target, profile) }
     }
@@ -135,8 +148,7 @@ internal class DebianWorkspace(
             "确认安装") { check(target, plan.profile, approved = plan) }
     }
 
-    private fun report(target: TerminalProjectTarget, state: Report) {
-        if (state.profile == Profile.SERVER) return serverReport(target, state)
+    private fun developmentReport(target: TerminalProjectTarget, state: Report) {
         val detail = tools(state) + if (state.missing.isEmpty())
             "\n\n临时 Git 仓库和虚拟环境已验证。可在交换目录外运行 python3 -m venv ~/myenv，方便单独同步项目源码。" else ""
         val actions = mutableListOf<Pair<String, () -> Unit>>()
@@ -158,7 +170,7 @@ internal class DebianWorkspace(
         if (state.missing.isNotEmpty()) append("\n待安装  " + state.missing.joinToString("、"))
     }.trim()
 
-    private fun serverReport(target: TerminalProjectTarget, state: Report) {
+    private fun serverReport(target: TerminalProjectTarget, state: Report, relay: Relay) {
         val demo = running
         val last = projects().lastNotes(target)
         val detail = buildString {
@@ -176,6 +188,7 @@ internal class DebianWorkspace(
                 else -> "无法检测，请先检查 Python。"
             })
             append("\nDocker " + unit(state.dockerActive) + " · ssh.service " + unit(state.sshActive))
+            append("\n" + relay.result)
         }
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (demo != null) {
@@ -190,14 +203,14 @@ internal class DebianWorkspace(
             }
         }
         actions.add("重新检测" to { check(target, Profile.SERVER) })
-        actions.add((if (state.missing.isEmpty()) "工具、后台与网络" else "补齐工具与查看后台状态") to {
-            if (current(target)) serverDetails(target, state)
+        actions.add((if (state.missing.isEmpty()) "工具、后台与网络" else "补齐工具、后台与网络") to {
+            if (current(target)) serverDetails(target, state, relay)
         })
         menu("本机服务器 · 检测结果", detail, actions)
         reportTarget = target
     }
 
-    private fun serverDetails(target: TerminalProjectTarget, state: Report) {
+    private fun serverDetails(target: TerminalProjectTarget, state: Report, relay: Relay) {
         val snapshot = OrchestellaForegroundService.leaseSnapshot()
         val bound = snapshot.serviceRunning() && snapshot.generationByInstance()[target.bindingKey] == target.bound.generation
         val detail = buildString {
@@ -213,7 +226,7 @@ internal class DebianWorkspace(
                 manager?.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             } catch (_: SecurityException) { null }
             append(if (online == true) "手机网络已通过系统验证。" else "未检测到已验证的手机网络。")
-            append("实例回环可离线使用。局域网访问请在实例详情中单独确认。")
+            append("实例回环可离线使用。\n${relay.result}。局域网访问请在实例详情中单独确认。")
         }
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (state.missing.isNotEmpty()) actions.add("查看安装清单" to { confirmInstall(target, state) })
@@ -223,9 +236,34 @@ internal class DebianWorkspace(
         actions.add((if (docker) "管理 Docker 与局域网 SSH" else "管理局域网 SSH") to {
             if (current(target)) activity.startActivity(WorkstationRoute.instanceDetail(activity, target.bindingKey))
         })
-        actions.add("重新检测本机服务器" to { check(target, Profile.SERVER) })
+        if (relay != Relay.UNAVAILABLE) {
+            actions.add("刷新网络并复查转发" to {
+                confirm("刷新实例网络？", "重新读取手机网络，核验转发通道。网络已变化或通道失效时会尝试重连，现有连接可能中断。" +
+                    "不会新增转发规则或开启局域网访问。完成后复查便签服务。", "刷新并复查") {
+                    check(target, Profile.SERVER, recover = true)
+                }
+            })
+        } else actions.add("重新检测本机服务器" to { check(target, Profile.SERVER) })
         menu("工具、后台与网络", detail, actions)
         reportTarget = target
+    }
+
+    private fun relayHealth(target: TerminalProjectTarget, recover: Boolean): Relay {
+        val id = target.bindingKey
+        val session = ExecutionSessionRegistry.get(id) ?: return Relay.UNAVAILABLE
+        if (!target.current() || ExecutionSessionRegistry.generation(id, session) != target.bound.generation)
+            return Relay.UNAVAILABLE
+        val network = session.portForwardingEngine() as? UmlPasstNetwork ?: return Relay.UNAVAILABLE
+        val verified = try {
+            if (recover) network.recoverRelay { foreground && target.current() } else network.checkRelay()
+        } catch (_: IOException) { false }
+        if (!verified) return Relay.FAILED
+        return when (network.status()) {
+            UmlPasstNetwork.Status.OFFLINE -> Relay.LOCAL
+            UmlPasstNetwork.Status.NO_IPV4_DNS -> Relay.NO_DNS
+            UmlPasstNetwork.Status.READY -> Relay.READY
+            else -> Relay.FAILED
+        }
     }
 
     private fun unit(active: Boolean) = if (active) "运行中" else "未确认运行"
@@ -268,12 +306,14 @@ internal class DebianWorkspace(
     private fun check(
         target: TerminalProjectTarget, profile: Profile,
         approved: Report? = null, start: String? = null, stop: Demo? = null, resume: Boolean = false,
+        recover: Boolean = false,
     ) {
         if (!current(target) || job?.isActive == true) return
         val title = when {
             start != null -> "正在启动并验证便签 API"
             stop != null -> "正在停止并复查服务"
             approved != null -> "正在安装并复查工具"
+            recover -> "正在刷新网络并复查转发"
             else -> "正在检查${title(profile)}"
         }
         val hint = if (approved == null) "请保持当前终端和实例运行。"
@@ -288,7 +328,7 @@ internal class DebianWorkspace(
         job = activity.lifecycleScope.launch {
             var pending: Demo? = null
             try {
-                val state = withTimeout(if (approved == null) 60_000L else 900_000L) {
+                val (state, relay) = withTimeout(if (approved == null) 60_000L else 900_000L) {
                     runInterruptible(Dispatchers.IO) {
                         if (stop != null) {
                             try { wire(stop.port, target).stopNotes() } finally { stop.port.close() }
@@ -303,11 +343,13 @@ internal class DebianWorkspace(
                                 if (pending == null) child.close()
                             }
                         }
+                        val recovered = if (recover) relayHealth(target, true) else null
                         val port = target.openGuestPort()
-                        try {
+                        val report = try {
                             val channel = wire(port, target)
                             if (approved == null) channel.inspect(profile) else channel.install(approved)
                         } finally { port.close() }
+                        report to (recovered ?: if (profile == Profile.SERVER) relayHealth(target, false) else null)
                     }
                 }
                 if (start != null && !state.serving(pending?.run)) {
@@ -326,7 +368,8 @@ internal class DebianWorkspace(
                     if (profile == Profile.SERVER && SystemClock.elapsedRealtime() - inspected > 30_000L) {
                         reportTarget = target
                         expireReport()
-                    } else report(target, state)
+                    } else if (relay != null) serverReport(target, state, relay)
+                    else developmentReport(target, state)
                 }
             } catch (e: Exception) {
                 val detail = when (e) {
