@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import io
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +49,27 @@ class NestedDesktopTest(unittest.TestCase):
             self.assertIn(str(path / "share") + "/dux-qt-runtime/qml", env["QML_IMPORT_PATH"])
             self.assertNotIn("PIPEWIRE_CONFIG_DIR", env)
 
+    def test_only_nested_driver_gets_managed_zink_with_wayland_presentation(self):
+        parent = dict(WAYLAND_DISPLAY="wayland-0", VK_DRIVER_FILES="lvp.json",
+                      MESA_GLES_VERSION_OVERRIDE="3.2", MESA_GL_VERSION_OVERRIDE="4.5",
+                      MESA_LOADER_DRIVER_OVERRIDE="swrast", ORCHESTELLA_QA_WINDOW_FD="7",
+                      ORCHESTELLA_VK_HOST_COMPOSITE="1", ORCHESTELLA_VK_TOKEN="stale")
+        env = session.configured(parent, None, True)
+        self.assertEqual(env["GALLIUM_DRIVER"], "zink")
+        self.assertEqual(env["VK_DRIVER_FILES"], "/etc/orchestella/vulkan/orchestella_icd.json")
+        self.assertEqual(env["VK_ICD_FILENAMES"], env["VK_DRIVER_FILES"])
+        self.assertEqual(env["ORCHESTELLA_VK_HOST_COMPOSITE"], "0")
+        self.assertEqual(parent["ORCHESTELLA_VK_HOST_COMPOSITE"], "1")
+        self.assertIn("smithay::backend::renderer::gles=info", env["RUST_LOG"])
+        for key in ("MESA_GLES_VERSION_OVERRIDE", "MESA_GL_VERSION_OVERRIDE",
+                    "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN"):
+            self.assertNotIn(key, env)
+        self.assertNotEqual(env.get("MESA_LOADER_DRIVER_OVERRIDE"), "swrast")
+        fallback = session.configured(env, None, False, True)
+        self.assertEqual(fallback["GALLIUM_DRIVER"], "llvmpipe")
+        self.assertEqual(fallback["QSG_RHI_BACKEND"], "opengl")
+        self.assertNotIn("VK_DRIVER_FILES", fallback)
+
     def test_dms_validates_the_same_private_config_without_cli_arguments(self):
         with tempfile.TemporaryDirectory() as temp:
             old = Path(temp) / "personal.kdl"
@@ -60,6 +82,102 @@ class NestedDesktopTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 session.prepare_profile(Path(temp), env)
             self.assertEqual(old.read_text(encoding="utf-8"), "untouched")
+
+    def test_zink_virtual_name_alone_cannot_distinguish_lavapipe_beyond_the_bridge(self):
+        summary = ("GPU0:\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"
+                   "\tdeviceName         = Orchestella Virtual Vulkan GPU (Host NDK)\n")
+        self.assertEqual(session.physical_gpu(summary), "integrated")
+        self.assertEqual(session.physical_gpu(summary.replace("INTEGRATED", "DISCRETE")), "discrete")
+        for kind in ("VIRTUAL_GPU", "CPU", "OTHER", ""):
+            self.assertIsNone(session.physical_gpu(summary.replace("INTEGRATED_GPU", kind)))
+        for bad in ("", summary + summary, summary.replace("Host NDK", "llvmpipe"),
+                    summary + "deviceType = PHYSICAL_DEVICE_TYPE_CPU\n"):
+            self.assertIsNone(session.physical_gpu(bad))
+
+    def test_driver_checks_live_managed_icd_without_opening_a_wayland_window(self):
+        env = session.configured({"WAYLAND_DISPLAY": "wayland-0"}, None, True)
+        with patch.object(session.sp, "check_output", return_value=(
+                "deviceType = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU\n"
+                "deviceName = Orchestella Virtual Vulkan GPU (Host NDK)\n")) as probe:
+            self.assertEqual(session.check_driver(env, b"quiet"), "discrete")
+            self.assertNotIn("WAYLAND_DISPLAY", probe.call_args.kwargs["env"])
+            self.assertEqual(probe.call_args.kwargs["env"]["VK_DRIVER_FILES"], session.ICD)
+            self.assertEqual(env["WAYLAND_DISPLAY"], "wayland-0")
+            for key in ("ORCHESTELLA_GPU_DISABLED", "DROIDLAYER_GPU_DISABLED",
+                        "VIRGL_FORCE_LLVMPIPE", "LIBGL_ALWAYS_SOFTWARE"):
+                with self.assertRaises(ValueError):
+                    session.check_driver(dict(env, **{key: "1"}), b"")
+            with self.assertRaises(ValueError):
+                session.check_driver(env, b"quiet orchestella.gpu=0")
+            self.assertEqual(probe.call_count, 1)
+            probe.return_value = "deviceType = PHYSICAL_DEVICE_TYPE_CPU"
+            with self.assertRaises(ValueError):
+                session.check_driver(env, b"quiet")
+
+    def test_only_smithay_gles_on_wayland_can_confirm_niri_renderer(self):
+        trace = ('DEBUG smithay::backend::winit: Winit backend: Wayland\n'
+                 'INFO smithay::backend::renderer::gles: GL Version: "OpenGL ES 3.2 Mesa 25.0.7"\n'
+                 'INFO smithay::backend::renderer::gles: GL Renderer: "zink Vulkan 1.1('
+                 'Orchestella Virtual Vulkan GPU (Host NDK) (Driver Unknown))"\n')
+        self.assertEqual(session.niri_renderer(trace), "zink")
+        self.assertEqual(session.niri_renderer(trace.replace("Wayland", "X11")), "unverified")
+        self.assertEqual(session.niri_renderer(trace.replace("ES 3", "ES 2")), "unverified")
+        self.assertEqual(session.niri_renderer(trace.replace("smithay", "qt")), "unverified")
+        for cpu in ("llvmpipe", "lavapipe", "swrast", "SwiftShader", "softpipe", "CPU", "Software"):
+            with self.subTest(cpu=cpu):
+                self.assertEqual(session.niri_renderer(trace.replace("Driver Unknown", cpu)), "software")
+        self.assertEqual(session.niri_renderer("dms:bar host_composite=active"), "unverified")
+        self.assertEqual(session.niri_renderer(trace + trace.replace("zink", "llvmpipe")), "software")
+
+    def test_dms_graphics_are_selected_and_observed_independently(self):
+        parent = dict(WAYLAND_DISPLAY="wayland-0", QSG_RHI_BACKEND="vulkan")
+        compositor = session.configured(parent, None, True)
+        shell = session.dms_environment(compositor)
+        self.assertEqual(shell["QT_QUICK_BACKEND"], "software")
+        self.assertEqual(shell["GALLIUM_DRIVER"], "llvmpipe")
+        self.assertNotIn("VK_DRIVER_FILES", shell)
+        self.assertEqual(compositor["GALLIUM_DRIVER"], "zink")
+        both = session.dms_environment(session.configured(parent, None, True, True))
+        self.assertEqual(both["QSG_RHI_BACKEND"], "opengl")
+        self.assertEqual(both["GALLIUM_DRIVER"], "zink")
+        self.assertEqual(both["QSG_INFO"], "1")
+        gl = ('qt.rhi.general: OpenGL VENDOR: Mesa RENDERER: zink Vulkan 1.1('
+              'Orchestella Virtual Vulkan GPU (Host NDK) (Driver Unknown)) VERSION: OpenGL ES 3.2 Mesa')
+        self.assertEqual(session.qt_renderer(gl), "zink")
+        self.assertEqual(session.qt_renderer(gl.replace("zink", "llvmpipe")), "software")
+        self.assertEqual(session.qt_renderer("QSG_RHI_BACKEND=opengl"), "unverified")
+        self.assertEqual(session.niri_renderer(gl), "unverified")
+
+    def test_diagnostics_keep_only_bounded_renderer_evidence_and_isolate_errors(self):
+        data = (b"[orchestella-vk-icd] connected hostfs=0 dir='private'\n"
+                b"smithay::backend::winit: Winit backend: Wayland\n"
+                b"smithay::backend::renderer::gles: GL Version: \"OpenGL ES 3.2 Mesa 25\"\n"
+                b"smithay::backend::renderer::gles: GL Renderer: \"llvmpipe (LLVM)\"\n"
+                b"[orchestella-vk-icd] QueuePresent failed vr=-4 wl_active=1 img=0\n")
+        evidence = []
+        session.monitor(io.BytesIO(data + b"x" * 65536 + b"\n" + data * 100), evidence)
+        trace = "\n".join(evidence)
+        self.assertNotIn("private", trace)
+        self.assertLess(len(trace), 4096)
+        self.assertEqual(session.niri_renderer(trace), "software")
+        self.assertEqual(session.failure_stage(trace), "Vulkan present")
+        self.assertEqual(session.failure_stage("libEGL warning: eglInitialize failed"), "EGL initialization")
+        self.assertEqual(session.failure_stage(""), "Niri startup")
+
+    def test_reject_ready_client_markers_after_renderer_fallback_or_failed_present(self):
+        startup = ('smithay::backend::winit: Winit backend: Wayland\n'
+                   'smithay::backend::renderer::gles: GL Version: "OpenGL ES 3.2 Mesa"\n'
+                   'smithay::backend::renderer::gles: GL Renderer: "zink Vulkan 1.1('
+                   'Orchestella Virtual Vulkan GPU (Host NDK) (Driver Unknown))"')
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            self.assertIsNone(session.driver_status(startup, folder, False))
+            (folder / "ready").touch()
+            self.assertIn("Niri=Zink", session.driver_status(startup, folder, False))
+            self.assertIn("DMS=unverified", session.driver_status(startup, folder, True))
+            for bad in ("", startup.replace("zink", "llvmpipe"), startup + "\nQueuePresent failed vr=-4"):
+                with self.assertRaises(ValueError):
+                    session.driver_status(bad, folder, True)
 
     @patch.object(session.sp, "check_output")
     def test_never_resize_an_ambiguous_window(self, listing):
