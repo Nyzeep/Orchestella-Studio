@@ -56,7 +56,9 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
 import io.github.nyzeep.orchestella.ssh.SshProfile
+import io.github.nyzeep.orchestella.ssh.SshProfileDraft
 import io.github.nyzeep.orchestella.ssh.SshProfileStore
+import io.github.nyzeep.orchestella.ssh.clientUri
 import io.github.nyzeep.orchestella.ui.oe3.icons.Oe3DistroIcons
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3MotionSystem
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigPreferences
@@ -718,6 +720,7 @@ class AndroidWorkspaceHostPort(
         val all = sshProfileStore.getAllProfiles()
         val filtered = if (instanceId.isNullOrBlank()) all else all.filter { it.instanceId == instanceId || it.instanceId == null }
         return filtered.map { profile ->
+            val address = profile.clientUri()
             SshProfileData(
                 id = profile.id,
                 label = profile.label,
@@ -726,8 +729,8 @@ class AndroidWorkspaceHostPort(
                 username = profile.username,
                 authMode = profile.authMode.name,
                 instanceId = profile.instanceId,
-                cliCommand = profile.buildCliCommand(),
-                uriString = profile.buildUriString(),
+                cliCommand = if (address == null) "" else profile.buildCliCommand(),
+                uriString = address.orEmpty(),
             )
         }
     }
@@ -739,15 +742,19 @@ class AndroidWorkspaceHostPort(
             } catch (_: Exception) {
                 SshProfile.AuthMode.PASSWORD
             }
-            val model = SshProfile(
+            val existing = sshProfileStore.getAllProfiles().firstOrNull { it.id == profile.id }
+            val base = existing ?: SshProfile(
                 id = profile.id.ifBlank { UUID.randomUUID().toString() },
-                label = profile.label.trim().ifEmpty { "${profile.username}@${profile.host}" },
-                host = profile.host.trim(),
-                port = profile.port.toInt(),
-                username = profile.username.trim(),
+                label = profile.label,
                 authMode = mode,
                 instanceId = profile.instanceId?.takeIf { it.isNotBlank() },
             )
+            val draft = SshProfileDraft(profile.label, profile.host, profile.port.toString(), profile.username)
+            if (draft.portError) return HostActionOutcome(false, errorCode = "INVALID_SSH_PORT", message = "请检查 SSH 端口")
+            val model = draft.toProfile(base, base.instanceId, "${profile.username}@${profile.host}")
+            if (model.clientUri() == null) {
+                return HostActionOutcome(false, errorCode = "INVALID_SSH_PROFILE", message = "请检查 SSH 用户名和主机地址")
+            }
             sshProfileStore.saveOrUpdate(model)
             HostActionOutcome(accepted = true, completed = true, message = "SSH 配置已保存")
         } catch (ex: Exception) {
@@ -788,6 +795,13 @@ class AndroidWorkspaceHostPort(
                 appContext.filesDir.toPath().resolve("network"),
             )
             val existing = manager.listRules()
+            val editing = request.ruleId?.let { id ->
+                existing.firstOrNull { it.id() == id }
+                    ?: return HostActionOutcome(false, errorCode = "RULE_NOT_FOUND", message = "规则已变化，请刷新后再试")
+            }
+            if (editing != null && !PortForwardingEngine.Live.supportsControlledTcpUdp(editing)) {
+                return HostActionOutcome(false, errorCode = "UNSUPPORTED_RULE", message = "此规则当前无法编辑")
+            }
             val protocol = if (request.protocol == PortProtocolValue.UDP) Protocol.UDP else Protocol.TCP
             val bindAddress = PortForwardingRuleValidator.normalizeBindAddress(request.bindAddress)
             val validation = PortForwardingRuleValidator.validateRule(
@@ -796,7 +810,7 @@ class AndroidWorkspaceHostPort(
                 protocol,
                 bindAddress,
                 request.allowLanExposure,
-                existing,
+                existing.filterNot { it.id() == request.ruleId },
             )
             if (!validation.isValid) {
                 return HostActionOutcome(
@@ -806,7 +820,7 @@ class AndroidWorkspaceHostPort(
                     retryable = false,
                 )
             }
-            val rule = PortForwardingRule.builder()
+            val rule = (if (editing == null) PortForwardingRule.builder() else PortForwardingRule.builder(editing))
                 .hostPort(request.hostPort.toInt())
                 .guestPort(request.guestPort.toInt())
                 .protocol(protocol)
@@ -816,13 +830,19 @@ class AndroidWorkspaceHostPort(
                 .build()
             val session = ExecutionSessionRegistry.get(request.instanceId)
             val engine = session?.portForwardingEngine()?.takeIf { it.isRunning }
-            manager.addRule(rule, engine)
+            if (editing == null) {
+                manager.addRule(rule, engine)
+            } else if (!manager.updateRule(rule, engine)) {
+                return HostActionOutcome(false, errorCode = "RULE_NOT_FOUND", message = "规则已变化，请刷新后再试")
+            }
             val applied = engine != null && engine.isApplied(rule)
             HostActionOutcome(
                 accepted = true,
                 completed = true,
                 message = if (applied) "转发规则已应用，尚未验证目标服务" else "规则已保存，将在会话启动时生效",
             )
+        } catch (_: PortForwardingEngine.ListenerRetargetUnsupported) {
+            HostActionOutcome(false, errorCode = "RETARGET_UNSUPPORTED", message = "请更换宿主端口后再更新目标端口")
         } catch (ex: Exception) {
             HostActionOutcome(
                 accepted = false,

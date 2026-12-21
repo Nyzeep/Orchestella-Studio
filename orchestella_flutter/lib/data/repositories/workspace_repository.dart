@@ -479,6 +479,7 @@ class WorkspaceRepository extends ChangeNotifier {
 
   Future<CommandResult> addPortForward({
     required String instanceId,
+    String? ruleId,
     required PortProtocolValue protocol,
     required int hostPort,
     required int guestPort,
@@ -491,6 +492,7 @@ class WorkspaceRepository extends ChangeNotifier {
       PortForwardMutationRequest(
         requestId: reqId,
         instanceId: instanceId,
+        ruleId: ruleId,
         protocol: protocol,
         hostPort: hostPort,
         guestPort: guestPort,
