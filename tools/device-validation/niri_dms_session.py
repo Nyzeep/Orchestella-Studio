@@ -111,6 +111,20 @@ def configured(env, prefix, native, qt_gl=False):
     return env
 
 
+def prepare_profile(folder, env):
+    # DMS independently runs "niri validate" without -c. Point that check and
+    # the compositor at the same private config, never the user's own profile.
+    config = folder / "config"
+    cfg = config / "niri" / "config.kdl"
+    cfg.parent.mkdir(parents=True, mode=0o700)
+    with cfg.open("x", encoding="utf-8") as output:
+        output.write(CONFIG)
+    env.update(OE_SESSION=str(folder), XDG_CONFIG_HOME=str(config),
+               XDG_CACHE_HOME=str(folder / "cache"), XDG_STATE_HOME=str(folder / "state"))
+    env.pop("NIRI_CONFIG", None)
+    return cfg
+
+
 def fit_target(env, tool):
     if not tool:
         return []
@@ -148,10 +162,7 @@ def main():
             parser.error(f"Missing {name}. Install trusted packages before starting.")
     with tempfile.TemporaryDirectory(prefix="oe-niri-", dir=runtime) as temp:
         folder = Path(temp)
-        cfg = folder / "nested.kdl"
-        cfg.write_text(CONFIG, encoding="utf-8")
-        env.update(OE_SESSION=temp, XDG_CONFIG_HOME=str(folder / "config"),
-                   XDG_CACHE_HOME=str(folder / "cache"), XDG_STATE_HOME=str(folder / "state"))
+        cfg = prepare_profile(folder, env)
         sp.run(["niri", "validate", "-c", str(cfg)], check=True, env=env, timeout=15)
         if args.check:
             print("Configuration accepted. Rendering has not been tested.")
