@@ -4,13 +4,24 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
 import android.os.PersistableBundle
 import android.view.WindowManager.LayoutParams.FLAG_SECURE
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.GpuDeviceModelProbeOwner
 import io.github.nyzeep.orchestella.MirrorSpeedTester
 import io.github.nyzeep.orchestella.PvmCompileGate
+import io.github.nyzeep.orchestella.UmlInstanceLauncher
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.KernelProfile
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import io.github.nyzeep.orchestella.ssh.SshProfileStore
+import io.github.nyzeep.orchestella.ssh.clientUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +46,21 @@ internal class SecondaryPageChannel(private val activity: Activity, messenger: B
                 try {
                     val id = call.arguments as? String
                     when (call.method) {
+                        "ssh.open" -> {
+                            val address = withContext(Dispatchers.IO) {
+                                val profile = SshProfileStore(activity.applicationContext).getAllProfiles()
+                                    .single { it.id == id }
+                                checkNotNull(profile.clientUri())
+                            }
+                            check(activity.hasWindowFocus() && !activity.isFinishing && !activity.isDestroyed)
+                            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(address)))
+                            reply.success(null)
+                        }
+                        "hardware.gpu" -> reply.success(withContext(Dispatchers.IO) {
+                            val option = graphics(requireNotNull(id))
+                            mapOf("id" to id, "title" to option.title, "available" to option.available,
+                                "detail" to option.detail)
+                        })
                         "crash.path" -> reply.success(withContext(Dispatchers.IO) {
                             selected(requireNotNull(id)).crashDiagnostic()?.logPath()?.toString()
                         })
@@ -84,6 +110,31 @@ internal class SecondaryPageChannel(private val activity: Activity, messenger: B
     private fun selected(id: String): InstanceLifecycle.Instance {
         val store = InstanceLifecycle.FileStore(activity.filesDir.toPath().resolve("instances"))
         return store.load(id).also { check(it.id() == id) }
+    }
+
+    private fun graphics(id: String): InstanceGraphicsOption {
+        val instance = selected(id)
+        val session = ExecutionSessionRegistry.getLiveSession(id)?.takeIf { it.isAlive }?.rawSession()
+        val strategy = session?.capabilityMatrix()?.executionStrategy()
+            ?: instance.executionIdentity().strategy().strategy()
+        val option = when (strategy) {
+            ExecutionStrategy.USER_MODE_KERNEL -> {
+                val profile = session?.kernelProfile()?.takeIf { it.isNotBlank() } ?: instance.kernelProfile()
+                val kernel = if (profile.isNullOrBlank()) KernelProfile.FAST_UP_ARM64
+                    else UmlKernelPayloadContract.fromProfileId(profile)
+                InstanceGraphicsOption.uml(
+                    UmlInstanceLauncher.evaluateHostUmlGpuPreLaunch(activity.applicationContext, kernel),
+                    session?.umlGpuRuntimeVerdict(),
+                )
+            }
+            ExecutionStrategy.SOFTWARE_VIRTUALIZATION -> InstanceGraphicsOption.qemu(
+                VirglJniBridge.isAvailable(), GpuDeviceModelProbeOwner.supportedOrConservativeFalse(),
+                session?.gpuAccelerationStatus(),
+            )
+            else -> InstanceGraphicsOption("GPU 加速", false, "此引擎未提供图形加速设置。")
+        }
+        check(ExecutionSessionRegistry.getLiveSession(id)?.takeIf { it.isAlive }?.rawSession() === session)
+        return option
     }
 
     private suspend fun login(id: String, copy: Boolean): String? {

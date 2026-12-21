@@ -27,9 +27,7 @@ import 'guest_login_dialog.dart';
 
 enum _DetailSection { overview, hardware, network, diagnostics }
 
-/// Phase 2 Stage 2A — Full Instance Detail Screen replacing legacy
-/// `InstanceDetailActivity`, with hardware quota editor, SSH/port-forward CRUD,
-/// cold backup export, clone, state reset, and 2-step permanent delete.
+/// Instance-specific lifecycle, hardware quotas, connections and diagnostics.
 class InstanceDetailScreen extends StatefulWidget {
   const InstanceDetailScreen({
     super.key,
@@ -70,6 +68,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   int _draftRamMb = 2048;
   int _draftDiskGb = 8;
   bool _draftGpu = false;
+  Map<String, dynamic>? _graphics;
+  int _graphicsEpoch = 0;
   bool _savingHardware = false;
 
   // Port forward add form state
@@ -126,6 +126,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     widget.viewModel.addListener(_workspaceChanged);
     _observedLifecycle = _workspaceLifecycle;
     _detail = null;
+    _graphics = null;
+    _graphicsEpoch++;
     _hostInfo = null;
     _portRules = const [];
     _statusMessage = null;
@@ -183,6 +185,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
         }
         _loading = false;
       });
+      if (_section == _DetailSection.hardware) unawaited(_readGraphics());
     } catch (e) {
       if (!mounted || epoch != _loadEpoch) return;
       setState(() {
@@ -198,6 +201,25 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
 
   bool _isViewing(WorkstationViewModel vm, String id) =>
       mounted && identical(widget.viewModel, vm) && widget.instanceId == id;
+
+  Future<void> _readGraphics() async {
+    final id = widget.instanceId;
+    final epoch = ++_graphicsEpoch;
+    setState(() => _graphics = null);
+    Map<String, dynamic>? result;
+    try {
+      result = await secondaryPages.invokeMapMethod<String, dynamic>(
+        'hardware.gpu',
+        id,
+      );
+    } on Exception {
+      // Unknown capability must not enable an unverified backend.
+    }
+    if (!mounted || epoch != _graphicsEpoch || id != widget.instanceId) return;
+    setState(() {
+      _graphics = result?['id'] == id ? result : const {};
+    });
+  }
 
   void _setFeedback(
     String message, {
@@ -255,7 +277,11 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       cpuCores: _draftCpu,
       ramMb: _draftRamMb,
       diskGb: _draftDiskGb,
-      gpuAccelerationEnabled: _draftGpu,
+      gpuAccelerationEnabled: switch (_graphics?['available']) {
+        true => _draftGpu,
+        false => false,
+        _ => _detail?.gpuAccelerationEnabled ?? false,
+      },
     );
     if (!_isViewing(vm, id)) return;
     setState(() => _savingHardware = false);
@@ -396,7 +422,12 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                           key: ValueKey('detail_tab_${tab.$3}'),
                           label: tab.$2,
                           selected: _section == tab.$1,
-                          onTap: () => setState(() => _section = tab.$1),
+                          onTap: () {
+                            setState(() => _section = tab.$1);
+                            if (_section == _DetailSection.hardware) {
+                              unawaited(_readGraphics());
+                            }
+                          },
                         ),
                     ],
                   ),
@@ -881,8 +912,22 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     OpticalThemeData theme,
   ) {
     final maxCores = (_hostInfo?.totalCores ?? 8).clamp(1, 8);
-    final maxSafeRam = (_hostInfo?.maxSafeRamMb ?? 8192).clamp(1024, 16384);
-    final minDisk = detail.summary.diskGb.clamp(2, 64);
+    final totalRam = _hostInfo?.totalRamMb ?? 0;
+    final safeLimit = (_hostInfo?.maxSafeRamMb ?? 0).clamp(
+      0,
+      (totalRam - 2048).clamp(0, 16384),
+    );
+    final maxSafeRam = ((safeLimit ~/ 256) * 256).clamp(512, 16384);
+    final minDisk = detail.summary.diskGb;
+    final maxDisk = minDisk > 64 ? minDisk : 64;
+    final withinLimits =
+        _draftCpu >= 1 &&
+        _draftCpu <= maxCores &&
+        _draftRamMb >= 512 &&
+        _draftRamMb <= safeLimit &&
+        _draftDiskGb >= minDisk &&
+        _draftDiskGb <= maxDisk;
+    final gpuAvailable = _graphics?['available'] == true;
 
     return OpticalSurfaceCard(
       padding: const EdgeInsets.all(16),
@@ -911,55 +956,67 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
             max: maxCores.toDouble(),
             divisions: (maxCores - 1).clamp(1, 7),
             enabled: detail.canModifyHardware,
-            onChanged: (v) => setState(() => _draftCpu = v.round()),
+            onChanged: (v) =>
+                setState(() => _draftCpu = v.round().clamp(1, maxCores)),
           ),
           const SizedBox(height: 8),
           _QuotaSliderRow(
             label: '内存配额',
-            valueLabel: '$_draftRamMb MB（安全上限 $maxSafeRam MB）',
+            valueLabel: '$_draftRamMb MB（安全上限 $safeLimit MB）',
             value: _draftRamMb.toDouble().clamp(512, maxSafeRam.toDouble()),
             min: 512,
             max: maxSafeRam.toDouble(),
-            divisions: ((maxSafeRam - 512) ~/ 256).clamp(1, 40),
+            divisions: ((maxSafeRam - 512) ~/ 256).clamp(1, 62),
             enabled: detail.canModifyHardware,
-            onChanged: (v) =>
-                setState(() => _draftRamMb = (v / 256).round() * 256),
+            onChanged: (v) => setState(() {
+              _draftRamMb = ((v / 256).round() * 256).clamp(512, maxSafeRam);
+            }),
           ),
           const SizedBox(height: 8),
           _QuotaSliderRow(
             label: '根卷逻辑容量（只增不减）',
             valueLabel: '$_draftDiskGb GB（当前 $minDisk GB）',
-            value: _draftDiskGb.toDouble().clamp(minDisk.toDouble(), 64),
+            value: _draftDiskGb.toDouble().clamp(
+              minDisk.toDouble(),
+              maxDisk.toDouble(),
+            ),
             min: minDisk.toDouble(),
-            max: 64,
-            divisions: (64 - minDisk).clamp(1, 60),
-            enabled: detail.canModifyHardware && minDisk < 64,
-            onChanged: (v) => setState(() => _draftDiskGb = v.round()),
+            max: maxDisk.toDouble(),
+            divisions: (maxDisk - minDisk).clamp(1, 64),
+            enabled: detail.canModifyHardware && minDisk < maxDisk,
+            onChanged: (v) => setState(
+              () => _draftDiskGb = v.round().clamp(minDisk, maxDisk),
+            ),
           ),
           const SizedBox(height: 8),
           PreferenceSwitch(
             key: const ValueKey('detail_hw_gpu_switch'),
             title: Text(
-              '启用 GPU / VirGL 加速偏好',
+              _graphics?['title'] as String? ?? 'GPU 加速',
               style: Theme.of(context).textTheme.bodyMedium
                   ?.copyWith(color: theme.text),
             ),
             subtitle: Text(
-              '受宿主运行策略与内核配置约束，将在下次启动时生效。',
+              _graphics == null
+                  ? '正在检查图形能力…'
+                  : _graphics?['detail'] as String? ?? '暂时无法确认图形能力，请重新打开配额页。',
               style: Theme.of(context).textTheme.bodySmall
                   ?.copyWith(color: theme.textDim),
             ),
-            value: _draftGpu,
-            onChanged: detail.canModifyHardware
+            value: gpuAvailable && _draftGpu,
+            onChanged: detail.canModifyHardware && gpuAvailable
                 ? (v) => setState(() => _draftGpu = v)
                 : null,
           ),
+          if (!withinLimits && detail.canModifyHardware)
+            const OpticalErrorBanner(message: '当前配额超过可用范围，请调整后再保存。'),
           const SizedBox(height: 12),
           ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 48),
             child: FilledButton(
               key: const ValueKey('detail_hw_save_btn'),
-              onPressed: detail.canModifyHardware && !_savingHardware
+              onPressed:
+                  detail.canModifyHardware && withinLimits && !_savingHardware
                   ? _saveHardware
                   : null,
               style: FilledButton.styleFrom(

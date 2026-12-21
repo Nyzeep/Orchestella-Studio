@@ -23,6 +23,53 @@ class NativeDetailHandoffTest {
     private fun port(activity: Activity, store: InstanceLifecycle.FileStore) =
         AndroidWorkspaceHostPort(activity, store, { error("unexpected start") }, { _, _ -> error("unexpected stop") })
 
+    @Test fun updatingSavedPortPreservesIdentityAndRequiresLanConfirmationAgain() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { source ->
+            val activity = source.get()
+            val store = InstanceLifecycle.FileStore(activity.filesDir.toPath().resolve("instances"))
+            val host = port(activity, store)
+            val id = InstanceLifecycle.Controller(store, Clock.systemUTC()).create(
+                InstanceLifecycle.DistroReference("debian", "13"), activity.filesDir.toPath().resolve("ports.raw"),
+            ).id()
+            val add = PortForwardMutationRequest("add", id, null, PortProtocolValue.TCP, 4022, 22,
+                "SSH", "127.0.0.1", false)
+            assertTrue(host.addPortForward(add).completed)
+            val saved = host.listPortForwards(id).single()
+            assertFalse(saved.canToggle || saved.enabled)
+            val update = add.copy(requestId = "edit", ruleId = saved.id, guestPort = 2200, description = "test")
+            assertTrue(host.addPortForward(update).completed)
+            val edited = host.listPortForwards(id).single()
+            assertEquals(saved.id, edited.id)
+            assertEquals(2200L, edited.guestPort)
+            assertEquals("test", edited.description)
+            assertEquals("LAN_EXPOSURE_UNCONFIRMED", host.addPortForward(update.copy(bindAddress = "0.0.0.0")).errorCode)
+            assertEquals("RULE_NOT_FOUND", host.addPortForward(update.copy(ruleId = "missing")).errorCode)
+            assertEquals("CONFLICT_HOST_PORT", host.addPortForward(add).errorCode)
+            assertEquals(edited, host.listPortForwards(id).single())
+        }
+    }
+
+    @Test fun changingAnSshLabelDoesNotRebindTheProfileOrResetAuthentication() {
+        Robolectric.buildActivity(Activity::class.java).setup().use { source ->
+            val activity = source.get()
+            val host = port(activity, InstanceLifecycle.FileStore(activity.filesDir.toPath().resolve("instances")))
+            val profile = SshProfileData("test-profile", "first", "localhost", 22, "dev",
+                "AGENT_NONE", "first-instance", "", "")
+            assertTrue(host.saveSshProfile(profile).completed)
+            assertTrue(host.saveSshProfile(profile.copy(
+                label = "renamed", authMode = "PASSWORD", instanceId = "second-instance",
+            )).completed)
+            val saved = host.listSshProfiles("first-instance").single()
+            assertEquals("renamed", saved.label)
+            assertEquals("AGENT_NONE", saved.authMode)
+            assertEquals("first-instance", saved.instanceId)
+            assertEquals("ssh dev@localhost", saved.cliCommand)
+            assertTrue(host.listSshProfiles("second-instance").isEmpty())
+            assertFalse(host.saveSshProfile(profile.copy(host = "invalid/path")).accepted)
+            assertEquals(saved, host.listSshProfiles(null).single())
+        }
+    }
+
     @Test fun invalidOrMissingTargetDoesNotDispatchOrReportSuccess() {
         Robolectric.buildActivity(Activity::class.java).setup().use { source ->
             val activity = source.get()
