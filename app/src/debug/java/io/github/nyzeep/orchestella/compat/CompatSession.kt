@@ -21,8 +21,9 @@ data class CompatResult(
 )
 
 /**
- * Debug-only shared-kernel experiment. One child process per session, with
- * ordinary app permissions. This is not a sandbox for third-party programs.
+ * The installed broker runs under our UID. It must verify its own filter,
+ * the pipe-only interpreter and both standalone tools before accepting input.
+ * Only trusted scripts are supported. No direct or unrestricted fallback.
  * Call start/execute on a worker thread. close can interrupt a pending read.
  */
 class CompatSession(context: Context) : Closeable {
@@ -50,9 +51,9 @@ class CompatSession(context: Context) : Closeable {
             throw IOException("Session closed during startup")
         }
         val result = exchange(child, null, startNs).text()
-        if (result.exitCode != 0) {
+        if (!CompatProtocol.restrictedStartup(result)) {
             close()
-            throw IOException("Linux startup failed: " + result.output)
+            throw IOException("Linux workspace or required restrictions unavailable")
         }
         return result
     }
@@ -169,6 +170,12 @@ class CompatSession(context: Context) : Closeable {
 /** Big-endian lengths mirror compat.c. Reject incorrect sizes before allocation. */
 internal object CompatProtocol {
     private const val MAGIC = 0x4f435331 // OCS1
+
+    // Reject a legacy ELF even if it sends a valid OCS1 success frame.
+    // Trust is rooted in APK installation. The marker versions the handshake.
+    fun restrictedStartup(result: CompatResult): Boolean =
+        result.exitCode == 0 && result.cwd == CompatFiles.HOME &&
+            result.output.endsWith("\nseccomp-v1 broker interpreter lua wc")
 
     fun encode(command: String): ByteArray? {
         if (command.length > 4096 || command.isBlank() || command.any { it < ' ' && it != '\t' }) {

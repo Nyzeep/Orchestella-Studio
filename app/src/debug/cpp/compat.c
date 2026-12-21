@@ -1,4 +1,5 @@
 #include "compat_root.h"
+#include "compat_seccomp.h"
 #include <asm/signal.h>
 #include <linux/prctl.h>
 #include <linux/time.h>
@@ -30,14 +31,18 @@ static void number(unsigned long n) {
 
 #include "compat_filters.h"
 
-static int read_all(char *p, unsigned n) {
+static int read_exact(int fd, char *p, unsigned n) {
     while (n) {
-        long count = read_some(0, p, n);
+        long count = read_some(fd, p, n);
         if (count <= 0) return 0;
         p += count;
         n -= count;
     }
     return 1;
+}
+
+static int read_all(char *p, unsigned n) {
+    return read_exact(0, p, n);
 }
 
 // Network byte order. Lengths frame binary output (including NULs), so cat
@@ -221,6 +226,8 @@ static int run_tool(const char *path, const char **args, int fd, int data, int f
         else if (sys(dup3, fd, 0, 0, 0) < 0) finish(126);
         if (sys(dup3, out[1], 1, 0, 0) < 0 ||
             (data >= 0 && sys(dup3, data, 3, 0, 0) < 0)) finish(126);
+        close_fd(2);
+        if (data < 0) close_fd(3);
         sys(execve, path, args, env, 0);
         finish(126);
     }
@@ -234,7 +241,8 @@ static int run_tool(const char *path, const char **args, int fd, int data, int f
     if (pid > 0 && !rc) rc = read_file(out[0]);
     close_fd(out[0]);
     if (pid < 0) return (int)pid;
-    if (rc == -EFBIG) sys(kill, pid, SIGKILL, 0, 0);
+    // Closing the reader stops further output. Lua also has its independent
+    // wall timer, so the broker needs no permission to signal other processes.
     int status;
     long result;
     do {
@@ -248,6 +256,7 @@ static int run_tool(const char *path, const char **args, int fd, int data, int f
         return 128 + (status & 127);
     }
     int code = (status & 127) ? 124 : (status >> 8) & 255;
+    if (code == ISOLATION_FAILURE) { used = 0; append("Required tool restrictions unavailable"); }
     if (code == 123) return -EFBIG;
     if (code == 124) { used = 0; append("Lua execution limit exceeded"); }
     if (code == 126) { append("Cannot start packaged Linux "); append(args[0]); }
@@ -308,6 +317,92 @@ static int benchmark(void) {
     number(total); append(" bytes, "); number(ns / 1000); append(" us");
     return 0;
 }
+
+static int broker_save(const char *name, int append_mode) {
+    if (!append_mode) {
+        int rc = publish_file(name, output, used, REPLACE_FILE);
+        used = 0;
+        return rc;
+    }
+    int fd = guest_open(name, APPEND_FILE);
+    if (fd < 0) return fd;
+    struct stat st;
+    int rc = sys(fstat, fd, &st, 0, 0);
+    if (!rc && st.st_size > FILE_LIMIT - used) rc = -EFBIG;
+    if (!rc) rc = write_all(fd, output, used);
+    used = 0;
+    close_fd(fd);
+    return rc;
+}
+
+// The broker rechecks arity, paths and tool options. It never evaluates
+// syntax or accepts an executable path, environment or file descriptor.
+static int broker_builtin(int n, char **args, const char *input, int piped) {
+    const char *cmd = args[0];
+    if (equal(cmd, "lua")) return run_lua(n, args, input, piped);
+    if (equal(cmd, "wc")) {
+        if (!piped && !input) {
+            if (n < 2) return -EINVAL;
+            input = args[--n];
+        }
+        if (n > 2 || (n == 2 && !equal(args[1], "-l") &&
+            !equal(args[1], "-c") && !equal(args[1], "-w"))) return -EINVAL;
+        const char *argv[] = {"wc", n == 2 ? args[1] : NULL, NULL};
+        int fd = input ? guest_open(input, READ_FILE) : -1;
+        if (input && fd < 0) return fd;
+        int rc = run_tool(wc_path, argv, fd, -1, piped ? FEED_STDIN : NO_FEED);
+        if (fd >= 0) close_fd(fd);
+        return rc;
+    }
+    if (input || piped) return -EINVAL;
+    if (equal(cmd, "bench")) return n == 1 ? benchmark() : -EINVAL;
+    if (equal(cmd, "cd")) return n > 2 ? -EINVAL : change_directory(n == 2 ? args[1] : "/home");
+    if (equal(cmd, "mkdir")) {
+        if (n == 3 && equal(args[1], "-p")) return guest_open(args[2], MAKE_PARENTS);
+        return n == 2 && !equal(args[1], "-p") ? guest_open(args[1], MAKE_DIRECTORY) : -EINVAL;
+    }
+    if (equal(cmd, "touch")) {
+        if (n != 2) return -EINVAL;
+        int fd = guest_open(args[1], APPEND_FILE);
+        if (fd < 0) return fd;
+        int rc = sys(utimensat, fd, 0, 0, 0);
+        close_fd(fd);
+        return rc;
+    }
+    if (equal(cmd, "mv")) return n == 3 ? remove_or_move(args[1], args[2], 0) : -EINVAL;
+    if (equal(cmd, "rm") || equal(cmd, "rmdir")) {
+        if (n != 2 || args[1][0] == '-') return -EINVAL;
+        return remove_or_move(args[1], NULL, equal(cmd, "rmdir"));
+    }
+    if (equal(cmd, "cp")) {
+        if (n != 3) return -EINVAL;
+        int fd = guest_open(args[1], READ_FILE);
+        if (fd < 0) return fd;
+        int rc = publish_content(args[2], NULL, 0, REPLACE_FILE, fd);
+        close_fd(fd);
+        return rc;
+    }
+    if (equal(cmd, "cat")) {
+        if (n < 2) return -EINVAL;
+        for (int i = 1; i < n; ++i) {
+            int rc = read_named(args[i]);
+            if (rc) return rc;
+        }
+        return 0;
+    }
+    if (equal(cmd, "ls")) {
+        if (n > 2) return -EINVAL;
+        int fd = guest_open(n == 1 ? "." : args[1], DIRECTORY);
+        if (fd < 0) return fd;
+        int rc = list_directory(fd, 0);
+        close_fd(fd);
+        return rc;
+    }
+    append("Command not found. Try help.");
+    return 127;
+}
+
+#include "compat_broker.h"
 
 #define MAX_STAGES 8
 struct Pipeline {
@@ -402,20 +497,7 @@ static int parse(const char *line, struct Pipeline *p, char *storage, struct Scr
 }
 
 static int save_output(const char *name, int append_mode) {
-    if (!append_mode) {
-        int rc = publish_file(name, output, used, REPLACE_FILE);
-        used = 0;
-        return rc;
-    }
-    int fd = guest_open(name, APPEND_FILE);
-    if (fd < 0) return fd;
-    struct stat st;
-    int rc = sys(fstat, fd, &st, 0, 0);
-    if (!rc && st.st_size > FILE_LIMIT - used) rc = -EFBIG;
-    if (!rc) rc = write_all(fd, output, used);
-    used = 0;
-    close_fd(fd);
-    return rc;
+    return workspace_path(append_mode ? OP_APPEND : OP_REPLACE, name);
 }
 
 static int hex_digit(char c) {
@@ -486,6 +568,7 @@ static int dispatch(int n, char **args) {
                "echo TEXT [> FILE] | wc [-l|-w|-c] FILE\n"
                "printf FORMAT [ARGS] (%s, %%, \\n, \\r, \\t, \\\\)\n"
                "id [-u|-g] | uname [-a|-s|-r|-m|-srm] | bench\n"
+               "isolation checks the broker, interpreter, Lua and wc. Trusted scripts only.\n"
                "lua -v | lua --license | lua SCRIPT [ARGS] | lua -e 'CODE'\n"
                "Lua: < FILE supplies input(), arg[1] is the first argument.\n"
                "sh FILE [ARGS] runs a limited script using only these commands.\n"
@@ -501,6 +584,11 @@ static int dispatch(int n, char **args) {
         return 0;
     }
     if (equal(cmd, "uname")) return n > 2 ? -EINVAL : uname_command(n == 2 ? args[1] : "-s");
+    if (equal(cmd, "isolation")) {
+        if (n != 1) return -EINVAL;
+        if (check_worker()) finish(ISOLATION_FAILURE);
+        return workspace(OP_PROBE, 0, NULL, NULL);
+    }
     if (equal(cmd, "id")) {
         if (n == 1) identity();
         else if (n == 2 && equal(args[1], "-u")) number(sys(getuid, 0, 0, 0, 0));
@@ -508,34 +596,7 @@ static int dispatch(int n, char **args) {
         else return -EINVAL;
         return 0;
     }
-    if (equal(cmd, "bench")) return benchmark();
     if (equal(cmd, "pwd")) { append(cwd); return 0; }
-    if (equal(cmd, "cd")) return n > 2 ? -EINVAL : change_directory(n == 2 ? args[1] : "/home");
-    if (equal(cmd, "mkdir")) {
-        if (n == 3 && equal(args[1], "-p")) return guest_open(args[2], MAKE_PARENTS);
-        return n == 2 && !equal(args[1], "-p") ? guest_open(args[1], MAKE_DIRECTORY) : -EINVAL;
-    }
-    if (equal(cmd, "touch")) {
-        if (n != 2) return -EINVAL;
-        int fd = guest_open(args[1], APPEND_FILE);
-        if (fd < 0) return fd;
-        int rc = sys(utimensat, fd, 0, 0, 0);
-        close_fd(fd);
-        return rc;
-    }
-    if (equal(cmd, "mv")) return n == 3 ? remove_or_move(args[1], args[2], 0) : -EINVAL;
-    if (equal(cmd, "rm") || equal(cmd, "rmdir")) {
-        if (n != 2 || args[1][0] == '-') return -EINVAL;
-        return remove_or_move(args[1], NULL, equal(cmd, "rmdir"));
-    }
-    if (equal(cmd, "cp")) {
-        if (n != 3) return -EINVAL;
-        int fd = guest_open(args[1], READ_FILE);
-        if (fd < 0) return fd;
-        int rc = publish_content(args[2], NULL, 0, REPLACE_FILE, fd);
-        close_fd(fd);
-        return rc;
-    }
     if (equal(cmd, "writehex")) return n == 3 ? writehex(args[1], args[2]) : -EINVAL;
     if (equal(cmd, "printf")) return print_format(n, args);
     if (equal(cmd, "echo")) {
@@ -546,52 +607,23 @@ static int dispatch(int n, char **args) {
         append("\n");
         return 0;
     }
-    if (equal(cmd, "cat")) {
-        if (n < 2) return -EINVAL;
-        for (int i = 1; i < n; ++i) {
-            int rc = read_named(args[i]);
-            if (rc) return rc;
-        }
-        return 0;
-    }
-    if (equal(cmd, "ls")) {
-        if (n > 2) return -EINVAL;
-        int fd = guest_open(n == 1 ? "." : args[1], DIRECTORY);
-        if (fd < 0) return fd;
-        int rc = list_directory(fd, 0);
-        close_fd(fd);
-        return rc;
-    }
-    append("Command not found. Try help.");
-    return 127;
+    return workspace(OP_BUILTIN, n, args, NULL);
 }
 
 static int stage(struct Pipeline *p, int i) {
     char **args = p->args + p->start[i];
     int n = p->start[i + 1] - p->start[i];
     const char *cmd = args[0], *input = i ? NULL : p->input;
-    if (equal(cmd, "lua")) return run_lua(n, args, input, i != 0);
-    if (equal(cmd, "wc")) {
-        if (i && i + 1 != p->stages) return -EINVAL;
-        if (!i && !input) {
-            if (n < 2) return -EINVAL;
-            input = args[--n];
-        }
-        if (n > 2 || (n == 2 && !equal(args[1], "-l") &&
-            !equal(args[1], "-c") && !equal(args[1], "-w"))) return -EINVAL;
-        const char *argv[] = {"wc", n == 2 ? args[1] : NULL, NULL};
-        int fd = input ? guest_open(input, READ_FILE) : -1;
-        if (input && fd < 0) return fd;
-        int rc = run_tool(wc_path, argv, fd, -1, i ? FEED_STDIN : NO_FEED);
-        if (fd >= 0) close_fd(fd);
-        return rc;
+    if (equal(cmd, "lua") || equal(cmd, "wc")) {
+        if (equal(cmd, "wc") && i && i + 1 != p->stages) return -EINVAL;
+        return workspace(i ? OP_PIPE : input ? OP_INPUT : OP_BUILTIN, n, args, input);
     }
     if (is_filter(cmd)) {
         struct Filter filter;
         int rc = parse_filter(&filter, n, args, i || input);
         if (rc < 0) return rc;
         if (!i) {
-            rc = read_named(input ? input : filter.file);
+            rc = workspace_path(OP_READ, input ? input : filter.file);
             if (rc < 0) return rc;
         }
         return apply_filter(&filter);
@@ -604,7 +636,8 @@ static int stage(struct Pipeline *p, int i) {
 static int execute_pipeline(struct Pipeline *p, struct Script *script) {
     for (int i = 0; i < p->stages; ++i) {
         const char *cmd = p->args[p->start[i]];
-        if (script && (equal(cmd, "bench") || equal(cmd, "writehex"))) return -EINVAL;
+        if (script && (equal(cmd, "bench") || equal(cmd, "isolation") || equal(cmd, "writehex")))
+            return -EINVAL;
         if (script && equal(cmd, "rmdir") && i == 0 && p->start[1] == 2) {
             char target[PATH_CAP];
             if (!normalize(p->args[1], target) && equal(script->caller_cwd, target)) return -EBUSY;
@@ -631,7 +664,6 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
 }
 
 static int execute(const char *line) {
-    copy_budget = PROJECT_BYTES;
     struct Pipeline pipeline;
     char storage[COMMAND_CAP + 1];
     int rc = sys(clock_gettime, CLOCK_MONOTONIC, &command_start, 0, 0);
@@ -706,6 +738,12 @@ static int run(int argc, char **argv) {
     int rc = sys(rt_sigprocmask, SIG_BLOCK, &blocked, 0, sizeof(blocked));
     if (!rc) rc = argc == 1 ? locate(argv[0], "liborchestella_wc.so", wc_path) : -EINVAL;
     if (!rc) rc = locate(argv[0], "liborchestella_lua.so", lua_path);
+    if (!rc && start_interpreter()) {
+        used = 0;
+        append("Required Linux restrictions unavailable");
+        respond(ISOLATION_FAILURE);
+        return 1;
+    }
     if (!rc) rc = init_root();
     if (!rc) rc = uname_command("-srm");
     if (rc < 0) {
@@ -713,7 +751,7 @@ static int run(int argc, char **argv) {
         return 1;
     }
     append(" | "); identity();
-    append("\nShared kernel, packaged commands only. Type help.");
+    append("\nseccomp-v1 broker interpreter lua wc");
     if (!respond(0)) return 1;
 
     uint32_t header;
@@ -735,12 +773,15 @@ static int run(int argc, char **argv) {
                 if ((unsigned char)line[i] < ' ' && line[i] != '\t') rc = -EINVAL;
             }
             if (!rc) rc = sys(flock, root_fd, LOCK_SH, 0, 0);
-            if (!rc) rc = execute(line);
+            if (!rc) rc = broker_command(line, n);
         }
         // Take locks only after consuming a full frame, and never wait for
         // the phone to drain a reply while holding a cross-session lock.
         if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) return 1;
         if (!respond(rc < 0 ? describe_error(rc) : rc)) return 1;
     }
+    close_fd(to_worker);
+    close_fd(from_worker);
+    while (sys(wait4, worker_pid, 0, 0, 0) == -EINTR) {}
     return 0;
 }

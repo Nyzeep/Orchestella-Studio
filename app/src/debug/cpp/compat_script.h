@@ -200,10 +200,7 @@ static int condition_true(int n, char **args) {
     if (equal(args[1], "-n")) return *args[2] != 0;
     if (equal(args[1], "-z")) return *args[2] == 0;
     if (!equal(args[1], "-f") && !equal(args[1], "-d")) return -EINVAL;
-    int fd = guest_open(args[2], equal(args[1], "-d") ? DIRECTORY : READ_FILE);
-    if (fd < 0) return 0;
-    close_fd(fd);
-    return 1;
+    return workspace_path(equal(args[1], "-d") ? OP_DIRECTORY : OP_REGULAR, args[2]);
 }
 
 static int run_block(struct Script *s, int first, int last) {
@@ -271,7 +268,7 @@ static int run_script(int n, char **args) {
     int rc = normalize(args[1], path);
     if (rc < 0) return rc;
     if (!writable(path)) return -EPERM;
-    rc = read_named(path);
+    rc = workspace_path(OP_READ, path);
     if (rc) return rc;
 
     static struct Script s; // Session is sequential; nested sh is rejected.
@@ -292,7 +289,7 @@ static int run_script(int n, char **args) {
     s.caller_cwd = saved;
     rc = plan_script(&s, size);
     if (!rc) rc = run_block(&s, 0, s.count);
-    for (unsigned j = 0; j <= len; ++j) cwd[j] = saved[j];
+    if (workspace(OP_RESTORE, 0, NULL, NULL)) finish(1);
     s.caller_cwd = NULL;
     s.argv = NULL;
     if (rc && !s.exiting) {
