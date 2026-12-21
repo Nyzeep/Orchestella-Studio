@@ -128,6 +128,8 @@ struct IcdDevice {
     uint64_t         pending_acq_sem;
     uint64_t         pending_acq_queue_id;
     pthread_mutex_t  mem_lock;
+    VkSemaphore      observed_semaphore;
+    uint64_t         observed_value;
     IcdMem          *mems;
     IcdBufMeta      *bufs;
     IcdDescTemplate *templates;
@@ -659,29 +661,64 @@ static VkResult dev_push_coherent_before_submit(IcdDevice *dev) {
             vr = mem_push_dirty_chunks(dev, m, m->mapped_offset, m->mapped_size);
             if (vr != VK_SUCCESS) break;
         }
+        /* Another thread can observe completion as soon as the RPC returns. */
+        if (m->is_host_visible && m->can_gpu_write) m->gpu_dirty = true;
     }
     pthread_mutex_unlock(&dev->mem_lock);
     return vr;
 }
 
-static void dev_mark_gpu_dirty(IcdDevice *dev) {
-    pthread_mutex_lock(&dev->mem_lock);
-    for (IcdMem *m = dev->mems; m; m = m->next) {
-        if (m->is_host_visible && m->can_gpu_write) m->gpu_dirty = true;
+/* Mesa can keep a single allocation mapped for both a readback and the next
+ * upload. Merge remote writes against the last common copy, so reading a
+ * completed frame cannot erase unrelated, not-yet-submitted CPU writes. */
+static VkResult pull_coherent(IcdDevice *dev, IcdMem *m) {
+    if (!m->mapped_size) return VK_SUCCESS;
+    size_t capacity = m->mapped_size > 1048576u ? 1048576u : (size_t)m->mapped_size;
+    uint8_t *remote = malloc(capacity);
+    if (!remote) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult vr = VK_SUCCESS;
+    for (uint64_t pos = 0; pos < m->mapped_size; pos += capacity) {
+        uint64_t off = m->mapped_offset + pos;
+        uint64_t left = m->mapped_size - pos;
+        size_t size = left > capacity ? capacity : (size_t)left;
+        vr = mem_read_into_dst(dev, m->remote_id, off, size, remote);
+        if (vr != VK_SUCCESS) break;
+        uint8_t *local = m->shadow + off, *base = m->last_synced + off;
+        if (!memcmp(remote, base, size)) continue;
+        if (!memcmp(local, base, size)) {
+            memcpy(local, remote, size);
+        } else {
+            for (size_t i = 0u; i < size; ++i)
+                if (remote[i] != base[i] && local[i] == base[i]) local[i] = remote[i];
+        }
+        memcpy(base, remote, size);
     }
-    pthread_mutex_unlock(&dev->mem_lock);
+    free(remote);
+    return vr;
 }
 
-static void dev_pull_mapped_coherent_after_wait(IcdDevice *dev) {
+static VkResult refresh_coherent(IcdDevice *dev, VkSemaphore semaphore, uint64_t value, bool idle) {
+    VkResult vr = VK_SUCCESS;
     pthread_mutex_lock(&dev->mem_lock);
+    if (semaphore && dev->observed_semaphore == semaphore && dev->observed_value == value) {
+        pthread_mutex_unlock(&dev->mem_lock);
+        return VK_SUCCESS;
+    }
     for (IcdMem *m = dev->mems; m; m = m->next) {
         if (m->mapped && m->is_host_coherent && m->gpu_dirty && m->can_gpu_write) {
-            if (mem_pull_range(dev, m, m->mapped_offset, m->mapped_size) == VK_SUCCESS) {
-                m->gpu_dirty = false;
-            }
+            vr = pull_coherent(dev, m);
+            if (vr != VK_SUCCESS) break;
+            /* One satisfied fence can predate another write to the same
+             * allocation. Only a whole-device idle retires all such writes. */
+            if (idle && m->mapped_size == m->size) m->gpu_dirty = false;
         }
     }
+    if (vr == VK_SUCCESS && semaphore) {
+        dev->observed_semaphore = semaphore;
+        dev->observed_value = value;
+    }
     pthread_mutex_unlock(&dev->mem_lock);
+    return vr;
 }
 
 #include "uml_vk_icd_cmd.inc"
@@ -1697,7 +1734,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_DeviceWaitIdle(VkDevice device) {
     VkResult vr = icd_dev_rpc(dev, OP_DEVICE_WAIT_IDLE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, true);
     return vr;
 }
 
@@ -1713,7 +1750,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueWaitIdle(VkQueue queue) {
     VkResult vr = icd_dev_rpc(q->dev, OP_QUEUE_WAIT_IDLE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(q->dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(q->dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -1840,7 +1877,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_MapMemory(
     VkResult vr = VK_SUCCESS;
     if (m->gpu_dirty) {
         vr = mem_pull_range(dev, m, offset, actual);
-        if (vr == VK_SUCCESS) m->gpu_dirty = false;
     }
     if (vr == VK_SUCCESS) {
         m->mapped = true;
@@ -1931,7 +1967,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_InvalidateMappedMemoryRanges(
         if (sz > m->size - off) sz = m->size - off;
         vr = mem_pull_range(dev, m, off, sz);
         if (vr != VK_SUCCESS) break;
-        m->gpu_dirty = false;
     }
     pthread_mutex_unlock(&dev->mem_lock);
     return vr;
@@ -3950,7 +3985,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
     for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
     VkResult vr = wait_rpc(dev, OP_WAIT_FOR_FENCES, &req, timeout_pos, timeout, NULL);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -3978,7 +4013,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetFenceStatus(VkDevice device, VkFenc
     VkResult vr = icd_dev_rpc(dev, OP_GET_FENCE_STATUS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -4035,10 +4070,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetSemaphoreCounterValue(
     RemBuf resp;
     rb_init(&resp, 32u);
     VkResult vr = icd_dev_rpc(dev, OP_GET_SEMAPHORE_COUNTER_VALUE, 0u, &req, &resp, NULL);
-    if (vr == VK_SUCCESS && resp.len >= 8u) {
+    if (vr == VK_SUCCESS && resp.len != 8u) vr = VK_ERROR_DEVICE_LOST;
+    if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         *pValue = rr_u64(&rr);
+        if (*pValue) vr = refresh_coherent(dev, semaphore, *pValue, false);
     }
     rb_free(&req);
     rb_free(&resp);
@@ -4061,7 +4098,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitSemaphores(
     }
     VkResult vr = wait_rpc(dev, OP_WAIT_SEMAPHORES, &req, timeout_pos, timeout, pWaitInfo);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -4299,7 +4336,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
     }
     VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT, &req, timeline);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
     return vr;
 }
 
@@ -4342,7 +4378,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
     }
     VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT2, &req, timeline);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
     return vr;
 }
 
