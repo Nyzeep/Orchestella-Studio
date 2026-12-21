@@ -7,17 +7,11 @@ final class TerminalProjectShell {
 
     static final String LOADER = """
             load() {
-                for tool in base64 sha256sum; do
+                for tool in base64 sha256sum dd; do
                     command -v "$tool" >/dev/null || { echo OE_PROJECT:ETOOLS; exit 1; }
                 done
-                rows=%ROWS% code=
-                while [ "$rows" -gt 0 ]; do
-                    echo OE_PROJECT:NEXT
-                    IFS= read -r row || exit 1
-                    code=$code$row
-                    rows=$((rows-1))
-                done
-                script=$(printf %s "$code" | base64 -d) || exit 1
+                echo OE_PROJECT:LOAD
+                script=$(dd bs=%LENGTH% iflag=fullblock count=1 status=none | base64 -d) || exit 1
                 hash=$(printf %s "$script" | sha256sum) || exit 1
                 [ "${hash%% *}" = %SUM% ] || exit 1
                 exec /bin/sh -c "$script" sh "$1"
@@ -25,7 +19,7 @@ final class TerminalProjectShell {
             load "$1"; exit 1
             """;
 
-    static final String PROGRAM = """
+    static final String PROGRAM = TerminalProjectProtocol.limits("""
             set -fuC
             set +m
             umask 077
@@ -37,7 +31,7 @@ final class TerminalProjectShell {
                 reply "E$1"
                 exit 1
             }
-            for cmd in base64 sha256sum stat id mktemp mkdir mv find sort head dd od wc; do
+            for cmd in base64 sha256sum stat id mktemp mkdir mv rm find sort head dd od wc; do
                 command -v "$cmd" >/dev/null || fail TOOLS
             done
             who=$(id -u) || fail TOOLS
@@ -55,7 +49,7 @@ final class TerminalProjectShell {
             path_ok() {
                 case "$1" in ''|/*|*/|*//*|*[!A-Za-z0-9_./-]*) return 1;; esac
                 IFS=/; set -- $1; IFS=' '
-                [ "$#" -le 6 ] || return 1
+                [ "$#" -le %DEPTH% ] || return 1
                 for part do
                     case "$part" in .gitignore|.editorconfig) ;; *) valid "$part" || return 1;; esac
                 done
@@ -94,10 +88,10 @@ final class TerminalProjectShell {
             # Find never descends into links. Reject non-record characters before printing
             # names. END distinguishes a complete traversal from truncation or a read error.
             list() {
-                { find -P . -xdev -mindepth 1 -maxdepth 7 \\
+                { find -P . -xdev -mindepth 1 -maxdepth $((%DEPTH%+1)) \\
                     -name '*[!A-Za-z0-9_.-]*' -printf '!\\n' -quit -o \\
                     -printf '%P %y %D %i %m %U %n %s %T@ %C@ %d\\n' && printf '/\\n'; } |
-                    head -c 49152 >"$1" || fail IO
+                    head -c $(((%MAX_PATH%+256)*%COUNT%+2)) >"$1" || fail IO
             }
             # Two signed network-order i32s. printf emits the NULs directly to the file.
             header() {
@@ -137,7 +131,7 @@ final class TerminalProjectShell {
                 while read -r path kind dev ino mode uid links size mtime ctime depth; do
                     if [ "$path" = / ]; then end=1; continue; fi
                     count=$((count + 1))
-                    [ "$count" -le 64 ] || fail SIZE
+                    [ "$count" -le %COUNT% ] || fail SIZE
                     path_ok "$path" && [ "$dev" = "${base%:*}" ] || fail UNSAFE
                     length=$((length + 8 + ${#path}))
                     case "$kind" in
@@ -150,7 +144,7 @@ final class TerminalProjectShell {
                         f)
                             [ "$links" = 1 ] || fail UNSAFE
                             total=$((total + size))
-                            [ "$size" -le 65536 ] && [ "$total" -le 196608 ] || fail SIZE
+                            [ "$size" -le %EACH% ] && [ "$total" -le %TOTAL% ] || fail SIZE
                             header "${#path}" "$size"
                             read_file || fail VERIFY
                             length=$((length + size));;
@@ -165,27 +159,27 @@ final class TerminalProjectShell {
                 printf '%s\\n' "$initial" >"$work/root$2" || fail IO
             )
             check_tree() {
+                # The caller has hashed and released data1 before the second snapshot.
                 snapshot "$1" 2 || exit 1
-                for key in root sorted data; do
+                [ "$(hash "$work/data2")" = "$2" ] || fail VERIFY
+                for key in root sorted; do
                     first=$(hash "$work/${key}1") && second=$(hash "$work/${key}2") &&
                         [ "$first" = "$second" ] || fail VERIFY
                 done
             }
             receive() {
                 case "$size" in ''|*[!0-9]*|0?*) fail SIZE;; esac
-                [ "${#size}" -le 6 ] && [ "$size" -le 220480 ] || fail SIZE
-                left=$(((size + 2) / 3 * 4))
-                while [ "$left" -gt 0 ]; do
-                    reply NEXT
-                    IFS= read -r row || exit 1
-                    case "$row" in ''|*[!A-Za-z0-9+/=]*) fail VERIFY;; esac
-                    width=1024
-                    if [ "$left" -lt 1024 ]; then width=$left; fi
-                    [ "${#row}" = "$width" ] || fail VERIFY
-                    printf '%s\\n' "$row" || fail IO
-                    left=$((left - width))
-                done >"$work/wire" || fail IO
-                base64 -d <"$work/wire" >"$work/packet" || fail VERIFY
+                [ "${#size}" -le 7 ] && [ "$size" -le %MAX_PACKET% ] || fail SIZE
+                pos=0
+                # Never put binary data in a shell variable. A PTY may return short
+                # reads, so accumulate exactly one window before granting more credit.
+                while [ "$pos" -lt "$size" ]; do
+                    width=$((size-pos))
+                    if [ "$width" -gt %WINDOW% ]; then width=%WINDOW%; fi
+                    reply "NEXT $pos" || exit 1
+                    dd bs="$width" count=1 iflag=fullblock status=none || fail IO
+                    pos=$((pos+width))
+                done >"$work/packet" || fail IO
                 [ "$(stat -c %s "$work/packet")" = "$size" ] &&
                     [ "$(hash "$work/packet")" = "$expected" ] || fail VERIFY
             }
@@ -203,17 +197,17 @@ final class TerminalProjectShell {
                 pos=0 count=0 total=0
                 while [ "$pos" -lt "$size" ]; do
                     count=$((count + 1))
-                    [ "$count" -le 64 ] || fail SIZE
+                    [ "$count" -le %COUNT% ] || fail SIZE
                     words=$(od --endian=big -An -tu4 -j "$pos" -N 8 "$work/packet") || fail VERIFY
                     set -- $words
-                    [ "$#" -eq 2 ] && [ "$1" -ge 1 ] && [ "$1" -le 365 ] || fail VERIFY
+                    [ "$#" -eq 2 ] && [ "$1" -ge 1 ] && [ "$1" -le %MAX_PATH% ] || fail VERIFY
                     pos=$((pos + 8))
                     path=$(dd if="$work/packet" iflag=skip_bytes,count_bytes skip="$pos" count="$1" status=none) || fail IO
                     [ "${#path}" = "$1" ] && path_ok "$path" || fail UNSAFE
                     pos=$((pos + $1))
                     if [ "$2" != 4294967295 ]; then
                         total=$((total + $2))
-                        [ "$2" -le 65536 ] && [ "$total" -le 196608 ] && [ "$((pos+$2))" -le "$size" ] || fail SIZE
+                        [ "$2" -le %EACH% ] && [ "$total" -le %TOTAL% ] && [ "$((pos+$2))" -le "$size" ] || fail SIZE
                     fi
                     create_entry "$2" || fail IO
                     if [ "$2" != 4294967295 ]; then pos=$((pos + $2)); fi
@@ -225,11 +219,13 @@ final class TerminalProjectShell {
                 mkdir "$work/tree" || fail IO
                 tree=$(identity "$work/tree") || fail IO
                 unpack || exit 1
+                rm -- "$work/packet" || fail IO
                 snapshot "$work/tree" 1 || exit 1
                 [ "$(hash "$work/data1")" = "$expected" ] || fail VERIFY
+                rm -- "$work/data1" || fail IO
                 reply "VERIFIED $expected"
                 IFS= read -r ok && [ "$ok" = PUBLISH ] || exit 1
-                check_tree "$work/tree"
+                check_tree "$work/tree" "$expected"
                 if command -v flock >/dev/null; then flock -xn 7 || fail IO; fi
                 slot
                 [ "$(identity "$work/tree")" = "$tree" ] || fail VERIFY
@@ -243,23 +239,29 @@ final class TerminalProjectShell {
                 slot
                 [ "$(stamp "./$name")" = "$(head -1 "$work/root1")" ] || fail VERIFY
                 bytes=$(stat -c %s "$work/data1") && digest=$(hash "$work/data1") || fail IO
-                base64 -w 1024 <"$work/data1" >"$work/wire" || fail IO
                 reply "DATA $bytes $digest"
-                while IFS= read -r row <&4; do
-                    IFS= read -r ok && [ "$ok" = NEXT ] || exit 1
-                    printf '%s\\n' "$row" || exit 1
-                done 4<"$work/wire"
+                pos=0
+                while [ "$pos" -lt "$bytes" ]; do
+                    IFS= read -r ok && [ "$ok" = "NEXT $pos" ] || exit 1
+                    dd bs=%WINDOW% count=1 iflag=fullblock status=none <&4 || exit 1
+                    pos=$((pos+%WINDOW%))
+                done 4<"$work/data1"
+                rm -- "$work/data1" || fail IO
                 IFS= read -r ok && [ "$ok" = CHECK ] || exit 1
                 slot
-                check_tree "./$name"
+                check_tree "./$name" "$digest"
                 [ "$(stamp "./$name")" = "$(head -1 "$work/root1")" ] || fail VERIFY
                 here
             }
             reply READY
             read -r op name check size expected extra || exit 1
-            case "$op" in PUT|GET) ;; *) fail VERIFY;; esac
+            case "$op" in
+                PUT) request="PUT $name $size $expected";;
+                GET) [ -z "$size$expected" ] || fail VERIFY; request="GET $name";;
+                *) fail VERIFY;;
+            esac
             valid "$name" && [ -z "$extra" ] || fail UNSAFE
-            sum=$(printf '%s %s' "$op" "$name" | sha256sum) || fail IO
+            sum=$(printf %s "$request" | sha256sum) || fail IO
             [ "${sum%% *}" = "$check" ] || fail VERIFY
             case "$1" in /*) mount=$1;; *) mount=$(pwd -P)/$1;; esac
             safe "$mount" && mnt=$(identity "$mount") &&
@@ -284,5 +286,5 @@ final class TerminalProjectShell {
             clean || fail IO
             trap - 0
             reply DONE
-            """;
+            """);
 }

@@ -4,8 +4,10 @@ package io.github.nyzeep.orchestella;
 final class TerminalProjectGuest {
     private TerminalProjectGuest() {}
 
-    static final String PROGRAM = """
-            import base64, hashlib, os, re, signal, stat, struct, sys
+    static final String PROGRAM = TerminalProjectProtocol.limits("""
+            import hashlib, os, re, signal, stat, struct, sys
+
+            window = %WINDOW%
 
             def reply(text):
                 print("OE_PROJECT:" + text)
@@ -28,31 +30,30 @@ final class TerminalProjectGuest {
                         and ".." not in name and not name.endswith("."))
 
             def check(path, seen):
-                require(len(seen) < 64 and path.count("/") < 6, "SIZE")
+                require(len(seen) < %COUNT% and path.count("/") < %DEPTH%, "SIZE")
                 for part in path.split("/"):
                     require(valid(part) or part in (".gitignore", ".editorconfig"), "UNSAFE")
                 require(path.lower() not in seen, "UNSAFE")
                 seen.add(path.lower())
 
             def receive(size, expected):
-                require(0 <= size <= 196608 + 64 * (365 + 8), "SIZE")
-                packet = bytearray()
-                while len(packet) < size:
-                    reply("NEXT")
-                    row = read()
-                    data = base64.b64decode(row, validate=True)
-                    require(len(data) == min(768, size - len(packet)) and base64.b64encode(data) == row)
-                    packet.extend(data)
+                require(0 <= size <= %MAX_PACKET%, "SIZE")
+                # File values are views into the one verified allocation.
+                packet = memoryview(bytearray(size))
+                for pos in range(0, size, window):
+                    reply("NEXT " + str(pos))
+                    block = packet[pos:pos+window]
+                    require(sys.stdin.buffer.readinto(block) == len(block))
                 require(digest(packet) == expected)
                 files, seen = {}, set()
                 offset = total = 0
                 while offset < size:
                     length, count = struct.unpack_from(">ii", packet, offset)
                     offset += 8
-                    require(1 <= length <= 365 and -1 <= count <= 65536, "SIZE")
+                    require(1 <= length <= %MAX_PATH% and -1 <= count <= %EACH%, "SIZE")
                     total += max(0, count)
-                    require(total <= 196608 and offset + length + max(0, count) <= size, "SIZE")
-                    path = packet[offset:offset+length].decode("ascii")
+                    require(total <= %TOTAL% and offset + length + max(0, count) <= size, "SIZE")
+                    path = bytes(packet[offset:offset+length]).decode("ascii")
                     offset += length
                     check(path, seen)
                     parent = path.rpartition("/")[0]
@@ -93,7 +94,7 @@ final class TerminalProjectGuest {
             def stamp(s):
                 return (s.st_dev, s.st_ino, s.st_mode, s.st_nlink, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
-            def snapshot(root):
+            def snapshot(root, verify=None):
                 files, marks, seen = {}, {}, set()
                 total = 0
 
@@ -118,33 +119,63 @@ final class TerminalProjectGuest {
                     else:
                         require(path and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "UNSAFE")
                         total += info.st_size
-                        require(info.st_size <= 65536 and total <= 196608, "SIZE")
+                        require(info.st_size <= %EACH% and total <= %TOTAL%, "SIZE")
                         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
                         with os.fdopen(os.open(leaf, flags, dir_fd=parent), "rb") as src:
                             require(stamp(os.fstat(src.fileno())) == marks[path])
-                            files[path] = src.read(info.st_size + 1)
-                            require(len(files[path]) == info.st_size)
+                            if verify is None:
+                                files[path] = src.read(info.st_size)
+                                require(len(files[path]) == info.st_size)
+                            else:
+                                data = verify.get(path)
+                                require(data is not None and len(data) == info.st_size)
+                                for pos in range(0, len(data), window):
+                                    block = memoryview(data)[pos:pos+window]
+                                    require(src.read(len(block)) == block)
+                                files[path] = data
+                            require(not src.read(1))
                     require(stamp(os.lstat(leaf, dir_fd=parent)) == marks[path])
 
                 visit(base, root, "")
+                require(verify is None or files == verify)
                 return files, marks
+
+            def records(files):
+                for path, data in sorted(files.items()):
+                    yield struct.pack(">ii", len(path), -1 if data is None else len(data))
+                    yield path.encode("ascii")
+                    if data:
+                        yield data
 
             def download():
                 slot(False)
                 files, marks = snapshot(name)
-                packet = bytearray()
-                for path, data in sorted(files.items()):
-                    packet.extend(struct.pack(">ii", len(path), -1 if data is None else len(data)))
-                    packet.extend(path.encode("ascii"))
-                    if data:
-                        packet.extend(data)
-                reply("DATA " + str(len(packet)) + " " + digest(packet))
-                for pos in range(0, len(packet), 768):
-                    require(read() == b"NEXT")
-                    print(base64.b64encode(packet[pos:pos+768]).decode("ascii"))
+                size, checksum = 0, hashlib.sha256()
+                for part in records(files):
+                    size += len(part)
+                    checksum.update(part)
+                reply("DATA " + str(size) + " " + checksum.hexdigest())
+                block = memoryview(bytearray(window))
+                pos = used = 0
+                for part in records(files):
+                    src = memoryview(part)
+                    while src:
+                        n = min(window - used, len(src))
+                        block[used:used+n] = src[:n]
+                        src = src[n:]
+                        used += n
+                        if used == window or pos + used == size:
+                            require(read() == b"NEXT " + str(pos).encode("ascii"))
+                            pending = block[:used]
+                            while pending:
+                                sent = sys.stdout.buffer.write(pending)
+                                require(sent)
+                                pending = pending[sent:]
+                            pos += used
+                            used = 0
                 require(read() == b"CHECK")
                 slot(False)
-                require(snapshot(name) == (files, marks))
+                require(snapshot(name, files)[1] == marks)
                 here()
 
             def upload(size, expected):
@@ -179,14 +210,14 @@ final class TerminalProjectGuest {
                             created.append((fd, leaf, os.fstat(out), os.unlink))
                             with os.fdopen(out, "wb") as dst:
                                 dst.write(data)
-                    require(snapshot(stage)[0] == files)
+                    marks = snapshot(stage, files)[1]
                     reply("VERIFIED " + expected)
                     require(read() == b"PUBLISH")
                     # Serialize case-insensitive checks between app writers. The kernel
                     # must also refuse an external writer's new file or empty directory.
                     fcntl.flock(base, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     slot(True)
-                    require(snapshot(stage)[0] == files and same(base, stage, os.fstat(dirs[""])))
+                    require(snapshot(stage, files)[1] == marks and same(base, stage, os.fstat(dirs[""])))
                     here()
                     if rename(base, stage.encode(), base, name.encode(), 1) != 0:  # RENAME_NOREPLACE
                         require(False, "EXISTS" if ctypes.get_errno() == errno.EEXIST else "IO")
@@ -208,8 +239,9 @@ final class TerminalProjectGuest {
             try:
                 fields = read().decode("ascii").split(" ")
                 method, name, checksum = fields[:3]
-                require(valid(name) and digest((method + " " + name).encode("ascii")) == checksum)
                 require((method == "PUT" and len(fields) == 5) or (method == "GET" and len(fields) == 3))
+                request = " ".join(fields[:2] + fields[3:])
+                require(valid(name) and digest(request.encode("ascii")) == checksum)
                 try:
                     mount = directory(None, sys.argv[1])
                     if method == "PUT":
@@ -232,5 +264,5 @@ final class TerminalProjectGuest {
                 require(False)
             except OSError:
                 require(False, "IO")
-            """;
+            """);
 }
