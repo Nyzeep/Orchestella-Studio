@@ -6,8 +6,6 @@ import io.github.nyzeep.orchestella.runtime.contract.BridgeClient;
 import io.github.nyzeep.orchestella.runtime.contract.DisplayChannel;
 import io.github.nyzeep.orchestella.runtime.contract.display.DisplayViewportBudget;
 import java.io.IOException;
-import java.util.LinkedHashMap;
-import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
@@ -1038,43 +1036,6 @@ public final class DesktopSessionCoordinator {
     }
 
     /**
-     * Parses W04-08 UML GPU graphics fields from a {@code FEATURE STATUS desktop-labwc} JSON payload,
-     * or returns {@code null} when the payload carries no graphics evidence keys.
-     */
-    static UmlGpuRuntimeReceipt parseUmlGpuRuntimeReceipt(org.json.JSONObject guest) {
-        if (guest == null) {
-            return null;
-        }
-        String[] keys = {
-            "renderer",
-            "graphics_backend",
-            "graphicsBackend",
-            "gl_version",
-            "glVersion",
-            "vk_api_version",
-            "vkApiVersion",
-            "hardware_accelerated",
-            "hardwareAccelerated",
-            "fallback_reason",
-            "fallbackReason",
-            "blender_gl43_supported",
-            "blenderGl43Supported",
-            "blender_vk12_supported",
-            "blenderVk12Supported"
-        };
-        Map<String, Object> fields = null;
-        for (String key : keys) {
-            if (guest.has(key) && !guest.isNull(key)) {
-                if (fields == null) {
-                    fields = new LinkedHashMap<>();
-                }
-                fields.put(key, guest.opt(key));
-            }
-        }
-        return fields == null ? null : UmlGpuRuntimeReceipt.fromMap(fields);
-    }
-
-    /**
      * Applies one STATUS evidence round: only fresh, verified guest capture generations
      * drive a display reconnect; anything else invalidates the presentation gate.
      */
@@ -1092,12 +1053,16 @@ public final class DesktopSessionCoordinator {
             DesktopControlClient client, long lifecycle, boolean postResizeStatus, boolean forceReconnect) {
         if (!isCurrentDisplay(target, client, lifecycle)) return false;
         lastEvidencePollNs = monotonicClockNs.getAsLong();
-        UmlGpuRuntimeReceipt gpuReceipt = parseUmlGpuRuntimeReceipt(guest);
-        if (gpuReceipt != null) {
+        UmlGpuRuntimeReceipt gpuReceipt = DesktopGraphicsEvidence.read(guest).gpu();
+        UmlGpuCapabilityEvaluator.RuntimeVerdict previous = target.umlGpuRuntimeVerdict();
+        if (gpuReceipt != null || previous != null) {
+            // A valid STATUS supersedes the previous round even when GPU evidence
+            // has disappeared. A missing RPC reply still leaves the round untouched.
             target.updateUmlGpuRuntimeReceipt(gpuReceipt);
+            UmlGpuCapabilityEvaluator.RuntimeVerdict current = target.umlGpuRuntimeVerdict();
             Consumer<UmlGpuCapabilityEvaluator.RuntimeVerdict> listener = umlGpuVerdictListener;
-            if (listener != null) {
-                listener.accept(target.umlGpuRuntimeVerdict());
+            if (listener != null && !java.util.Objects.equals(previous, current)) {
+                listener.accept(current);
             }
         }
         String state = guest.optString("state");

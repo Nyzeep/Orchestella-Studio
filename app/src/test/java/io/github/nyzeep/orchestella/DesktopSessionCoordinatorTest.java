@@ -1519,6 +1519,28 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     @Test
+    public void pixmanCompositionIsIndependentOfClientVulkanAndInputReadiness() throws Exception {
+        org.json.JSONObject status = new org.json.JSONObject(
+                "{\"version\":1,\"profile\":\"desktop-labwc\",\"state\":\"awaiting-frame\","
+                        + "\"installed\":true,\"capture\":\"verified\",\"protocols\":\"verified\","
+                        + "\"generation\":\"" + GENERATION_A + "\",\"capture_generation\":\"" + GENERATION_A
+                        + "\",\"capture_width\":1280,\"capture_height\":720,\"compositor_renderer\":\"pixman\","
+                        + "\"renderer\":\"vulkan-gles3\",\"vk_api_version\":\"1.1.0\","
+                        + "\"hardware_accelerated\":true,\"input\":{\"keyboard\":true,\"pointer\":true}}");
+        DesktopGraphicsEvidence evidence = DesktopGraphicsEvidence.read(status);
+        assertTrue(evidence.interactive());
+        assertTrue(evidence.pixman());
+        assertTrue(evidence.gpu().isHardwareAccelerated());
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.BASIC_3D, evidence.gpu().tier());
+        status.getJSONObject("input").put("pointer", false);
+        assertTrue(DesktopGraphicsEvidence.read(status).captured());
+        assertFalse(DesktopGraphicsEvidence.read(status).interactive());
+        status.put("capture_width", 4096).put("capture_height", 4096);
+        assertFalse(DesktopGraphicsEvidence.read(status).captured());
+        assertNull(DesktopGraphicsEvidence.read(status).gpu());
+    }
+
+    @Test
     public void applyDesktopEvidenceParsesUmlGpuReceiptAndRejectsSoftwareSpoofing() throws Exception {
         FakeSession session = registeredSession();
         session.channel = new FakeChannel();
@@ -1534,8 +1556,10 @@ public final class DesktopSessionCoordinatorTest {
         coordinator.onForeground();
         DesktopControlClient control = DesktopControlClient.of(client.client);
 
+        String verified = "\"version\":1,\"profile\":\"desktop-labwc\",\"installed\":true,"
+                + "\"protocols\":\"verified\",\"capture\":\"verified\",";
         org.json.JSONObject vulkanPayload = new org.json.JSONObject(
-                "{\"state\":\"ready\",\"generation\":\"" + GENERATION_A
+                "{" + verified + "\"state\":\"ready\",\"generation\":\"" + GENERATION_A
                         + "\",\"capture_generation\":\"" + GENERATION_A
                         + "\",\"capture_width\":1920,\"capture_height\":1080,"
                         + "\"renderer\":\"vulkan-zink\",\"gl_version\":\"4.5\","
@@ -1554,7 +1578,7 @@ public final class DesktopSessionCoordinatorTest {
 
         // Forged lavapipe claiming hardware_accelerated=true must fail closed to software fallback.
         org.json.JSONObject forgedLavapipe = new org.json.JSONObject(
-                "{\"state\":\"ready\",\"generation\":\"" + GENERATION_A
+                "{" + verified + "\"state\":\"ready\",\"generation\":\"" + GENERATION_A
                         + "\",\"capture_generation\":\"" + GENERATION_A
                         + "\",\"capture_width\":1920,\"capture_height\":1080,"
                         + "\"renderer\":\"lavapipe\",\"gl_version\":\"4.5\","
@@ -1572,6 +1596,35 @@ public final class DesktopSessionCoordinatorTest {
                 "{\"state\":\"ready\",\"renderer\":\"vulkan-zink\",\"hardware_accelerated\":true}");
         assertFalse(coordinator.applyDesktopEvidence(stalePayload, session, control, 999L));
         assertEquals(2, session.gpuReceipts.size());
+
+        // A new capture without GPU fields, a stale generation or a stopped
+        // compositor must retire a previous GPU badge even with the same boot.
+        for (String field : List.of("renderer", "hardware_accelerated", "capture_generation",
+                "protocols", "capture", "capture_width", "state")) {
+            assertTrue(coordinator.applyDesktopEvidence(vulkanPayload, session, control, 1L));
+            assertTrue(session.umlGpuRuntimeVerdict().hardwareAccelerated());
+            org.json.JSONObject next = new org.json.JSONObject(vulkanPayload.toString());
+            switch (field) {
+                case "renderer" -> next.put(field, "virgl");
+                case "hardware_accelerated" -> next.put(field, "true");
+                case "capture_generation" -> next.put(field, GENERATION_B);
+                case "capture_width" -> next.put(field, 0);
+                case "state" -> next.put(field, "installed");
+                default -> next.remove(field);
+            }
+            coordinator.applyDesktopEvidence(next, session, control, 1L);
+            assertFalse(field, session.umlGpuRuntimeVerdict().hardwareAccelerated());
+            assertFalse(field, observedVerdicts.get(observedVerdicts.size() - 1).hardwareAccelerated());
+        }
+        assertTrue(coordinator.applyDesktopEvidence(vulkanPayload, session, control, 1L));
+        org.json.JSONObject noGraphics = new org.json.JSONObject(vulkanPayload.toString());
+        for (String key : List.of("renderer", "hardware_accelerated", "gl_version", "vk_api_version", "fallback_reason")) {
+            noGraphics.remove(key);
+        }
+        assertTrue(coordinator.applyDesktopEvidence(noGraphics, session, control, 1L));
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.PENDING_GUEST_PROBE,
+                session.umlGpuRuntimeVerdict().state());
+        assertFalse(observedVerdicts.get(observedVerdicts.size() - 1).hardwareAccelerated());
     }
 
     @Test
