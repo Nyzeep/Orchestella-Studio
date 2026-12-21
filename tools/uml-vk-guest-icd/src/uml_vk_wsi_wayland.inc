@@ -317,6 +317,7 @@ typedef struct IcdSwapchain {
     uint32_t            comp_frame_flags;
     uint32_t            comp_direct_frames;
     uint32_t            comp_readback_frames;
+    bool                reported_mixed;
     bool                readback_inited;
     uint32_t            width;
     uint32_t            height;
@@ -332,6 +333,22 @@ typedef struct IcdSwapchain {
     VkFence             readback_fence;
     pthread_mutex_t     lock;
 } IcdSwapchain;
+
+/* Only sample an already-read-back window buffer. Never copy pixels out or
+ * report their values. A successful flush does not imply display scanout. */
+static void wsi_trace_commit(IcdSwapchain *sc, const IcdSwapchainImage *im) {
+    if (sc->reported_mixed || !im->shm_pixels || im->shm_size < 4u) return;
+    const size_t pixels = im->shm_size / 4u;
+    const size_t step = pixels / 1024u + 1u;
+    for (size_t i = 1u; i < pixels; i += step) {
+        if (memcmp(im->shm_pixels, im->shm_pixels + i * 4u, 3u) != 0) {
+            sc->reported_mixed = true;
+            break;
+        }
+    }
+    if (sc->reported_mixed || sc->comp_readback_frames == 1u)
+        fprintf(stderr, "[uml-vk] wayland=%s\n", sc->reported_mixed ? "mixed" : "flat");
+}
 
 static void wsi_buffer_release_cb(void *data, struct wl_buffer *wl_buffer) {
     (void)wl_buffer;
@@ -916,6 +933,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
                 width, height, (unsigned)sc->format, img_count, (int)sc->comp_present,
                 (int)sc->wl_active, sc->wl_shm_format);
     }
+    if (dev->trace_wayland)
+        fprintf(stderr, "[uml-vk] swapchain=%s\n",
+                sc->comp_present ? "overlay" : sc->wl_active ? "wayland" : "headless");
     *pSwapchain = (VkSwapchainKHR)(uintptr_t)sc;
     return VK_SUCCESS;
 
@@ -1357,6 +1377,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             fprintf(stderr, "[orchestella-vk-icd] QueuePresent failed vr=%d wl_active=%d img=%u\n",
                     (int)vr, (int)sc->wl_active, img_idx);
         }
+        if (vr != VK_SUCCESS && dev->trace_wayland)
+            fprintf(stderr, "[uml-vk] wayland=failed\n");
         if (vr == VK_SUCCESS && im->wl_buffer && sc->wl_active && sc->wl.surface && g_wl.loaded) {
             im->wl_busy = true;
             struct wl_proxy *ws = (struct wl_proxy *)sc->wl.surface;
@@ -1369,7 +1391,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                                    (int32_t)0, (int32_t)0, (int32_t)sc->width, (int32_t)sc->height);
             }
             g_wl.proxy_marshal(ws, WL_SURFACE_COMMIT_OP);
-            (void)g_wl.display_flush(sc->wl.display);
+            int flushed = g_wl.display_flush(sc->wl.display);
+            if (dev->trace_wayland) {
+                if (flushed >= 0) wsi_trace_commit(sc, im);
+                else if (errno != EAGAIN) fprintf(stderr, "[uml-vk] wayland=failed\n");
+            }
 #ifdef ORCHESTELLA_QA_WINDOW
             if (sc->comp_present && !sc->window.offered) {
                 if (!qa_window_offer(&sc->window, sc->surface_id, g_wl.display_get_fd(sc->wl.display),

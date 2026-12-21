@@ -21,6 +21,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vk_icd.h>
 #include <vulkan/vulkan.h>
@@ -119,6 +120,7 @@ struct IcdDevice {
     bool             host_composite_enabled;
     bool             batch_rpc_enabled;
     bool             async_present_enabled;
+    bool             trace_wayland;
     pthread_mutex_t  batch_lock;
     RemBuf           batch_buf;
     uint32_t         batch_count;
@@ -167,7 +169,8 @@ static bool icd_connect(IcdInstance *inst) {
         snprintf(inst->hostfs_dir, sizeof(inst->hostfs_dir), "%s", cfg.hostfs_dir);
     }
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    /* Niri spawns clients after opening EGL. Never pass them its live RPC connection. */
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1549,6 +1552,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             rb_init(&dev->batch_buf, 4096u);
             dev->next_local_tpl_id = 1u;
             pthread_mutex_init(&dev->mem_lock, NULL);
+            const char *trace = getenv("ORCHESTELLA_VK_WAYLAND_TRACE");
+            dev->trace_wayland = trace && !strcmp(trace, "1");
+            if (dev->trace_wayland) {
+                VkPhysicalDeviceProperties props = {0};
+                icd_GetPhysicalDeviceProperties(physicalDevice, &props);
+                const char *kind = "other";
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) kind = "integrated";
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) kind = "discrete";
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) kind = "cpu";
+                fprintf(stderr, "[uml-vk] device=%s\n", kind);
+            }
             *pDevice = (VkDevice)dev;
         }
     }
@@ -3861,6 +3875,43 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyFence(
     rb_free(&req);
 }
 
+static uint64_t wait_now_ns(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+}
+
+/* The device batch lock and the instance socket serialize each round trip.
+ * A Zink worker can signal the very semaphore another thread is waiting on.
+ * Release both locks between bounded waits so the signal/submit can reach
+ * the host. Preserve polls and the original deadline across all retries. */
+static VkResult wait_rpc(IcdDevice *dev, uint32_t opcode, RemBuf *req,
+                         size_t timeout_pos, uint64_t timeout) {
+    const uint64_t quantum = 8000000ull;
+    if (req->oom || req->len < timeout_pos + sizeof(timeout)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint64_t remaining = timeout;
+    uint64_t start = wait_now_ns();
+    bool reported = false;
+    for (;;) {
+        uint64_t slice = remaining < quantum ? remaining : quantum;
+        memcpy(req->data + timeout_pos, &slice, sizeof(slice));
+        VkResult vr = icd_dev_rpc(dev, opcode, 0u, req, NULL, NULL);
+        if (vr != VK_TIMEOUT || remaining <= quantum) return vr;
+        if (dev->trace_wayland && !reported && wait_now_ns() - start >= 1000000000ull) {
+            fprintf(stderr, "[uml-vk] waiting=%s\n", opcode == OP_WAIT_FOR_FENCES ? "fence" : "semaphore");
+            reported = true;
+        }
+        /* Give a runnable submitter a chance even with an unfair mutex. */
+        struct timespec pause = {.tv_nsec = 100000};
+        nanosleep(&pause, NULL);
+        if (timeout != UINT64_MAX) {
+            uint64_t now = wait_now_ns();
+            if (!now || now - start >= timeout) return VK_TIMEOUT;
+            remaining = timeout - (now - start);
+        }
+    }
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
         VkDevice device, uint32_t fenceCount, const VkFence *pFences,
         VkBool32 waitAll, uint64_t timeout) {
@@ -3871,13 +3922,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
     rb_u64(&req, dev->remote_id);
     rb_u32(&req, fenceCount);
     rb_u32(&req, waitAll);
+    size_t timeout_pos = req.len;
     rb_u64(&req, timeout);
     for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    VkResult vr = icd_dev_rpc(dev, OP_WAIT_FOR_FENCES, 0u, &req, &resp, NULL);
+    VkResult vr = wait_rpc(dev, OP_WAIT_FOR_FENCES, &req, timeout_pos, timeout);
     rb_free(&req);
-    rb_free(&resp);
     if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
     return vr;
 }
@@ -3981,16 +4030,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitSemaphores(
     rb_u64(&req, dev->remote_id);
     rb_u32(&req, pWaitInfo->flags);
     rb_u32(&req, pWaitInfo->semaphoreCount);
+    size_t timeout_pos = req.len;
     rb_u64(&req, timeout);
     for (uint32_t i = 0u; i < pWaitInfo->semaphoreCount; ++i) {
         rb_u64(&req, (uint64_t)pWaitInfo->pSemaphores[i]);
         rb_u64(&req, pWaitInfo->pValues[i]);
     }
-    RemBuf resp;
-    rb_init(&resp, 32u);
-    VkResult vr = icd_dev_rpc(dev, OP_WAIT_SEMAPHORES, 0u, &req, &resp, NULL);
+    VkResult vr = wait_rpc(dev, OP_WAIT_SEMAPHORES, &req, timeout_pos, timeout);
     rb_free(&req);
-    rb_free(&resp);
     if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
     return vr;
 }
