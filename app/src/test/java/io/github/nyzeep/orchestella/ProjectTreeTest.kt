@@ -71,6 +71,25 @@ class ProjectTreeTest {
         if (!open) throw IOException()
     }
 
+    @Test fun lazyFolderDoesNotCacheBytesOrPersistGrant() {
+        val folder = PhoneFolder(app.contentResolver, tree) { if (!open) throw IOException() }
+        assertEquals(listOf("src"), folder.list("").map { it.name })
+        val file = folder.list("src").single()
+        assertEquals("one", folder.open("src/notes.txt", file).bufferedReader().use { it.readText() })
+        source.writeText("changed")
+        assertEquals("changed", folder.open("src/notes.txt").bufferedReader().use { it.readText() })
+        assertThrows(IOException::class.java) { folder.open("src/../notes.txt") }
+        assertThrows(IOException::class.java) { folder.list("src/notes.txt") }
+        rootName = ".ssh"
+        assertThrows(IOException::class.java) { folder.open("src/notes.txt") }
+        rootName = "demo"
+        repeated = true
+        assertThrows(IOException::class.java) { folder.list("src") }
+        repeated = false
+        open = false
+        assertThrows(IOException::class.java) { folder.open("src/notes.txt") }
+    }
+
     @Test fun nestedDocumentRoundTripChecksBothRevisions() {
         assertEquals("demo", phone().folderName())
         val snapshot = phone().snapshot()
