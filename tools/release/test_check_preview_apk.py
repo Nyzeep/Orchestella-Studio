@@ -25,6 +25,9 @@ class PreviewTest(unittest.TestCase):
     def check(self, root=None, extra=None):
         entries = {gate.ABI + name: b"content" for name in gate.REQUIRED}
         entries[gate.ABI + "liborchestella_compat.so"] = b"seccomp-v1 broker interpreter lua wc"
+        entries[gate.ABI + "liborchestella_sql.so"] = (
+            b"restricted-v1\nliborchestella_sqlite.so\0Public domain\0www.sqlite.org/copyright.html\0Rich Felker"
+        )
         entries["AndroidManifest.xml"] = b"test"
         entries["classes.dex"] = _build_dex(["L" + c.replace(".", "/") + ";" for c in gate.PRIVATE | {gate.LAUNCHER}])
         entries.update(extra or {})
@@ -38,6 +41,16 @@ class PreviewTest(unittest.TestCase):
 
     def test_standalone_preview(self):
         self.check()
+
+    def test_missing_dynamic_program_or_display_fails_closed(self):
+        for tool in ("musl", "sqlite", "sql", "wlshm"):
+            with self.subTest(tool=tool), self.assertRaisesRegex(gate.InvalidPreview, "MISSING_LIBRARY"):
+                self.check(extra={gate.ABI + f"liborchestella_{tool}.so": b""})
+
+    def test_sql_program_requires_embedded_license_and_restriction_marker(self):
+        for partial in (b"restricted-v1\nliborchestella_sqlite.so", b"Public domain\0Rich Felker"):
+            with self.assertRaisesRegex(gate.InvalidPreview, "SQL_PAYLOAD"):
+                self.check(extra={gate.ABI + "liborchestella_sql.so": partial})
 
     def test_debug_flags_stable_package_and_dirty_sources_are_rejected(self):
         for key, value in (("debuggable", "true"), ("testOnly", "true"), ("allowBackup", "true")):

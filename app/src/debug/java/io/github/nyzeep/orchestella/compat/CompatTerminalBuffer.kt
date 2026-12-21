@@ -11,7 +11,8 @@ internal class CompatTerminalBuffer {
 
     fun connected() {
         cwd = "/home"
-        screen.append("\u001b[5 q轻量 Linux · ARM64\r\n系统调用已受限，仍以应用身份运行。\r\n仅运行可信脚本。\r\nhelp 查看命令 · projects 管理项目\r\n\r\n")
+        screen.append("\u001b[5 q轻量 Linux · ARM64\r\n系统调用已受限，仍以应用身份运行。\r\n仅运行可信脚本。\r\n" +
+            "sql 试用 SQLite · wlview 打开 Wayland 窗口\r\nhelp 查看命令 · projects 管理项目\r\n\r\n")
     }
 
     fun clear() {

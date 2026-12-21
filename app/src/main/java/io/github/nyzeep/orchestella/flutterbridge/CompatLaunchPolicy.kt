@@ -60,15 +60,31 @@ internal object CompatLaunchPolicy {
         }
     }
 
+    fun sqlLoader(context: Context): File? {
+        val dir = shell(context)?.parentFile ?: return null
+        return try {
+            val loader = File(dir, "liborchestella_musl.so")
+            loader.takeIf {
+                isCommand(it) && isCommand(File(dir, "liborchestella_sql.so")) &&
+                    isCommand(File(dir, "liborchestella_sqlite.so"), requireEntry = false)
+            }
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
     // A shared object without a standalone entry point cannot serve as a
     // command. Trust comes from APK installation, not from the ELF header.
-    private fun isCommand(file: File): Boolean {
+    private fun isCommand(file: File, requireEntry: Boolean = true): Boolean {
         if (!file.isFile || Files.isSymbolicLink(file.toPath()) || !file.canExecute() || file.canWrite()) {
             return false
         }
         val header = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN)
         DataInputStream(file.inputStream()).use { it.readFully(header.array()) }
         return header.getInt(0) == 0x464c457f && header[4].toInt() == 2 && header[5].toInt() == 1 &&
-            header.getShort(16).toInt() == 3 && header.getShort(18).toInt() == 183 && header.getLong(24) != 0L
+            header.getShort(16).toInt() == 3 && header.getShort(18).toInt() == 183 &&
+            (!requireEntry || header.getLong(24) != 0L)
     }
 }

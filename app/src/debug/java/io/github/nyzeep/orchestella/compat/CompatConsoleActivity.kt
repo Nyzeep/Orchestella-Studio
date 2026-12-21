@@ -83,6 +83,11 @@ class CompatConsoleActivity : ComponentActivity() {
     }
 
     internal fun handleTerminalInput(event: CompatLineEditor.Event) {
+        if (event is CompatLineEditor.Submit && event.command == "wlview") {
+            WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+            console.openWayland()
+            return
+        }
         val command = (event as? CompatLineEditor.Submit)?.command?.trim()
         if (command == "files" || command == "projects") {
             console.redraw()
@@ -102,7 +107,9 @@ class CompatConsoleActivity : ComponentActivity() {
             val wallpaper by rememberTerminalBackground(store.resolvedTerminalWallpaperUri())
             Surface(Modifier.fillMaxSize()) {
                 Box(Modifier.safeDrawingPadding().imePadding()) {
-                    if (console.editing) {
+                    if (console.viewingWayland) {
+                        WaylandPanel(console::closeWayland)
+                    } else if (console.editing) {
                         ScriptEditor(console)
                     } else {
                         AndroidView(
@@ -140,6 +147,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         private set
     var editing by mutableStateOf(false)
         private set
+    var viewingWayland by mutableStateOf(false)
+        private set
     var draft by mutableStateOf(CompatScript.EXAMPLE)
     var draftPath by mutableStateOf(CompatScript.PATH)
         private set
@@ -154,13 +163,30 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
             currentStep = value
             redraw()
         }
-    val ready get() = !busy && !disconnected && fileStep == null
+    val ready get() = !busy && !disconnected && !viewingWayland && fileStep == null
 
     init { perform(null) }
 
     fun redraw() {
         if (ready && !editing) buffer.draw(editor)
         frame++
+    }
+
+    fun openWayland() {
+        if (!ready || editing) return
+        buffer.begin("wlview")
+        viewingWayland = true
+    }
+
+    fun closeWayland(presented: Boolean) {
+        if (!viewingWayland) return
+        viewingWayland = false
+        val result = CompatResult(if (presented) 0 else 1,
+            if (presented) "Wayland · wl_shm · 480 × 300 · 已重绘" else "未显示 Wayland 窗口。",
+            0, lastCommand?.cwd ?: "/home")
+        lastCommand = result
+        buffer.finish(result)
+        redraw()
     }
 
     fun handle(event: CompatLineEditor.Event, close: () -> Unit, openViewer: () -> Unit) {
@@ -449,7 +475,11 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                             "\nfiles 从手机导入或导出 /home 文件（最多 64 KiB）" +
                             "\nprojects 浏览手机目录、管理项目和模板（单文件 4 MiB，项目 8 MiB）" +
                             "\n用 wc -c 文件名 查看字节数，或用 cp 源文件 目标文件 复制。" +
-                            "\nedit [文件] 编辑文本、.lua 或 .sh 脚本\nvkview 打开 Vulkan 视图 · clear 清屏 · exit 关闭会话")
+                            "\nedit [文件] 编辑文本、.lua、.sh 或 .sql 脚本" +
+                            "\nsql select 6*7 或 sql < demo.sql · 每次使用新的内存库" +
+                            "\nsql --license 查看 SQLite 和 musl 许可" +
+                            "\nwlview 打开 Wayland 示例 · vkview 打开 Vulkan 视图" +
+                            "\nclear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result
                 }

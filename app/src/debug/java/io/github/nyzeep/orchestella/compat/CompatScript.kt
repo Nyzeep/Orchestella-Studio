@@ -40,6 +40,7 @@ print(sum)"""
         return when {
             path.endsWith(".lua") -> "lua '$path'"
             path.endsWith(".sh") -> "sh '$path'"
+            path.endsWith(".sql") -> "sql < '$path'"
             else -> null
         }
     }
