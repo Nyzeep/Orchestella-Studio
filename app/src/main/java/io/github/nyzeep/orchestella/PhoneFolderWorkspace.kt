@@ -4,7 +4,10 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Process
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -19,6 +22,7 @@ import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -26,8 +30,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 
-/** Uses a temporary, read-only system picker grant. This never takes over a sync association. */
+/** Temporary system picker grant. The guest starts read-only unless explicitly authorized
+ * to create files. This never takes over a sync association. */
 internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : DefaultLifecycleObserver {
     private val host get() = OeDialogHost.attach(activity)
     private val scope get() = activity.lifecycleScope
@@ -35,12 +41,28 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
     private var session: Session? = null
     private var worker: Job? = null
 
-    private inner class Session(val target: ProjectTarget, uri: Uri) {
+    private inner class Session(val target: ProjectTarget, val uri: Uri, val canCreate: Boolean) {
         @Volatile var open = true
         @Volatile var command: String? = null
-        val folder = PhoneFolder(activity.contentResolver, uri, ::check)
+        @Volatile var mount: String? = null
+        @Volatile var writing = false
+        @Volatile var bridge: GuestFolderBridge? = null
+        val port = AtomicReference<ExecutionSession?>()
+        val folder = PhoneFolder(activity.contentResolver, uri, ::checkWrite, ::check)
         fun check() {
             if (!open || Thread.currentThread().isInterrupted || !target.current()) throw IOException()
+        }
+        private fun granted(flag: Int) = activity.checkUriPermission(uri, Process.myPid(), Process.myUid(), flag) ==
+            PackageManager.PERMISSION_GRANTED
+        fun authorized() = try {
+            granted(Intent.FLAG_GRANT_READ_URI_PERMISSION) &&
+                (!writing || canCreate && granted(Intent.FLAG_GRANT_WRITE_URI_PERMISSION))
+        } catch (_: RuntimeException) {
+            false
+        }
+        fun checkWrite() {
+            if (!writing || !authorized()) throw SecurityException()
+            check()
         }
     }
 
@@ -58,7 +80,7 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
                     fail("授权已失效或终端已切换，请重新选择。")
                 } else {
                     stop()
-                    val next = Session(target, uri)
+                    val next = Session(target, uri, flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0)
                     session = next
                     browse(next, "", 0)
                 }
@@ -68,7 +90,11 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
 
     init { activity.lifecycle.addObserver(this) }
 
-    fun label() = if (session?.command != null) "管理只读共享" else "按需打开手机目录"
+    fun label() = when {
+        session?.command == null -> "按需打开手机目录"
+        session?.writing == true -> "管理共享 · 可新建"
+        else -> "管理只读共享"
+    }
 
     fun show(target: ProjectTarget) {
         if (!target.current()) return
@@ -78,35 +104,44 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
         stop()
         if (pending != null) return
         host.show(OeDialogSpec("按需打开手机目录",
-            "选择手机或已挂载 U 盘中的一个文件夹，只读浏览并提取需要的文件。不会整目录复制，也不更改同步关联。" +
-                "隐藏项和不安全名称不显示。请只选择可信内容。",
-            positive = OeDialogAction("选择文件夹") {
-                if (target.current()) {
-                    pending = target
-                    try {
-                        picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION))
-                    } catch (_: RuntimeException) {
-                        pending = null
-                        fail("无法打开系统目录选择器。")
-                    }
-                }
-            }, negative = OeDialogAction("取消"), modal = true))
+            "选择手机或已挂载 U 盘中的一个文件夹，默认只读。完整 Linux 可另行申请新建文件。" +
+                "隐藏项和不安全名称不显示。请选择不含秘密的可信目录。不会更改同步关联。",
+            positive = OeDialogAction("选择文件夹") { pick(target) },
+            negative = OeDialogAction("取消"), modal = true))
+    }
+
+    private fun pick(target: ProjectTarget, writable: Uri? = null) {
+        if (!target.current() || pending != null) return
+        stop()
+        pending = target
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+            if (writable != null) intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                .putExtra(DocumentsContract.EXTRA_INITIAL_URI, writable)
+            picker.launch(intent)
+        } catch (_: RuntimeException) {
+            pending = null
+            fail("无法打开系统目录选择器。")
+        }
     }
 
     override fun onStop(owner: LifecycleOwner) = stop()
 
     private fun stop() {
-        session?.open = false
+        val previous = session
+        previous?.open = false
         session = null
         worker?.cancel()
         worker = null
+        // Close the dedicated channel even if a provider is stuck in a binder call.
+        previous?.port?.getAndSet(null)?.close()
     }
 
     private fun fail(message: String) {
         stop()
         if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            host.show(OeDialogSpec("只读共享", message, positive = OeDialogAction("知道了"), modal = true))
+            host.show(OeDialogSpec("目录共享", message, positive = OeDialogAction("知道了"), modal = true))
         }
     }
 
@@ -134,7 +169,12 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
             val offset = start.coerceAtMost(((rows.size - 1).coerceAtLeast(0) / PAGE) * PAGE)
             val items = mutableListOf<Pair<String, () -> Unit>>()
             if (s.target.bindingKey != "lite" && path.isEmpty()) {
-                items.add("在 Linux 终端只读共享" to { confirm(s, name) })
+                items.add("在 Linux 终端只读共享" to { confirm(s, name, false) })
+                if (s.canCreate) {
+                    items.add("共享并允许新建文件…" to { confirm(s, name, true) })
+                } else {
+                    items.add("重新选择可写目录…" to { if (session === s) pick(s.target, s.uri) })
+                }
             }
             if (path.isNotEmpty()) items.add("上一级" to { browse(s, path.substringBeforeLast('/', ""), 0) })
             if (offset > 0) items.add("上一页" to { browse(s, path, offset - PAGE) })
@@ -172,63 +212,95 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
             }, negative = OeDialogAction("返回") { browse(s, path, offset) }, modal = true))
     }
 
-    private fun confirm(s: Session, name: String) {
-        host.show(OeDialogSpec("允许当前实例只读访问？",
-            "实例中使用同一账号的程序可按需读取「$name」及子目录中的非隐藏文件。无需导入或打开网络端口。" +
-                "需要 Python 3。离开终端、切换会话或 30 分钟后断开。",
-            positive = OeDialogAction("开始共享") { start(s) },
+    private fun confirm(s: Session, name: String, writing: Boolean) {
+        val access = if (writing) "并在已有目录中新建文件。每个文件最多 4 MiB，每次共享最多尝试 32 次、共 16 MiB。" +
+            "禁止覆盖、删除。更新已有文件请用项目比较与备份同步。写入中断可能留下不完整的新文件。" else "。"
+        host.show(OeDialogSpec(if (writing) "允许当前实例读取和新建？" else "允许当前实例只读访问？",
+            "实例中同一账号的程序可读取「$name」及子目录中的非隐藏文件" + access +
+                "需要 Python 3。支持 FUSE 时会挂载临时目录。离开终端、切换会话或 30 分钟后断开。",
+            positive = OeDialogAction(if (writing) "允许新建" else "开始只读共享") { start(s, writing) },
             negative = OeDialogAction("返回") { browse(s, "", 0) }, modal = true))
     }
 
-    private fun start(s: Session) {
-        if (session !== s || !s.target.current()) return stop()
+    private fun start(s: Session, writing: Boolean) {
+        if (session !== s) return
+        if (!s.target.current() || (writing && !s.canCreate)) return stop()
+        s.writing = writing
         host.show(OeDialogSpec("正在连接 Linux", cancelable = false, modal = true,
             negative = OeDialogAction("取消") { stop() }))
         val watch = scope.launch {
-            repeat(3600) { tick ->
+            val start = SystemClock.elapsedRealtime()
+            while (isActive && session === s) {
                 delay(500)
                 if (!isActive || session !== s) return@launch
-                if (!s.target.current() || (tick >= 59 && s.command == null)) {
-                    return@launch fail("会话已切换或握手超时。完整 Linux 需要 Python 3。")
+                val elapsed = SystemClock.elapsedRealtime() - start
+                val reason = when {
+                    !s.target.current() -> "终端会话已切换。"
+                    elapsed >= 30 * 60_000L -> "本次共享已到期。"
+                    elapsed >= 30_000L && s.command == null -> "连接超时。完整 Linux 需要 Python 3。"
+                    s.bridge?.stalled() == true -> "文件传输长时间无响应，请检查目标文件。"
+                    !withContext(Dispatchers.IO) { s.authorized() } -> "目录授权已失效，请重新选择。"
+                    else -> null
                 }
+                if (session === s && reason != null) return@launch fail(reason)
             }
-            if (session === s) fail("本次只读共享已到期。")
         }
         worker = scope.launch {
             try {
                 runInterruptible(Dispatchers.IO) {
                     s.check()
+                    if (!s.authorized()) throw SecurityException()
                     val child = s.target.openGuestPort() ?: throw IOException()
+                    s.port.set(child)
                     try {
+                        s.check()
                         val bridge = GuestFolderBridge(child.terminalOutput(), child.terminalInput(), s::check)
-                        val file = bridge.start()
+                        s.bridge = bridge
+                        val adapter = try {
+                            activity.assets.open("phone_mount.py").bufferedReader().use { it.readText() }
+                        } catch (_: IOException) {
+                            "" // Keep the command client available without the optional adapter.
+                        }
+                        val file = bridge.start(adapter, writing)
+                        s.check()
+                        s.mount = bridge.mountPoint
                         s.command = "python3 -I $file"
                         activity.runOnUiThread { if (session === s) connected(s) }
-                        bridge.serve(s.folder::stream)
-                    } finally { child.close() }
+                        bridge.serve(if (writing) s.folder::create else null, s.folder::mountedRead, s.folder::stream)
+                    } finally { s.port.getAndSet(null)?.close() }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: SecurityException) {
+                if (session === s) fail("目录授权已失效，请重新选择并核对正在写入的文件。")
             } catch (_: Exception) {
                 if (session === s) fail(if (s.command == null)
                     "请确认已安装 Python 3 且独立终端可用。也可以按需浏览并提取单个文件。"
-                    else "本次共享已断开。若正在读取文件，请重新打开并核对内容。")
+                    else "本次共享已断开。请检查读写中的文件，新文件可能不完整。")
             } finally { watch.cancel() }
         }
     }
 
     private fun connected(s: Session) {
         val cmd = s.command ?: return
-        host.show(OeDialogSpec("终端只读共享中", "列出目录\n$cmd ls\n\n读取文件示例\n$cmd cat README.md\n\n" +
-            "重新运行命令可读取最新内容。返回此菜单可断开，离开终端后自动断开。",
-            positive = OeDialogAction("复制列目录命令") {
+        val point = s.mount
+        val setup = "alias phone='$cmd'" + if (point != null) " && export PHONE_DIR=$point" else ""
+        val read = if (point != null) "ls \"\$PHONE_DIR\"\ncat \"\$PHONE_DIR/README.md\""
+            else "未挂载，使用 phone 命令\nphone ls\nphone cat README.md"
+        val write = if (!s.writing) "" else "\n\n新建文件（同名会失败）\n" +
+            (if (point != null) "cp local.txt \"\$PHONE_DIR/new.txt\"" else "phone put new.txt < local.txt") +
+            "\n另存新版本并显示新文件名\nphone version new.txt < local.txt"
+        host.show(OeDialogSpec(if (s.writing) "终端共享中 · 可新建" else "终端只读共享中",
+            "先在当前终端运行\n$setup\n\n$read$write\n\n" +
+            "运行 phone 查看命令。返回此菜单可断开，离开终端后自动断开。",
+            positive = OeDialogAction("复制设置命令") {
                 if (session === s && s.target.current()) {
-                    activity.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("目录", "$cmd ls"))
+                    activity.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("目录", setup))
                     Toast.makeText(activity, "已复制", Toast.LENGTH_SHORT).show()
                 }
             }, neutral = OeDialogAction("返回终端"),
             negative = OeDialogAction("断开") { if (session === s) stop() }, modal = true))
     }
 
-    private companion object { const val PAGE = 7 }
+    private companion object { const val PAGE = 4 }
 }
