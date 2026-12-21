@@ -195,7 +195,8 @@ struct Blend {
 
     bool apply(void *pixels, uint32_t count) {
         if (!pixels || !count || count > kMaxPixels || pending) return false;
-        std::memcpy(mapped, pixels, 8u * count);
+        // Only the warm-up and the isolated CPU fixture use external storage.
+        if (pixels != mapped) std::memcpy(mapped, pixels, 8u * count);
         VkCommandBufferBeginInfo start{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         start.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         if (BeginCommandBuffer(cmd, &start) != VK_SUCCESS) return false;
@@ -217,7 +218,7 @@ struct Blend {
         pending = true;
         if (WaitForFences(device, 1, &fence, VK_TRUE, 80000000) != VK_SUCCESS) return false;
         pending = false;
-        std::memcpy(pixels, mapped, 4u * count);
+        if (pixels != mapped) std::memcpy(pixels, mapped, 4u * count);
         return true;
     }
 };
@@ -235,6 +236,15 @@ Java_io_github_nyzeep_orchestella_DesktopLayerBlend_nativeCreate(JNIEnv *, jclas
     return 0;
 }
 
+extern "C" JNIEXPORT jobject JNICALL
+Java_io_github_nyzeep_orchestella_DesktopLayerBlend_nativeMapping(
+        JNIEnv *env, jclass, jlong handle) {
+    auto *gpu = reinterpret_cast<Blend *>(handle);
+    if (!gpu || !gpu->mapped || gpu->pending) return nullptr;
+    jobject data = env->NewDirectByteBuffer(gpu->mapped, kBytes);
+    return env->ExceptionCheck() ? nullptr : data;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_nyzeep_orchestella_DesktopLayerBlend_nativeApply(
         JNIEnv *env, jclass, jlong handle, jobject data, jint count) {
@@ -242,8 +252,9 @@ Java_io_github_nyzeep_orchestella_DesktopLayerBlend_nativeApply(
     jlong capacity = env->GetDirectBufferCapacity(data);
     if (env->ExceptionCheck() || capacity < 8LL * count) return JNI_FALSE;
     void *pixels = env->GetDirectBufferAddress(data);
-    if (env->ExceptionCheck() || !pixels) return JNI_FALSE;
-    return reinterpret_cast<Blend *>(handle)->apply(pixels, count);
+    auto *gpu = reinterpret_cast<Blend *>(handle);
+    if (env->ExceptionCheck() || !pixels || pixels != gpu->mapped) return JNI_FALSE;
+    return gpu->apply(pixels, count);
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -31,7 +31,10 @@ extern "C" bool verify_blend(uint8_t *data, uint32_t pixels) {
         int alpha = data[i / 4 * 4 + 3];
         expected[i] = std::min(255, data[i] + (data[pixels * 4 + i] * (255 - alpha) + 127) / 255);
     }
-    bool ok = fixture.apply(data, pixels) && !std::memcmp(expected, data, pixels * 4);
+    std::memcpy(fixture.mapped, data, pixels * 8);
+    bool ok = fixture.apply(fixture.mapped, pixels) &&
+            !std::memcmp(expected, fixture.mapped, pixels * 4);
+    if (ok) std::memcpy(data, fixture.mapped, pixels * 4);
     delete[] expected;
     return ok;
 }

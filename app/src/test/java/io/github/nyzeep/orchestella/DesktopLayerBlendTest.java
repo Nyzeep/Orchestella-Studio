@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 
@@ -26,7 +27,51 @@ public class DesktopLayerBlendTest {
     private static void exchange(DesktopLayerBlend client, byte[] input, ByteArrayOutputStream output,
                                  DesktopLayerBlend.Kernel kernel) {
         assertThrows(IOException.class, () -> client.serve(
-                new DataInputStream(new ByteArrayInputStream(input)), new DataOutputStream(output), kernel));
+                new DataInputStream(new ByteArrayInputStream(input)), new DataOutputStream(output),
+                ByteBuffer.allocateDirect(8), kernel));
+    }
+
+    @Test public void fullTileAndShortTailUseOneMappingAndBoundedStreamWrites() throws Exception {
+        var input = new ByteArrayOutputStream();
+        var frames = new DataOutputStream(input);
+        byte[] pixels = new byte[262144 * 8];
+        new java.util.Random(17).nextBytes(pixels);
+        frames.write(request(10, 512, 512, 10), 0, 16);
+        frames.write(pixels);
+        frames.writeInt(10);
+        frames.write(request(11, 1, 1, 11));
+        var output = new ByteArrayOutputStream() {
+            @Override public void write(byte[] bytes, int offset, int length) {
+                assertTrue(bytes.length <= 65536);
+                super.write(bytes, offset, length);
+            }
+        };
+        var client = new DesktopLayerBlend();
+        ByteBuffer mapping = ByteBuffer.allocateDirect(pixels.length);
+        assertThrows(java.io.EOFException.class, () -> client.serve(
+                new DataInputStream(new ByteArrayInputStream(input.toByteArray())),
+                new DataOutputStream(output), mapping, (data, count) -> {
+                    assertSame(mapping, data);
+                    assertEquals(count * 8, data.remaining());
+                    if (count == 1) assertEquals(0, data.getLong(0));
+                    else assertEquals(ByteBuffer.wrap(pixels), data);
+                    return true;
+                }));
+        var expected = new ByteArrayOutputStream();
+        var replies = new DataOutputStream(expected);
+        replies.writeInt(10);
+        replies.write(pixels, 0, 262144 * 4);
+        replies.writeLong(11L << 32);
+        assertArrayEquals(expected.toByteArray(), output.toByteArray());
+        assertEquals(2, client.applied());
+        assertEquals(262145, client.pixels());
+        var stats = client.stats();
+        assertEquals(3145740L, stats.payloadBytes());
+        assertTrue(stats.exchangeNs() >= stats.computeNs());
+        assertTrue(stats.computeNs() > 0);
+        client.reset();
+        assertNotEquals(stats.generation(), client.stats().generation());
+        assertEquals(0, client.stats().payloadBytes());
     }
 
     @Test public void onlyAppliedRepliesCountAndGenerationRevokesEvidence() throws Exception {
@@ -72,6 +117,8 @@ public class DesktopLayerBlendTest {
         exchange(client, request(2, 1, 1, 3), output, (data, n) -> true);
         assertEquals(8, output.size());
         assertEquals(0, client.applied());
+        assertEquals(0, client.stats().computeNs());
+        assertEquals(0, client.stats().payloadBytes());
     }
 
     @Test public void lateAckAfterGenerationChangeCannotPromoteNewDesktop() throws Exception {
@@ -84,5 +131,6 @@ public class DesktopLayerBlendTest {
         assertEquals(8, output.size());
         assertEquals(0, client.applied());
         assertEquals(0, client.pixels());
+        assertEquals(0, client.stats().exchangeNs());
     }
 }

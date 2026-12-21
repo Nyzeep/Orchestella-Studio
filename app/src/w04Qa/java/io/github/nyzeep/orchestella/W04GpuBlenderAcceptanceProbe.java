@@ -877,39 +877,56 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         require(blend != null, "desktop_blend_worker_missing");
         await(() -> "ready".equals(blend.stage()) || !blend.live(), 8000, "desktop_blend_handshake");
         require(blend.live(), "desktop_blend_" + blend.stage());
-        var renderer = activities.desktop.surfaceControllerForQa().view().getController().getRenderer();
-        int beforeFrames = renderer.getRenderedFrameCount();
-        long before = blend.applied(), pixels = blend.pixels();
         // An ordinary wl_shm client with real translucent content. No AHB, cube,
         // synthetic layer metadata, screenshots or application Vulkan required.
         String terminal = "timeout 12 foot --app-id=orchestella-blend --override=colors.alpha=0.72 "
                 + "--window-size-chars=22x6 /bin/sh -c 'i=0; while [ \"$i\" -lt 14 ]; do "
                 + "printf \"\\033[2J\\033[HWayland %s\\n\" \"$i\"; i=$((i+1)); sleep .15; done' >/dev/null 2>&1";
         stage = "desktop_blend_foot";
-        var run = guestShell.run(W04GuestShell.asDesktopUser(terminal), 16000L);
-        require(run.completed() && run.exitCode() == 0, "desktop_blend_terminal");
+        var before = blend.stats();
+        JSONObject accelerated = measureDesktopTerminal(terminal);
+        var after = blend.stats();
         require(blend.live() && display.desktopBlend() == blend, "desktop_blend_lost_" + blend.stage());
-        long applied = blend.applied() - before;
-        long area = blend.pixels() - pixels;
+        require(before.generation() == after.generation(), "desktop_blend_generation_changed");
+        long applied = after.applied() - before.applied();
+        long area = after.pixels() - before.pixels();
         require(applied > 0 && area > 0 && display.desktopVulkanBlends() > 0, "desktop_blend_no_ack");
-        await(() -> renderer.getRenderedFrameCount() > beforeFrames, 3000L, "desktop_blend_no_frame");
-        int gpuFrames = renderer.getRenderedFrameCount() - beforeFrames;
+        accelerated.put("applied_blends", applied).put("processed_pixels", area)
+                .put("staging_bytes", DesktopLayerBlend.STAGING_BYTES)
+                .put("acked_payload_bytes", after.payloadBytes() - before.payloadBytes())
+                .put("acked_compute_ns", after.computeNs() - before.computeNs())
+                .put("acked_first_byte_to_ack_ns", after.exchangeNs() - before.exchangeNs());
         stage = "desktop_blend_fallback";
         blend.close();
         long stoppedAt = blend.applied();
-        int baseFrames = renderer.getRenderedFrameCount();
-        var fallback = guestShell.run(W04GuestShell.asDesktopUser(terminal), 16000L);
-        require(fallback.completed() && fallback.exitCode() == 0, "desktop_blend_fallback_terminal");
-        await(() -> renderer.getRenderedFrameCount() > baseFrames, 3000L, "desktop_blend_fallback_frame");
+        JSONObject fallback = measureDesktopTerminal(terminal);
         require(display.isShmActive() && display.desktopBlend() == blend && display.desktopVulkanBlends() == 0
                 && blend.applied() == stoppedAt
                 && session.getGpuDaemonPid() > 0, "desktop_blend_fallback");
         requireWaylandOnly();
         return new JSONObject().put("base_renderer", "pixman").put("host_blend", "vulkan_compute")
                 .put("client", "foot").put("drm", false).put("applied_blends", applied)
-                .put("processed_pixels", area).put("desktop_frames", gpuFrames)
-                .put("fallback_frames", renderer.getRenderedFrameCount() - baseFrames)
+                .put("processed_pixels", area).put("desktop_frames", accelerated.getInt("desktop_frames"))
+                .put("fallback_frames", fallback.getInt("desktop_frames"))
+                .put("vulkan", accelerated).put("pixman", fallback)
                 .put("fallback_gpu_blends", display.desktopVulkanBlends());
+    }
+
+    /** Same workload, display and process sampler for both arms. End samples are not peak memory. */
+    private JSONObject measureDesktopTerminal(String terminal) throws Exception {
+        var renderer = activities.desktop.surfaceControllerForQa().view().getController().getRenderer();
+        var cpu = W04ProcSampler.sampleCpu();
+        int frames = renderer.getRenderedFrameCount();
+        var run = guestShell.run(W04GuestShell.asDesktopUser(terminal), 16000L);
+        require(run.completed() && run.exitCode() == 0, stage + "_terminal");
+        await(() -> renderer.getRenderedFrameCount() > frames, 3000L, stage + "_no_frame");
+        int delta = renderer.getRenderedFrameCount() - frames;
+        var usage = W04ProcSampler.diffCpu(cpu, W04ProcSampler.sampleCpu());
+        var end = W04ProcSampler.sampleMemory();
+        return new JSONObject().put("desktop_frames", delta).put("elapsed_ms", usage.wallMs())
+                .put("app_cpu_pct", usage.appCpuPct()).put("uml_cpu_pct", usage.umlCpuPct())
+                .put("uml_cpu_processes", usage.umlProcCount()).put("app_end_pss_mb", end.appPssMb())
+                .put("uml_end_rss_mb", end.umlRssMb()).put("uml_end_processes", end.umlProcCount());
     }
 
     /** Guest-owned LAYERS stream, two Wayland swapchains and sampled output. No screenshot files. */
