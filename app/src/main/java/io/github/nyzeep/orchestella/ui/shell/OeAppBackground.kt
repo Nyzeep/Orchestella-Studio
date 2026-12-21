@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,12 +41,7 @@ import io.github.nyzeep.orchestella.ui.theme.ThemeColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/**
- * 壳层背景的三态（spec §1.7 前置条件）：壁纸图 / 主题渐变 / 纯色。
- *
- * 背景层必须画在页面内容**之下**；页面自己再涂不透明底会让玻璃永远采样到
- * 纯色平面，所以 v4 删掉了五页的整页 `background(...)`。
- */
+/** 原生活动使用的壁纸、主题渐变和纯色背景。 */
 @Immutable
 sealed interface OeAppBackgroundMode {
 
@@ -90,54 +84,14 @@ object OeAppBackgroundSpec {
     fun surfaceAlpha(percent: Int): Float = SurfaceOpacity.clampPercent(percent) / 100f
 }
 
-/**
- * 界面表面不透明度（0.55..1.0），供后续玻璃/半透明表面消费。
- *
- * `Oe3App` 从 ThemeStore 读入，供页面表面和浮动栏使用。
- */
+/** Shared by the standalone Android host and its glass controls. */
 val LocalOeSurfaceAlpha = staticCompositionLocalOf { 1f }
 
-internal val LocalOeShellBackground = staticCompositionLocalOf<OeBackgroundRenderState?> { null }
-
-internal class OeBackgroundRenderState(
-    val mode: OeAppBackgroundMode,
-    val base: State<Color>,
-    val top: State<Color>,
-    val bottom: State<Color>,
-    val wallpaper: State<ImageBitmap?>,
-    val wallpaperAlpha: State<Float>,
-)
-
-/**
- * 壳层最底层的背景画布。只负责"画什么"，不含导航与标题。
- *
- * 壁纸叠加页面底色遮罩以维持标题和正文的可读性。
- * 渐变由主题的 `primary`/`accent` 与 `background` 混出，浅色与暗色主题都
- * 落在同一套语义色上，不写死 hex。
- *
- * 壳层根背景与页面底片共享同一份颜色动画和壁纸加载状态。
- * [wallpaperParallaxFraction] 供栈 Moving 底片
- * 反向补偿壁纸偏移，使壁纸在屏幕坐标系与根背景对齐（仅内容横向滑入）。
- */
 @Composable
 fun OeAppBackground(
     mode: OeAppBackgroundMode,
     modifier: Modifier = Modifier,
-    wallpaperParallaxFraction: (() -> Float)? = null,
 ) {
-    val shared = LocalOeShellBackground.current
-    val state = if (shared?.mode == mode) shared else rememberOeBackground(mode)
-    val animatedBg by state.base
-    val animatedTop by state.top
-    val animatedBottom by state.bottom
-    val activeBitmap by state.wallpaper
-    val wallpaperAlpha by state.wallpaperAlpha
-    DrawOeBackground(modifier, animatedBg, animatedTop, animatedBottom, activeBitmap, wallpaperAlpha,
-        wallpaperParallaxFraction)
-}
-
-@Composable
-internal fun rememberOeBackground(mode: OeAppBackgroundMode): OeBackgroundRenderState {
     val colors = Oe3ThemeValues.colors
     val info = Oe3ThemeValues.info
     val motion = Oe3ThemeValues.motion
@@ -217,9 +171,10 @@ internal fun rememberOeBackground(mode: OeAppBackgroundMode): OeBackgroundRender
             retainedBitmap.value = null
         }
     }
-    return remember(mode, activeBitmap) {
-        OeBackgroundRenderState(mode, animatedBg, animatedTop, animatedBottom, activeBitmap, wallpaperAlpha)
-    }
+    DrawOeBackground(
+        modifier, animatedBg.value, animatedTop.value, animatedBottom.value,
+        activeBitmap.value, wallpaperAlpha.value,
+    )
 }
 
 @Composable
@@ -230,7 +185,6 @@ private fun DrawOeBackground(
     animatedBottom: Color,
     activeBitmap: ImageBitmap?,
     wallpaperAlpha: Float,
-    wallpaperParallaxFraction: (() -> Float)?,
 ) {
     val gradient = Brush.verticalGradient(listOf(animatedTop, animatedBg, animatedBottom))
     Box(modifier.fillMaxSize()) {
@@ -245,15 +199,7 @@ private fun DrawOeBackground(
                 contentDescription = null,
                 modifier = Modifier
                     .fillMaxSize()
-                    .graphicsLayer {
-                        alpha = wallpaperAlpha
-                        // W2-03 底片对位：Moving 层平移时按 (1−p)×宽度反向补偿，
-                        // 壁纸保持屏幕对齐；可见窗口 ⊆ 补偿后的位图覆盖区间，
-                        // 不暴露边缘。渐变与两层 scrim 横向均匀，无需补偿。
-                        if (wallpaperParallaxFraction != null) {
-                            translationX = -wallpaperParallaxFraction() * size.width
-                        }
-                    },
+                    .graphicsLayer { alpha = wallpaperAlpha },
                 contentScale = ContentScale.Crop,
             )
             // 文字可读性由壳层承担：壁纸之上盖一层页面底色 scrim，并在顶栏透明态区域叠加柔和顶部保护渐隐。
