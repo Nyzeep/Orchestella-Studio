@@ -531,6 +531,46 @@ public final class UmlPasstNetworkTest {
     }
 
     @Test(timeout = 15000)
+    public void healthIsLiveAndOnlyApprovedRecoveryReplacesABrokenRelay() throws Exception {
+        var routes = new FakeRouteMonitor("first", null);
+        var starts = new AtomicInteger();
+        try (FakeRelayServer initial = new FakeRelayServer(TOKEN, true);
+             FakeRelayServer restored = new FakeRelayServer(TOKEN, true)) {
+            var network = new UmlPasstNetwork(tmp.newFolder("runtime-check").toPath(),
+                    tmp.newFolder("network-check").toPath(), "inst-check", TOKEN,
+                    () -> "/fake/libuml_passt.so", 10, () -> {},
+                    (args, pidFile) -> createFakeRelayLauncher(starts.get() == 0 ? initial : restored,
+                            starts, false, () -> false).spawn(args, pidFile), routes);
+            try {
+                network.restoreBeforePublish();
+                assertFalse(network.checkRelay());
+                network.start();
+                assertTrue(network.awaitReady(5000));
+                assertTrue(network.checkRelay());
+                assertTrue(network.recoverRelay(() -> true));
+                assertEquals(1, starts.get());
+                var local = rule("local", Protocol.TCP, freePort(), 9001, false);
+                network.addRule(local);
+                var lan = rule("lan", Protocol.TCP, freePort(), 9002, true);
+                network.addRule(lan);
+                initial.close(); // the helper is still running, but no longer serving
+                assertFalse(network.checkRelay());
+                assertFalse(network.recoverRelay(() -> false));
+                assertEquals(1, starts.get());
+                assertTrue(network.recoverRelay(() -> true));
+                assertEquals(2, starts.get());
+                assertFalse(network.isApplied(lan));
+                assertEquals("guest:9001", echoRoundTrip(local.hostPort(), "hello"));
+            } finally {
+                network.closeAfterGuestExit();
+            }
+            assertFalse(network.checkRelay());
+            assertThrows(IOException.class, () -> network.recoverRelay(() -> true));
+            assertEquals(2, starts.get());
+        }
+    }
+
+    @Test(timeout = 15000)
     public void invalidRelayTokenFailsAuthAndMarksGuestSetupUnavailable() throws Exception {
         Path runtimeDir = tmp.newFolder("runtime-badauth").toPath();
         Path netRoot = tmp.newFolder("network-badauth").toPath();

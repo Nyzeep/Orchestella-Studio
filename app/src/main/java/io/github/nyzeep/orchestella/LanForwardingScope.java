@@ -123,8 +123,8 @@ final class LanForwardingScope {
         }
     }
 
-    /** The owning engine has independently observed a different default network. */
-    void defaultNetworkChanged() {
+    /** The owning engine has independently detected a change of network or transport. */
+    void invalidateCurrent() {
         if (current != null) invalidate(current);
     }
 
