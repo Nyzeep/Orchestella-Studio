@@ -178,6 +178,31 @@ public class GuestGraphicsEnvironmentTest {
     }
 
     @Test
+    public void anonymousHostStillRequiresAnIdentifiedGpuAndBothApiVersions() {
+        for (String[] fields : new String[][] {
+                {"unknown", "1.3.0", "1.3.0"}, {"", "1.3.0", "1.3.0"},
+                {"virtual_gpu", "1.3.0", "1.3.0"}, {"cpu", "1.3.0", "1.3.0"},
+                {"integrated_gpu", "", "1.3.0"}, {"discrete_gpu", "1.3.0", "unknown"},
+        }) {
+            assertFalse(anonymousAssessment(fields[0], fields[1], fields[2]).available());
+        }
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.VULKAN_ZINK,
+                anonymousAssessment("integrated_gpu", "1.3.0", "1.2.0").tier());
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.BASIC_3D,
+                anonymousAssessment("integrated_gpu", "1.1.0", "1.3.0").tier());
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.BASIC_3D,
+                anonymousAssessment("discrete_gpu", "1.3.0", "1.1.0").tier());
+    }
+
+    private static UmlGpuCapabilityEvaluator.Assessment anonymousAssessment(
+            String type, String instanceApi, String deviceApi) {
+        UmlGpuPreflightResult probe = new UmlGpuPreflightResult(
+                true, UmlGpuTier.VULKAN_NATIVE_1_2, "", instanceApi, deviceApi, type,
+                0L, 10L, true, List.of(), "");
+        return UmlGpuCapabilityAdapter.assessPreLaunch(true, true, true, probe);
+    }
+
+    @Test
     public void adapterEnforcesGuestGpuLaunchGateAndImmediateFallbackOnHostSupervisorCrash() {
         UmlGpuPreflightResult tier1 =
                 new UmlGpuPreflightResult(
@@ -223,6 +248,26 @@ public class GuestGraphicsEnvironmentTest {
         assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE, active.state());
         assertTrue(active.hardwareAccelerated());
         assertEquals("GPU 硬件加速 (Vulkan/Zink)", active.statusBadgeText());
+
+        // A valid receipt cannot outrun the host that was actually admitted at boot.
+        for (UmlGpuBackendSupervisor.State state : UmlGpuBackendSupervisor.State.values()) {
+            if (state == UmlGpuBackendSupervisor.State.RUNNING) continue;
+            UmlGpuCapabilityEvaluator.RuntimeVerdict inactive =
+                    UmlGpuCapabilityAdapter.assessRuntime(preLaunch, true, state, zinkReceipt);
+            assertFalse(state.name(), inactive.hardwareAccelerated());
+            assertEquals("HOST_SUPERVISOR_" + state.name(), inactive.fallbackReason());
+        }
+        assertFalse(UmlGpuCapabilityAdapter.assessRuntime(
+                preLaunch, true, null, zinkReceipt).hardwareAccelerated());
+        assertFalse(UmlGpuCapabilityAdapter.assessRuntime(
+                null, true, UmlGpuBackendSupervisor.State.RUNNING, zinkReceipt).hardwareAccelerated());
+        UmlGpuCapabilityEvaluator.Assessment basic =
+                UmlGpuCapabilityEvaluator.evaluatePreLaunch(true, true, true, "basic-3d", true, "");
+        UmlGpuCapabilityEvaluator.RuntimeVerdict capped = UmlGpuCapabilityAdapter.assessRuntime(
+                basic, true, UmlGpuBackendSupervisor.State.RUNNING, zinkReceipt);
+        assertTrue(capped.hardwareAccelerated());
+        assertEquals(UmlGpuCapabilityEvaluator.Tier.BASIC_3D, capped.tier());
+        assertFalse(capped.productivityGl43OrVk12Ready());
 
         // Host supervisor crashes into FALLBACK -> stale guest receipt must NOT keep ACTIVE!
         UmlGpuCapabilityEvaluator.RuntimeVerdict crashed =

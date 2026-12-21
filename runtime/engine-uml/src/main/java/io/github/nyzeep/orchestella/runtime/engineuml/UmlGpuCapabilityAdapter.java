@@ -31,25 +31,42 @@ public final class UmlGpuCapabilityAdapter {
                     "Host Vulkan preflight has not completed");
         }
 
+        String deviceType = preflightResult.deviceType().trim();
         boolean cpuDevice =
-                "CPU".equalsIgnoreCase(preflightResult.deviceType().trim())
+                "CPU".equalsIgnoreCase(deviceType)
                         || preflightResult.tier() == UmlGpuTier.LLVMPIPE
                         || UmlGpuCapabilityEvaluator.isSoftwareRendererToken(
                                 preflightResult.deviceName());
-        String tierWire = cpuDevice ? "llvmpipe" : preflightResult.tier().wireValue();
+        // The native probe anonymizes the device name. Require an identified GPU and
+        // cap the advertised tier at the lower of the loader and physical device APIs.
+        String instanceApi = preflightResult.instanceApiVersion();
+        String deviceApi = preflightResult.deviceApiVersion();
         boolean verifiedHardware =
                 !cpuDevice
+                        && ("integrated_gpu".equalsIgnoreCase(deviceType)
+                                || "discrete_gpu".equalsIgnoreCase(deviceType))
+                        && isVulkanVersion(instanceApi)
+                        && isVulkanVersion(deviceApi)
                         && preflightResult.available()
                         && preflightResult.renderSmokePassed()
                         && preflightResult.tier().isHardwareAccelerated();
+        UmlGpuTier tier = preflightResult.tier();
+        if (verifiedHardware && (!UmlGpuRuntimeReceipt.meetsMinVersion(instanceApi, 1, 2)
+                || !UmlGpuRuntimeReceipt.meetsMinVersion(deviceApi, 1, 2))) {
+            tier = UmlGpuTier.BASIC_3D;
+        }
 
         return UmlGpuCapabilityEvaluator.evaluatePreLaunch(
                 qaChannelEnabled,
                 fullUmlProfileSelected,
                 hostVulkanBackendBundled,
-                tierWire,
+                cpuDevice ? "llvmpipe" : tier.wireValue(),
                 verifiedHardware,
                 preflightResult.diagnosticReason());
+    }
+
+    private static boolean isVulkanVersion(String version) {
+        return version.matches("[1-9][0-9]{0,2}\\.[0-9]{1,3}(\\.[0-9]{1,4})?");
     }
 
     /**
@@ -90,9 +107,8 @@ public final class UmlGpuCapabilityAdapter {
      * and the latest {@link UmlGpuRuntimeReceipt} into an honest
      * {@link UmlGpuCapabilityEvaluator.RuntimeVerdict}.
      *
-     * <p>If the host Vulkan supervisor transitions into {@link UmlGpuBackendSupervisor.State#FALLBACK},
-     * {@link UmlGpuBackendSupervisor.State#UNAVAILABLE}, or {@link UmlGpuBackendSupervisor.State#STOPPED},
-     * any stale hardware receipt is immediately superseded by an honest software fallback verdict.
+     * <p>A guest receipt cannot promote the session unless the host still satisfies the
+     * same conditions as {@link #shouldEnableGuestGpu}.
      */
     public static UmlGpuCapabilityEvaluator.RuntimeVerdict assessRuntime(
             UmlGpuCapabilityEvaluator.Assessment preLaunch,
@@ -102,13 +118,12 @@ public final class UmlGpuCapabilityAdapter {
         if (!userGpuEnabled) {
             return UmlGpuCapabilityEvaluator.evaluateRuntime(preLaunch, false, guestReceipt);
         }
-        if (hostSupervisorState == UmlGpuBackendSupervisor.State.FALLBACK
-                || hostSupervisorState == UmlGpuBackendSupervisor.State.UNAVAILABLE
-                || hostSupervisorState == UmlGpuBackendSupervisor.State.STOPPED) {
-            UmlGpuRuntimeReceipt supervisorFallback =
-                    UmlGpuRuntimeReceipt.softwareFallback(
-                            "llvmpipe", "HOST_SUPERVISOR_" + hostSupervisorState.name());
-            return UmlGpuCapabilityEvaluator.evaluateRuntime(preLaunch, true, supervisorFallback);
+        if (!shouldEnableGuestGpu(preLaunch, true, hostSupervisorState)) {
+            String reason = preLaunch == null
+                    ? UmlGpuCapabilityEvaluator.FALLBACK_REASON_HOST_VULKAN_UNAVAILABLE
+                    : "HOST_SUPERVISOR_" + (hostSupervisorState == null ? "UNKNOWN" : hostSupervisorState.name());
+            return UmlGpuCapabilityEvaluator.evaluateRuntime(
+                    preLaunch, true, UmlGpuRuntimeReceipt.softwareFallback("llvmpipe", reason));
         }
         return UmlGpuCapabilityEvaluator.evaluateRuntime(preLaunch, true, guestReceipt);
     }
