@@ -144,7 +144,9 @@ final class TerminalProjectProtocol {
                 .replace("%SUM%", digest(code)));
         String boot;
         do {
-            boot = line();
+            // A login shell may emit OSC 133 with the base64-encoded command before
+            // BOOT/SHELL. It is not a data row. Keep the 16 KiB total bootstrap limit.
+            boot = line(4096);
         } while (!boot.equals(PREFIX + "BOOT") && !boot.equals(PREFIX + "SHELL"));
         remaining = MAX_PACKET * 2;
         if (boot.equals(PREFIX + "SHELL")) {
@@ -181,8 +183,12 @@ final class TerminalProjectProtocol {
     }
 
     private String line() throws IOException {
+        return line(WIDTH + 1);
+    }
+
+    private String line(int limit) throws IOException {
         StringBuilder text = new StringBuilder();
-        while (--remaining >= 0 && text.length() <= WIDTH + 1) {
+        while (--remaining >= 0 && text.length() <= limit) {
             int c = input.read();
             if (c < 0) throw new ProjectProblem(INVALID);
             if (c != '\n') {
