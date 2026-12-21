@@ -1,113 +1,117 @@
-# Orchestella Studio
-
 <div align="center">
 
-<img src="docs/assets/branding/mascot-original-512.png" width="112" alt="Orchestella 看板娘" />
+<img src="docs/assets/branding/mascot-original-512.png" alt="Orchestella" width="96" />
 
-**在 ARM64 Android 上运行带独立内核的完整 Linux 移动工作站，无需 Root**
+# Orchestella Studio
 
-[![Release](https://img.shields.io/badge/Release-v0.7.1-blueviolet.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)
-[![Platform](https://img.shields.io/badge/Android-8.0%2B%20ARM64-3DDC84.svg?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)
-[![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg?style=flat-square)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/Nyzeep/Orchestella-Studio/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/actions)
+**手机里的 Linux 工作站**
 
-**简体中文** · [English](README.en.md)
+[![下载 v0.7.1](https://img.shields.io/badge/APK-v0.7.1-7357C9?style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/releases/download/v0.7.1/Orchestella-Studio-v0.7.1-release.apk)
+[![Android 8.0+ ARM64](https://img.shields.io/badge/Android_8.0+-ARM64-137763?style=flat-square)](#安装)
+[![CI](https://img.shields.io/github/actions/workflow/status/Nyzeep/Orchestella-Studio/ci.yml?branch=main&style=flat-square)](https://github.com/Nyzeep/Orchestella-Studio/actions/workflows/ci.yml)
+[![GPL](https://img.shields.io/badge/GPL-3.0_or_later-505773?style=flat-square)](LICENSE)
 
-[界面预览](#界面预览) · [核心功能](#核心功能) · [引擎架构与现状](#引擎架构与现状) · [安装与校验](#安装与校验) · [下一步路线](#下一步路线) · [致谢](#开源致谢)
+**简体中文**　·　[English](README.en.md)　·　[快速开始](#安装)　·　[选择引擎](#选择引擎)　·　[开发预览](#开发预览)
+
+在 Android 上写代码、跑容器，或从电脑用 SSH 接着工作。无需 Root 或解锁引导加载程序。
+
+<img src="docs/assets/screenshots/niri-dms.gif" width="100%" alt="Android 真机运行 Debian，Niri 桌面依次打开 DMS 启动器、控制中心与外观设置" />
+
+<sub><b>开发预览</b>　·　Debian 13 / UML　·　Niri + DMS　·　真机录屏节选，加速播放。桌面需单独配置，未随 v0.7.1 发布。</sub>
 
 </div>
 
----
+## 从一条命令到一台服务器
 
-**Orchestella Studio** 是一个面向 ARM64 Android 设备的开源 Linux 运行环境与移动开发工作站。无需 Root 权限，即可在手机或平板上选择官方 Linux 发行版、自由分配 vCPU / 内存 / 稀疏磁盘，运行真实 Linux 内核（默认采用 QEMU 兼容引擎，支持原生 `systemd` 与已验证的 Docker 容器工作流；在 4 KB 宿主页 ARM64 真机上同步开放 ARM64 UML 独立用户态内核），并提供液态玻璃工作站界面、原生多会话终端、本机端口转发、显式局域网 SSH 与冷备份恢复能力。
-
-## 界面预览
+选一份发行版，给它分配内存与磁盘。打开原生终端后，系统、项目和安装过的软件都留在这台设备上。一个终端运行服务，另一个查看日志。回到桌前，还可以用自己的 SSH 密钥继续。
 
 <table>
-  <tr>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/01-workstation-active.jpg" width="200" alt="工作站主页与活跃实例" /><br />
-      <sub><b>工作站主页</b><br />实例速览与系统遥测</sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/02-workstation-telemetry.jpg" width="200" alt="系统遥测与内存点阵" /><br />
-      <sub><b>资源遥测</b><br />CPU、内存曲线与点阵</sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/03-hardware-engines.jpg" width="200" alt="硬件与运行引擎矩阵" /><br />
-      <sub><b>硬件与连接</b><br />宿主资源与运行引擎状态</sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/07-terminal.jpg" width="200" alt="原生终端与 Linux 运行环境" /><br />
-      <sub><b>原生终端</b><br />多会话 Shell 与系统服务</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/04-distros-catalog.jpg" width="200" alt="发行版目录" /><br />
-      <sub><b>发行版目录</b><br />官方 ARM64 镜像与校验</sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/05-distros-cached.jpg" width="200" alt="本地镜像已缓存状态" /><br />
-      <sub><b>本地缓存复用</b><br />校验通过后离线快速复用</sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/06-wizard-deploy.jpg" width="200" alt="四步实例创建向导" /><br />
-      <sub><b>四步创建向导</b><br />身份、配额与预检确认</sub>
-    </td>
-    <td align="center" width="25%">
-      <img src="docs/assets/screenshots/08-theme-studio.jpg" width="200" alt="主题与材质工作室" /><br />
-      <sub><b>主题与材质工作室</b><br />色轮、圆角与液态玻璃定制</sub>
-    </td>
-  </tr>
+<tr>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/01-workstation-active.jpg" width="220" alt="工作站" /><br /><sub><b>工作站</b></sub></td>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/04-distros-catalog.jpg" width="220" alt="发行版目录" /><br /><sub><b>发行版目录</b></sub></td>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/07-terminal.jpg" width="220" alt="原生终端" /><br /><sub><b>原生终端</b></sub></td>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/08-theme-studio.jpg" width="220" alt="主题工作室" /><br /><sub><b>主题工作室</b></sub></td>
+</tr>
 </table>
 
-## 核心功能
+<details>
+<summary>展开查看资源遥测、引擎选择与部署流程</summary>
 
-- **双内核免 Root Linux 运行环境**：**QEMU 11.1.1（TCG）+ Linux 7.2.3** 继续作为默认兼容引擎，提供独立稀疏 `ext4` 根盘；在 **4 KB 宿主页的物理 ARM64 设备（Android 11+）** 上现已正式开放 **ARM64 UML 独立用户态内核**，支持 **Alpine 3.22.2 快速档** 与 **Debian 13 / Ubuntu 24.04 LTS 完整档** 按需选用。
-- **8 种官方 ARM64 发行版**：内置 **Ubuntu 24.04 LTS、Debian 13、Alpine 3.22.2（4 KB UML）、Fedora 43、Arch Linux ARM、openSUSE 15.6、AlmaLinux 9、Rocky Linux 9.6**；下载支持多镜像源测速自动回退、SHA-256 严格校验与本地离线缓存复用。
-- **Docker 与开发工作流实测可用**：QEMU 客体 Linux 7.2.3 内核已补齐容器网桥与 `nftables` 伪装等配置，已在真机 QEMU Debian 13 实例上验证 **Docker Engine** 容器运行、数据卷持久化、本地 HTTP 服务、日志与 Git 开发操作；应用内提供 Docker 引擎状态控制卡与各发行版开发工具链快捷命令。
-- **原生多会话终端与网络互联（含局域网 SSH）**：内置高帧率原生终端视图、移动辅助键条（`ESC` / `TAB` / `CTRL` / `ALT` / 方向键）、多会话切换抽屉、独立终端配色、`127.0.0.1` 本机回环端口转发、SSH 配置管理与宿主共享目录编辑，并在 QEMU 与 UML 实例上新增默认关闭、显式确认的 **局域网 SSH（LAN SSH）** 入口。
-- **可靠生命周期、故障隔离与 SAF 冷备份**：支持前台保活、异常状态复位、QEMU 网关恢复、实例删除二次口令确认与损坏元数据单条隔离保护；实例完全停机后可通过 Android 存储访问框架（SAF）导出带摘要校验的冷备份归档，重装或换机后可校验导入恢复。
-- **液态玻璃工作站与广泛系统兼容**：基于 **Flutter 3.50.2 Add-to-App + Impeller 三档液态玻璃** 打造的五页工作站（工作站 / 实例 / 硬件 / 发行版 / 配置），支持实时遥测点阵、多套主题预设、全色相色轮自定义、圆角/不透明度/壁纸与字体调节、应用内 GitHub Release 检查更新，并全面通过 Android 8.0（API 26）+ 运行时兼容门禁校验。
+<table>
+<tr>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/02-workstation-telemetry.jpg" width="220" alt="资源遥测" /><br /><sub><b>资源遥测</b></sub></td>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/03-hardware-engines.jpg" width="220" alt="引擎与硬件" /><br /><sub><b>引擎与硬件</b></sub></td>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/05-distros-cached.jpg" width="220" alt="镜像缓存" /><br /><sub><b>镜像缓存</b></sub></td>
+  <td align="center" width="25%"><img src="docs/assets/screenshots/06-wizard-deploy.jpg" width="220" alt="创建实例" /><br /><sub><b>创建实例</b></sub></td>
+</tr>
+</table>
 
-## 引擎架构与现状
+</details>
 
-```mermaid
-flowchart LR
-    A["Flutter 液态玻璃工作站<br/>(工作站 · 实例 · 硬件 · 发行版 · 配置)"] <-->|"Pigeon / MethodChannel"| B["Android 宿主编排层<br/>(实例生命周期 · 预检 · 保活 · SAF 归档)"]
-    B -->|"QEMU 11.1.1 · Linux 7.2.3<br/>(默认兼容路径)"| C["独立 ext4 根盘<br/>7 种发行版 · systemd · Docker"]
-    B <-->|"PTY 多会话 · Bridge · 127.0.0.1 转发 · 局域网 SSH"| D["原生终端 · 局域网 SSH · 端口转发"]
-    B -->|"已开放：4 KB ARM64 真机可选"| E["ARM64 UML 独立内核<br/>(Alpine 快启 · Debian/Ubuntu 完整档)"]
-    B -.->|"实验探测"| F["AVF pVM"]
-```
+- **本机开发**　用移动辅助键输入 Ctrl、Esc、Tab 和方向键。普通端口转发默认只对这台手机开放。
+- **容器与服务**　QEMU 的 Debian 13 实例已在真机验证 Docker 容器、数据卷和本地 HTTP 服务。通过实例页管理运行状态，停机后可导出冷备份。
+- **局域网 SSH**　实例内先安装 `openssh-server` 并准备普通用户。连接可信 Wi-Fi 或有线私网后，在应用中开启 SSH，导入 Ed25519 **公钥**，首次连接核对主机指纹。切网或停机后需重新授权，私钥始终留在客户端。
 
-| 执行路径 | v0.7.1 开放状态 | 说明 |
+## 安装
+
+1. 准备一台 **Android 8.0 或以上的 ARM64 设备**。在 [v0.7.1 发布页](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1) 下载 APK 和 `SHA256SUMS`。在带有 GNU Coreutils 的终端进入下载目录，执行 `sha256sum --ignore-missing -c SHA256SUMS`，确认 APK 显示 `OK` 后安装。
+2. 打开「发行版」，下载镜像。首次体验可以选 Debian 13。应用会检查摘要，后续创建实例可以复用已验证的下载。
+3. 在「实例」新建 Linux，按设备预检结果选择引擎。启动后在终端输入 `cat /etc/os-release` 和 `uname -m`，查看系统与架构。
+
+<details>
+<summary>已有实例？先查看旧版数据迁移与备份</summary>
+
+从 v0.7.0 或更早版本迁移时，先在旧版内正常关机，把要保留的实例导出到应用目录之外，并核对备份文件。确认备份可用后再卸载旧版，安装 v0.7.1 并导入。卸载会清除应用私有数据。详见[迁移说明](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)。
+
+</details>
+
+## 选择引擎
+
+| 用途 | 引擎 | 可用范围 |
 | --- | --- | --- |
-| **QEMU / TCG（Linux 7.2.3）** | **默认兼容引擎（已开放）** | 对同时提供 QEMU 和 UML 的发行版默认选择 QEMU，现有实例不会自动切换引擎。已验证的 Docker 容器工作流以 QEMU Debian 13 为基准。 |
-| **ARM64 UML 快速档（`fast-up-arm64`）** | **已开放（Alpine 3.22.2 · 单 vCPU）** | 面向宿主页为 **4 KB**、Android 11（API 30）及以上且通过预检的物理 ARM64 设备。该 Alpine 目录条目仅使用 UML 内核，不满足条件时不可创建。 |
-| **ARM64 UML 完整档（`full-smp-arm64`）** | **已开放（Debian 13 / Ubuntu 24.04 LTS · SMP）** | 同样面向 4 KB ARM64 真机与 Android 11+，提供原生 `systemd`、多核终端、签名软件源、基础网络与局域网 SSH。宿主页为 16 KB 或未知时不开放独立 UML；此范围不包括 UML 受管 Docker、图形桌面或 GPU 加速。 |
-| **AVF / pVM 加速** | **实验探测** | 运行时按设备实际权限与系统支持情况诚实探测，默认关闭，不替代常规实例引擎。 |
-| **UML 图形桌面与 GPU 加速** | **隔离验证（未开放）** | 本版本暂不开放公开 UML 图形桌面或 GPU 加速。 |
+| 想要更快的终端，或在独立内核里使用 systemd | **UML** | v0.7.1 可选。Android 11 及以上、4 KB 内存页的 ARM64 真机，需通过预检。Alpine 3.22.2 用于快速启动，Debian 13 和 Ubuntu 24.04 LTS 提供多核完整档。 |
+| 首次尝试、使用更多发行版，或设备未通过 UML 预检 | **QEMU** | v0.7.1 默认。软件虚拟化，独立 Linux 内核和持久磁盘。支持 Debian、Ubuntu、Fedora、Arch Linux ARM、openSUSE、AlmaLinux、Rocky Linux。 |
+| 不下载整套系统，直接打开命令行处理小文件 | **轻量 Linux** | 开发预览。共享 Android 内核，只运行受支持的随包工具和可信脚本。 |
 
-### 局域网 SSH
+## 开发预览
 
-本机通用端口转发仍只绑定 `127.0.0.1`。局域网 SSH 是单独的入口，覆盖 **QEMU 与 UML** 实例且默认关闭；联网后在实例页或硬件页显式确认开启，只在可信 Wi-Fi 或有线私网的同一 IPv4 子网使用。可用实例须已有 OpenSSH 服务端和普通用户；Debian / Ubuntu 若缺少服务端，应用会给出指引且不会开启监听，请先在来宾终端从发行版官方软件源安装 `openssh-server`。仅允许 Ed25519 公钥认证：只向应用提供 `.pub` 公钥，私钥留在客户端；登录前核对应用显示的主机指纹。关闭入口、切换网络或停止实例会撤销本次接入，不会在下次开机自动恢复。此入口不提供公网访问、密码或 root 登录，也不扩展通用局域网端口转发。
+下面的实验可以在相应的功能分支查看。正式版的功能范围以[发布说明](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)为准。
 
-## 安装与校验
+<table>
+<tr>
+  <td width="50%" align="center"><img src="docs/assets/screenshots/pocket-blender.gif" width="100%" alt="Blender 逐步搭建复古电脑，转动视角查看细节" /><br /><b>UML · Blender 建模</b></td>
+  <td width="50%" align="center"><img src="docs/assets/screenshots/wayland-moon.gif" width="100%" alt="在轻量引擎的 Wayland 窗口拖动月亮，湖面倒影跟随移动" /><br /><b>轻量 Linux · Wayland 窗口</b></td>
+</tr>
+<tr>
+  <td valign="top">手机上的 Debian 运行 Blender 4.3.2 脚本，从机箱到键盘逐步建模。这里播放的是后台渲染的 34 帧。</td>
+  <td valign="top">真机触屏拖动月亮，湖面倒影随之变化。这个单窗口通过 wl_shm 提交画面，也支持方向键。</td>
+</tr>
+</table>
 
-- **系统要求**：ARM64（`arm64-v8a`）架构，Android 8.0（API 26）及以上（使用独立 UML 需 4 KB 宿主页且 Android 11+）。
-- **下载安装**：前往 [v0.7.1 Release 页面](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1) 下载 `Orchestella-Studio-v0.7.1-release.apk` 与 `SHA256SUMS`。
-- **从旧版升级（重要）**：从 `v0.7.0` 或更早版本升级到 `v0.7.1` 时，**无法直接覆盖安装**。请务必先在旧版本中将需要保留的实例停机并导出 **SAF 冷备份归档**（或自行备份重要数据），再**完全卸载旧版安装包**，随后全新安装 `v0.7.1` 并按需导入备份。
-- **完整性与对应源码核验**：Release 同步提供 `SHA256SUMS` 以及完整的 4 份 GPL 对应源码归档（`QEMU-kernel-corresponding-source.tar`、`QEMU-engine-corresponding-source.tar`、`Guest-initramfs-corresponding-source.tar.gz`、`UML-corresponding-source.tar.gz`），下载后可执行：
+### [Wayland 桌面](https://github.com/Nyzeep/Orchestella-Studio/tree/feat/wayland-vulkan)
 
-```bash
-sha256sum -c SHA256SUMS
+横屏打开 labwc 和 Waybar，给编辑器和终端各留半个屏幕。顶部演示在这个环境中嵌套运行 Niri 26.04 和 DMS 2.2.1，采用软件渲染。可查阅[桌面启动器](https://github.com/Nyzeep/Orchestella-Studio/blob/feat/wayland-vulkan/tools/device-validation/niri_dms_session.py)了解独立的 Vulkan / Zink 验证路径。
+
+### [Debian 工作区与服务器](https://github.com/Nyzeep/Orchestella-Studio/tree/feat/uml-server)
+
+在 UML 完整档的终端打开「文件 → 项目目录与开发模板」。按需准备 Git、Python 和虚拟环境，运行本机便签 API。可以复用上次成功打开的项目，给运行中的 SQLite 数据库做快照。授权手机目录后，用 `phone checkout` 将项目复制进 Linux 工作区，编辑副本不会自动改动手机原件。
+
+### [轻量 Linux](https://github.com/Nyzeep/Orchestella-Studio/tree/feat/shared-kernel-linux)
+
+在相应的 ARM64 体验包里打开「轻量 Linux」，试一条压缩、解压和格式化管道。请在空目录下运行，示例会创建文件。
+
+```sh
+apps --check
+echo '{"hello":"Orchestella"}' > hello.json
+gzip < hello.json > hello.gz
+gunzip < hello.gz | json
 ```
+
+用 `wlview` 打开 Wayland 单窗口，拖动月亮或用方向键移动。轻量引擎采用与其他引擎相同的终端界面，目前不提供完整发行版或任意第三方 ELF 执行。
 
 ## 从源码构建
 
-构建 Android 应用需要 **JDK 17**、**Android SDK Platform 36**、**NDK `27.0.12077973`**、**CMake 3.22+** 与 **Flutter 3.50.2**：
+构建 Android 应用需要 **JDK 17**、**Android SDK Platform 36**、**NDK `27.0.12077973`**、**CMake 3.22+** 与 **Flutter 3.50.2**。
 
 ```bash
 git clone https://github.com/Nyzeep/Orchestella-Studio.git
@@ -117,31 +121,20 @@ cd Orchestella-Studio
 
 > 调试构建允许省略外置运行时载荷以方便界面与逻辑开发；运行真实实例需按 [更新日志](CHANGELOG.md)、[本地签名与构建说明](tools/release/LOCAL-RELEASE-SIGNING.zh-CN.md) 与 [UML 构建说明](research/uml-full/README.md) 准备对应已校验载荷。
 
-## 下一步路线
+## 反馈与许可
 
-- **扩大 ARM64 UML 适用范围**：下一阶段单独验证 16 KB Android 宿主页和更多机型；通过对应真机验证前不扩大准入。
-- **容器与开发体验打磨**：持续优化 Docker / Podman 客体部署体验、开发工作区模板、镜像源与本地编辑器联动。
-- **图形桌面与 GPU 加速落地**：将隔离通道已跑通的 Wayland 桌面与 Vulkan / Zink / VirGL 加速能力打磨至可公开启用的稳定状态。
-- **AVF / pVM 硬件虚拟化适配**：持续适配支持 Android 虚拟化框架（AVF）的机型与编译加速扩展能力。
+[提交问题](https://github.com/Nyzeep/Orchestella-Studio/issues/new)时请注明应用版本、Android 版本、发行版和复现步骤，并去除诊断信息中的私人数据。
 
-## 反馈与许可证
+Orchestella Studio 采用 GPL-3.0-or-later。随附组件遵循各自的许可协议。
 
-- **问题反馈**：欢迎提交 [GitHub Issues](https://github.com/Nyzeep/Orchestella-Studio/issues/new)，请附上应用版本、Android 版本、发行版、复现步骤与脱敏后的诊断日志摘要。
-- **开源许可**：本项目采用 **GPL-3.0-or-later** 许可协议；随附运行时与上游组件遵循各自许可声明：
-  [LICENSE](LICENSE) · [QEMU 声明](app/src/main/assets/NOTICE.QEMU) · [UML 声明](app/src/main/assets/NOTICE.UML) · [Guest Runtime 声明](app/src/main/assets/NOTICE.GUEST-RUNTIME) · [Fast Lane 声明](NOTICE-fastlane.md) · [第三方声明](app/src/main/assets/third-party-notices.txt)
+[LICENSE](LICENSE) · [QEMU 声明](app/src/main/assets/NOTICE.QEMU) · [UML 声明](app/src/main/assets/NOTICE.UML) · [Guest Runtime 声明](app/src/main/assets/NOTICE.GUEST-RUNTIME) · [Fast Lane 声明](NOTICE-fastlane.md) · [第三方声明](app/src/main/assets/third-party-notices.txt)
 
-## 开源致谢
+<details>
+<summary>开源致谢</summary>
 
-Orchestella Studio 的诞生与每一次发布，都离不开众多优秀开源项目与社区的长期积累与贡献，谨向以下上游项目及贡献者致谢：
+- [QEMU](https://www.qemu.org/)、[Linux Kernel](https://www.kernel.org/)（含 ARM64 UML 生态）、[gvisor-tap-vsock (gvproxy)](https://github.com/containers/gvisor-tap-vsock)、[passt](https://passt.top/)
+- [BusyBox](https://busybox.net/)、[musl libc](https://musl.libc.org/)、[e2fsprogs](https://e2fsprogs.sourceforge.net/)、[Docker / Moby](https://www.docker.com/)，以及 Ubuntu、Debian、Fedora、Arch Linux ARM、openSUSE、AlmaLinux、Rocky Linux、Alpine Linux 等上游发行版社区
+- [Flutter](https://flutter.dev/)、[AndroidX / Jetpack](https://developer.android.com/jetpack)、[JetBrains Mono](https://www.jetbrains.com/lp/mono/)、[Shizuku API](https://github.com/RikkaApps/Shizuku-API)、[AndroidHiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass) 及在视觉材质设计上带来启发的开源项目
+- [Wayland](https://wayland.freedesktop.org/), [labwc](https://github.com/labwc/labwc), [Niri](https://github.com/YaLTeR/niri), [DMS](https://github.com/duxlabs-dev/dux-shell), [Blender](https://www.blender.org/)
 
-- **内核与虚拟化**：[QEMU](https://www.qemu.org/)、[Linux Kernel](https://www.kernel.org/)（含 ARM64 UML 生态）、[gvisor-tap-vsock (gvproxy)](https://github.com/containers/gvisor-tap-vsock)、[passt](https://passt.top/)
-- **基础运行时、容器与发行版**：[BusyBox](https://busybox.net/)、[musl libc](https://musl.libc.org/)、[e2fsprogs](https://e2fsprogs.sourceforge.net/)、[Docker / Moby](https://www.docker.com/)，以及 Ubuntu、Debian、Fedora、Arch Linux ARM、openSUSE、AlmaLinux、Rocky Linux、Alpine Linux 等上游发行版社区
-- **前端界面与 Android 生态**：[Flutter](https://flutter.dev/)、[AndroidX / Jetpack](https://developer.android.com/jetpack)、[JetBrains Mono](https://www.jetbrains.com/lp/mono/)、[Shizuku API](https://github.com/RikkaApps/Shizuku-API)、[AndroidHiddenApiBypass](https://github.com/LSPosed/AndroidHiddenApiBypass) 及在视觉材质设计上带来启发的开源项目
-
----
-
-<div align="center">
-
-**如果 Orchestella Studio 对你有帮助，或者你喜欢这个项目，欢迎点亮右上角的 Star ⭐ 支持项目持续更新！**
-
-</div>
+</details>
