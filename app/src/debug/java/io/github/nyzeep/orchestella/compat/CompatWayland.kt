@@ -74,22 +74,19 @@ internal fun WaylandPanel(onClose: (Boolean) -> Unit) {
         revision++
     }
 
-    Column(
-        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
+    val frame = image
+    val header: @Composable () -> Unit = {
         Row(Modifier.widthIn(max = 720.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Oe3BackButton(onBack = close, contentDescription = "返回终端")
             Text("Wayland 窗口", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
         }
-        val frame = image
+    }
+    val preview: @Composable (Modifier) -> Unit = { modifier ->
         if (frame != null) {
             Image(
                 frame.asImageBitmap(), contentDescription = "山间月色，月亮位于横坐标 $x、纵坐标 $y",
                 contentScale = ContentScale.FillBounds,
-                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth()
-                    .aspectRatio(CompatWayland.WIDTH.toFloat() / CompatWayland.HEIGHT)
+                modifier = modifier.aspectRatio(CompatWayland.WIDTH.toFloat() / CompatWayland.HEIGHT)
                     .clip(MaterialTheme.shapes.large).pointerInput(Unit) {
                         detectTapGestures { point ->
                             move((point.x * CompatWayland.WIDTH / size.width).toInt(),
@@ -97,6 +94,10 @@ internal fun WaylandPanel(onClose: (Boolean) -> Unit) {
                         }
                     },
             )
+        }
+    }
+    val controls: @Composable () -> Unit = {
+        if (frame != null) {
             Text("轻触画面，移动月亮。", style = MaterialTheme.typography.bodyLarge)
             Text("随包单窗口 · wl_shm 双缓冲 · 480 × 300", style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -108,6 +109,43 @@ internal fun WaylandPanel(onClose: (Boolean) -> Unit) {
             Text("未能完成 Wayland 共享内存提交。可重试或返回终端。", color = MaterialTheme.colorScheme.error)
             Oe3Button("重试", { move(x, y) }, style = Oe3ButtonStyle.Tonal)
         }
-        Spacer(Modifier.height(8.dp))
     }
+    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        val sideWidth = landscapeFrameWidth(maxWidth.value, maxHeight.value)
+        if (frame != null && sideWidth > 0f) {
+            Row(
+                Modifier.fillMaxSize(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+            ) {
+                preview(Modifier.width(sideWidth.dp))
+                Column(
+                    Modifier.weight(1f, fill = false).widthIn(max = 312.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    header()
+                    controls()
+                }
+            }
+        } else {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                header()
+                preview(Modifier.widthIn(max = 720.dp).fillMaxWidth())
+                controls()
+            }
+        }
+    }
+}
+
+/** Inputs are usable dp after insets and padding. Reserve a 208 dp rail and its gap. */
+internal fun landscapeFrameWidth(width: Float, height: Float): Float {
+    if (width <= height || width < 448f || height < 140f) return 0f
+    val ratio = CompatWayland.WIDTH.toFloat() / CompatWayland.HEIGHT
+    return minOf(height * ratio, width - 224f, 720f)
 }
