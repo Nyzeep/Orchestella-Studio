@@ -27,6 +27,7 @@ using Word = uint32_t;
 constexpr Word Width = 480, Height = 300, Pixels = Width * Height;
 constexpr Word FrameBytes = Pixels * sizeof(Word), PoolBytes = 2 * FrameBytes;
 constexpr Word LeftButton = 0x110, Argb8888 = 0;
+constexpr Word HomeX = 322, HomeY = 82;
 
 // The bundled client allocates consecutive IDs. The private server accepts
 // just this object graph, at these versions and with these exact dimensions.
@@ -241,8 +242,17 @@ struct Client {
                          {Wm, "xdg_wm_base", 0}, {Seat, "wl_seat", 0}};
     bool argb = false, hasPointer = false, entered = false, pressed = false, clicked = false;
     Word released = 0;
-    int x = 322, y = 82;
+    int x = HomeX, y = HomeY;
     explicit Client(int fd) : wire(fd) {}
+
+    bool position(Word sx, Word sy) {
+        // Wayland fixed-point coordinates are signed 24.8 values. Negative
+        // values also fail this unsigned bounds check before conversion.
+        if (sx >= Width * 256 || sy >= Height * 256) return false;
+        x = int(sx >> 8);
+        y = int(sy >> 8);
+        return true;
+    }
 
     bool waitFor(Word target) {
         for (int i = 0; i < 256; ++i) {
@@ -265,14 +275,14 @@ struct Client {
             } else if (m.is(Seat, 0, 1)) {
                 hasPointer = (m.args[0] & 1) != 0;
             } else if (m.is(Pointer, 0, 4)) {
-                if (m.args[1] != Surface || m.args[2] >= Width * 256 || m.args[3] >= Height * 256)
-                    return false;
-                x = int(m.args[2] >> 8);
-                y = int(m.args[3] >> 8);
+                if (m.args[1] != Surface || !position(m.args[2], m.args[3])) return false;
                 entered = true;
+            } else if (m.is(Pointer, 2, 3) && entered) { // wl_pointer.motion
+                if (!position(m.args[1], m.args[2])) return false;
             } else if (m.is(Pointer, 3, 4) && entered && m.args[2] == LeftButton) {
-                if (m.args[3] == 1) pressed = true;
-                if (m.args[3] == 0 && pressed) clicked = true;
+                if (m.args[3] > 1 || pressed == (m.args[3] == 1)) return false;
+                pressed = m.args[3] == 1;
+                if (!pressed) clicked = true;
             } else if (m.is(Buffer0, 0, 0) || m.is(Buffer1, 0, 0)) {
                 released |= 1u << (m.object - Buffer0);
             } else if (!m.is(Display, 1, 1)) { // delete_id
@@ -371,8 +381,9 @@ struct Server {
             if (i && !memcmp(output, source, FrameBytes)) return false;
             memcpy(output, source, FrameBytes);
             if (!wire.send({Buffer0 + i, 0})) return false;
-            if (!i && (!wire.send({Pointer, 0, {2, Surface, x << 8, y << 8}}) ||
+            if (!i && (!wire.send({Pointer, 0, {2, Surface, HomeX << 8, HomeY << 8}}) ||
                        !wire.send({Pointer, 3, {3, millis(), LeftButton, 1}}) ||
+                       !wire.send({Pointer, 2, {millis(), x << 8, y << 8}}) ||
                        !wire.send({Pointer, 3, {4, millis(), LeftButton, 0}}))) return false;
             if (!done(Callback0 + i)) return false;
         }
