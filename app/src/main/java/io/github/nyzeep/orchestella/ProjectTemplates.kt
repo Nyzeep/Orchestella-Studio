@@ -42,7 +42,7 @@ internal object ProjectTemplates {
             "README.md" to "# 本地网页\n\n在项目目录运行 `sh run.sh`。另开实例终端进入本项目，运行 `python3 -I check.py` 验证 HTTP 200。用 Ctrl+C 停止。不要在 public 中放私密文件或软链接。\n",
         ),
     )
-    private val notes = ProjectTemplate(
+    val notes = ProjectTemplate(
         "notes-api", "便签 API · Python + SQLite", "离线创建可持久保存的 JSON 服务。需要包含 sqlite3 的 Python 3，默认仅监听实例回环端口 8001。",
         source(
             "server.py" to """"Local demo with a bounded SQLite notebook and no external dependencies."

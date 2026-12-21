@@ -41,6 +41,7 @@ internal class TerminalFileTarget(private val owner: SessionHolder, private val 
     internal val instanceId: String = owner.instanceId()
     private val session = owner.rawSession()
     internal val umlSerial = session is UmlInstanceLauncher.Session
+    internal val umlProfile = if (umlSerial) session.kernelProfile() else null
     val generation: String = owner.generation()
     private val hub = session.secondaryTerminals()
     @Volatile var retired = false
@@ -339,6 +340,7 @@ internal class TerminalFileExchange(private val activity: ComponentActivity, res
 
     fun changedInstance() {
         if (pending()) host.dismiss()
+        projects.changedInstance()
         model.changedInstance()
     }
 
