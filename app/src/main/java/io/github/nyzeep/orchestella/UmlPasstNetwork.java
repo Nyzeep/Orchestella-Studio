@@ -497,6 +497,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         } finally {
             if (candidate != null) {
                 synchronized (lock) {
+                    // A replacement helper authenticates separately. Retire the
+                    // old LAN grant before waiting for an unexpectedly dead pump.
+                    if (candidate.ready && !candidate.intentionalCancel) lan.invalidateCurrent();
                     candidate.cancelled = true;
                     candidate.process.stopPump();
                     candidate.process.close();
@@ -906,6 +909,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     private void applyRuleWithLeaseLocked(PortForwardingRule target, PortForwardingRule previous)
             throws IOException {
+        if (target.isLanExposed() && readyAttempt() == null) {
+            throw new IOException("实例转发通道尚未就绪，请复查后重新确认局域网访问");
+        }
         lan.apply(target, binding -> {
             LoopbackEndpointRegistry.EndpointLease existing = ownedEndpoints.get(target.id());
             LoopbackEndpointRegistry.EndpointLease acquired = endpointRegistry.acquire(
