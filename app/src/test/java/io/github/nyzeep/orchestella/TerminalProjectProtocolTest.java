@@ -64,6 +64,23 @@ public class TerminalProjectProtocolTest {
         return "OE_PROJECT:BOOT\n" + "OE_PROJECT:NEXT\n".repeat((chars + 1023) / 1024) + "OE_PROJECT:READY\n";
     }
 
+    @Test public void loginCommandMarkerCanExceedDataRowWidthOnlyBeforeHandshake() throws Exception {
+        // Match the OSC emitted by guest-assets/shell/20-orchestella-terminal-integration.sh.
+        assertThrows(IOException.class, () -> mock("").snapshot("demo"));
+        String command = sent.toString(US_ASCII).stripTrailing();
+        String marker = "\033]133;C;cmd=" + Base64.getEncoder().encodeToString(command.getBytes(US_ASCII))
+                + "\007\r\n";
+        sent.reset();
+        String program = withoutPython ? TerminalProjectShell.PROGRAM.trim() : TerminalProjectGuest.PROGRAM;
+        int chars = Base64.getEncoder().encode(program.getBytes(US_ASCII)).length;
+        String boot = "OE_PROJECT:" + (withoutPython ? "SHELL" : "BOOT") + "\r\n";
+        String ready = "OE_PROJECT:NEXT\r\n".repeat((chars + 1023) / 1024) + "OE_PROJECT:READY\r\n";
+        String empty = "OE_PROJECT:DATA 0 " + ProjectRules.INSTANCE.digest(Map.of()) + "\r\nOE_PROJECT:DONE\r\n";
+        assertTrue(mock(marker + boot + ready + empty).snapshot("demo").isEmpty());
+        assertThrows(IOException.class, () -> mock(marker.repeat(20) + boot + ready + empty).snapshot("demo"));
+        assertThrows(IOException.class, () -> mock(boot + marker + ready + empty).snapshot("demo"));
+    }
+
     @Test public void malformedRepliesCannotProduceASnapshotOrPublishReceipt() throws Exception {
         String empty = ProjectRules.INSTANCE.digest(Map.of());
         for (String response : List.of("OE_PROJECT:DATA 0 " + empty + "\n", "OE_PROJECT:DATA 999999 " + empty + "\n",
