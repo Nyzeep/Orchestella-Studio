@@ -15,7 +15,7 @@ import '../workstation/workstation_view_model.dart';
 import 'docker_engine_card.dart';
 import 'guest_desktop_card.dart';
 
-/// Phase 2 Stage 2C — Guest Features Screen replacing `GuestFeaturesActivity`.
+/// Guest management stays bound to the instance that opened this page.
 class GuestFeaturesScreen extends StatefulWidget {
   const GuestFeaturesScreen({
     super.key,
@@ -71,19 +71,23 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
 
   Future<void> _load() async {
     final revision = ++_loadRevision;
+    final target = _instanceId;
+    // A null catalog query may resolve the host's last active instance. A
+    // management screen without a selection must not acquire that guest.
     setState(() {
-      _loading = true;
+      _loading = target != null;
       _data = null;
       _drafting = false;
       _feedback = null;
     });
+    if (target == null) return;
     try {
-      final snap = await widget.viewModel.getGuestFeatures(_instanceId);
+      final snap = await widget.viewModel.getGuestFeatures(target);
       if (!mounted || revision != _loadRevision) return;
       setState(() {
         _loading = false;
         // A missing instance can make the host fall back to another guest.
-        if (_instanceId != null && snap.instanceId != _instanceId) {
+        if (snap.instanceId != target) {
           _feedback = '所选实例暂不可用，请重试或返回实例列表。';
         } else {
           _data = snap;
@@ -125,10 +129,22 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
             .toList() ??
         [];
 
-    return PopScope(
-      canPop: false,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) widget.onClose();
+    // WorkstationScreen owns system back and Escape. Keep unmodified arrow
+    // keys available to keyboard and D-pad focus traversal.
+    return Focus(
+      autofocus: true,
+      skipTraversal: true,
+      onKeyEvent: (_, event) {
+        const back = SingleActivator(
+          LogicalKeyboardKey.arrowLeft,
+          alt: true,
+          includeRepeats: false,
+        );
+        if (!back.accepts(event, HardwareKeyboard.instance)) {
+          return KeyEventResult.ignored;
+        }
+        widget.onClose();
+        return KeyEventResult.handled;
       },
       child: Stack(
         fit: StackFit.expand,
@@ -155,10 +171,14 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                       : data == null
                       ? SingleChildScrollView(
                           padding: const EdgeInsets.all(16),
-                          child: OpticalErrorBanner(
-                            message: _feedback ?? '加载访客特性失败',
-                            onRetry: _load,
-                          ),
+                          child: _instanceId == null
+                              ? const OpticalInfoBanner(
+                                  message: '请先创建或选择实例，再打开访客增强特性。',
+                                )
+                              : OpticalErrorBanner(
+                                  message: _feedback ?? '加载访客特性失败',
+                                  onRetry: _load,
+                                ),
                         )
                       : SingleChildScrollView(
                           padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
@@ -328,8 +348,10 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                   ),
                                                 ),
                                                 onPressed: () async {
-                                                  final back = widget.onReturnToTerminal;
-                                                  if (back != null && widget.instanceId == id) {
+                                                  final back =
+                                                      widget.onReturnToTerminal;
+                                                  if (back != null &&
+                                                      widget.instanceId == id) {
                                                     back();
                                                     return;
                                                   }
@@ -351,8 +373,7 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                       ],
                                     ),
                                   ),
-                                  if (features.isNotEmpty ||
-                                      data.instanceId == null) ...[
+                                  if (features.isNotEmpty) ...[
                                     const SizedBox(height: 12),
                                     OpticalSurfaceCard(
                                       key: const ValueKey(
@@ -366,14 +387,12 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                         crossAxisAlignment:
                                             CrossAxisAlignment.stretch,
                                         children: [
-                                          if (features.isNotEmpty) ...[
-                                            OpticalSectionHeading(
-                                              icon: Icons.extension_outlined,
-                                              title: '可用特性',
-                                              summary:
-                                                  '${features.where((f) => f.available).length} / ${features.length}',
-                                            ),
-                                          ],
+                                          OpticalSectionHeading(
+                                            icon: Icons.extension_outlined,
+                                            title: '可用特性',
+                                            summary:
+                                                '${features.where((f) => f.available).length} / ${features.length}',
+                                          ),
                                           const SizedBox(height: 8),
                                           for (final item in features)
                                             OpticalDisclosure(
@@ -387,14 +406,6 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                               title: item.title,
                                               status: item.statusLabel,
                                               detail: item.description,
-                                            ),
-                                          if (data.instanceId == null)
-                                            OpticalDisclosure(
-                                              embedded: true,
-                                              title: '桌面入口说明',
-                                              detail: '请先创建并启动支持图形桌面的实例。',
-                                              icon: Icons
-                                                  .desktop_windows_outlined,
                                             ),
                                         ],
                                       ),

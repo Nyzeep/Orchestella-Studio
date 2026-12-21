@@ -1,6 +1,8 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.Looper
 import androidx.lifecycle.Lifecycle
@@ -22,6 +24,7 @@ import io.github.nyzeep.orchestella.flutterbridge.GuestDesktopPolicy.Request
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.Executors
 
 /** A page can stop observing a job without cancelling the job in Linux. */
@@ -32,32 +35,30 @@ internal class GuestDesktopChannel(
     private val toolchain: (String) -> String?,
 ) {
     private val channel = MethodChannel(messenger, "orchestella/guest_desktop/v1")
-    private val worker = Executors.newSingleThreadExecutor()
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "guest-feature-control") }
     private val main = Handler(Looper.getMainLooper())
     private var attached = true
-    @Volatile private var revision = 0L
-    private var busy = false
+    private val requests = GuestDesktopPolicy.PageRequests()
     private val observer = LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_PAUSE) invalidate()
+        if (event == Lifecycle.Event.ON_PAUSE) requests.pause()
     }
 
     init {
         activity.lifecycle.addObserver(observer)
         channel.setMethodCallHandler { call, reply ->
             if (call.method == "leave") {
-                invalidate()
+                (call.arguments as? Int)?.let(requests::leave)
                 reply.success(null)
                 return@setMethodCallHandler
             }
             val request = GuestDesktopPolicy.decode(call.method, call.arguments)
             when {
                 request == null -> reply.error("BAD_REQUEST", "无效的访客操作", null)
-                busy -> reply.error("BUSY", "正在等待实例回执", null)
                 !foreground() -> reply.error("PAUSED", "管理页已暂停", null)
-                request.action == Action.DRAFT -> {
+                request.generation == null -> {
+                    // Pin the boot before waiting behind any previous page's I/O.
                     val boot = ExecutionSessionRegistry.getLiveSession(request.id)?.holder()?.generation()
-                    if (boot == null) reply.success(unavailable(request, "请先启动此实例。"))
-                    else dispatch(request.copy(generation = boot), reply)
+                    dispatch(request.copy(generation = boot), reply)
                 }
                 else -> dispatch(request, reply)
             }
@@ -67,41 +68,40 @@ internal class GuestDesktopChannel(
     private fun foreground() = attached && !activity.isFinishing && !activity.isDestroyed &&
         activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
 
-    private fun invalidate() {
-        revision++
-        busy = false
-    }
-
     fun detach() {
         attached = false
-        invalidate()
+        requests.pause()
         activity.lifecycle.removeObserver(observer)
         channel.setMethodCallHandler(null)
         worker.shutdownNow()
     }
 
     private fun dispatch(request: Request, reply: MethodChannel.Result) {
-        busy = true
-        val expected = revision
+        if (!requests.begin(request)) {
+            reply.error("BUSY", "管理页已变更或正在等待实例回执", null)
+            return
+        }
         worker.execute {
             val finish = try {
-                prepare(request) { revision == expected }
+                prepare(request) { requests.current(request) }
             } catch (_: Exception) {
                 { unavailable(request, "未能核实操作结果，请刷新状态。") }
             }
             main.post {
                 if (!attached) return@post
-                if (expected != revision || !foreground()) {
-                    if (expected == revision) busy = false
+                if (!requests.current(request) || !foreground()) {
+                    requests.finish(request)
                     reply.error("PAUSED", "管理页已变更", null)
                     return@post
                 }
-                busy = false
-                reply.success(try {
+                val result = try {
                     finish()
                 } catch (_: Exception) {
                     unavailable(request, "无法打开所选窗口，请刷新后重试。")
-                })
+                } finally {
+                    requests.finish(request)
+                }
+                reply.success(result)
             }
         }
     }
@@ -114,6 +114,8 @@ internal class GuestDesktopChannel(
     private fun prepare(request: Request, active: () -> Boolean): () -> Map<String, Any?> {
         val (id, profile, action) = request
         val changed = "实例会话已变更，请刷新状态。"
+        if (!active()) return { unavailable(request, changed) }
+        if (request.generation == null) return { unavailable(request, "请先启动此实例，再刷新状态。") }
         val target = store.load(id).takeIf { it.id() == id }
             ?: return { unavailable(request, "找不到所选实例，请返回实例列表。") }
         val live = ExecutionSessionRegistry.getLiveSession(id)
@@ -155,11 +157,18 @@ internal class GuestDesktopChannel(
         if (session.capabilityMatrix().executionStrategy() != strategy || profile !in profiles(session.kernelProfile())) {
             return failure("运行环境与实例配置不一致，请返回实例列表核对。")
         }
-        val client = session.bridgeClient() ?: return failure("控制连接尚未就绪，请稍后刷新。")
+        val offline = action == Action.INSTALL && hostOffline()
+        // An ambiguous mutation may have been accepted. Only retry reads of the same boot.
+        fun transient(message: String): () -> Map<String, Any?> = {
+            if (!sameBoot()) unavailable(request, changed)
+            else if (action == Action.STATUS) unavailable(request, message, allowed) +
+                mapOf("sessionGeneration" to boot, "retryable" to true)
+            else unavailable(request, if (offline) "$message 当前手机网络离线。" else message, allowed)
+        }
+        val client = session.bridgeClient() ?: return transient("控制连接尚未就绪，请稍后刷新。")
         fun current() = sameBoot() && session.bridgeClient() === client
 
         if (!current()) return failure(changed)
-        if (!client.isReady) return failure("请等待终端完成认证后刷新。")
 
         fun entryAllowed() = session.displayChannel() != null && DesktopEntryPolicy.effectiveCanLaunchDesktop(
             true, session.capabilityMatrix().supportsRfbDisplay(),
@@ -171,12 +180,23 @@ internal class GuestDesktopChannel(
         // before a mutation or OPEN. Never resend a mutation after a lost reply.
         var operation = Action.STATUS
         while (true) {
-            if (!current() || !client.isReady) return failure(changed)
-            val result = client.feature(operation.name, profile)
+            if (!current()) return failure(changed)
+            if (!client.isReady) return transient("请等待终端完成认证后刷新。")
+            val result = try {
+                // feature() shares this monitor with the desktop STATUS loop.
+                // Re-check ownership after waiting for any in-flight bridge RPC.
+                synchronized(client) {
+                    if (!sameBoot()) return failure(changed)
+                    client.feature(operation.name, profile)
+                }
+            } catch (_: IOException) {
+                return transient("未收到控制回执，请刷新状态确认结果。")
+            }
             if (!current()) return failure(changed)
             if (!result.accepted()) {
                 val kind = result.responseKind().takeIf { it == "unsupported-command" || it == "features-unavailable" }
-                return failure(GuestFeatureSessionPolicy.formatBridgeRejection(kind, false))
+                val message = GuestFeatureSessionPolicy.formatBridgeRejection(kind, offline)
+                return if (kind == "features-unavailable") transient(message) else failure(message)
             }
             val payload = requireNotNull(result.payload())
             val status = GuestDesktopPolicy.verify(profile, payload)
@@ -191,11 +211,15 @@ internal class GuestDesktopChannel(
                 operation = action
                 continue
             }
+            val versions = json.optJSONObject("versions")
             val snapshot = mapOf(
                 "instanceId" to id, "profile" to profile, "profiles" to allowed,
                 "sessionGeneration" to boot, "state" to status.state(), "installed" to status.installed(),
                 "phase" to phase, "reason" to status.reason(), "actions" to actions.map { it.name },
-                "versions" to versions(json, profile),
+                "versions" to GuestDesktopPolicy.versions(profile) { name ->
+                    versions?.opt(name) ?: if (name == "code-server") json.opt("code_server_version") else null
+                },
+                "recovery" to GuestDesktopPolicy.needsRecovery(status, phase),
                 "entryLimited" to (profile == DESKTOP && !allowedEntry && !hasQaTransport()),
                 "changed" to (operation == Action.STATUS && action != Action.STATUS && action !in actions),
             )
@@ -204,7 +228,7 @@ internal class GuestDesktopChannel(
                 if (request.opening && action in actions) {
                     if (!client.isReady) return@finish unavailable(request, changed)
                     val enable = action == Action.ENABLE_OPEN && canEnable()
-                    if (enable) DesktopEntryPolicy.setQaDesktopEntryEnabled(true)
+                    if (enable) check(DesktopEntryPolicy.setQaDesktopEntryEnabled(true))
                     try {
                         check(current() && entryAllowed())
                         activity.startActivity(DesktopLaunchIntent.create(activity, id, target.bridgeToken(), false))
@@ -212,16 +236,20 @@ internal class GuestDesktopChannel(
                         if (enable) DesktopEntryPolicy.setQaDesktopEntryEnabled(false)
                         throw failure
                     }
+                    if (enable) return@finish snapshot + ("actions" to listOf(Action.OPEN.name, Action.STOP.name))
                 }
                 snapshot
             }
         }
     }
 
-    private fun versions(json: JSONObject, profile: String): String? {
-        val packages = json.optJSONObject("versions") ?: return null
-        val name = if (profile == DESKTOP) "labwc" else profile
-        val version = packages.optString(name).takeIf { it.matches(Regex("[a-zA-Z0-9.+:~-]{1,96}")) }
-        return version?.let { "$name $it" }
+    // Network information is an install diagnostic only. A local authenticated
+    // bridge may still be usable without an Internet connection.
+    private fun hostOffline(): Boolean = try {
+        val network = activity.getSystemService(ConnectivityManager::class.java)
+        network != null && network.getNetworkCapabilities(network.activeNetwork)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true
+    } catch (_: SecurityException) {
+        false
     }
 }
