@@ -5,12 +5,24 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CompatProtocolTest {
+    @Test
+    fun requiresTheBrokerAndAllWorkersBeforeAcceptingCommands() {
+        val ready = CompatResult(0, "Linux aarch64\nseccomp-v1 broker interpreter lua wc", 0, "/home")
+        assertTrue(CompatProtocol.restrictedStartup(ready))
+        assertFalse(CompatProtocol.restrictedStartup(ready.copy(exitCode = 122)))
+        assertFalse(CompatProtocol.restrictedStartup(ready.copy(cwd = "/tmp")))
+        assertFalse(CompatProtocol.restrictedStartup(ready.copy(output = "Linux aarch64")))
+        assertFalse(CompatProtocol.restrictedStartup(ready.copy(output = ready.output.removeSuffix(" wc"))))
+        assertFalse(CompatProtocol.restrictedStartup(ready.copy(output = ready.output + "\nfailure")))
+    }
+
     @Test
     fun limitsCommandBytesAndRejectsControlCharacters() {
         assertEquals(4096, CompatProtocol.encode("é".repeat(2048))?.size)

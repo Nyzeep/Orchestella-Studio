@@ -202,10 +202,13 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         perform(null)
     }
 
-    private fun disconnect() {
+    private fun disconnect(starting: Boolean = false) {
         session.close()
         disconnected = true
-        buffer.notice("轻量会话已断开，请点按「重连」。")
+        buffer.notice(
+            if (starting) "无法确认运行限制或打开工作区，轻量 Linux 未启动。请点按「重连」重试。"
+            else "轻量会话已断开，请点按「重连」。",
+        )
     }
 
     fun projectTarget(): ProjectTarget {
@@ -451,7 +454,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                     lastCommand = result
                 }
             } catch (_: IOException) {
-                disconnect()
+                disconnect(starting = command == null && !save)
             } finally {
                 busy = false
                 redraw()

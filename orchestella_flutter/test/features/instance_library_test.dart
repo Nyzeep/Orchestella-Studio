@@ -113,7 +113,7 @@ void main() {
   });
 
   testWidgets(
-    'shared-kernel terminal is optional and never becomes a VM',
+    'shared-kernel terminal opens only on request and recovers from an unavailable tool',
     (tester) async {
       const channel = MethodChannel('orchestella/compat/v1');
       final messenger = tester.binding.defaultBinaryMessenger;
@@ -135,7 +135,8 @@ void main() {
       expect(tester.getSize(entry).height, greaterThanOrEqualTo(48));
       expect(tester.getSize(key('compat_usage')), const Size.square(48));
       await tap(tester, 'compat_usage');
-      expect(find.textContaining('共享 Android 内核和应用权限'), findsOneWidget);
+      expect(find.textContaining('仍以应用身份运行'), findsOneWidget);
+      expect(find.textContaining('isolation'), findsOneWidget);
       expect(find.textContaining('4 MiB'), findsOneWidget);
       expect(find.textContaining('清除应用数据'), findsOneWidget);
       await tap(tester, 'confirm_dialog_cancel_btn');
@@ -155,25 +156,32 @@ void main() {
     },
   );
 
-  testWidgets('an unavailable lite payload does not offer a terminal', (
-    tester,
-  ) async {
-    const channel = MethodChannel('orchestella/compat/v1');
-    final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(channel, (call) async {
-      expect(call.method, 'available');
-      return false;
-    });
-    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-    await pumpApp(
+  for (final state in ['missing', 'unavailable', 'failed', 'malformed']) {
+    testWidgets('hide lite terminal when native probe is $state', (
       tester,
-      FakeWorkspaceBridgeService(initialSnapshot: _fixture(0)),
-    );
-    await tap(tester, 'dock_item_instances');
-    expect(key('instances_open_compat'), findsNothing);
-    expect(key('compat_usage'), findsNothing);
-    expect(key('instances_empty_create_btn'), findsOneWidget);
-  });
+    ) async {
+      const channel = MethodChannel('orchestella/compat/v1');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      if (state != 'missing') {
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          expect(call.method, 'available');
+          expect(call.arguments, isNull);
+          if (state == 'failed') throw PlatformException(code: 'UNAVAILABLE');
+          return state == 'malformed' ? 'true' : false;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      }
+      await pumpApp(
+        tester,
+        FakeWorkspaceBridgeService(initialSnapshot: _fixture(0)),
+      );
+      await tap(tester, 'dock_item_instances');
+      expect(key('instances_open_compat'), findsNothing);
+      expect(key('compat_usage'), findsNothing);
+      expect(key('instances_empty_create_btn'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets(
     '100 rows: search below the fold by name, ID and host; details restore query and filters',

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- Do not forward caller-supplied extras, URIs or session selectors. -->
+        <activity android:name=".PreviewLauncherActivity"
+            android:theme="@android:style/Theme.NoDisplay"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".MainActivity" android:exported="false" tools:replace="android:exported">
+            <intent-filter tools:node="removeAll" />
+        </activity>
+        <activity android:name=".flutterbridge.OrchestellaFlutterActivity"
+            android:exported="false" tools:replace="android:exported">
+            <intent-filter tools:node="removeAll" />
+        </activity>
+        <activity android:name=".TerminalActivity" android:exported="false" tools:replace="android:exported" />
+        <activity android:name=".DesktopActivity" android:exported="false" tools:replace="android:exported" />
+        <receiver android:name=".BootCompletedReceiver" android:exported="false" tools:replace="android:exported" />
+        <activity android:name=".compat.CompatConsoleActivity" android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".compat.CompatVulkanActivity" android:exported="false" />
+    </application>
+</manifest>

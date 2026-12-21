@@ -163,7 +163,9 @@ class _AboutScreenState extends State<AboutScreen> {
                                     ),
                                   ),
                                   const SizedBox(height: 12),
-                                  const AboutActions(),
+                                  AboutActions(
+                                    preview: info.buildChannel == 'preview',
+                                  ),
                                   const SizedBox(height: 12),
                                   OpticalSurfaceCard(
                                     flat: true,

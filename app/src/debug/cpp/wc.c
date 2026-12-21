@@ -1,8 +1,15 @@
 #include "linux_arm64.h"
+#include "compat_seccomp.h"
 
 // Independent stdin-only wc for the C locale. Usable on arm64 Linux without
 // Android, a shell, a rootfs, or any understanding of the session protocol.
 static int run(int argc, char **argv) {
+    if (restrict_tool(0)) return ISOLATION_FAILURE;
+    if (argc == 2) {
+        const char *p = argv[1], *q = TOOL_PROBE;
+        while (*p && *p == *q) ++p, ++q;
+        if (*p == *q) return write_all(1, TOOL_READY, sizeof(TOOL_READY) - 1) != 0;
+    }
     char option = 0;
     if (argc == 2 && argv[1][0] == '-' && argv[1][1] && !argv[1][2]) {
         option = argv[1][1];
