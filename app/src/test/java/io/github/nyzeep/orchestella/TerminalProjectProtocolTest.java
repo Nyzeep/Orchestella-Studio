@@ -24,8 +24,14 @@ import org.junit.Assume;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
+@RunWith(Parameterized.class)
 public class TerminalProjectProtocolTest {
+    @Parameterized.Parameters(name = "withoutPython={0}")
+    public static Object[] modes() { return new Object[]{false, true}; }
+    @Parameterized.Parameter public boolean withoutPython;
     @Rule public TemporaryFolder temp = new TemporaryFolder();
     private final ByteArrayOutputStream sent = new ByteArrayOutputStream();
 
@@ -78,7 +84,7 @@ public class TerminalProjectProtocolTest {
         assertTrue(sent.toString(US_ASCII).endsWith("PUBLISH\n"));
     }
 
-    // Exercise the actual guest mux, forkpty, shell login and isolated Python helper.
+    // Exercise the actual guest mux, forkpty, shell login and both isolated helpers.
     // The fixed mount argument must be redirected before a command is allowed through.
     private interface Edit { String apply(String row) throws IOException; }
 
@@ -91,7 +97,8 @@ public class TerminalProjectProtocolTest {
 
         Guest() throws Exception {
             Assume.assumeTrue(Files.isExecutable(Path.of("/usr/bin/cc")) &&
-                    Files.isExecutable(Path.of("/usr/bin/python3")) && Files.isExecutable(Path.of("/bin/bash")));
+                    (withoutPython || Files.isExecutable(Path.of("/usr/bin/python3"))) &&
+                    Files.isExecutable(Path.of("/bin/bash")));
             Path source = Path.of("guest-assets/agent/terminal-pty.c");
             if (!Files.exists(source)) source = Path.of("..").resolve(source);
             Assume.assumeTrue(Files.isRegularFile(source));
@@ -122,7 +129,9 @@ public class TerminalProjectProtocolTest {
                         String row = new String(bytes, US_ASCII);
                         if (first) {
                             assertTrue(row.contains("\"$1\" /mnt "));
-                            row = row.replace("\"$1\" /mnt ", "\"$1\" ./mnt ");
+                            assertTrue(row.contains("-s -- /mnt "));
+                            row = row.replace(" /mnt ", " ./mnt ");
+                            if (withoutPython) row = row.replace("/usr/bin/python3", "/no-python-for-test");
                             first = false;
                         }
                         child.terminalInput().write(edit.apply(row).getBytes(US_ASCII));
@@ -148,6 +157,29 @@ public class TerminalProjectProtocolTest {
         @Override public void close() throws Exception {
             hub.close();
             if (!server.waitFor(2, TimeUnit.SECONDS)) server.destroyForcibly();
+        }
+    }
+
+    @Test(timeout = 30000) public void linuxRunsActualTextLabOnlyOnExplicitRequest() throws Exception {
+        try (Guest guest = new Guest()) {
+            ProjectTemplate sample = ProjectTemplates.INSTANCE.available(false).stream()
+                    .filter(t -> t.getName().equals("text-lab")).findFirst().orElseThrow();
+            boolean[] shell = {false};
+            guest.exchange("text-lab", sample.getFiles(), row -> {
+                if (row.startsWith("load() {")) shell[0] = true;
+                return row;
+            }, () -> true);
+            assertEquals(withoutPython, shell[0]);
+            Path dir = guest.base.resolve("text-lab");
+            assertFalse(Files.exists(dir.resolve("result.txt")));
+            Process run = new ProcessBuilder("/bin/sh", "run.sh").directory(dir.toFile()).start();
+            assertEquals(0, run.waitFor());
+            Map<String, byte[]> back = guest.get("text-lab");
+            assertEquals(Integer.toString(sample.getFiles().get("data/input.txt").length),
+                    new String(back.get("result.txt"), US_ASCII).trim());
+            assertNull(back.get("data"));
+            assertEquals(sample.getFiles().size() + 1, back.size());
+            sample.getFiles().forEach((path, data) -> assertArrayEquals(data, back.get(path)));
         }
     }
 

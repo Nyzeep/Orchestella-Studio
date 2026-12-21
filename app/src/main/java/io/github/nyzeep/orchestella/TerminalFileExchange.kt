@@ -85,7 +85,7 @@ internal class TerminalFileTarget(private val owner: SessionHolder, private val 
 
 private class ChannelUnavailable : IOException()
 
-private const val DETAIL = "Linux 目录 $DIRECTORY，单个文件最多 ${LIMIT / 1024} KiB。导入不会覆盖同名文件。项目目录交换需要 Linux 中的 python3。"
+private const val DETAIL = "Linux 目录 $DIRECTORY，单个文件最多 ${LIMIT / 1024} KiB。导入不会覆盖同名文件。项目目录交换可用 python3 或 GNU 命令行工具。"
 private const val CHANNEL = "独立终端通道不可用。请等 UML 或 QEMU 启动完成，或关闭一个多余的终端标签后重试。"
 private const val CHANGED = "终端会话已切换或停止。请核对原会话中的文件，再重新选择。"
 private const val INTERRUPTED = "文件交换已中断。请先检查目标位置，再重新选择文件。"

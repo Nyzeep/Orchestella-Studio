@@ -26,13 +26,15 @@ final class TerminalProjectProtocol {
     private static final String INVALID = "未能确认项目传输结果。请检查 /mnt/exchange 和实例状态，再重试。";
     private static final String CHANGED = "终端会话已切换或传输已中断。请核对原实例中的项目。";
     private static final String VERIFY = "项目内容有变化或校验失败。请暂停编辑后重试。";
-    private static final String TOOLS = "项目交换需要 Linux 中的 python3 和 stty。请检查安装，或使用单文件交换。";
+    private static final String TOOLS = "项目交换需要 stty 和 python3，或 sh、GNU 核心工具与 find。请检查 Linux 工具，或使用单文件交换。";
 
     // Only the fixed helper with this build's digest can run. No project data, names or
     // credentials in shell arguments. Split the marker so login-shell echo cannot match it.
     private static final String PREPARE = "exec /bin/sh -c 'PATH=/usr/bin:/bin; export PATH; "
-            + "if ! stty -echo -echonl icanon icrnl || [ ! -x /usr/bin/python3 ] || [ ! -x /usr/bin/env ]; then "
+            + "if ! stty -echo -echonl icanon icrnl || [ ! -x /usr/bin/env ]; then "
             + "printf \"\\n%s%s\\n\" OE_PROJECT: ETOOLS; exit 1; fi; "
+            + "if [ ! -x /usr/bin/python3 ]; then printf \"\\n%s%s\\n\" OE_PROJECT: SHELL; "
+            + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/sh -s -- /mnt 2>/dev/null; fi; "
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -ISBu -c \"$1\" /mnt 2>/dev/null' sh '"
             + "import base64,hashlib,sys; print(\"\\nOE_PROJECT:\"+\"BOOT\"); "
             + "read=lambda: print(\"OE_PROJECT:NEXT\") or sys.stdin.buffer.readline(1026); "
@@ -138,8 +140,17 @@ final class TerminalProjectProtocol {
         String program = Base64.getEncoder().encodeToString(code);
         send(PREPARE.replace("%ROWS%", Integer.toString((program.length() + WIDTH - 1) / WIDTH))
                 .replace("%SUM%", digest(code)));
-        while (!line().equals(PREFIX + "BOOT")) { /* bounded login banner */ }
+        String boot;
+        do {
+            boot = line();
+        } while (!boot.equals(PREFIX + "BOOT") && !boot.equals(PREFIX + "SHELL"));
         remaining = MAX_PACKET * 2;
+        if (boot.equals(PREFIX + "SHELL")) {
+            code = TerminalProjectShell.PROGRAM.trim().getBytes(US_ASCII);
+            program = Base64.getEncoder().encodeToString(code);
+            send(TerminalProjectShell.LOADER.replace("%ROWS%", Integer.toString((program.length() + WIDTH - 1) / WIDTH))
+                    .replace("%SUM%", digest(code)));
+        }
         sendRows(program);
         expect("READY");
         String request = method + " " + name;
