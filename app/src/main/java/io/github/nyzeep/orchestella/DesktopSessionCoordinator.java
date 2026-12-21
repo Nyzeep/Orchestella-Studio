@@ -110,6 +110,7 @@ public final class DesktopSessionCoordinator {
     private final DisplayChannel waylandChannel;
     private final int screenWidth;
     private final int screenHeight;
+    private volatile DisplayViewportBudget.FittedViewport foregroundViewport;
     private final double targetScale;
     private final Host host;
     private final NegotiationFailureSink failureSink;
@@ -337,6 +338,13 @@ public final class DesktopSessionCoordinator {
      * {@link #runStartupNegotiation()} separately to preserve that order.
      */
     public void onForeground() {
+        onForeground(0, 0);
+    }
+
+    /** Snapshot the current window on the UI thread, even when Android reuses the same surface. */
+    void onForeground(int width, int height) {
+        foregroundViewport = width > 0 && height > 0
+                ? DesktopSurfaceController.negotiateViewport(width, height, targetScale) : null;
         displayGeneration++;
         displayForeground = true;
     }
@@ -962,10 +970,15 @@ public final class DesktopSessionCoordinator {
                 if (!attached) throw new IOException("桌面启动超过期限，请返回终端查看 guest 状态");
             }
             if (!isCurrentDisplay(target, client, lifecycle)) return;
-            DisplayViewportBudget.FittedViewport fitted =
-                    DesktopSurfaceController.negotiateViewport(screenWidth, screenHeight, targetScale);
+            DisplayViewportBudget.FittedViewport current = foregroundViewport;
+            DisplayViewportBudget.FittedViewport fitted = current != null ? current
+                    : DesktopSurfaceController.negotiateViewport(screenWidth, screenHeight, targetScale);
             final long resizeGen;
             synchronized (resizeTelemetryLock) {
+                // A live surface measurement for this foreground entry supersedes the
+                // metrics captured before negotiation. A rejected mode is still retryable.
+                if (displayGeneration != lifecycle || !displayForeground) return;
+                if (current != null && activeResizeGeneration > 0L && !activeResizeRejected) return;
                 // Atomically skip duplicate DISPLAY MODE if onSurfaceChanged already enqueued or
                 // completed the exact same initial viewport during this foreground lifecycle,
                 // while never skipping if the prior attempt was rejected.
