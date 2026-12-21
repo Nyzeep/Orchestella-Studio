@@ -22,6 +22,8 @@ object WorkstationRoute {
     fun advanced(context: Context, id: String? = null): Intent = issue(context, "system", id)
     @JvmStatic fun guestFeatures(context: Context, id: String): Intent = issue(context, "guest_features", id)
 
+    @JvmStatic fun instanceDetail(context: Context, id: String): Intent = issue(context, "instance_detail", id)
+
     @Synchronized
     private fun issue(context: Context, page: String, id: String?): Intent {
         val ticket = UUID.randomUUID().toString()
