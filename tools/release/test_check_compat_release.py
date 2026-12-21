@@ -28,7 +28,7 @@ class CompatReleaseTest(unittest.TestCase):
 
     def test_debug_commands_are_not_allowed_in_any_abi_or_asset(self):
         for folder in ("lib/arm64-v8a", "lib/x86_64", "assets"):
-            for binary in ("compat", "wc", "lua", "vkplot"):
+            for binary in ("compat", "wc", "lua", "vkplot", "musl", "sqlite", "sql", "wlshm"):
                 with self.subTest(folder=folder, binary=binary), self.assertRaisesRegex(ValueError, "INTERNAL_LINUX_BINARY"):
                     self.check({f"{folder}/liborchestella_{binary}.so": b"payload"})
 

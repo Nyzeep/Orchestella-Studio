@@ -139,3 +139,8 @@ foreach(program IN ITEMS compat wc lua)
     target_sources(orchestella_${program} PRIVATE $<TARGET_OBJECTS:compat_seccomp>)
     target_link_options(orchestella_${program} PRIVATE -Wl,--gc-sections)
 endforeach()
+
+# Independent of the three static programs above. Only the SQL app uses
+# dynamic Linux linking. The private Wayland window lives in the Android host.
+include("${CMAKE_CURRENT_LIST_DIR}/sql.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/wayland/wayland.cmake")

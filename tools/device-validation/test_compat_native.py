@@ -1,6 +1,7 @@
 """Exercise the debug ELF targets as a regular user on Linux arm64.
 
-After building all three targets, point ORCHESTELLA_COMPAT_BIN_DIR at their
+After building the compat, wc, lua, musl, sqlite and sql targets, point
+ORCHESTELLA_COMPAT_BIN_DIR at their
 trusted CMake output directory. Use a native kernel or a full arm64 VM with
 seccomp filters enabled. qemu-user cannot install the guest's BPF filters.
 Timings on an emulator are not device evidence.
@@ -15,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 
 BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
@@ -31,6 +33,27 @@ def editor_request(name, source=None):
 
 
 class CompatSourceTest(unittest.TestCase):
+    def test_new_native_sources_carry_the_project_license(self):
+        cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
+        for name in ("compat_loader.c", "compat_sql.c", "wayland/wlshm.cpp"):
+            with self.subTest(name=name):
+                self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later",
+                              (cpp / name).read_text(encoding="utf-8").splitlines()[0])
+
+    def test_sqlite_amalgamation_matches_upstream_release_and_license(self):
+        cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
+        name = "sqlite-amalgamation-3550000"
+        path = cpp / "third_party" / (name + ".zip")
+        # SQLite's download page publishes SHA3-256 for this source distribution.
+        digest = "d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214"
+        self.assertEqual(hashlib.sha3_256(path.read_bytes()).hexdigest(), digest)
+        with zipfile.ZipFile(path) as archive:
+            self.assertEqual(sorted(archive.namelist()), [
+                name + suffix for suffix in ("/", "/shell.c", "/sqlite3.c", "/sqlite3.h", "/sqlite3ext.h")
+            ])
+            self.assertIn(b"disclaims copyright", archive.read(name + "/sqlite3.c")[:2048])
+        self.assertIn(digest, (cpp / "sql.cmake").read_text(encoding="utf-8"))
+
     def test_pinned_source_archives(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
         cmake = (cpp / "userland.cmake").read_text(encoding="utf-8")
@@ -51,6 +74,43 @@ class CompatSourceTest(unittest.TestCase):
                     if member.isfile():
                         header = archive.extractfile(member).read(4)
                         self.assertFalse(header.startswith((b"\x7fELF", b"MZ")))
+
+
+@unittest.skipUnless(BIN_DIR, "needs local arm64 ELF targets")
+class CompatDynamicElfTest(unittest.TestCase):
+    def test_exact_dynamic_dependencies_and_installed_notices(self):
+        for name, soname, needed in (
+                ("musl", "libc.so", []),
+                ("sqlite", "liborchestella_sqlite.so", ["libc.so"]),
+                ("sql", "liborchestella_sql.so", ["liborchestella_sqlite.so", "libc.so"])):
+            elf = (Path(BIN_DIR) / f"liborchestella_{name}.so").read_bytes()
+            self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
+            self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))
+            entry, offset = struct.unpack_from("<QQ", elf, 24)
+            self.assertEqual(entry != 0, name != "sqlite")
+            stride, count = struct.unpack_from("<HH", elf, 54)
+            segments = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * stride) for i in range(count)]
+            for segment in segments:
+                self.assertNotEqual(segment[0], 3)  # explicit musl launch, never Android PT_INTERP
+                if segment[0] == 1:
+                    self.assertGreaterEqual(segment[7], 16384)
+                    self.assertNotEqual(segment[1] & 3, 3)
+            dynamic = next(p for p in segments if p[0] == 2)
+            records = list(struct.iter_unpack("<QQ", elf[dynamic[2]:dynamic[2] + dynamic[5]]))
+            tags = dict(records)
+            self.assertFalse(tags.keys() & {15, 22, 29})  # no RPATH, TEXTREL or RUNPATH
+            load = next(p for p in segments if p[0] == 1 and p[3] <= tags[5] < p[3] + p[5])
+            table = load[2] + tags[5] - load[3]
+
+            def string(index):
+                return elf[table + index:elf.index(b"\0", table + index)].decode()
+
+            self.assertEqual(string(tags[14]), soname)
+            self.assertCountEqual([string(value) for tag, value in records if tag == 1], needed)
+            if name == "sql":
+                for notice in (b"www.sqlite.org/copyright.html", b"Public domain", b"Rich Felker",
+                               b"Arm Limited", b"Sun Microsystems", b"Permission is hereby granted"):
+                    self.assertIn(notice, elf)
 
 
 @unittest.skipUnless(BIN_DIR and sys.platform == "linux", "needs local arm64 debug ELF targets on Linux")
@@ -129,6 +189,22 @@ class CompatNativeTest(unittest.TestCase):
         self.assertIn(b"openat/execve/PROT_EXEC denied", checks[0][2])
         self.assertEqual(checks[1][2], b"3\n")
 
+    def test_sql_runs_only_the_fixed_dynamic_program_and_restricts_before_input(self):
+        loader = self.bin / "liborchestella_musl.so"
+        ready = b"restricted-v1\n"
+        self.assertEqual(self.run_binary(loader, "sql", data=b"select sqlite_version(),6*7"),
+                         ready + b"3.55.0|42\n")
+        for invalid in ((), ("--list", "sql"), (str(self.lua),), ("sql", "other")):
+            self.assertEqual(self.run_binary(loader, *invalid, rc=122), b"")
+        injected = subprocess.run([loader, "sql"], input=b"select 1", cwd=self.base, timeout=10,
+                                  env={"LD_PRELOAD": "missing.so"}, capture_output=True)
+        self.assertEqual((injected.returncode, injected.stdout), (122, b""))
+        self.assertIn(b"SQLite 3.55.0", self.run_binary(loader, "sql", data=b"--license"))
+        self.assertIn(b"64 KiB", self.run_binary(loader, "sql", data=b"select hex(zeroblob(65536))", rc=1))
+        for sql in (b"attach 'leaked' as x", b"select load_extension('x')", b".shell pwd"):
+            self.assertTrue(self.run_binary(loader, "sql", data=sql, rc=1).startswith(ready))
+        self.assertFalse((self.base / "leaked").exists())
+
     def test_tools_self_check_before_reading_and_no_fallback_if_filter_install_is_denied(self):
         import ctypes
 
@@ -155,7 +231,8 @@ class CompatNativeTest(unittest.TestCase):
             if prctl(38, 1, 0, 0, 0) or prctl(22, 2, ctypes.byref(program), 0, 0):
                 os._exit(90)
 
-        for command in ([self.wc], [self.lua, "-e", "print(42)"], [self.shell]):
+        for command in ([self.wc], [self.lua, "-e", "print(42)"], [self.shell],
+                        [self.bin / "liborchestella_musl.so", "sql"]):
             proc = subprocess.run(command, cwd=self.base, input=request(b"touch leaked"), env={},
                                   stdout=subprocess.PIPE, preexec_fn=deny_filter, timeout=10)
             if command[0] == self.shell:
