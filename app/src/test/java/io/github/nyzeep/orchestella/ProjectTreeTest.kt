@@ -131,6 +131,10 @@ class ProjectTreeTest {
         assertNull(addedName)
         folder.create(path, bytes)
         assertArrayEquals(bytes, folder.open(path).use { it.readBytes() })
+        assertEquals("70001", folder.mountedRead(path, null, 0).readBytes().decodeToString())
+        assertArrayEquals(bytes.copyOfRange(69998, 70001), folder.mountedRead(path, 69998, 100).readBytes())
+        assertArrayEquals(byteArrayOf(), folder.mountedRead(path, Long.MAX_VALUE, 16).readBytes())
+        assertThrows(IOException::class.java) { folder.mountedRead(path, -1, 1) }
         assertThrows(FileAlreadyExistsException::class.java) { folder.create(path, byteArrayOf()) }
         assertEquals(1, writes)
         assertEquals("one", source.readText())

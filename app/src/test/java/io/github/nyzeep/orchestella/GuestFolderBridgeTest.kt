@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.nio.file.FileAlreadyExistsException
 import java.security.MessageDigest
@@ -117,7 +118,11 @@ class GuestFolderBridgeTest {
         val exec = Executors.newSingleThreadExecutor()
         try {
             val bridge = GuestFolderBridge(child.inputStream, child.outputStream) {}
-            val command = bridge.start()
+            val mount = System.getenv("ORCHESTELLA_TEST_PHONE_MOUNT") == "1"
+            val adapter = if (mount) listOf("app/src/main/assets", "src/main/assets")
+                .map { File(it, "phone_mount.py") }.first { it.isFile }.readText() else ""
+            val command = bridge.start(adapter, writing = true)
+            assertEquals(mount, bridge.mountPoint != null)
             val bytes = ByteArray(9 * 1024 * 1024 + 7) { it.toByte() }
             val reads = AtomicInteger()
             val created = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()
@@ -125,6 +130,13 @@ class GuestFolderBridgeTest {
                 try {
                     bridge.serve({ path, data ->
                         if (created.putIfAbsent(path, data) != null) throw FileAlreadyExistsException(path)
+                    }, { path, offset, count ->
+                        val data = created[path] ?: throw FileNotFoundException()
+                        if (offset == null) data.size.toString().byteInputStream()
+                        else {
+                            val pos = minOf(offset, data.size.toLong()).toInt()
+                            data.inputStream(pos, minOf(data.size - pos, count))
+                        }
                     }) { list, path ->
                         when {
                             path in created.keys -> created.getValue(path).inputStream()
@@ -168,9 +180,28 @@ class GuestFolderBridgeTest {
             assertEquals(setOf(name, "empty"), created.keys.toSet())
             assertArrayEquals(data, run(true, "cat", name))
             assertArrayEquals(byteArrayOf(), run(true, "cat", "empty"))
+            bridge.mountPoint?.let { point ->
+                val sample = data.copyOf(146513)
+                put("sample", sample, true)
+                fun tool(success: Boolean, vararg args: String): ByteArray {
+                    val proc = ProcessBuilder(*args).directory(File(point)).start()
+                    val output = proc.inputStream.readBytes()
+                    assertEquals(proc.errorStream.bufferedReader().readText(), success, proc.waitFor() == 0)
+                    return output
+                }
+                assertArrayEquals(sample, tool(true, "cat", "sample"))
+                tool(true, "cp", "sample", "copied")
+                assertArrayEquals(sample, run(true, "cat", "copied"))
+                tool(false, "sh", "-c", "echo BAD > copied")
+                tool(false, "rm", "copied")
+                assertArrayEquals(sample, tool(true, "cat", "copied"))
+            }
             child.outputStream.close()
             if (!child.waitFor(2, TimeUnit.SECONDS)) child.destroy()
             service.get(6, TimeUnit.SECONDS)
+            bridge.mountPoint?.let { point ->
+                assertFalse(File("/proc/self/mountinfo").readText().contains(" $point "))
+            }
         } finally {
             child.destroyForcibly()
             exec.shutdownNow()

@@ -41,6 +41,7 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
     private inner class Session(val target: ProjectTarget, val uri: Uri, val canCreate: Boolean) {
         @Volatile var open = true
         @Volatile var command: String? = null
+        @Volatile var mount: String? = null
         @Volatile var writing = false
         val folder = PhoneFolder(activity.contentResolver, uri, ::checkWrite, ::check)
         fun check() {
@@ -203,7 +204,7 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
             "禁止覆盖、删除。更新已有文件请用项目比较与备份同步。写入中断可能留下不完整的新文件。" else "。"
         host.show(OeDialogSpec(if (writing) "允许当前实例读取和新建？" else "允许当前实例只读访问？",
             "实例中同一账号的程序可读取「$name」及子目录中的非隐藏文件" + scope +
-                "需要 Python 3。离开终端、切换会话或 30 分钟后断开。",
+                "需要 Python 3。支持 FUSE 时会挂载临时目录。离开终端、切换会话或 30 分钟后断开。",
             positive = OeDialogAction(if (writing) "允许新建" else "开始只读共享") { start(s, writing) },
             negative = OeDialogAction("返回") { browse(s, "", 0) }, modal = true))
     }
@@ -232,10 +233,12 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
                     val child = s.target.openGuestPort() ?: throw IOException()
                     try {
                         val bridge = GuestFolderBridge(child.terminalOutput(), child.terminalInput(), s::check)
-                        val file = bridge.start()
+                        val adapter = activity.assets.open("phone_mount.py").bufferedReader().use { it.readText() }
+                        val file = bridge.start(adapter, writing)
+                        s.mount = bridge.mountPoint
                         s.command = "python3 -I $file"
                         activity.runOnUiThread { if (session === s) connected(s) }
-                        bridge.serve(if (writing) s.folder::create else null, s.folder::stream)
+                        bridge.serve(if (writing) s.folder::create else null, s.folder::mountedRead, s.folder::stream)
                     } finally { child.close() }
                 }
             } catch (cancelled: CancellationException) {
@@ -250,14 +253,18 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
 
     private fun connected(s: Session) {
         val cmd = s.command ?: return
-        val alias = "alias phone='$cmd'"
-        val write = if (s.writing) "\n新建示例（同名会失败）\nphone put new.txt < local.txt\n" else ""
+        val point = s.mount
+        val setup = "alias phone='$cmd'" + if (point != null) "\nexport PHONE_DIR=$point" else ""
+        val read = if (point != null) "ls \"\$PHONE_DIR\"\ncat \"\$PHONE_DIR/README.md\""
+            else "未挂载，使用 phone 命令\nphone ls\nphone cat README.md"
+        val write = if (!s.writing) "" else "\n\n新建示例（同名会失败）\n" +
+            if (point != null) "cp local.txt \"\$PHONE_DIR/new.txt\"" else "phone put new.txt < local.txt"
         host.show(OeDialogSpec(if (s.writing) "终端共享中 · 可新建" else "终端只读共享中",
-            "先在当前终端运行\n$alias\n\n列目录和读取示例\nphone ls\nphone cat README.md\n$write\n" +
-            "再次运行可读取最新内容。返回此菜单可断开，离开终端后自动断开。",
-            positive = OeDialogAction("复制 phone 别名") {
+            "先在当前终端运行\n$setup\n\n$read$write\n\n" +
+            "运行 phone 查看命令。返回此菜单可断开，离开终端后自动断开。",
+            positive = OeDialogAction("复制设置命令") {
                 if (session === s && s.target.current()) {
-                    activity.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("目录", alias))
+                    activity.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("目录", setup))
                     Toast.makeText(activity, "已复制", Toast.LENGTH_SHORT).show()
                 }
             }, neutral = OeDialogAction("返回终端"),
