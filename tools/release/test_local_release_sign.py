@@ -117,6 +117,7 @@ class UmlReleaseProfileTest(unittest.TestCase):
                         root, apk, kernel_source=kernel, upstream_dir=root, candidate_commit="a" * 40,
                         version_name="0.7.0", out_dir=root, guest_agent_source_bundle=kernel,
                     )
+            self.assertIn([sys.executable, "-B", "tools/release/check_compat_release.py", "--apk", str(apk)], calls)
             payload = next(cmd for cmd in calls if cmd[1].endswith("check_uml_payload.py"))
             self.assertIn("--require-full-profile", payload)
             self.assertIn("--pin-source", payload)
