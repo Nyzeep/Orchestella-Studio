@@ -87,6 +87,15 @@ class NestedDesktopTest(unittest.TestCase):
                 session.prepare_profile(Path(temp), env)
             self.assertEqual(old.read_text(encoding="utf-8"), "untouched")
 
+    def test_landscape_profile_fits_two_columns_and_can_change_focus(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cfg = session.prepare_profile(Path(temp), {}).read_text(encoding="utf-8")
+            self.assertIn("default-column-width { proportion 0.5; }", cfg)
+            self.assertIn("Mod+Left { focus-column-left; }", cfg)
+            self.assertIn("Mod+Right { focus-column-right; }", cfg)
+            self.assertIn("Mod+F { maximize-column; }", cfg)
+            self.assertIn("Mod+Shift+F { fullscreen-window; }", cfg)
+
     def test_zink_virtual_name_alone_cannot_distinguish_lavapipe_beyond_the_bridge(self):
         summary = ("GPU0:\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"
                    "\tdeviceName         = Orchestella Virtual Vulkan GPU (Host NDK)\n")
@@ -117,6 +126,8 @@ class NestedDesktopTest(unittest.TestCase):
             probe.return_value = "deviceType = PHYSICAL_DEVICE_TYPE_CPU"
             with self.assertRaises(ValueError):
                 session.check_driver(env, b"quiet")
+            probe.side_effect = FileNotFoundError("vulkaninfo")
+            self.assertIsNone(session.check_driver(env, b"quiet"))
 
     def test_only_smithay_gles_on_wayland_can_confirm_niri_renderer(self):
         trace = ('DEBUG smithay::backend::winit: Winit backend: Wayland\n'
@@ -182,6 +193,22 @@ class NestedDesktopTest(unittest.TestCase):
             for bad in ("", startup.replace("zink", "llvmpipe"), startup + "\nQueuePresent failed vr=-4"):
                 with self.assertRaises(ValueError):
                     session.driver_status(bad, folder, True)
+
+            # A live device receipt can contradict the preflight check. Never
+            # let a CPU-backed bridge or a host-only layer count as a commit.
+            for kind in ("cpu", "other"):
+                with self.assertRaises(ValueError):
+                    session.driver_status(startup + "\n[uml-vk] device=" + kind, folder, False)
+            trace = startup + "\n[uml-vk] device=integrated\n[uml-vk] wayland=flat"
+            self.assertIn("Wayland buffer=flat", session.driver_status(trace, folder, False))
+            self.assertIn("Wayland buffer=unverified", session.driver_status(startup, folder, False))
+            with self.assertRaises(ValueError):
+                session.driver_status(startup, folder, False, require_device=True)
+            self.assertIn("Niri=Zink", session.driver_status(trace, folder, False, require_device=True))
+            trace += "\n[uml-vk] wayland=mixed"
+            self.assertIn("Wayland buffer=mixed", session.driver_status(trace, folder, False))
+            with self.assertRaises(ValueError):
+                session.driver_status(trace + "\n[uml-vk] wayland=failed", folder, True)
 
     @patch.object(session.time, "sleep")
     @patch.object(session.sp, "check_output")

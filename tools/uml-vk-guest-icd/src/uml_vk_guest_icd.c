@@ -120,6 +120,7 @@ struct IcdDevice {
     bool             host_composite_enabled;
     bool             batch_rpc_enabled;
     bool             async_present_enabled;
+    bool             trace_wayland;
     pthread_mutex_t  batch_lock;
     RemBuf           batch_buf;
     uint32_t         batch_count;
@@ -1551,6 +1552,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             rb_init(&dev->batch_buf, 4096u);
             dev->next_local_tpl_id = 1u;
             pthread_mutex_init(&dev->mem_lock, NULL);
+            const char *trace = getenv("ORCHESTELLA_VK_WAYLAND_TRACE");
+            dev->trace_wayland = trace && !strcmp(trace, "1");
+            if (dev->trace_wayland) {
+                VkPhysicalDeviceProperties props = {0};
+                icd_GetPhysicalDeviceProperties(physicalDevice, &props);
+                const char *kind = "other";
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) kind = "integrated";
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) kind = "discrete";
+                if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) kind = "cpu";
+                fprintf(stderr, "[uml-vk] device=%s\n", kind);
+            }
             *pDevice = (VkDevice)dev;
         }
     }
@@ -3879,11 +3891,16 @@ static VkResult wait_rpc(IcdDevice *dev, uint32_t opcode, RemBuf *req,
     if (req->oom || req->len < timeout_pos + sizeof(timeout)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint64_t remaining = timeout;
     uint64_t start = wait_now_ns();
+    bool reported = false;
     for (;;) {
         uint64_t slice = remaining < quantum ? remaining : quantum;
         memcpy(req->data + timeout_pos, &slice, sizeof(slice));
         VkResult vr = icd_dev_rpc(dev, opcode, 0u, req, NULL, NULL);
         if (vr != VK_TIMEOUT || remaining <= quantum) return vr;
+        if (dev->trace_wayland && !reported && wait_now_ns() - start >= 1000000000ull) {
+            fprintf(stderr, "[uml-vk] waiting=%s\n", opcode == OP_WAIT_FOR_FENCES ? "fence" : "semaphore");
+            reported = true;
+        }
         /* Give a runnable submitter a chance even with an unfair mutex. */
         struct timespec pause = {.tv_nsec = 100000};
         nanosleep(&pause, NULL);
