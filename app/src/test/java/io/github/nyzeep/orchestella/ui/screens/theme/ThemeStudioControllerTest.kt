@@ -1,8 +1,10 @@
 package io.github.nyzeep.orchestella.ui.screens.theme
 
-import io.github.nyzeep.orchestella.FakeSharedPreferences
+import io.github.nyzeep.orchestella.flutterbridge.CustomThemeSlotData
+import io.github.nyzeep.orchestella.flutterbridge.GlassModeValue
+import io.github.nyzeep.orchestella.flutterbridge.ThemeModeValue
+import io.github.nyzeep.orchestella.ui.screens.WorkspaceTestPort
 import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
-import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import org.junit.Assert.assertEquals
@@ -11,249 +13,103 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/** Test persisted appearance via the same host API used by Flutter. */
 class ThemeStudioControllerTest {
+    private val port = WorkspaceTestPort()
+    private val controller = port.controller()
 
-    private fun store(prefs: FakeSharedPreferences = FakeSharedPreferences()) = ThemeStore(prefs)
-
-    @Test
-    fun everyPresetAppliesAndReadsBack() {
-        val prefs = FakeSharedPreferences()
-        val controller = ThemeStudioController(ThemeStore(prefs))
+    @Test fun everyPresetRoundTripsAcrossBothSystemModes() {
+        assertEquals(42, ThemeCatalog.all.size)
         for (preset in ThemeCatalog.all) {
-            val state = controller.handle(ThemeStudioEvent.SelectTheme(preset.id))
-            assertEquals("readback id for ${preset.id}", preset.id, state.theme.id)
-            assertEquals(preset, state.theme)
-            assertEquals(preset.id, ThemeStore(prefs).themeId())
-            val expectedMode = if (preset.isFixed) ThemeStore.Mode.FIXED else ThemeStore.Mode.SYSTEM
-            assertEquals("mode for ${preset.id}", expectedMode, state.mode)
+            port.dark = preset.isDark
+            val theme = controller.setThemeId(preset.id).theme
+            assertEquals(preset.id, theme.themeId)
+            assertEquals(preset.id, ThemeStore(port.preferences).themeId())
+            assertEquals(ThemeModeValue.SYSTEM, theme.mode)
+            assertEquals(preset.ansi.map { it.toLong() and 0xffffffffL }, theme.ansiColors)
+            port.dark = !port.dark
+            val resolved = port.controller().getWorkspaceSnapshot().theme
+            assertEquals(ThemeCatalog.resolveForMode(preset.id, port.dark).id, resolved.themeId)
         }
     }
 
-    @Test
-    fun modeSelectionSwapsTheCatalogVariant() {
-        val controller = ThemeStudioController(store())
-        controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.github.id))
-        val light = controller.handle(ThemeStudioEvent.SelectMode(ThemeStore.Mode.LIGHT))
-        assertEquals(ThemeCatalog.githubLight, light.theme)
-        assertEquals(ThemeStore.Mode.LIGHT, light.mode)
-        val dark = controller.handle(ThemeStudioEvent.SelectMode(ThemeStore.Mode.DARK))
-        assertEquals(ThemeCatalog.github, dark.theme)
+    @Test fun pairedPresetsKeepExplicitModeAndDarkOnlyBlackPreference() {
+        controller.setThemeId(ThemeCatalog.github.id)
+        controller.setPureBlack(true)
+        controller.setSurfaceOpacityPercent(65)
+        port.theme.setBackgroundUri("content://test/wallpaper/99")
+        val light = controller.setThemeMode(ThemeModeValue.LIGHT).theme
+        assertEquals(ThemeCatalog.githubLight.id, light.themeId)
+        assertFalse(light.pureBlack)
+        assertTrue(port.theme.uiPureBlack())
+        val dark = controller.setThemeMode(ThemeModeValue.DARK).theme
+        assertEquals(ThemeCatalog.github.id, dark.themeId)
+        assertTrue(dark.pureBlack)
+        assertEquals(65L, dark.surfaceOpacityPercent)
+        assertEquals("content://test/wallpaper/99", dark.backgroundUri)
+        assertNull(controller.clearBackgroundWallpaper().theme.backgroundUri)
     }
 
-    /**
-     * UI-14 + R3: the mascot is a paired family and selecting it from SYSTEM
-     * mode preserves SYSTEM mode instead of pinning LIGHT/DARK or FIXED.
-     */
-    @Test
-    fun selectingMascotLightPreservesSystemMode() {
-        val controller = ThemeStudioController(store())
-        val state = controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.mascotLight.id))
-        assertEquals(ThemeStore.Mode.SYSTEM, state.mode)
-        assertFalse(state.isFixedBrightness)
-        assertEquals(ThemeCatalog.mascotLight, state.theme)
-    }
-
-    @Test
-    fun selectThemeInSystemModePreservesModeWallpaperPureBlackAndSurfaceOpacity() {
-        val prefs = FakeSharedPreferences()
-        val store = ThemeStore(prefs)
-        store.setBackgroundUri("content://test/wallpaper/99")
-        store.setUiPureBlack(true)
-        store.setUiSurfaceOpacityPercent(65)
-        val controller = ThemeStudioController(store)
-
-        val state = controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.github.id))
-        assertEquals(ThemeStore.Mode.SYSTEM, state.mode)
-        assertEquals("content://test/wallpaper/99", state.backgroundUri)
-        assertTrue(state.pureBlack)
-        assertEquals(65, state.surfaceOpacityPercent)
-    }
-
-    @Test
-    fun legacyMascotIdReadsBackAsTheMappedLightVariant() {
-        val prefs = FakeSharedPreferences()
-        prefs.edit().putString(ThemeStore.KEY_THEME_ID, "mascot-lavender")
+    @Test fun legacyMascotResolvesWithoutPinningBrightness() {
+        port.preferences.edit().putString(ThemeStore.KEY_THEME_ID, "mascot-lavender")
             .putString(ThemeStore.KEY_THEME_MODE, ThemeStore.Mode.FIXED.value).apply()
-        val state = ThemeStudioController(ThemeStore(prefs)).read()
-        assertEquals("mascot-light", state.theme.id)
-        assertEquals("the stale fixed pin decays to follow-system for the paired family",
-            ThemeStore.Mode.SYSTEM, state.mode)
-        assertEquals(ThemeCatalog.mascotLight, state.theme)
+        val theme = controller.getWorkspaceSnapshot().theme
+        assertEquals(ThemeCatalog.mascotLight.id, theme.themeId)
+        assertEquals(ThemeModeValue.SYSTEM, theme.mode)
+        assertEquals(ThemeModeValue.SYSTEM, controller.setThemeId(ThemeCatalog.mascotLight.id).theme.mode)
     }
 
-    @Test
-    fun persistedAppearanceWritesRoundTripThroughThemeStore() {
-        val prefs = FakeSharedPreferences()
-        val controller = ThemeStudioController(ThemeStore(prefs))
-
+    @Test fun persistedAppearanceReachesFreshWorkspaceAndTerminal() {
+        assertEquals(-1L, controller.getWorkspaceSnapshot().theme.cornerRadiusDp)
         for (corner in ThemeStudioSpec.cornerOptions) {
-            assertEquals(corner, controller.handle(ThemeStudioEvent.SetCornerDp(corner)).cornerDp)
+            assertEquals(corner.toLong(), controller.setCornerRadiusDp(corner.toLong()).theme.cornerRadiusDp)
         }
-        val scaled = controller.handle(ThemeStudioEvent.SetTextScalePercent(130))
-        assertEquals(OeTextScaleMode.Custom, scaled.textScaleMode)
-        assertEquals(130, scaled.textScalePercent)
-        assertEquals(1.3f, scaled.appTextScale, 0.0001f)
-
-        val opacity = controller.handle(ThemeStudioEvent.SetSurfaceOpacity(55))
-        assertEquals(55, opacity.surfaceOpacityPercent)
-
-        val font = controller.handle(ThemeStudioEvent.SetTerminalFontSizeSp(22))
-        assertEquals(22, font.terminalFontSizeSp)
-        assertEquals(22, ThemeStore(prefs).terminalFontSizeSp())
-
-        val spacing = controller.handle(ThemeStudioEvent.SetTerminalLetterSpacing(0.20f))
-        assertEquals(0.20f, spacing.terminalLetterSpacingEm, 0.0001f)
-        val line = controller.handle(ThemeStudioEvent.SetTerminalLineSpacing(8f))
-        assertEquals(8f, line.terminalLineSpacingPx, 0.0001f)
-
-        val accent = controller.handle(ThemeStudioEvent.SetCustomAccent(0xFF123456.toInt()))
-        assertEquals(0xFF123456.toInt(), accent.customAccent)
-        assertEquals(0xFF123456.toInt(), accent.theme.primary)
+        port.theme.setTextScale(OeTextScaleMode.Custom, 130)
+        port.theme.setTerminalFontSizeSp(22)
+        port.theme.setTerminalLetterSpacingEm(.2f)
+        port.theme.setTerminalLineSpacingPx(8f)
+        port.theme.setUiNavStyle("fixed")
+        controller.setGlassMode(GlassModeValue.ALWAYS)
+        controller.setFontChoice("mono")
+        controller.setCursorBlink(false)
+        controller.setTerminalScrimAlpha(128)
+        controller.setCustomAccent(0xFF123456)
+        val theme = port.controller().getWorkspaceSnapshot().theme
+        assertEquals("custom", theme.textScaleMode)
+        assertEquals(130L, theme.textScalePercent)
+        assertEquals(22L, theme.terminalFontSizeSp)
+        assertEquals(.2, requireNotNull(theme.terminalLetterSpacingEm), .0001)
+        assertEquals(8.0, requireNotNull(theme.terminalLineSpacingPx), .0001)
+        assertEquals("fixed", theme.navStyle)
+        assertEquals(GlassModeValue.ALWAYS, theme.glassMode)
+        assertEquals("mono", theme.fontChoice)
+        assertFalse(theme.cursorBlink)
+        assertFalse(port.settings.isTerminalCursorBlinkEnabled)
+        assertEquals(128L, theme.terminalScrimAlpha)
+        assertEquals(0xFF123456, theme.customAccentArgb)
+        port.theme.setTextScaleMode(OeTextScaleMode.FollowSystem)
+        assertEquals("follow_system", controller.refreshWorkspace().theme.textScaleMode)
+        assertEquals(1f, port.theme.textScaleFactor(), .0001f)
     }
 
-    @Test
-    fun followSystemTextScaleRestoresTheMultiplier() {
-        val controller = ThemeStudioController(store())
-        controller.handle(ThemeStudioEvent.SetTextScalePercent(130))
-        val state = controller.handle(ThemeStudioEvent.SetTextScaleMode(OeTextScaleMode.FollowSystem))
-        assertEquals(1f, state.appTextScale, 0.0001f)
+    @Test fun unsupportedFontCannotPersistAFileName() {
+        controller.setFontChoice("inter.ttf")
+        assertEquals("system", port.controller().getWorkspaceSnapshot().theme.fontChoice)
+        assertFalse(port.preferences.all.containsValue("inter.ttf"))
     }
 
-    @Test
-    fun customSlotSaveAndApplyUsesTheExistingSlotSetter() {
-        val prefs = FakeSharedPreferences()
-        val controller = ThemeStudioController(ThemeStore(prefs))
-        val slot = CustomThemeSlot(
-            name = "Ocean",
-            isDark = true,
-            background = 0xFF001018.toInt(),
-            surface = 0xFF002030.toInt(),
-            primary = 0xFF55CCFF.toInt(),
-            accent = 0xFF88DDFF.toInt(),
-            text = 0xFFEAF8FF.toInt(),
-            textDim = 0xFF9AB8C8.toInt(),
-            terminalBackground = 0xFF00080C.toInt(),
-            terminalForeground = 0xFFEAF8FF.toInt(),
+    @Test fun savingAndClearingAnActiveCustomSlotRestoresTheDefault() {
+        val slot = CustomThemeSlotData(
+            1, "Ocean", true, 0xFF001018, 0xFF002030, 0xFF55CCFF, 0xFF88DDFF,
+            0xFFEAF8FF, 0xFF9AB8C8, 0xFF00080C, 0xFFEAF8FF,
         )
-        val state = controller.handle(ThemeStudioEvent.SaveCustomSlot(1, slot, apply = true))
-        assertEquals(slot, ThemeStore(prefs).customSlot(1))
-        assertEquals("custom:2", state.theme.id)
-        assertEquals("Ocean", state.theme.displayName)
-        assertEquals(ThemeStore.Mode.DARK, state.mode)
-    }
-
-    /**
-     * UI3-13: the four presentation events persist through ThemeStore, so the
-     * rendered state and a fresh controller over the same preference file (the
-     * "leave the page and come back" path) agree on all four.
-     */
-    @Test
-    fun fourPresentationEventsRoundTripThroughTheStore() {
-        val prefs = FakeSharedPreferences()
-        val controller = ThemeStudioController(ThemeStore(prefs))
-        controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.constructivistWorkstation.id))
-
-        assertTrue(controller.handle(ThemeStudioEvent.SetPureBlack(true)).pureBlack)
-        assertEquals(
-            GlassOption.Ultra,
-            controller.handle(ThemeStudioEvent.SetGlass(GlassOption.Ultra)).glass,
-        )
-        assertEquals(
-            NavStyleOption.Fixed,
-            controller.handle(ThemeStudioEvent.SetNavStyle(NavStyleOption.Fixed)).navStyle,
-        )
-        assertEquals(
-            FontChoice.Mono,
-            controller.handle(ThemeStudioEvent.SetFontChoice(FontChoice.Mono)).fontChoice,
-        )
-
-        val reentered = ThemeStudioController(ThemeStore(prefs)).read()
-        assertTrue(reentered.pureBlack)
-        assertEquals(GlassOption.Ultra, reentered.glass)
-        assertEquals(NavStyleOption.Fixed, reentered.navStyle)
-        assertEquals(FontChoice.Mono, reentered.fontChoice)
-    }
-
-    @Test
-    fun lightThemeReadDropsPureBlackWhileTheStoreRetainsTheChoice() {
-        val prefs = FakeSharedPreferences()
-        val controller = ThemeStudioController(ThemeStore(prefs))
-        controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.constructivistWorkstation.id))
-        assertTrue(controller.handle(ThemeStudioEvent.SetPureBlack(true)).pureBlack)
-        val light = controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.constructivistWorkstationLight.id))
-        assertFalse("light palettes must not render pure black", light.pureBlack)
-        assertTrue("the stored choice survives a temporary light palette", ThemeStore(prefs).uiPureBlack())
-        assertTrue(
-            "returning to a dark palette restores the stored choice",
-            controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.constructivistWorkstation.id)).pureBlack,
-        )
-    }
-
-    @Test
-    fun readStartsFromTheStoreInsteadOfControllerMemory() {
-        val prefs = FakeSharedPreferences()
-        val store = ThemeStore(prefs)
-        store.setUiPureBlack(true)
-        store.setUiGlassLevel("standard")
-        store.setUiNavStyle("fixed")
-        store.setUiFontChoice("mono")
-        val controller = ThemeStudioController(store)
-        controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.constructivistWorkstation.id))
-        val state = controller.read()
-        assertTrue(state.pureBlack)
-        assertEquals(GlassOption.Standard, state.glass)
-        assertEquals(NavStyleOption.Fixed, state.navStyle)
-        assertEquals(FontChoice.Mono, state.fontChoice)
-    }
-
-    @Test
-    fun importedFontLabelStaysPageMemoryAndCannotPersistAFont() {
-        val prefs = FakeSharedPreferences()
-        val controller = ThemeStudioController(ThemeStore(prefs))
-        controller.handle(ThemeStudioEvent.SelectTheme(ThemeCatalog.constructivistWorkstation.id))
-        val before = prefs.all.keys.toSet()
-
-        // The Imported row is disabled until font import ships (暂不支持导入字体),
-        // so production UI cannot reach these events; they stay spec-compatible
-        // and memory-only, and no unloadable font is ever written to the file.
-        val labeled = controller.handle(ThemeStudioEvent.SetImportedFontLabel("inter.ttf"))
-        assertEquals("inter.ttf", labeled.importedFontLabel)
-        assertEquals(FontChoice.System, labeled.fontChoice)
-        val rejected = controller.handle(ThemeStudioEvent.SetFontChoice(FontChoice.Imported))
-        assertEquals(FontChoice.System, rejected.fontChoice)
-
-        assertEquals("no font preference may appear in the file", before, prefs.all.keys.toSet())
-        val reentered = ThemeStudioController(ThemeStore(prefs)).read()
-        assertNull(reentered.importedFontLabel)
-        assertEquals(FontChoice.System, reentered.fontChoice)
-    }
-
-    @Test
-    fun wallpaperAndTerminalPathsClearThroughTheExistingSetters() {
-        val prefs = FakeSharedPreferences()
-        val store = ThemeStore(prefs)
-        store.setBackgroundUri("content://test/wall")
-        store.setTerminalBackgroundUri("content://test/term")
-        val controller = ThemeStudioController(store)
-        controller.handle(ThemeStudioEvent.ClearBackground)
-        assertNull(store.backgroundUri())
-        controller.handle(ThemeStudioEvent.ClearTerminalBackground)
-        assertNull(store.terminalBackgroundUri())
-    }
-
-    @Test
-    fun cursorBlinkGoesThroughTheExistingSettingsPort() {
-        var blinkEnabled = true
-        val port = object : CursorBlinkPort {
-            override fun read(): Boolean = blinkEnabled
-            override fun write(enabled: Boolean) {
-                blinkEnabled = enabled
-            }
-        }
-        val controller = ThemeStudioController(store(), port)
-        assertTrue(controller.read().cursorBlink)
-        val off = controller.handle(ThemeStudioEvent.SetCursorBlink(false))
-        assertFalse(off.cursorBlink)
-        assertFalse(blinkEnabled)
+        val saved = controller.saveCustomSlot(slot, true).theme
+        assertEquals(slot, saved.customSlots[1])
+        assertEquals("custom:2", saved.themeId)
+        assertEquals("Ocean", ThemeStore(port.preferences).customSlot(1)?.name)
+        assertEquals(ThemeModeValue.DARK, saved.mode)
+        val reset = controller.clearCustomSlot(1).theme
+        assertNull(reset.customSlots[1])
+        assertEquals(ThemeCatalog.default.id, port.theme.themeId())
     }
 }

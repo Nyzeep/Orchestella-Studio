@@ -11,7 +11,7 @@ import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/** Decoded terminal background for the Theme Studio preview. */
+/** The standalone terminal decodes its user-selected wallpaper off the UI thread. */
 internal sealed interface TerminalBackgroundState {
     /** No image chosen: the view keeps the theme's solid terminal color. */
     data object None : TerminalBackgroundState
