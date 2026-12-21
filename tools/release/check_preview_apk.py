@@ -27,7 +27,9 @@ GUARDED = {
     ("receiver", "androidx.profileinstaller.ProfileInstallReceiver"): "android.permission.DUMP",
 }
 ABI = "lib/arm64-v8a/"
-TOOLS = {f"liborchestella_{name}.so" for name in ("compat", "wc", "lua", "vkplot")}
+TOOLS = {f"liborchestella_{name}.so" for name in (
+    "compat", "wc", "lua", "vkplot", "musl", "sqlite", "sql", "wlshm",
+)}
 REQUIRED = TOOLS | {"libapp.so", "libflutter.so", "libdroidlayer_qemu.so", "libuml_kernel.so"}
 INTERNAL = {"libuml_kernel_full.so", "libuml_stub_full.so", "libuml_vk_host.so", "libvulkan_orchestella.so"}
 BLOCKED = {"MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "REQUEST_INSTALL_PACKAGES",
@@ -108,6 +110,11 @@ def check(archive):
     # A packaging sanity check only. The target runs active restriction probes too.
     require(b"seccomp-v1 broker interpreter lua wc" in archive.read(ABI + "liborchestella_compat.so"),
             "MISSING_RESTRICTION_PROTOCOL")
+    sql = archive.read(ABI + "liborchestella_sql.so")
+    require(all(marker in sql for marker in (
+        b"restricted-v1\n", b"liborchestella_sqlite.so", b"Public domain",
+        b"www.sqlite.org/copyright.html", b"Rich Felker",
+    )), "SQL_PAYLOAD")
 
 
 def main():

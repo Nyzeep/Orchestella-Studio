@@ -144,6 +144,17 @@ class CompatLineEditorTest {
         assertEquals(CompatLineEditor.Viewer, send("\r"))
     }
 
+    @Test fun waylandAndSqlAreCompletedAsSeparateTerminalCommands() {
+        send("wlv")
+        send("\t")
+        checkLine("wlview")
+        assertEquals(Submit("wlview"), send("\r"))
+        send("sq")
+        send("\t")
+        checkLine("sql ")
+        assertEquals(Submit("sql select 6*7"), send("select 6*7\r"))
+    }
+
     @Test fun clipboardAndBracketedPasteInsertTextOnly() {
         assertEquals(Edit, editor.paste("lua -e 'print(1)'"))
         assertEquals(Edit, send("\u001b[200~ | wc -l\u001b[201~"))

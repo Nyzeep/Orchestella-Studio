@@ -111,7 +111,7 @@ internal class CompatLineEditor {
         if (cursor != text.length || text.isBlank()) return Edit
         val prefix = text.trimStart()
         val match = COMMANDS.singleOrNull { it.startsWith(prefix) } ?: return Edit
-        return paste(match.substring(prefix.length) + if (match == "vkview") "" else " ")
+        return paste(match.substring(prefix.length) + if (match == "vkview" || match == "wlview") "" else " ")
     }
 
     private fun recall(step: Int): Event {
@@ -167,6 +167,6 @@ internal class CompatLineEditor {
         const val PASTE_END = "\u001b[201~"
         val COMMANDS = listOf("help", "pwd", "cd", "ls", "mkdir", "cat", "echo", "wc", "id", "uname",
             "bench", "lua", "edit", "exit", "clear", "vkview", "grep", "cut", "sort", "uniq", "head", "tail",
-            "touch", "cp", "mv", "rm", "rmdir", "sh", "printf", "files", "projects")
+            "touch", "cp", "mv", "rm", "rmdir", "sh", "printf", "files", "projects", "sql", "wlview")
     }
 }

@@ -29,6 +29,7 @@ data class CompatResult(
 class CompatSession(context: Context) : Closeable {
     private val app = context.applicationContext
     private val process = AtomicReference<Process?>()
+    private val sqlProcess = AtomicReference<Process?>()
     private val closed = AtomicBoolean()
     private var cwd = "/home"
 
@@ -113,7 +114,80 @@ class CompatSession(context: Context) : Closeable {
         val startNs = System.nanoTime()
         val bytes = CompatProtocol.encode(command)
             ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
+        val line = command.trim()
+        if (line == "sql" || line.startsWith("sql ") || line.startsWith("sql\t")) {
+            if (closed.get() || !child.isAlive) throw IOException("No active session")
+            val argument = line.drop(3).trimStart()
+            val source = when {
+                argument.isEmpty() -> "select 'SQLite ' || sqlite_version(), 6*7"
+                argument.startsWith('<') -> {
+                    val path = CompatScript.resolvePath(argument.drop(1), cwd)
+                        ?: return CompatResult(2, "请输入 /home 或 /tmp 下的 SQL 文件名。", 0, cwd)
+                    val file = editFile(path)
+                    if (file.exitCode != 0) return file.copy(output = "无法读取 SQL 文件，请检查文件名和内容。")
+                    file.output
+                }
+                else -> argument
+            }
+            return runSql(source, startNs)
+        }
         return exchange(child, bytes, startNs).text()
+    }
+
+    // The broker's inherited filter prohibits loading DSOs. This separate,
+    // fixed APK entry has no path or argument supplied by the interpreter.
+    // It gets a single bounded batch only after the live restriction probes.
+    private fun runSql(source: String, started: Long): CompatResult {
+        fun result(code: Int, text: String) = CompatResult(code, text, (System.nanoTime() - started) / 1000, cwd)
+        val data = CompatScript.sourceBytes(source)?.takeIf { it.isNotEmpty() }
+            ?: return result(2, "请输入最多 64 KiB 的 SQL。")
+        val unavailable = "无法确认动态库或运行限制，本次 SQL 未执行。"
+        val loader = CompatLaunchPolicy.sqlLoader(app) ?: return result(122, unavailable)
+        val child = try {
+            ProcessBuilder(loader.absolutePath, "sql").directory(loader.parentFile)
+                .apply { environment().clear() }.start()
+        } catch (_: IOException) {
+            return result(122, unavailable)
+        } catch (_: SecurityException) {
+            return result(122, unavailable)
+        }
+        sqlProcess.set(child)
+        val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
+        var restricted = false
+        try {
+            if (closed.get()) throw IOException("Session closed")
+            val input = DataInputStream(child.inputStream)
+            val marker = "restricted-v1\n".toByteArray()
+            val header = ByteArray(marker.size)
+            input.readFully(header)
+            if (!marker.contentEquals(header)) return result(122, unavailable)
+            restricted = true
+            child.outputStream.use { it.write(data) }
+            val bytes = ByteArray(CompatScript.MAX_BYTES + 1)
+            var size = 0
+            while (size < bytes.size) {
+                val n = input.read(bytes, size, bytes.size - size)
+                if (n < 0) break
+                size += n
+            }
+            if (size == bytes.size) return result(1, "SQL 输出超过 64 KiB。")
+            val code = child.waitFor()
+            if (code !in 0..2) return result(124, "SQL 执行中断或超时。")
+            return result(code, String(bytes, 0, size, Charsets.UTF_8).removeSuffix("\n"))
+        } catch (_: IOException) {
+            return if (restricted) result(1, "SQL 执行中断。") else result(122, unavailable)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return result(124, "SQL 执行中断。")
+        } finally {
+            timeout.cancel(false)
+            sqlProcess.compareAndSet(child, null)
+            child.destroyForcibly()
+            // A broken pipe here must not disconnect the independent workspace.
+            for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
+                try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
+            }
+        }
     }
 
     private fun exchange(
@@ -155,6 +229,7 @@ class CompatSession(context: Context) : Closeable {
 
     override fun close() {
         closed.set(true)
+        sqlProcess.getAndSet(null)?.destroyForcibly()
         process.getAndSet(null)?.destroyForcibly()
     }
 

@@ -37,6 +37,8 @@ class CompatScriptTest {
         assertEquals(path, CompatScript.resolvePath("'../hello world.lua'", cwd))
         assertEquals("lua '$path'", CompatScript.runCommand(path))
         assertEquals("sh '/tmp/report.sh'", CompatScript.runCommand("/tmp/report.sh"))
+        assertEquals("sql < '/tmp/my data.sql'", CompatScript.runCommand("/tmp/my data.sql"))
+        assertNull(CompatScript.runCommand("/etc/unsafe.sql"))
         assertEquals("/tmp/work/文本", CompatScript.resolvePath("文本", cwd))
         assertNull(CompatScript.runCommand("/tmp/readme.txt"))
         for (name in listOf("/etc/x", "/tmp/", "/tmp", ".", "..", "../..", "../../../tmp/a",

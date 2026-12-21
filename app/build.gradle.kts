@@ -642,7 +642,7 @@ android {
                 val entries = listOf(
                     "CompatConsoleActivity", "CompatFileDialog", "CompatFiles", "CompatLineEditor",
                     "CompatProjectTarget", "CompatScript", "CompatSession", "CompatTerminalBuffer",
-                    "CompatVulkanActivity", "VulkanPlot", "VulkanSeries",
+                    "CompatVulkanActivity", "VulkanPlot", "VulkanSeries", "CompatWayland",
                 )
                 for (entry in entries) include("io/github/nyzeep/orchestella/compat/$entry.kt")
             }
