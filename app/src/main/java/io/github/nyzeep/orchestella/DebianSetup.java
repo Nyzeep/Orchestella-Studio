@@ -1,0 +1,307 @@
+package io.github.nyzeep.orchestella;
+
+import static java.nio.charset.StandardCharsets.US_ASCII;
+
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.function.BooleanSupplier;
+
+/** One operation on a fresh, launch-bound private PTY. No guest text is displayed or replayed. */
+final class DebianSetup {
+    enum Profile {
+        DEVELOPMENT(List.of("git", "python3", "python3-venv", "nano"), """
+                probe git --version
+                probe python3 -ISB -c 'import sys; sys.exit(sys.version_info.major != 3)'
+                probe python3 -ISB -c 'import venv,ensurepip; ensurepip.version()'
+                editor() { nano --version || vim --version || vi --version; }
+                probe editor
+                """),
+        SERVER(List.of("python3", "curl", "iproute2"), """
+                probe python3 -ISB -c 'import http.server,sqlite3; sqlite3.connect(":memory:").execute("SELECT 1")'
+                probe curl --version
+                probe ss -V
+                """);
+
+        final List<String> packages;
+        final String probes;
+
+        Profile(List<String> packages, String probes) {
+            this.packages = packages;
+            this.probes = probes;
+        }
+    }
+
+    enum Api { UP, CLOSED, OTHER, UNKNOWN }
+
+    static final class Report {
+        final Profile profile;
+        final long freeMiB;
+        final List<String> missing;
+        final long downloadBytes;
+        final Api api;
+        final boolean dockerActive;
+        final boolean sshActive;
+
+        private Report(Profile profile, long freeMiB, List<String> missing, long downloadBytes, String services) {
+            this.profile = profile;
+            this.freeMiB = freeMiB;
+            this.missing = List.copyOf(missing);
+            this.downloadBytes = downloadBytes;
+            String[] fields = services.split(" ");
+            api = Api.valueOf(fields[1]);
+            dockerActive = fields[2].charAt(0) == '1';
+            sshActive = fields[2].charAt(1) == '1';
+        }
+    }
+
+    static final class Problem extends IOException {
+        Problem(String message) { super(message); }
+    }
+
+    private static final String INVALID = "未收到有效回执。请检查独立终端和实例状态，再重新检测。";
+    private static final String PREPARE = "exec /bin/sh -c 'PATH=/usr/bin:/bin; export PATH; "
+            + "stty -echo -echonl icanon icrnl || exit 1; printf \"\\n%s%s\\n\" OE_ENV: READY; "
+            + "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root "
+            + "DEBIAN_FRONTEND=noninteractive /bin/sh -s 2>/dev/null'\r";
+    private static final String BASE = """
+            reply() { printf 'OE_ENV:%s\\n' "$1"; }
+            fail() { reply "$1"; exit 1; }
+            cd / || fail BASE_ERROR
+            grep -Exq 'ID=(debian|"debian")' /etc/os-release &&
+              grep -Exq 'VERSION_ID=(13|"13")' /etc/os-release || fail DISTRO
+            state=/var/lib/orchestella/provision/state
+            grep -Fxq runtime=uml "$state" && grep -Fxq status=ready "$state" &&
+              grep -Fxq systemd /proc/1/comm && [ ! -e /run/orchestella-provision.lock ] || fail BASE_ERROR
+            probe() { if "$@" </dev/null >/dev/null 2>&1; then bits=$bits'1'; else bits=$bits'0'; fi; }
+            reply "BASE $(df -Pm / | awk 'NR==2 {print $4}')"
+            """;
+    // No proxy, redirects, socket activation of Docker, LAN leases, or user notebook content.
+    private static final String SERVICES = """
+            api=UNKNOWN
+            if [ -x /usr/bin/python3 ]; then
+                timeout 5 python3 -ISB -c '
+            import http.client, json, sys
+            conn = http.client.HTTPConnection("127.0.0.1", 8001, timeout=2)
+            try:
+                conn.connect()
+            except ConnectionRefusedError:
+                sys.exit(2)
+            conn.request("GET", "/health")
+            r = conn.getresponse()
+            if r.status != 200 or json.loads(r.read(129)) != {"status":"ok"}:
+                sys.exit(1)
+            ' </dev/null >/dev/null
+                case $? in 0) api=UP;; 2) api=CLOSED;; *) api=OTHER;; esac
+            fi
+            bits=
+            probe timeout 4 systemctl is-active --quiet docker.service
+            probe timeout 4 systemctl is-active --quiet ssh.service
+            reply "SERVICES $api $bits"
+            """;
+    private static final String CHECK_APT = """
+            [ "$(id -u)" = 0 ] && command -v apt-get >/dev/null || fail AUTH
+            for src in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+                [ -f "$src" ] || continue
+                [ ! -L "$src" ] && [ -r "$src" ] || fail TRUST
+                grep -Eiq '(trusted|allow-insecure|allow-weak|allow-downgrade-to-insecure)[[:space:]]*[:=][[:space:]]*(yes|true|1|on)' "$src"
+                [ "$?" = 1 ] || fail TRUST
+            done
+            apt_step() {
+                error=$1; shift
+                (
+                    trap '' HUP
+                    exec apt-get -o DPkg::Lock::Timeout=30 -o DPkg::Use-Pty=0 -o Acquire::Retries=1 \\
+                        -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 \\
+                        -o Acquire::AllowInsecureRepositories=false -o Acquire::AllowWeakRepositories=false \\
+                        -o Acquire::AllowDowngradeToInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false \\
+                        -o APT::Update::Error-Mode=any "$@"
+                ) </dev/null >/dev/null 2>&1 || fail "$error"
+            }
+            reply SAFE
+            """;
+
+    private final InputStream input;
+    private final OutputStream output;
+    private final BooleanSupplier current;
+
+    DebianSetup(InputStream input, OutputStream output, BooleanSupplier current) {
+        this.input = new BufferedInputStream(input);
+        this.output = output;
+        this.current = current;
+    }
+
+    private long begin() throws IOException {
+        send(PREPARE);
+        int remaining = 16384;
+        while (true) {
+            String banner = line(Math.min(4096, remaining));
+            if ("OE_ENV:READY".equals(banner)) break;
+            remaining -= banner.length() + 1;
+        }
+        return Long.parseLong(request(BASE, "BASE [0-9]{1,12}").substring(5));
+    }
+
+    Report inspect(Profile profile) throws IOException {
+        return report(profile, begin(), detect(profile));
+    }
+
+    private Report report(Profile profile, long freeMiB, List<String> missing) throws IOException {
+        String services = profile == Profile.SERVER
+                ? request(SERVICES, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [01]{2}") : "SERVICES UNKNOWN 00";
+        long bytes = missing.isEmpty() ? 0 : estimate(missing);
+        return new Report(profile, freeMiB, missing, bytes, services);
+    }
+
+    /** Explicit second action only. A changed guest cannot expand the approved package list. */
+    Report install(Report approved) throws IOException {
+        Report now = inspect(approved.profile);
+        if (now.missing.isEmpty()) return now;
+        if (!approved.missing.containsAll(now.missing)) {
+            throw new Problem("所需工具已变化。请重新检测并核对安装清单。");
+        }
+        request(CHECK_APT, "SAFE");
+        boolean cached = now.downloadBytes == 0;
+        if (!cached) request("apt_step INDEX update\nreply UPDATED\n", "UPDATED");
+        request("apt_step INSTALL " + (cached ? "--no-download " : "")
+                + "--yes --no-remove --no-install-recommends install " + String.join(" ", now.missing)
+                + "\nreply INSTALLED\n", "INSTALLED");
+        List<String> missing = detect(now.profile);
+        if (!missing.isEmpty()) {
+            throw new Problem("安装后仍无法使用 " + String.join("、", missing) + "。请检查软件包和剩余空间后重试。");
+        }
+        return report(now.profile, now.freeMiB, missing);
+    }
+
+    private List<String> detect(Profile profile) throws IOException {
+        String tools = request("bits=\n" + profile.probes + "reply \"TOOLS $bits\"\n",
+                "TOOLS [01]{" + profile.packages.size() + "}").substring(6);
+        List<String> absent = new ArrayList<>();
+        for (int i = 0; i < tools.length(); i++) {
+            if (tools.charAt(i) == '0') absent.add(profile.packages.get(i));
+        }
+        return absent;
+    }
+
+    private long estimate(List<String> missing) throws IOException {
+        // Count bytes in APT's local plan. URI, mirror and credential data stay in the guest.
+        String plan = request("set -- " + String.join(" ", missing) + "\n" + """
+                size=unknown
+                if plan=$(apt-get --print-uris --download-only --no-remove --no-install-recommends install "$@" </dev/null); then
+                    size=$(printf '%s\\n' "$plan" | awk '/^\\047/ {n+=$3} END {printf "%.0f", n+0}')
+                fi
+                unset plan
+                reply "PLAN $size"
+                """, "PLAN (unknown|[0-9]{1,12})").substring(5);
+        return plan.equals("unknown") ? -1 : Long.parseLong(plan);
+    }
+
+    // Pin the directory and execute the exact bytes we verified. Never run a project's
+    // run.sh, imports, or a path substituted between verification and the Python launch.
+    private static final String NOTES = """
+            umask 077
+            exec /usr/bin/python3 -ISBu -c '
+            import base64, hashlib, http.server, os, signal, stat, sys
+            def safe(s):
+                return s.st_uid == os.geteuid() and not s.st_mode & 0o022
+            def regular(s):
+                return safe(s) and stat.S_ISREG(s.st_mode) and s.st_nlink == 1
+            def require(ok):
+                if not ok:
+                    print("OE_ENV:UNSAFE")
+                    sys.exit(1)
+            for part in ("/mnt", "exchange", sys.argv[1]):
+                fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW)
+                require(safe(os.fstat(fd)))
+                os.fchdir(fd)
+                os.close(fd)
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                path = "notes.sqlite3" + suffix
+                if os.path.lexists(path):
+                    require(regular(os.lstat(path)))
+            fd = os.open("server.py", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            require(regular(os.fstat(fd)))
+            with os.fdopen(fd, "rb") as f:
+                source = f.read(65537)
+            require(base64.b64encode(hashlib.sha256(source).digest()).decode() == sys.argv[2])
+            sys.argv = ["server.py"]
+            http.server.BaseHTTPRequestHandler.log_message = lambda *args: None
+            signal.signal(signal.SIGHUP, signal.default_int_handler)
+            exec(compile(source, "server.py", "exec"))
+            print("OE_ENV:STOPPED")
+            ' \s""";
+
+    void startNotes(String name, byte[] original) throws IOException {
+        if (!name.matches("notes-api-[0-9a-f]{6}")) throw new Problem("请重新选择便签模板目录。");
+        begin();
+        try {
+            String digest = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(original));
+            send(NOTES + name + " " + digest + "\n");
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new AssertionError(impossible);
+        }
+        String status;
+        try {
+            status = line(128);
+        } catch (Problem noReceipt) {
+            status = "";
+        }
+        checkCurrent();
+        if ("OE_ENV:UNSAFE".equals(status)) throw new Problem("源码已修改或目录不安全。请检查项目后手动运行，或新建便签模板。");
+        if (!"Ready on http://127.0.0.1:8001/health  (Ctrl+C to stop)".equals(status)) {
+            throw new Problem("未能确认启动。请先检测本机服务器，检查 Python、项目目录和实例端口 8001。");
+        }
+    }
+
+    void stopNotes() throws IOException {
+        request("\003", "STOPPED");
+    }
+
+    private void checkCurrent() throws Problem {
+        if (Thread.currentThread().isInterrupted() || !current.getAsBoolean()) {
+            throw new Problem("会话已切换或停止。请返回原实例重新检测。");
+        }
+    }
+
+    // ttyS1 can stop near 4 KiB. Each short, complete stage requires its own acknowledgement.
+    private void send(String script) throws IOException {
+        checkCurrent();
+        byte[] bytes = script.getBytes(US_ASCII);
+        if (bytes.length > 2048) throw new Problem(INVALID);
+        output.write(bytes);
+        output.flush();
+    }
+
+    private String request(String script, String expected) throws IOException {
+        send(script);
+        String line = line(128);
+        checkCurrent();
+        switch (line) {
+            case "OE_ENV:DISTRO" -> throw new Problem("仅支持完整 UML 的 Debian 13。请核对实例发行版。");
+            case "OE_ENV:BASE_ERROR" -> throw new Problem("基础系统尚未就绪。请等待实例初始化完成后重试。");
+            case "OE_ENV:AUTH" -> throw new Problem("安装需要实例内现有的管理员权限和 APT。请检查实例配置。");
+            case "OE_ENV:TRUST" -> throw new Problem("软件源配置无法验证。请先恢复 Debian 的签名源设置。");
+            case "OE_ENV:INDEX" -> throw new Problem("无法刷新并验证软件源索引。请检查实例网络、时间和软件源，再重试。");
+            case "OE_ENV:INSTALL" -> throw new Problem("APT 安装未完成。请检查网络、剩余空间及其他安装任务，再重新检测。");
+        }
+        if (!line.matches("OE_ENV:" + expected)) throw new Problem(INVALID);
+        return line.substring(7);
+    }
+
+    private String line(int limit) throws IOException {
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < limit; i++) {
+            int next = input.read();
+            if (next == -1) break;
+            if (next == '\n') return result.toString();
+            if (next != '\r') result.append((char) next);
+        }
+        throw new Problem(INVALID);
+    }
+}

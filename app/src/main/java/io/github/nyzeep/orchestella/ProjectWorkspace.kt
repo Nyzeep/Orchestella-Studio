@@ -12,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogAction
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogInput
@@ -31,6 +32,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val host get() = OeDialogHost.attach(activity)
     private val phoneFolder = PhoneFolderWorkspace(activity)
     private val peripherals by lazy { UsbWorkspace(activity) }
+    private val setup = DebianWorkspace(activity,
+        lastProject = { store.last(it) },
+        templates = { templates(it, debian = true) },
+        newNotes = { create(it, ProjectTemplates.notes, debian = true) })
     private class Request(val target: ProjectTarget, val export: String?, val destination: String?)
     private var request: Request? = null
     private var job: Job? = null
@@ -56,15 +61,36 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
 
     fun usb(target: ProjectTarget) = peripherals.show(target)
 
+    fun changedInstance() = setup.release()
+
     fun show(target: ProjectTarget) {
+        if (target !is TerminalProjectTarget || target.bound.umlProfile != "full-smp-arm64") {
+            return showOptions(target, debian = false)
+        }
+        activity.lifecycleScope.launch {
+            val debian = runInterruptible(Dispatchers.IO) {
+                runCatching {
+                    val store = InstanceLifecycle.FileStore(activity.filesDir.toPath().resolve("instances"))
+                    val distro = store.load(target.bindingKey).distro()
+                    distro.id() == "debian" && distro.version() == "13"
+                }.getOrDefault(false)
+            }
+            activity.lifecycle.withResumed { if (target.current()) showOptions(target, debian) }
+        }
+    }
+
+    private fun showOptions(target: ProjectTarget, debian: Boolean) {
         if (!target.current()) return message("会话已更换", "请重新打开项目目录。")
         if (request != null || job?.isActive == true) return toast("请先完成当前操作。")
         val link = store.get(target)
         val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (debian && target is TerminalProjectTarget) {
+            actions.add("Debian 13 开发与服务器" to { setup.show(target) })
+        }
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
         actions.add(phoneFolder.label() to { phoneFolder.show(target) })
         actions.add("关联手机项目目录" to { pick(target, null) })
-        actions.add("从开发模板新建" to { templates(target) })
+        actions.add("从开发模板新建" to { templates(target, debian) })
         actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
         if (link != null) actions.add("解除目录关联" to { forget(target, link) })
         val label = link?.let { "已关联 ${target.basePath}/${it.name}。点比较后选择同步方向。" }
@@ -225,24 +251,30 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
     }
 
-    private fun templates(target: ProjectTarget) {
+    private fun templates(target: ProjectTarget, debian: Boolean) {
         val options = ProjectTemplates.available(target.bindingKey == "lite")
         menu("开发模板", "只创建源文件。内容可以先查看，运行命令由你决定。", options.map { starter ->
-            starter.title to {
-                val name = unique(starter.name)
-                confirm(starter.title, starter.help + "\n\n${target.basePath}/$name", "创建项目") {
-                    work(target, "正在创建项目") {
-                        ProjectRules.check(starter.files)
-                        target.publish(name, starter.files)
-                        store.remember(target, name)
-                        val done: () -> Unit = {
-                            created(target, name, "项目已创建", "进入目录后运行 sh run.sh。说明见 README.md。")
-                        }
-                        done
+            starter.title to { create(target, starter, debian) }
+        })
+    }
+
+    private fun create(target: ProjectTarget, starter: ProjectTemplate, debian: Boolean) {
+        val name = unique(starter.name)
+        confirm(starter.title, starter.help + "\n\n${target.basePath}/$name", "创建项目") {
+            work(target, "正在创建项目") {
+                ProjectRules.check(starter.files)
+                target.publish(name, starter.files)
+                store.remember(target, name)
+                val done: () -> Unit = {
+                    if (debian && target is TerminalProjectTarget && starter === ProjectTemplates.notes) {
+                        setup.created(target, name)
+                    } else {
+                        created(target, name, "项目已创建", "进入目录后运行 sh run.sh。说明见 README.md。")
                     }
                 }
+                done
             }
-        })
+        }
     }
 
     private fun unique(prefix: String) = prefix + "-" + UUID.randomUUID().toString().take(6)
