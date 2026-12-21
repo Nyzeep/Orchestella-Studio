@@ -40,6 +40,7 @@ import kotlinx.coroutines.withTimeout
 internal class TerminalFileTarget(private val owner: SessionHolder, private val tab: SessionHolder) {
     internal val instanceId: String = owner.instanceId()
     private val session = owner.rawSession()
+    internal val umlSerial = session is UmlInstanceLauncher.Session
     val generation: String = owner.generation()
     private val hub = session.secondaryTerminals()
     @Volatile var retired = false
@@ -142,8 +143,17 @@ internal class TerminalProjectTarget(internal val bound: TerminalFileTarget) : P
     private fun <T> transfer(action: (TerminalProjectProtocol) -> T): T {
         val child = openPort(transfer = true)
         try {
-            val wire = TerminalProjectProtocol(child.terminalOutput(), child.terminalInput(), ::current)
-            return action(wire).also { checkCurrent() }
+            val wire = TerminalProjectProtocol(child.terminalOutput(), child.terminalInput(), ::current, bound.umlSerial)
+            // Limit silence independently of the overall project deadline. QEMU
+            // can take longer to verify a tree with many entries in the shell.
+            wire.watchStall(if (bound.umlSerial) 30_000L else 90_000L, child::close).use {
+                try {
+                    return action(wire).also { checkCurrent() }
+                } catch (e: IOException) {
+                    if (wire.timedOut()) throw ProjectProblem("项目通道等待超时。请核对 $DIRECTORY 后再试。")
+                    throw e
+                }
+            }
         } catch (e: ProjectProblem) {
             throw e
         } catch (_: IOException) {

@@ -40,9 +40,9 @@ final class TerminalProjectGuest {
                 require(0 <= size <= %MAX_PACKET%, "SIZE")
                 # File values are views into the one verified allocation.
                 packet = memoryview(bytearray(size))
-                for pos in range(0, size, window):
+                for pos in range(0, size, %UPLOAD%):
                     reply("NEXT " + str(pos))
-                    block = packet[pos:pos+window]
+                    block = packet[pos:pos+%UPLOAD%]
                     require(sys.stdin.buffer.readinto(block) == len(block))
                 require(digest(packet) == expected)
                 files, seen = {}, set()
