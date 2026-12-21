@@ -649,6 +649,7 @@ class WorkstationViewModel extends ChangeNotifier {
 
   Future<CommandResult> addPortForward({
     required String instanceId,
+    String? ruleId,
     required PortProtocolValue protocol,
     required int hostPort,
     required int guestPort,
@@ -657,6 +658,7 @@ class WorkstationViewModel extends ChangeNotifier {
     bool allowLanExposure = false,
   }) => _repository.addPortForward(
     instanceId: instanceId,
+    ruleId: ruleId,
     protocol: protocol,
     hostPort: hostPort,
     guestPort: guestPort,
