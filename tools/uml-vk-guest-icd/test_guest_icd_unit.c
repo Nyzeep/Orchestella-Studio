@@ -49,6 +49,8 @@ static void clear_vk_env(void) {
     unsetenv("ORCHESTELLA_VK_TOKEN_FILE");
     unsetenv("ORCHESTELLA_VK_HOSTFS_DIR");
     unsetenv("ORCHESTELLA_VK_DEBUG");
+    unsetenv("ORCHESTELLA_VK_BATCH_RPC");
+    unsetenv("ORCHESTELLA_VK_WAYLAND_TRACE");
 }
 
 /* -------------------------------------------------------------------------
@@ -1597,6 +1599,7 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
 
     MockHostState mock;
     mock_host_start(&mock, true, hfs_dir);
+    mock.enable_batch_rpc = true;
 
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", mock.port);
@@ -1605,6 +1608,7 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
     setenv("ORCHESTELLA_VK_PORT", port_s, 1);
     setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
     setenv("ORCHESTELLA_VK_HOSTFS_DIR", hfs_dir, 1);
+    setenv("ORCHESTELLA_VK_BATCH_RPC", "0", 1);
 
     PFN_vkCreateInstance fn_ci = (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
@@ -1647,6 +1651,7 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
     for (size_t i = 0; i < BULK_SZ; ++i) ptr[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
     fn_um(dev, mem);
     assert(mock.seen_hostfs_write == 1u);
+    assert(mock.seen_batch_rpcs == 0u);
 
     /* Mutate mock host backing store, then invalidate via hostfs read */
     for (size_t i = 0; i < BULK_SZ; ++i) mock.mem_store[i] = (uint8_t)((i ^ 0xA5u) & 0xFFu);
@@ -1792,6 +1797,24 @@ static void test_mapped_readback(MockHostState *mock, VkDevice dev, VkQueue queu
     value = 5;
     assert(submit(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(mock->mem_store[3] == 0x82 && mock->mem_store[4] == 0xa5 && mock->mem_store[6] == 0x53);
+    /* Diagnostic reads must never turn an unfinished signal into success.
+     * The mock accepts submit 5 while its completed counter stays at 4. */
+    int logs[2], saved = dup(STDERR_FILENO);
+    assert(saved >= 0 && pipe(logs) == 0);
+    assert(dup2(logs[1], STDERR_FILENO) >= 0);
+    close(logs[1]);
+    VkResult pending = wait(dev, &wi, 1200000000ull);
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    char receipt[2048] = {0};
+    assert(read(logs[0], receipt, sizeof(receipt) - 1) > 0);
+    close(logs[0]);
+    assert(pending == VK_TIMEOUT);
+    assert(strstr(receipt, "signal=5 same=1 commands=0 result=0"));
+    assert(strstr(receipt, "timeline target=5 current=4 count=1"));
+    mock->timeline_value = value;
+    assert(wait(dev, &wi, 0) == VK_SUCCESS);
     free_sem(dev, sem, NULL);
     destroy(dev, buf, NULL);
     puts("PASS test_mapped_readback");
@@ -1805,6 +1828,7 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", mock.port);
     clear_vk_env();
+    setenv("ORCHESTELLA_VK_WAYLAND_TRACE", "1", 1);
     setenv("ORCHESTELLA_VK_HOST", "127.0.0.1", 1);
     setenv("ORCHESTELLA_VK_PORT", port_s, 1);
     setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);

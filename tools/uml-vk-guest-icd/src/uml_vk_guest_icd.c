@@ -111,6 +111,15 @@ struct IcdPhysDev {
     bool                             has_mem_props;
 };
 
+typedef struct {
+    uint64_t wait_value, signal_value;
+    VkSemaphore signal_sem;
+    uint32_t commands, seq;
+    VkResult result;
+} SubmitTrace;
+
+#define SUBMIT_HISTORY 8u
+
 struct IcdDevice {
     VK_LOADER_DATA   loader_data;
     uint64_t         remote_id;
@@ -122,6 +131,7 @@ struct IcdDevice {
     bool             async_present_enabled;
     bool             trace_wayland;
     atomic_uint      traced_submits;
+    SubmitTrace      recent[SUBMIT_HISTORY]; /* diagnostic only, under batch_lock */
     pthread_mutex_t  batch_lock;
     RemBuf           batch_buf;
     uint32_t         batch_count;
@@ -1552,7 +1562,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     if (pd->inst->host_supports_host_composite && pd->inst->enable_host_composite) {
         want |= VKREM_FLAG_HOST_COMPOSITE;
     }
-    if (pd->inst->host_supports_batch_rpc) {
+    const char *batch = getenv("ORCHESTELLA_VK_BATCH_RPC");
+    if (pd->inst->host_supports_batch_rpc && !(batch && !strcmp(batch, "0"))) {
         want |= VKREM_FLAG_BATCH_RPC;
     }
     if (pd->inst->host_supports_async_present) {
@@ -3920,6 +3931,19 @@ static uint64_t wait_now_ns(void) {
 
 static void trace_timeline_wait(IcdDevice *dev, const VkSemaphoreWaitInfo *info) {
     if (!info || !info->semaphoreCount) return;
+    SubmitTrace history[SUBMIT_HISTORY];
+    pthread_mutex_lock(&dev->batch_lock);
+    uint32_t count = atomic_load(&dev->traced_submits);
+    memcpy(history, dev->recent, sizeof(history));
+    pthread_mutex_unlock(&dev->batch_lock);
+    uint32_t start = count > SUBMIT_HISTORY ? count - SUBMIT_HISTORY : 0;
+    for (uint32_t n = start; n < count; ++n) {
+        const SubmitTrace *s = &history[n % SUBMIT_HISTORY];
+        if (s->seq != n + 1u) continue;
+        fprintf(stderr, "[uml-vk] queue seq=%u wait=%llu signal=%llu same=%u commands=%u result=%d\n",
+                s->seq, (unsigned long long)s->wait_value, (unsigned long long)s->signal_value,
+                (unsigned)(s->signal_sem == info->pSemaphores[0]), s->commands, (int)s->result);
+    }
     /* Observe the counter for diagnosis only. It never satisfies the wait. */
     RemBuf req, resp;
     rb_init(&req, 16u);
@@ -4279,15 +4303,22 @@ static VKAPI_ATTR void VKAPI_CALL icd_ResetQueryPool(
     rb_free(&resp);
 }
 
-static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req, bool timeline) {
+static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req, bool timeline, SubmitTrace trace) {
     /* A timeline signal can unblock an independent consumer immediately.
      * Keep preceding commands batched but require host acknowledgement for
      * the submit. Do not report success for a failed command or lost signal. */
     VkResult vr = timeline ? icd_dev_rpc(dev, op, 0u, req, NULL, NULL)
                            : dev_batch_enqueue(dev, op, 0u, req);
-    if (dev->trace_wayland && (vr != VK_SUCCESS || atomic_fetch_add(&dev->traced_submits, 1u) < 4u)) {
-        fprintf(stderr, "[uml-vk] submit=%s timeline=%u result=%d\n",
-                op == OP_QUEUE_SUBMIT ? "legacy" : "sync2", (unsigned)timeline, (int)vr);
+    if (dev->trace_wayland) {
+        pthread_mutex_lock(&dev->batch_lock);
+        uint32_t n = atomic_fetch_add(&dev->traced_submits, 1u);
+        trace.seq = n + 1u;
+        trace.result = vr;
+        dev->recent[n % SUBMIT_HISTORY] = trace;
+        pthread_mutex_unlock(&dev->batch_lock);
+        if (vr != VK_SUCCESS || n < 4u)
+            fprintf(stderr, "[uml-vk] submit=%s timeline=%u result=%d\n",
+                    op == OP_QUEUE_SUBMIT ? "legacy" : "sync2", (unsigned)timeline, (int)vr);
     }
     return vr;
 }
@@ -4305,8 +4336,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
     rb_u32(&req, submitCount);
     rb_u64(&req, (uint64_t)fence);
     bool timeline = false;
+    SubmitTrace trace = {0};
     for (uint32_t i = 0u; i < submitCount; ++i) {
         const VkSubmitInfo *si = &pSubmits[i];
+        trace.commands += si->commandBufferCount;
         const VkTimelineSemaphoreSubmitInfo *tsi = NULL;
         for (const VkBaseInStructure *p = (const VkBaseInStructure *)si->pNext; p; p = p->pNext) {
             if (p->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
@@ -4328,13 +4361,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
         }
         if (tsi) {
             if (tsi->signalSemaphoreValueCount) timeline = true;
+            for (uint32_t j = 0; j < tsi->waitSemaphoreValueCount; ++j)
+                if (tsi->pWaitSemaphoreValues[j] > trace.wait_value) trace.wait_value = tsi->pWaitSemaphoreValues[j];
+            for (uint32_t j = 0; j < tsi->signalSemaphoreValueCount && j < si->signalSemaphoreCount; ++j) {
+                if (tsi->pSignalSemaphoreValues[j] > trace.signal_value) {
+                    trace.signal_value = tsi->pSignalSemaphoreValues[j];
+                    trace.signal_sem = si->pSignalSemaphores[j];
+                }
+            }
             rb_u32(&req, tsi->waitSemaphoreValueCount);
             rb_u32(&req, tsi->signalSemaphoreValueCount);
             for (uint32_t j = 0u; j < tsi->waitSemaphoreValueCount; ++j) rb_u64(&req, tsi->pWaitSemaphoreValues[j]);
             for (uint32_t j = 0u; j < tsi->signalSemaphoreValueCount; ++j) rb_u64(&req, tsi->pSignalSemaphoreValues[j]);
         }
     }
-    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT, &req, timeline);
+    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT, &req, timeline, trace);
     rb_free(&req);
     return vr;
 }
@@ -4352,13 +4393,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
     rb_u32(&req, submitCount);
     rb_u64(&req, (uint64_t)fence);
     bool timeline = false;
+    SubmitTrace trace = {0};
     for (uint32_t i = 0u; i < submitCount; ++i) {
         const VkSubmitInfo2 *si = &pSubmits[i];
+        trace.commands += si->commandBufferInfoCount;
         rb_u32(&req, si->flags);
         rb_u32(&req, si->waitSemaphoreInfoCount);
         rb_u32(&req, si->commandBufferInfoCount);
         rb_u32(&req, si->signalSemaphoreInfoCount);
         for (uint32_t j = 0u; j < si->waitSemaphoreInfoCount; ++j) {
+            if (si->pWaitSemaphoreInfos[j].value > trace.wait_value)
+                trace.wait_value = si->pWaitSemaphoreInfos[j].value;
             rb_u64(&req, (uint64_t)si->pWaitSemaphoreInfos[j].semaphore);
             rb_u64(&req, si->pWaitSemaphoreInfos[j].value);
             rb_u64(&req, si->pWaitSemaphoreInfos[j].stageMask);
@@ -4370,13 +4415,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
         }
         for (uint32_t j = 0u; j < si->signalSemaphoreInfoCount; ++j) {
             if (si->pSignalSemaphoreInfos[j].value) timeline = true;
+            if (si->pSignalSemaphoreInfos[j].value > trace.signal_value) {
+                trace.signal_value = si->pSignalSemaphoreInfos[j].value;
+                trace.signal_sem = si->pSignalSemaphoreInfos[j].semaphore;
+            }
             rb_u64(&req, (uint64_t)si->pSignalSemaphoreInfos[j].semaphore);
             rb_u64(&req, si->pSignalSemaphoreInfos[j].value);
             rb_u64(&req, si->pSignalSemaphoreInfos[j].stageMask);
             rb_u32(&req, si->pSignalSemaphoreInfos[j].deviceIndex);
         }
     }
-    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT2, &req, timeline);
+    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT2, &req, timeline, trace);
     rb_free(&req);
     return vr;
 }
