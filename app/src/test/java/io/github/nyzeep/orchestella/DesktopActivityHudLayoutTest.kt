@@ -181,6 +181,66 @@ class DesktopActivityHudLayoutTest {
     }
 
     @Test
+    @Config(qualifiers = "zh-rCN-w800dp-h360dp-mdpi")
+    fun landscapeDockStaysOutsideTheDesktopAndEscReturnsTypingToTheGuest() {
+        val id = "desktop-landscape-dock"
+        val channel = RecordingChannel()
+        val session = TestDesktopSession(umlDisplayMatrix()).also { it.activeChannel = channel }
+        ExecutionSessionRegistry.register(id, session)
+        try {
+            Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(id)).setup().use { ctrl ->
+                val activity = ctrl.get()
+                val dock = activity.topBarView()
+                val root = dock.parent as FrameLayout
+                val surface = root.getChildAt(0)
+                fun fit(w: Int, h: Int, ime: Int) {
+                    val safe = WindowInsetsCompat.Builder()
+                        .setInsets(WindowInsetsCompat.Type.displayCutout(), Insets.of(32, 0, 12, 0))
+                        .setInsets(WindowInsetsCompat.Type.ime(), Insets.of(0, 0, 0, ime))
+                        .setVisible(WindowInsetsCompat.Type.ime(), ime > 0).build()
+                    ViewCompat.dispatchApplyWindowInsets(root, safe)
+                    root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY))
+                    root.layout(0, 0, w, h)
+                }
+                for ((w, h, ime) in listOf(Triple(800, 360, 0), Triple(1280, 800, 0), Triple(800, 360, 220))) {
+                    fit(w, h, ime)
+                    assertEquals(32, surface.left)
+                    assertEquals(h - ime, surface.bottom)
+                    assertTrue("dock overlaps guest", dock.left >= surface.right)
+                    assertTrue(dock.right <= w - 12 && dock.top >= 0 && dock.bottom <= h - ime)
+                    assertTrue(dock.width in 48..80 && surface.width >= w - 124)
+                    if (h == 360) {
+                        assertEquals(48, dock.width)
+                        assertEquals(48, dock.height)
+                        val originalWidth = surface.width
+                        activity.hudControllerForQa().hudContainer().performClick()
+                        fit(w, h, ime)
+                        assertEquals(originalWidth, surface.width)
+                    }
+                    assertTrue(dock.height in 96..(h - ime))
+                }
+                val toggle = activity.hudControllerForQa().hudContainer()
+                toggle.isFocusableInTouchMode = true
+                assertTrue(toggle.requestFocus())
+                for (action in 0..1) assertTrue(activity.dispatchKeyEvent(
+                    android.view.KeyEvent(action, android.view.KeyEvent.KEYCODE_ESCAPE)))
+                assertTrue(surface.hasFocus())
+                for (action in 0..1) assertTrue(activity.dispatchKeyEvent(
+                    android.view.KeyEvent(action, android.view.KeyEvent.KEYCODE_A)))
+                assertEquals(listOf("PRESS", "RELEASE"), channel.seen.map { it.action().name })
+                assertTrue(toggle.requestFocus())
+                val down = android.view.MotionEvent.obtain(0, 1, 0, 20f, 20f, 0)
+                try { surface.dispatchTouchEvent(down) } finally { down.recycle() }
+                assertTrue(surface.hasFocus())
+                fit(360, 800, 0)
+                assertEquals(348, surface.right)
+                assertEquals(View.VISIBLE, dock.getChildAt(0).visibility)
+            }
+        } finally { ExecutionSessionRegistry.unregister(id, session); session.close() }
+    }
+
+    @Test
     fun onResumeReResolvesReplacedExecutionSessionForHudRuntimeContext() {
         val instanceId = "desktop-hud-resume-refresh"
         val initialSession = TestDesktopSession(umlDisplayMatrix(), "full-smp-arm64")

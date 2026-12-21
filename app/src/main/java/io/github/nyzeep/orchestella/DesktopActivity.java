@@ -18,6 +18,7 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.graphics.drawable.GradientDrawable;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityManager;
@@ -79,7 +80,8 @@ public class DesktopActivity extends ComponentActivity
     private int recreateRequestCount;
     private DesktopGlassControlPill pill;
     private View tools, keys;
-    private Button touchMode, clipboard;
+    private ScrollView dock;
+    private Button touchMode, clipboard, pointerCapture, dockVulkan;
     private boolean layoutAwaitingFrame;
     private long layoutResizeGeneration;
     private boolean collapsed;
@@ -99,6 +101,7 @@ public class DesktopActivity extends ComponentActivity
     private final Runnable idleCollapse = () -> {
         AccessibilityManager a11y = getSystemService(AccessibilityManager.class);
         if (hasWindowFocus() && pill != null && !pill.hasFocus() && !pill.pointerInside
+                && (!pill.side || (pill.shortSide && !pill.showKeys)) && activeHostDialog == null
                 && (a11y == null || !a11y.isTouchExplorationEnabled())) setCollapsed(true, false);
     };
 
@@ -108,7 +111,8 @@ public class DesktopActivity extends ComponentActivity
         final Oe3GlassLevel level;
         Boolean lastSolid;
         boolean pointerInside;
-        boolean compact, tiny, showKeys;
+        boolean compact, tiny, showKeys, side, shortSide;
+        int insetBottom;
         DesktopGlassControlPill() {
             super(DesktopActivity.this);
             setClipToPadding(false); // the compact line occupies all 48dp; cutout sides are positioned explicitly
@@ -140,18 +144,20 @@ public class DesktopActivity extends ComponentActivity
         @Override protected void onMeasure(int width, int height) {
             int limit = Math.min(dp(680), MeasureSpec.getSize(width));
             int h = MeasureSpec.getSize(height), target = dp(48);
-            compact = getChildCount() == 3 && MeasureSpec.getMode(height) != MeasureSpec.UNSPECIFIED && h < dp(208);
+            boolean rail = side && !showKeys;
+            compact = side || (MeasureSpec.getMode(height) != MeasureSpec.UNSPECIFIED && h < dp(208));
             tiny = compact && (h < target || limit - getPaddingLeft() - getPaddingRight() < target);
             if (tinyBack != null) tinyBack.setEnabled(tiny);
-            if (getChildCount() == 3) {
+            if (dock != null) {
                 int keyPad = keys.getPaddingLeft();
                 int verticalPad = compact ? 0 : keyPad;
                 if (keys.getPaddingTop() != verticalPad) keys.setPadding(keyPad, verticalPad, keyPad, verticalPad);
                 View a = getChildAt(1);
                 a.setImportantForAccessibility(tiny ? IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                         : IMPORTANT_FOR_ACCESSIBILITY_YES);
-                hudController.setNarrow(compact);
-                tools.setVisibility(!collapsed && (!compact || !showKeys) && !tiny ? VISIBLE : GONE);
+                hudController.setNarrow(compact, rail);
+                dock.setVisibility(rail && !collapsed && !tiny ? VISIBLE : GONE);
+                tools.setVisibility(!rail && !collapsed && (!compact || !showKeys) && !tiny ? VISIBLE : GONE);
                 keys.setVisibility(!collapsed && (!compact || showKeys) && !tiny ? VISIBLE : GONE);
             }
             if (!compact) {
@@ -163,10 +169,20 @@ public class DesktopActivity extends ComponentActivity
             }
             int usable = Math.max(0, limit - getPaddingLeft() - getPaddingRight());
             int anchor = tiny ? 0 : target;
+            if (rail) {
+                int inner = tiny ? 0 : usable;
+                getChildAt(1).measure(exact(inner), exact(anchor));
+                int room = Math.max(0, h - anchor);
+                if (dock.getVisibility() == VISIBLE)
+                    dock.measure(exact(inner), MeasureSpec.makeMeasureSpec(room, MeasureSpec.AT_MOST));
+                setMeasuredDimension(tiny ? 0 : limit, anchor +
+                        (dock.getVisibility() == VISIBLE ? dock.getMeasuredHeight() : 0));
+                return;
+            }
             int strip = collapsed || tiny ? 0 : Math.max(0, usable - anchor);
             getChildAt(1).measure(exact(anchor), exact(anchor));
             View row = showKeys ? keys : tools;
-            if (strip > 0) row.measure(exact(strip), exact(Math.min(h, target + (showKeys ? dp(12) : 0))));
+            if (strip > 0) row.measure(exact(strip), exact(Math.min(h, target)));
             setMeasuredDimension(tiny ? 0 : getPaddingLeft() + anchor + strip + getPaddingRight(),
                     tiny ? 0 : Math.max(anchor, strip == 0 ? 0 : row.getMeasuredHeight()));
         }
@@ -177,6 +193,12 @@ public class DesktopActivity extends ComponentActivity
                 return;
             }
             int x = tiny ? 0 : getPaddingLeft(), anchor = tiny ? 0 : dp(48);
+            if (side && !showKeys) {
+                int edge = x + getChildAt(1).getMeasuredWidth();
+                getChildAt(1).layout(x, 0, edge, anchor);
+                if (dock.getVisibility() == VISIBLE) dock.layout(x, anchor, edge, getMeasuredHeight());
+                return;
+            }
             getChildAt(1).layout(x, 0, x + anchor, anchor);
             x += anchor;
             layoutStrip(tools, x);
@@ -210,6 +232,7 @@ public class DesktopActivity extends ComponentActivity
         tools.setVisibility(value ? View.GONE : View.VISIBLE);
         keys.setVisibility(value ? View.GONE : View.VISIBLE);
         hudController.setPillCollapsed(value);
+        pill.requestLayout();
         if (restore) hudController.hudContainer().requestFocus();
         // Business state and hit testing change immediately; only the painted transition animates.
         View label = hudController.hudTextView();
@@ -269,9 +292,56 @@ public class DesktopActivity extends ComponentActivity
         sessionCoordinator.startEvidencePolling();
     }
 
-    /** Fixed view assembly: surface layer, top bar and bottom key bar, plus drop targets. */
+    /** Keep rendering and input in the same safe rectangle. A landscape rail
+     * spends width instead of height and never triggers a resize on idle. */
+    private final class DesktopWorkspace extends FrameLayout {
+        Insets safe = Insets.NONE;
+        boolean beforeShortSide;
+        DesktopWorkspace() { super(DesktopActivity.this); }
+
+        @Override protected void onMeasure(int width, int height) {
+            int w = MeasureSpec.getSize(width), h = MeasureSpec.getSize(height);
+            int available = h - safe.top - safe.bottom;
+            boolean side = w > h && w - safe.left - safe.right >= dp(480) && available >= dp(96);
+            boolean shortSide = side && available <= dp(480);
+            int railWidth = dp(shortSide ? 48 : 68);
+            var canvas = (LayoutParams) surfaceController.view().getLayoutParams();
+            var controls = (LayoutParams) pill.getLayoutParams();
+            if (pill.side != side) {
+                pill.side = side;
+                pill.forceLayout();
+                resetIdle();
+            }
+            if (shortSide != pill.shortSide) {
+                if (shortSide) beforeShortSide = collapsed;
+                pill.shortSide = shortSide;
+                if (!pill.showKeys) setCollapsed(shortSide || beforeShortSide, false);
+            }
+            boolean rail = side && !pill.showKeys;
+            int edge = rail ? railWidth : 0;
+            boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+            int bottom = side && pill.showKeys ? dp(48) : 0;
+            canvas.setMargins(safe.left + (rtl ? edge : 0), safe.top,
+                    safe.right + (rtl ? 0 : edge), safe.bottom + bottom);
+            controls.width = rail ? railWidth : LayoutParams.WRAP_CONTENT;
+            controls.gravity = rail ? Gravity.END | Gravity.TOP : Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            if (side) {
+                controls.setMargins(safe.left, safe.top, safe.right, safe.bottom);
+                int pad = rail ? (shortSide ? 0 : dp(4)) : dp(8);
+                pill.setPadding(pad, 0, pad, 0);
+            } else {
+                controls.setMargins(0, 0, 0, Math.max(safe.bottom, pill.insetBottom));
+                int pad = getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
+                pill.setPadding(pad + safe.left, pad + safe.top, pad + safe.right, pad);
+            }
+            super.onMeasure(width, height);
+            // FrameLayout's CENTER_VERTICAL applies the entire IME margin twice.
+            if (rail) controls.topMargin = safe.top + Math.max(0, available - pill.getMeasuredHeight()) / 2;
+        }
+    }
+
     private View buildContentView() {
-        FrameLayout root = new FrameLayout(this);
+        DesktopWorkspace root = new DesktopWorkspace();
         root.setBackgroundColor(0xFF000000);
         root.setFitsSystemWindows(false);
         WaylandSurfaceView surface = surfaceController.view();
@@ -283,11 +353,9 @@ public class DesktopActivity extends ComponentActivity
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
             Insets reserved = insets.getInsets(WindowInsetsCompat.Type.displayCutout()
                     | WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime());
-            FrameLayout.LayoutParams bounds = (FrameLayout.LayoutParams) surface.getLayoutParams();
-            if (bounds.leftMargin != reserved.left || bounds.topMargin != reserved.top
-                    || bounds.rightMargin != reserved.right || bounds.bottomMargin != reserved.bottom) {
-                bounds.setMargins(reserved.left, reserved.top, reserved.right, reserved.bottom);
-                surface.setLayoutParams(bounds);
+            if (!root.safe.equals(reserved)) {
+                root.safe = reserved;
+                root.requestLayout();
             }
             return insets;
         });
@@ -301,7 +369,10 @@ public class DesktopActivity extends ComponentActivity
         });
         hudController.bindRecovery(this::readRecoverySignals,
                 pendingResize -> pill.material(pendingResize || layoutAwaitingFrame));
-        hudController.hudContainer().setOnClickListener(v -> setCollapsed(!collapsed, false));
+        hudController.hudContainer().setOnClickListener(v -> {
+            setCollapsed(!collapsed, false);
+            if (collapsed) surface.requestFocus();
+        });
         // If the IME leaves less than one real target, the canvas stays unobstructed.
         ViewCompat.addAccessibilityAction(surface, "收拢桌面控制", (v, args) -> { setCollapsed(true, false); return true; });
         ViewCompat.addAccessibilityAction(surface, "桌面工具", (v, args) -> { showMore(); return true; });
@@ -347,6 +418,7 @@ public class DesktopActivity extends ComponentActivity
             v.setPadding(barPad + cutout.left, barPad + cutout.top, barPad + cutout.right, barPad);
             if (v.getLayoutParams() instanceof FrameLayout.LayoutParams lp) {
                 int margin = Math.max(cutout.bottom, bottom.bottom);
+                pill.insetBottom = margin;
                 if (lp.bottomMargin != margin) { lp.bottomMargin = margin; v.setLayoutParams(lp); }
             }
             return insets;
@@ -359,6 +431,7 @@ public class DesktopActivity extends ComponentActivity
 
         btnSwitchTerminal = topBarButton(R.string.desktop_open_terminal, false);
         Button btnPointerCapture = topBarButton(R.string.mouse_capture, true);
+        pointerCapture = btnPointerCapture;
         Button btnToggleTouchMode = topBarButton(R.string.touch_mode_trackpad_label, false);
         touchMode = btnToggleTouchMode;
 
@@ -413,7 +486,65 @@ public class DesktopActivity extends ComponentActivity
         topBarRoot.addView(hudController.hudContainer(), hudParams);
         keys = inputController.buildKeyBar();
         topBarRoot.addView(keys);
+        dock = buildLandscapeDock();
+        topBarRoot.addView(dock);
         return topBarRoot;
+    }
+
+    private ScrollView buildLandscapeDock() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVisibility(View.GONE);
+        scroll.setScrollbarFadingEnabled(false);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(row);
+        dockAction(row, "键盘", "打开屏幕键盘", () -> inputController.virtualKeyBar().toggleSoftKeyboard());
+        dockAction(row, "窗口", "排列或切换窗口", this::showWindowLayout);
+        dockAction(row, "按键", "显示虚拟按键", this::showGuestKeys);
+        dockAction(row, "工具", "桌面工具与连接状态", this::showMore);
+        dockAction(row, "终端", "返回终端", () -> btnSwitchTerminal.performClick());
+        if (waylandMenu != null)
+            dockVulkan = dockAction(row, "全屏", "全屏 Vulkan，展开应用控制", this::showWaylandActions);
+        dockAction(row, "状态", "桌面状态与恢复详情", this::showDesktopStatus);
+        return scroll;
+    }
+
+    private Button dockAction(LinearLayout row, String label, String description, Runnable action) {
+        Button button = addAction(row, label, action);
+        button.setContentDescription(description);
+        button.setTooltipText(description);
+        button.setPaddingRelative(dp(2), 0, dp(2), 0);
+        button.setMinWidth(0);
+        button.setSingleLine(false);
+        button.setMaxLines(2);
+        button.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return button;
+    }
+
+    private void showGuestKeys() {
+        setCollapsed(false, false);
+        pill.showKeys = true;
+        pill.requestLayout();
+        surfaceController.view().requestFocus();
+    }
+
+    private void showWindowLayout() {
+        var shortcuts = VirtualKeyBar.WindowShortcut.values();
+        String[] labels = {"靠左半屏  ·  Super + ←", "靠右半屏  ·  Super + →", "最大化或还原  ·  Super + M",
+                "新建桌面终端  ·  Super + Enter", "切换窗口  ·  Alt + Tab"};
+        Route target = new Route(session, observedDisplayChannel,
+                session == null ? -1 : session.desktopTransportEpoch());
+        chooseDesktopAction("窗口快捷键", labels, which -> {
+            VirtualKeyBar bar = inputController.virtualKeyBar();
+            if (!currentRoute(target, bar.getChannel()) || sessionCoordinator.needsNewDisplayBinding()
+                    || !bar.pressWindowShortcut(shortcuts[which])) {
+                Toast.makeText(this, "窗口快捷键未送达，请核对桌面连接。", Toast.LENGTH_SHORT).show();
+            }
+            surfaceController.view().post(() -> {
+                if (desktopForeground && activeHostDialog == null) surfaceController.view().requestFocus();
+            });
+        });
     }
 
     private Button addAction(LinearLayout row, String name, Runnable action) {
@@ -489,26 +620,28 @@ public class DesktopActivity extends ComponentActivity
                 ignored -> { endHostDialog(token); return kotlin.Unit.INSTANCE; }));
     }
 
+    private void showDesktopStatus() {
+        confirmDesktopAction("恢复详情", hudController.recoveryDetail(),
+                getString(R.string.dialog_close), null, () -> {});
+    }
+
     private void showMore() {
-        String[] actions = {"恢复详情", "触控板灵敏度", "安全离开", "返回终端", "虚拟按键", "收拢桌面控制"};
-        if (waylandMenu != null && supportsWaylandActions()) {
-            actions = java.util.Arrays.copyOf(actions, 7);
-            actions[6] = "全屏 Vulkan";
-        }
-        chooseDesktopAction("桌面控制", actions, which -> {
-            if (which == 0) confirmDesktopAction("恢复详情", hudController.recoveryDetail(),
-                    getString(R.string.dialog_close), null, () -> {});
-            if (which == 1) touchMode.performLongClick();
-            if (which == 2) leaveDesktop();
-            if (which == 3) btnSwitchTerminal.performClick();
-            if (which == 4) {
-                var controller = ViewCompat.getWindowInsetsController(pill);
-                if (controller != null) controller.hide(WindowInsetsCompat.Type.ime());
-                setCollapsed(false, false); pill.showKeys = true; pill.requestLayout();
-            }
-            if (which == 5) setCollapsed(true, false);
-            if (which == 6) showWaylandActions();
-        });
+        var options = new java.util.LinkedHashMap<String, Runnable>();
+        options.put("恢复详情", this::showDesktopStatus);
+        options.put("刷新 / 重连", this::requestRecovery);
+        options.put("窗口快捷键", this::showWindowLayout);
+        options.put("虚拟按键", this::showGuestKeys);
+        options.put("切换触控模式（当前为" + touchMode.getText() + "）", () -> touchMode.performClick());
+        options.put("触控板灵敏度", () -> touchMode.performLongClick());
+        if (pointerCapture.isEnabled() && pointerCapture.getVisibility() == View.VISIBLE)
+            options.put(pointerCapture.getText().toString(), () -> pointerCapture.performClick());
+        options.put(clipboard.getText().toString(), this::toggleClipboard);
+        if (waylandMenu != null && supportsWaylandActions()) options.put("全屏 Vulkan", this::showWaylandActions);
+        options.put("收拢桌面控制", () -> setCollapsed(true, false));
+        options.put("返回终端", () -> btnSwitchTerminal.performClick());
+        options.put("安全离开", this::leaveDesktop);
+        String[] actions = options.keySet().toArray(new String[0]);
+        chooseDesktopAction("桌面控制", actions, which -> options.get(actions[which]).run());
     }
 
     private boolean supportsWaylandActions() {
@@ -539,7 +672,8 @@ public class DesktopActivity extends ComponentActivity
         if (waylandMenu == null || !supportsWaylandActions() || !desktopForeground || isFinishing() || isDestroyed()) return;
         // A platform popup scrolls on a short display and owns keyboard navigation until dismissal.
         Object token = beginHostDialog();
-        var popup = new android.widget.PopupMenu(this, waylandMenu.isShown() ? waylandMenu : surfaceController.view());
+        var popup = new android.widget.PopupMenu(this, waylandMenu.isShown() ? waylandMenu
+                : dockVulkan != null && dockVulkan.isShown() ? dockVulkan : surfaceController.view());
         var menu = popup.getMenu();
         if (waylandWorker == null) {
             menu.add("启动立方体").setOnMenuItemClickListener(item -> runWaylandAction(WindowAction.CUBE));
@@ -752,6 +886,8 @@ public class DesktopActivity extends ComponentActivity
             String description = "全屏 Vulkan，展开应用控制。当前：" + current;
             if (!description.equals(waylandMenu.getContentDescription()))
                 waylandMenu.setContentDescription(description);
+            if (dockVulkan != null && !description.equals(dockVulkan.getContentDescription()))
+                dockVulkan.setContentDescription(description);
         }
         return signals;
     }
@@ -1089,9 +1225,10 @@ public class DesktopActivity extends ComponentActivity
             return true;
         }
         if (pill != null && pill.hasFocus()) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_ESCAPE && !collapsed) {
+            if (key == KeyEvent.KEYCODE_ESCAPE) {
                 consumed.add(id);
-                setCollapsed(true, true);
+                if (!pill.side && !collapsed) setCollapsed(true, false);
+                surfaceController.view().requestFocus();
                 return true;
             }
             // Native focus traversal and button activation must not fall through to guest input.

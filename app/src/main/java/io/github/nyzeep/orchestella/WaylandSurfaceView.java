@@ -327,6 +327,7 @@ public class WaylandSurfaceView extends SurfaceView implements SurfaceHolder.Cal
         if (event != null) {
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                if (!hasFocus()) requestFocus();
                 activePointerId = event.getPointerId(0);
                 lastTouchX = event.getX(0);
                 lastTouchY = event.getY(0);
