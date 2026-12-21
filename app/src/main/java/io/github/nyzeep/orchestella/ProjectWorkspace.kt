@@ -29,6 +29,7 @@ import kotlinx.coroutines.withTimeout
 internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val store by lazy { ProjectLinks(activity.applicationContext) }
     private val host get() = OeDialogHost.attach(activity)
+    private val phoneFolder = PhoneFolderWorkspace(activity)
     private val peripherals by lazy { UsbWorkspace(activity) }
     private class Request(val target: ProjectTarget, val export: String?, val destination: String?)
     private var request: Request? = null
@@ -61,12 +62,13 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         val link = store.get(target)
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
+        actions.add(phoneFolder.label() to { phoneFolder.show(target) })
         actions.add("关联手机项目目录" to { pick(target, null) })
         actions.add("从开发模板新建" to { templates(target) })
         actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
         if (link != null) actions.add("解除目录关联" to { forget(target, link) })
         val label = link?.let { "已关联 ${target.basePath}/${it.name}。点比较后选择同步方向。" }
-            ?: "手机文件夹可与当前工作区手动同步。单文件 4 MiB，总计 8 MiB，最多 192 项、6 层。"
+            ?: "按需浏览无需整目录导入。同步副本限单文件 4 MiB，总计 8 MiB，最多 192 项、6 层。"
         menu("项目目录", label, actions)
     }
 
