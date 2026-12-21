@@ -6,6 +6,8 @@ import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.webkit.MimeTypeMap
+import java.io.DataInputStream
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.FileAlreadyExistsException
@@ -69,7 +71,7 @@ internal class PhoneFolder(
         val visited = hashSetOf(root)
         for (part in parts) {
             if (!current.directory) throw IOException()
-            current = children(current.uri).singleOrNull { it.name == part } ?: throw IOException()
+            current = children(current.uri).singleOrNull { it.name == part } ?: throw FileNotFoundException()
             if (!visited.add(current.uri)) throw IOException()
         }
         return current
@@ -145,6 +147,26 @@ internal class PhoneFolder(
     fun stream(listing: Boolean, path: String): InputStream {
         if (!listing) return open(path)
         return list(path).joinToString("") { it.name + (if (it.directory) "/" else "") + "\n" }.byteInputStream()
+    }
+
+    /** Null offset requests metadata. Standard tools require a declared size and
+     * random access; stream-only providers are still readable via phone cat. */
+    fun mountedRead(path: String, offset: Long?, count: Int): InputStream {
+        val entry = resolve(path)
+        if (offset == null) return (if (entry.directory) -1L else entry.bytes ?: -2L).toString().byteInputStream()
+        val size = entry.bytes ?: throw IOException()
+        if (entry.directory || offset < 0 || count !in 0..GuestFolderBridge.MAX_READ) throw IOException()
+        if (offset >= size) return byteArrayOf().inputStream()
+        val buffer = ByteArray(minOf(size - offset, count.toLong()).toInt())
+        validate()
+        val descriptor = resolver.openFileDescriptor(entry.uri, "r") ?: throw IOException()
+        ParcelFileDescriptor.AutoCloseInputStream(descriptor).use { file ->
+            if (descriptor.statSize != size) throw IOException()
+            file.channel.position(offset)
+            DataInputStream(file).readFully(buffer)
+        }
+        validate()
+        return buffer.inputStream()
     }
 
     companion object {

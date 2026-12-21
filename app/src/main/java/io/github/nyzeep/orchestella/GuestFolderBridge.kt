@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -22,8 +23,12 @@ internal class GuestFolderBridge(
     private val input = DataInputStream(BufferedInputStream(source))
     private val out = DataOutputStream(sink)
 
-    fun start(): String {
-        val bytes = AGENT.toByteArray(Charsets.US_ASCII)
+    var mountPoint: String? = null
+        private set
+
+    fun start(mountSource: String = "", writing: Boolean = false): String {
+        val capability = if (writing) "True" else "False"
+        val bytes = "$mountSource\ncan_create=$capability\n$AGENT".toByteArray(Charsets.UTF_8)
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         // No file name or document data gets interpreted by the login shell.
         val cmd = "exec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -ISu -c '" +
@@ -52,8 +57,11 @@ internal class GuestFolderBridge(
             out.write(bytes, offset, minOf(FRAME, bytes.size - offset))
             out.flush()
         }
-        val path = line(96).removePrefix("OEF6:")
+        val response = line(96)
+        if (!response.startsWith("OEF6:")) throw IOException()
+        val path = response.removePrefix("OEF6:").removeSuffix(" mounted")
         if (!path.matches(Regex("/tmp/oe-[a-z0-9_]{8}/phone"))) throw IOException()
+        if (response.endsWith(" mounted")) mountPoint = path.removeSuffix("phone") + "files"
         return path
     }
 
@@ -97,7 +105,11 @@ internal class GuestFolderBridge(
     }
 
     /** One block in flight bounds memory even when a Linux reader is paused. */
-    fun serve(create: ((String, ByteArray) -> Unit)? = null, open: (Boolean, String) -> InputStream) {
+    fun serve(
+        create: ((String, ByteArray) -> Unit)? = null,
+        mountedRead: ((String, Long?, Int) -> InputStream)? = null,
+        open: (Boolean, String) -> InputStream,
+    ) {
         val buf = ByteArray(FRAME)
         val header = ByteBuffer.wrap(buf)
         var attempts = MAX_FILES
@@ -106,20 +118,23 @@ internal class GuestFolderBridge(
             check()
             val request = line(FRAME).split(' ', limit = 5)
             if (request.size < 3 || request[0] != "OEF6") throw IOException()
-            val put = request[1] == "put"
-            if (put && request.size != 5 || !put && (request.size != 3 || request[1] !in setOf("ls", "cat"))) {
-                throw IOException()
+            val op = request[1]
+            val fields = when (op) {
+                "ls", "cat", "stat" -> 3
+                "put", "read" -> 5
+                else -> throw IOException()
             }
+            if (request.size != fields) throw IOException()
             val raw = Base64.getDecoder().decode(request[2])
             val path = raw.decodeToString(throwOnInvalidSequence = true)
             try {
                 PhoneFolder.components(path)
-                if (put && path.isEmpty()) throw IOException()
+                if (op == "put" && path.isEmpty()) throw IOException()
             } catch (_: IOException) {
                 reply(-1)
                 continue
             }
-            if (put) {
+            if (op == "put") {
                 val size = request[3].toIntOrNull() ?: throw IOException()
                 if (create == null) {
                     reply(READ_ONLY)
@@ -149,9 +164,21 @@ internal class GuestFolderBridge(
             }
             val source = try {
                 check()
-                open(request[1] == "ls", path)
-            } catch (_: IOException) {
+                when (op) {
+                    "stat" -> mountedRead?.invoke(path, null, 0) ?: throw IOException()
+                    "read" -> {
+                        val offset = request[3].toLongOrNull() ?: throw IOException()
+                        val count = request[4].toIntOrNull() ?: throw IOException()
+                        if (offset < 0 || count !in 0..MAX_READ) throw IOException()
+                        mountedRead?.invoke(path, offset, count) ?: throw IOException()
+                    }
+                    else -> open(op == "ls", path)
+                }
+            } catch (_: FileNotFoundException) {
                 reply(-1)
+                continue
+            } catch (_: IOException) {
+                reply(if (op == "stat" || op == "read") UNVERIFIED else -1)
                 continue
             }
             source.use {
@@ -183,12 +210,13 @@ internal class GuestFolderBridge(
         internal const val MAX_FILE = 4 * 1024 * 1024
         internal const val MAX_TOTAL = 16 * 1024 * 1024
         internal const val MAX_FILES = 32
+        internal const val MAX_READ = 128 * 1024
         private const val READ_ONLY = -2
         private const val EXISTS = -3
         private const val UNVERIFIED = -4
         private const val LIMIT = -5
         private val AGENT = """
-            import base64,os,select,signal,socket,struct,tempfile,zlib
+            import base64,errno,os,select,signal,socket,struct,tempfile,zlib
             client = r'''#!/usr/bin/python3 -I
             import os,signal,socket,sys,struct
             signal.signal(signal.SIGPIPE,signal.SIG_DFL)
@@ -231,21 +259,63 @@ internal class GuestFolderBridge(
                 status=struct.unpack("!i",exact(4))[0]
                 if status<0: return status
                 if status!=ack: raise ValueError()
-                print("OEF6:SKIP" if select.select([conn],[],[],0)[0] else "OEF6:COMMIT")
+                print("OEF6:SKIP" if conn is not None and select.select([conn],[],[],0)[0] else "OEF6:COMMIT")
                 return struct.unpack("!i",exact(4))[0]
+            def create(arg,data):
+                status=upload(None,arg,data)
+                if status:
+                    code={$EXISTS:errno.EEXIST,$READ_ONLY:errno.EROFS,$LIMIT:errno.ENOSPC}.get(status,errno.EIO)
+                    raise OSError(code,"create rejected")
+            def download(op,arg,offset=None,count=None,conn=None):
+                extra=() if offset is None else (offset,count)
+                print("OEF6",op,base64.b64encode(arg).decode(),*extra)
+                result=bytearray()
+                while True:
+                    header=exact(4)
+                    size=struct.unpack("!i",header)[0]
+                    if size in ($UNVERIFIED,-1,0):
+                        if conn is not None:
+                            try: conn.sendall(header)
+                            except OSError: pass
+                        elif size:
+                            raise OSError(errno.ENOENT if size==-1 else errno.EIO,"read rejected")
+                        return bytes(result)
+                    if not 0<size<=$BODY: raise ValueError()
+                    crc=struct.unpack("!I",exact(4))[0]
+                    data=exact(size)
+                    if zlib.crc32(data)!=crc: raise ValueError()
+                    if conn is None:
+                        result.extend(data)
+                        if len(result)>(count if count is not None else $MAX_FILE): raise ValueError()
+                    else:
+                        try: conn.sendall(header+data)
+                        except OSError:
+                            print("OEF6:SKIP")
+                            continue
+                    print("OEF6:ACK")
             def stop(*args): raise SystemExit(0)
             signal.signal(signal.SIGHUP,stop)
             signal.signal(signal.SIGTERM,stop)
             os.umask(0o077)
-            with tempfile.TemporaryDirectory(prefix="oe-",dir="/tmp") as root, socket.socket(socket.AF_UNIX) as server:
+            root=tempfile.mkdtemp(prefix="oe-",dir="/tmp")
+            volume=None
+            server=socket.socket(socket.AF_UNIX)
+            try:
                 path=root+"/phone"
                 with open(path,"x") as f: f.write(client)
                 os.chmod(path,0o700)
                 server.bind(root+"/pipe")
                 server.listen(2)
-                print("OEF6:"+path)
+                if "PhoneMount" in globals() and os.path.exists("/dev/fuse"):
+                    try: volume=PhoneMount(root,download,create if can_create else None)
+                    except (OSError,ImportError,AttributeError): pass
+                print("OEF6:"+path+(" mounted" if volume else ""))
                 while True:
-                    if 0 in select.select([0,server],[],[])[0]: break
+                    ready=select.select([0,server]+([volume.fd] if volume else []),[],[])[0]
+                    if 0 in ready: break
+                    if volume and volume.fd in ready:
+                        if volume.step()==volume.DESTROY: break
+                    if server not in ready: continue
                     with server.accept()[0] as conn:
                         conn.settimeout(15)
                         try:
@@ -263,21 +333,17 @@ internal class GuestFolderBridge(
                             try: conn.sendall(struct.pack("!i",status))
                             except OSError: pass
                             continue
-                        print("OEF6",command.decode(),base64.b64encode(arg).decode())
-                        while True:
-                            header=exact(4)
-                            size=struct.unpack("!i",header)[0]
-                            if size in (-1,0):
-                                try: conn.sendall(header)
-                                except OSError: pass
-                                break
-                            if not 0<size<=$BODY: raise ValueError()
-                            crc=struct.unpack("!I",exact(4))[0]
-                            data=exact(size)
-                            if zlib.crc32(data)!=crc: raise ValueError()
-                            try: conn.sendall(header+data)
-                            except OSError: print("OEF6:SKIP")
-                            else: print("OEF6:ACK")
+                        download(command.decode(),arg,conn=conn)
+            finally:
+                signal.signal(signal.SIGHUP,signal.SIG_IGN)
+                signal.signal(signal.SIGTERM,signal.SIG_IGN)
+                if volume: volume.close()
+                server.close()
+                for item in ("pipe","phone"):
+                    try: os.unlink(root+"/"+item)
+                    except OSError: pass
+                try: os.rmdir(root)
+                except OSError: pass
         """.trimIndent()
     }
 }
