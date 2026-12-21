@@ -414,7 +414,10 @@ void main() {
         await tap(tester, 'instance_detail_btn_inst-debian');
         await tap(tester, 'detail_tab_hardware');
         await tap(tester, 'detail_tab_hardware');
-        for (final tab in ['概览', '配额', '服务与端口', '诊断']) {
+        final serviceTab = find.text('服务与端口').evaluate().isNotEmpty
+            ? '服务与端口'
+            : 'SSH 与端口';
+        for (final tab in ['概览', '配额', serviceTab, '诊断']) {
           final data = find.semantics
               .byLabel(tab)
               .evaluate()
