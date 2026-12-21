@@ -150,6 +150,20 @@ def query(kind):
     return json.loads(sp.check_output(["niri", "msg", "--json", kind], timeout=4))
 
 
+def wait_for_clients(alive):
+    # A first Zink shader compile or swap can temporarily stall the IPC loop.
+    # Retry individual queries while both children are live, within one budget.
+    deadline = time.monotonic() + 55
+    while alive() and time.monotonic() < deadline:
+        try:
+            if ready(query("windows"), query("layers")):
+                return True
+        except (sp.TimeoutExpired, sp.CalledProcessError):
+            pass
+        time.sleep(0.5)
+    return False
+
+
 def stop(proc):
     if proc.poll() is None:
         proc.terminate()
@@ -158,6 +172,21 @@ def stop(proc):
         except sp.TimeoutExpired:
             proc.kill()
             proc.wait()
+
+
+def stop_session(proc, grace=3):
+    """The private group can outlive its dbus-run-session leader."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            proc.poll()  # reap the leader even if a child is still blocked
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    stop(proc)
 
 
 def clients(folder):
@@ -172,14 +201,11 @@ def clients(folder):
     try:
         shell = sp.Popen(["dms", "run"], env=dms_environment(os.environ))
         try:
-            for _ in range(90):
-                if term.poll() is not None or shell.poll() is not None:
-                    return 2
-                if ready(query("windows"), query("layers")):
-                    (folder / "ready").touch(exist_ok=False)
-                    return shell.wait()
-                time.sleep(0.5)
-            return 2
+            if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None):
+                (folder / "clients-failed").touch(exist_ok=False)
+                return 2
+            (folder / "ready").touch(exist_ok=False)
+            return shell.wait()
         finally:
             stop(shell)
     finally:
@@ -190,7 +216,7 @@ def dms_environment(env):
     env = dict(env)
     if env.get("QT_QUICK_BACKEND") == "software":
         # Keep incidental GL initialization by Qt plugins off the Niri device.
-        for key in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "QSG_RHI_BACKEND"):
+        for key in ("VK_ICD_FILENAMES", "VK_DRIVER_FILES", "QSG_RHI_BACKEND", "MESA_LOADER_DRIVER_OVERRIDE"):
             env.pop(key, None)
         env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", LP_NUM_THREADS="2")
     else:
@@ -214,7 +240,10 @@ def configured(env, prefix, native, qt_gl=False):
         env.pop("QT_QUICK_BACKEND", None)
         env["QSG_RHI_BACKEND"] = "opengl"
     if native:
-        env.update(GALLIUM_DRIVER="zink", VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD,
+        # Select Mesa's Zink window-system integration as well as the Gallium
+        # driver. The latter alone can leave EGL on the swrast Wayland loader.
+        env.update(GALLIUM_DRIVER="zink", MESA_LOADER_DRIVER_OVERRIDE="zink",
+                   VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD,
                    ORCHESTELLA_VK_DEBUG="1",
                    RUST_LOG="niri=info,smithay::backend::winit=debug,smithay::backend::renderer::gles=info")
     else:
@@ -317,6 +346,8 @@ def main():
                         stage = failure_stage("\n".join(evidence))
                         raise ValueError(f"Niri exited during {stage}")
                     return 2
+                if (folder / "clients-failed").exists():
+                    raise ValueError("Nested clients exited or Niri IPC did not respond")
                 if args.driver:
                     status = driver_status("\n".join(evidence), folder, args.qt_gl)
                 else:
@@ -335,12 +366,7 @@ def main():
             print(f"{exc}.{hint}", file=sys.stderr)
             return 2
         finally:
-            if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                stop(proc)
+            stop_session(proc)
 
 
 if __name__ == "__main__":
