@@ -5,7 +5,8 @@
 Requires a compatible niri, DMS, foot, dbus-run-session and an existing Wayland
 desktop. Optional --prefix points to a trusted private usr tree on Debian arm64.
 Use --fit to request fullscreen via wlrctl when there was no prior niri window.
-Use --driver for Niri on the managed UML Vulkan bridge (requires vulkaninfo).
+Use --driver for Niri on the managed UML Vulkan bridge. The optional vulkaninfo
+tool also checks the physical device before launch.
 Add --qt-gl to try Zink in DMS too. Use --qt-gl alone for CPU rendering.
 Close the nested window or press Ctrl+C in the parent terminal to finish.
 """
@@ -25,16 +26,23 @@ import time
 APP = "orchestella-nested"
 ICD = "/etc/orchestella/vulkan/orchestella_icd.json"
 BRIDGE = "Orchestella Virtual Vulkan GPU (Host NDK)"
+RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
+                     r"swapchain=(?:wayland|overlay|headless)|waiting=(?:fence|semaphore)|"
+                     r"wayland=(?:flat|mixed|failed))")
 CONFIG = """xwayland-satellite { off; }
 hotkey-overlay { skip-at-startup; }
 layout {
     gaps 8
-    default-column-width { proportion 0.56; }
+    default-column-width { proportion 0.5; }
     focus-ring { width 2; active-color "#b4a4fc"; }
 }
 animations { off; }
 binds {
     Mod+Return { spawn "foot"; }
+    Mod+Left { focus-column-left; }
+    Mod+Right { focus-column-right; }
+    Mod+F { maximize-column; }
+    Mod+Shift+F { fullscreen-window; }
     Mod+Shift+E { quit; }
 }
 """
@@ -76,6 +84,8 @@ def niri_renderer(trace):
 
 
 def qt_renderer(trace):
+    if "[uml-vk] device=cpu" in trace or "[uml-vk] device=other" in trace:
+        return "unverified"
     return renderer_kind(re.findall(r"OpenGL VENDOR: .*? RENDERER: (.*?) VERSION: ", trace))
 
 
@@ -86,6 +96,10 @@ def monitor(stream, evidence):
             if len(evidence) >= 32:
                 continue
             line = raw.decode(errors="replace").strip()
+            if RECEIPT.fullmatch(line) and line not in evidence:
+                evidence.append(line)
+                print(f"Niri {line}", flush=True)
+                continue
             if any(marker in line for marker in ("Winit backend:", "GL Version:", "GL Renderer:",
                                                  "QueuePresent failed", "CreateSwapchain", "eglInitialize",
                                                  "EGL_BAD_", "eglCreate", "failed to choose pdev",
@@ -95,8 +109,10 @@ def monitor(stream, evidence):
 
 
 def failure_stage(trace):
-    if "QueuePresent failed" in trace:
+    if "QueuePresent failed" in trace or "[uml-vk] wayland=failed" in trace:
         return "Vulkan present"
+    if "[uml-vk] waiting=" in trace and "[uml-vk] wayland=mixed" not in trace:
+        return "Vulkan synchronization"
     if "failed to choose pdev" in trace:
         return "Zink device selection"
     if any(key in trace for key in ("eglInitialize", "EGL_BAD_", "eglCreate", "failed to create dri2 screen")):
@@ -106,14 +122,19 @@ def failure_stage(trace):
     return "Niri startup"
 
 
-def driver_status(trace, folder, qt_gl):
+def driver_status(trace, folder, qt_gl, require_device=False):
     renderer = niri_renderer(trace)
-    if "QueuePresent failed" in trace:
+    if "[uml-vk] device=cpu" in trace or "[uml-vk] device=other" in trace:
+        raise ValueError("Niri did not select a physical GPU")
+    if ("QueuePresent failed" in trace or "[uml-vk] wayland=failed" in trace
+            or "[uml-vk] swapchain=overlay" in trace or "[uml-vk] swapchain=headless" in trace):
         raise ValueError("Vulkan present failed")
     if renderer == "software":
         raise ValueError("Niri selected software rendering")
     if not (folder / "ready").exists():
         return None
+    if require_device and not re.search(r"^\[uml-vk\] device=(integrated|discrete)$", trace, re.M):
+        raise ValueError("No physical device receipt from Niri's UML Vulkan driver")
     if renderer != "zink":
         raise ValueError("Missing Smithay Wayland GLES 3 Zink evidence")
     dms = "software requested"
@@ -123,7 +144,13 @@ def driver_status(trace, folder, qt_gl):
                 dms = qt_renderer(stream.read(256 * 1024).decode(errors="replace"))
         except OSError:
             dms = "unverified"
-    return f"Niri=Zink (Wayland, GLES 3), DMS={dms}. Check visible content and input separately."
+    content = "unverified"
+    if "[uml-vk] wayland=mixed" in trace:
+        content = "mixed"
+    elif "[uml-vk] wayland=flat" in trace:
+        content = "flat"
+    return (f"Niri=Zink (Wayland, GLES 3), Wayland buffer={content}, DMS={dms}. "
+            "Check visible content and input separately.")
 
 
 def check_driver(env, cmdline):
@@ -138,6 +165,10 @@ def check_driver(env, cmdline):
     try:
         summary = sp.check_output(["vulkaninfo", "--summary"], env=probe, timeout=12,
                                   stderr=sp.DEVNULL, text=True, errors="replace")
+    except FileNotFoundError:
+        # Minimal guests can omit vulkan-tools. In that case only the live
+        # device reported by our ICD in Niri itself can pass driver_status.
+        return None
     except (OSError, sp.SubprocessError) as exc:
         raise ValueError("Cannot query the UML Vulkan bridge with vulkaninfo") from exc
     gpu = physical_gpu(summary)
@@ -195,6 +226,7 @@ def clients(folder):
         return 2
     os.environ.pop("OE_NIRI_CLIENT", None)
     os.environ.pop("ORCHESTELLA_VK_DEBUG", None)
+    os.environ.pop("ORCHESTELLA_VK_WAYLAND_TRACE", None)
     os.environ["XDG_CURRENT_DESKTOP"] = "niri"
     term = sp.Popen(["foot", "--app-id=" + APP, "--title=Debian · Orchestella",
                      "--override=main.font=monospace:size=13"])
@@ -221,6 +253,8 @@ def dms_environment(env):
         env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", LP_NUM_THREADS="2")
     else:
         env.update(QSG_INFO="1", QT_LOGGING_RULES="qt.rhi.general=true")
+        if env.get("GALLIUM_DRIVER") == "zink":
+            env["ORCHESTELLA_VK_WAYLAND_TRACE"] = "1"
     return env
 
 
@@ -229,7 +263,8 @@ def configured(env, prefix, native, qt_gl=False):
     for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET", "NIRI_SOCKET", "WAYLAND_DEBUG",
                 "MESA_GL_VERSION_OVERRIDE", "MESA_GLES_VERSION_OVERRIDE", "MESA_LOADER_DRIVER_OVERRIDE",
                 "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "MESA_VK_DEVICE_SELECT",
-                "ZINK_DESCRIPTORS", "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN"):
+                "ZINK_DESCRIPTORS", "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN",
+                "ORCHESTELLA_VK_WAYLAND_TRACE"):
         env.pop(key, None)
     # Winit needs a buffer committed to the parent wl_surface to get its frame
     # callback. An independent Android overlay cannot present that surface.
@@ -244,7 +279,7 @@ def configured(env, prefix, native, qt_gl=False):
         # driver. The latter alone can leave EGL on the swrast Wayland loader.
         env.update(GALLIUM_DRIVER="zink", MESA_LOADER_DRIVER_OVERRIDE="zink",
                    VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD,
-                   ORCHESTELLA_VK_DEBUG="1",
+                   ORCHESTELLA_VK_WAYLAND_TRACE="1",
                    RUST_LOG="niri=info,smithay::backend::winit=debug,smithay::backend::renderer::gles=info")
     else:
         env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", LP_NUM_THREADS="2")
@@ -322,7 +357,10 @@ def main():
                 gpu = check_driver(env, Path("/proc/cmdline").read_bytes())
             except (OSError, ValueError) as exc:
                 parser.error(f"{exc}. Retry with --qt-gl alone for software rendering.")
-            print(f"UML Vulkan device: {gpu}. Niri renderer still unverified.", flush=True)
+            if gpu:
+                print(f"UML Vulkan device: {gpu}. Niri renderer still unverified.", flush=True)
+            else:
+                print("vulkaninfo unavailable. Device verification requires a live Niri session.", flush=True)
         if args.check:
             print("Configuration accepted. Rendering has not been tested.")
             return 0
@@ -349,7 +387,7 @@ def main():
                 if (folder / "clients-failed").exists():
                     raise ValueError("Nested clients exited or Niri IPC did not respond")
                 if args.driver:
-                    status = driver_status("\n".join(evidence), folder, args.qt_gl)
+                    status = driver_status("\n".join(evidence), folder, args.qt_gl, require_device=gpu is None)
                 else:
                     status = "Software mode requested." if (folder / "ready").exists() else None
                 if status:
