@@ -42,6 +42,136 @@ internal object ProjectTemplates {
             "README.md" to "# 本地网页\n\n在项目目录运行 `sh run.sh`。另开实例终端进入本项目，运行 `python3 -I check.py` 验证 HTTP 200。用 Ctrl+C 停止。不要在 public 中放私密文件或软链接。\n",
         ),
     )
+    private val notes = ProjectTemplate(
+        "notes-api", "便签 API · Python + SQLite", "离线创建可持久保存的 JSON 服务。需要包含 sqlite3 的 Python 3，默认仅监听实例回环端口 8001。",
+        source(
+            "server.py" to """"Local demo with a bounded SQLite notebook and no external dependencies."
+                |import json
+                |import sqlite3
+                |import sys
+                |from http.server import BaseHTTPRequestHandler, HTTPServer
+                |
+                |PORT = int(sys.argv[1]) if len(sys.argv) == 2 else 8001
+                |if not 1024 <= PORT <= 65535:
+                |    raise SystemExit("Choose a port from 1024 to 65535")
+                |
+                |
+                |class Api(BaseHTTPRequestHandler):
+                |    def setup(self):
+                |        self.request.settimeout(5)
+                |        super().setup()
+                |
+                |    def trusted(self):
+                |        return (self.headers.get("Host") == f"127.0.0.1:{PORT}"
+                |                and "Origin" not in self.headers and "Transfer-Encoding" not in self.headers)
+                |
+                |    def reply(self, status, obj):
+                |        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                |        self.send_response(status)
+                |        self.send_header("Content-Type", "application/json; charset=utf-8")
+                |        self.send_header("Content-Length", str(len(data)))
+                |        self.send_header("Cache-Control", "no-store")
+                |        self.send_header("X-Content-Type-Options", "nosniff")
+                |        self.end_headers()
+                |        self.wfile.write(data)
+                |
+                |    def do_GET(self):
+                |        if not self.trusted():
+                |            return self.reply(403, {"error": "loopback clients only"})
+                |        if self.path == "/health":
+                |            db.execute("SELECT id FROM notes LIMIT 1")
+                |            return self.reply(200, {"status": "ok"})
+                |        if self.path != "/notes":
+                |            return self.reply(404, {"error": "unknown route"})
+                |        rows = db.execute("SELECT id, body FROM notes ORDER BY id DESC LIMIT 20")
+                |        self.reply(200, [dict(row) for row in rows])
+                |
+                |    def do_POST(self):
+                |        if not self.trusted():
+                |            return self.reply(403, {"error": "loopback clients only"})
+                |        if self.path != "/notes":
+                |            return self.reply(404, {"error": "unknown route"})
+                |        if self.headers.get_content_type() != "application/json":
+                |            return self.reply(415, {"error": "send JSON"})
+                |        try:
+                |            length = int(self.headers.get("Content-Length", "0"))
+                |            if not 1 <= length <= 4096:
+                |                return self.reply(413, {"error": "expected 1-4096 bytes"})
+                |            data = self.rfile.read(length)
+                |            if len(data) != length:
+                |                raise ValueError()
+                |            body = json.loads(data)["body"]
+                |            if not isinstance(body, str) or not body.strip() or len(body.encode()) > 1024:
+                |                raise ValueError()
+                |        except (ValueError, TypeError, KeyError, RecursionError):
+                |            return self.reply(400, {"error": "send a nonempty body up to 1024 UTF-8 bytes"})
+                |        with db:
+                |            if db.execute("SELECT count(*) FROM notes").fetchone()[0] >= 1000:
+                |                return self.reply(409, {"error": "demo limit reached"})
+                |            saved = db.execute("INSERT INTO notes(body) VALUES (?)", (body,)).lastrowid
+                |        self.reply(201, {"id": saved})
+                |
+                |
+                |with HTTPServer(("127.0.0.1", PORT), Api) as server:
+                |    db = sqlite3.connect("notes.sqlite3")
+                |    db.row_factory = sqlite3.Row
+                |    db.execute("CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+                |    try:
+                |        print(f"Ready on http://127.0.0.1:{PORT}/health  (Ctrl+C to stop)", flush=True)
+                |        server.serve_forever()
+                |    except KeyboardInterrupt:
+                |        pass
+                |    finally:
+                |        db.close()
+                |""".trimMargin(),
+            "check.py" to """import json
+                |import sys
+                |from http.client import HTTPConnection
+                |
+                |port = int(sys.argv[1]) if len(sys.argv) > 1 else 8001
+                |def request(method, path, expected, data=None):
+                |    client = HTTPConnection("127.0.0.1", port, timeout=4)
+                |    try:
+                |        client.request(method, path, data, {"Content-Type": "application/json"})
+                |        result = client.getresponse()
+                |        if result.status != expected:
+                |            raise SystemExit(f"{path} returned {result.status}")
+                |        return json.load(result)
+                |    finally:
+                |        client.close()
+                |
+                |if request("GET", "/health", 200) != {"status": "ok"}:
+                |    raise SystemExit("unexpected health response")
+                |if len(sys.argv) == 3:
+                |    data = json.dumps({"body": sys.argv[2]}).encode()
+                |    receipt = request("POST", "/notes", 201, data)
+                |rows = request("GET", "/notes", 200)
+                |if len(sys.argv) == 3 and not any(r["id"] == receipt["id"] and r["body"] == sys.argv[2] for r in rows):
+                |    raise SystemExit("write could not be verified")
+                |print("HTTP 200 | SQLite OK | recent:", len(rows))
+                |""".trimMargin(),
+            "run.sh" to """set -eu
+                |umask 077
+                |python3 -ISB -c 'import http.server, sqlite3' 2>/dev/null || {
+                |    echo '需要包含 sqlite3 的 Python 3 环境。' >&2
+                |    exit 1
+                |}
+                |exec python3 -ISB server.py "$@"
+                |""".trimMargin(),
+            "README.md" to """# 便签 API
+                |需要 Python 3 的 http.server 与 sqlite3。无需 pip、联网或 Docker。
+                |
+                |1. 在此目录执行 `sh run.sh`。默认端口为 8001，端口占用时可改为 `sh run.sh 8002`。
+                |2. 在同一实例的第二个终端进入此目录，执行 `python3 -I check.py`，应看到 HTTP 200。
+                |3. 执行 `python3 -I check.py 8001 hello` 添加便签并核对返回编号。使用其他端口时替换 8001。
+                |4. 按 Ctrl+C 结束服务。重启后再运行检查，确认本地文件 notes.sqlite3 中的记录仍在。
+                |
+                |GET /health 验证数据库，GET /notes 返回最近 20 条。POST /notes 需要 application/json，示例请求体为 {"body":"hello"}。最多 1,000 条。
+                |仅监听实例回环地址，供同一实例的程序演示，无用户认证。不要放入私密内容、转发到外网或在运行中复制数据库。
+                |""".trimMargin(),
+        ),
+    )
+
     private val docker = ProjectTemplate(
         "docker-lab", "容器服务 · Docker", "需要 Docker Engine 和本地 Alpine 镜像。仅用实例回环端口 18081，不自动下载镜像。",
         source(
@@ -70,5 +200,5 @@ internal object ProjectTemplates {
         ),
     )
 
-    fun available(lite: Boolean): List<ProjectTemplate> = if (lite) listOf(lua, stats) else listOf(python, stats, docker)
+    fun available(lite: Boolean): List<ProjectTemplate> = if (lite) listOf(lua, stats) else listOf(python, stats, notes, docker)
 }

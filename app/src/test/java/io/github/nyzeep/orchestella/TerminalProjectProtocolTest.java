@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static org.junit.Assert.*;
 
 import java.io.ByteArrayInputStream;
@@ -36,7 +37,7 @@ public class TerminalProjectProtocolTest {
     private final ByteArrayOutputStream sent = new ByteArrayOutputStream();
 
     private TerminalProjectProtocol mock(String replies) {
-        return new TerminalProjectProtocol(new ByteArrayInputStream(replies.getBytes(US_ASCII)), sent, () -> true);
+        return new TerminalProjectProtocol(new ByteArrayInputStream(replies.getBytes(ISO_8859_1)), sent, () -> true);
     }
 
     @Test public void rejectsInvalidInputsBeforeHandshakeAndKeepsDataOutOfShell() {
@@ -48,7 +49,7 @@ public class TerminalProjectProtocolTest {
             assertThrows(IOException.class, () -> mock("").publish("work", Map.of(path, new byte[0])));
         }
         assertThrows(IOException.class, () -> mock("").publish("work", Map.of("A", new byte[0], "a", new byte[0])));
-        assertThrows(IOException.class, () -> mock("").publish("work", Map.of("a", new byte[65537])));
+        assertThrows(IOException.class, () -> mock("").publish("work", Map.of("a", new byte[ProjectRules.EACH + 1])));
         assertEquals(0, sent.size());
         IOException failure = assertThrows(IOException.class, () ->
                 mock("prompt\nOE_PROJECT:ETOOLS\r\n").publish("private", Map.of("file", new byte[0])));
@@ -60,21 +61,18 @@ public class TerminalProjectProtocolTest {
     }
 
     private static String running() {
-        int chars = Base64.getEncoder().encode(TerminalProjectGuest.PROGRAM.getBytes(US_ASCII)).length;
-        return "OE_PROJECT:BOOT\n" + "OE_PROJECT:NEXT\n".repeat((chars + 1023) / 1024) + "OE_PROJECT:READY\n";
+        return "OE_PROJECT:BOOT\nOE_PROJECT:READY\n";
     }
 
-    @Test public void loginCommandMarkerCanExceedDataRowWidthOnlyBeforeHandshake() throws Exception {
+    @Test public void loginCommandMarkerCanExceedControlLineWidthOnlyBeforeHandshake() throws Exception {
         // Match the OSC emitted by guest-assets/shell/20-orchestella-terminal-integration.sh.
         assertThrows(IOException.class, () -> mock("").snapshot("demo"));
         String command = sent.toString(US_ASCII).stripTrailing();
         String marker = "\033]133;C;cmd=" + Base64.getEncoder().encodeToString(command.getBytes(US_ASCII))
                 + "\007\r\n";
         sent.reset();
-        String program = withoutPython ? TerminalProjectShell.PROGRAM.trim() : TerminalProjectGuest.PROGRAM;
-        int chars = Base64.getEncoder().encode(program.getBytes(US_ASCII)).length;
         String boot = "OE_PROJECT:" + (withoutPython ? "SHELL" : "BOOT") + "\r\n";
-        String ready = "OE_PROJECT:NEXT\r\n".repeat((chars + 1023) / 1024) + "OE_PROJECT:READY\r\n";
+        String ready = (withoutPython ? "OE_PROJECT:LOAD\r\n" : "") + "OE_PROJECT:READY\r\n";
         String empty = "OE_PROJECT:DATA 0 " + ProjectRules.INSTANCE.digest(Map.of()) + "\r\nOE_PROJECT:DONE\r\n";
         assertTrue(mock(marker + boot + ready + empty).snapshot("demo").isEmpty());
         assertThrows(IOException.class, () -> mock(marker.repeat(20) + boot + ready + empty).snapshot("demo"));
@@ -83,7 +81,7 @@ public class TerminalProjectProtocolTest {
 
     @Test public void malformedRepliesCannotProduceASnapshotOrPublishReceipt() throws Exception {
         String empty = ProjectRules.INSTANCE.digest(Map.of());
-        for (String response : List.of("OE_PROJECT:DATA 0 " + empty + "\n", "OE_PROJECT:DATA 999999 " + empty + "\n",
+        for (String response : List.of("OE_PROJECT:DATA 0 " + empty + "\n", "OE_PROJECT:DATA 9999999 " + empty + "\n",
                 "OE_PROJECT:DATA 3 " + empty + "\nAQID\nOE_PROJECT:DONE\n",
                 "OE_PROJECT:DATA 1 " + empty + "\n#\n", "OE_PROJECT:Eprivate trace\n", "a".repeat(1026))) {
             IOException error = assertThrows(IOException.class, () -> mock(running() + response).snapshot("demo"));
@@ -92,8 +90,8 @@ public class TerminalProjectProtocolTest {
         byte[] duplicate = ByteBuffer.allocate(18).putInt(1).putInt(-1).put((byte) 'a')
                 .putInt(1).putInt(0).put((byte) 'a').array();
         String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(duplicate));
-        String reply = "OE_PROJECT:DATA 18 " + hash + "\n" + Base64.getEncoder().encodeToString(duplicate)
-                + "\nOE_PROJECT:DONE\n";
+        String reply = "OE_PROJECT:DATA 18 " + hash + "\n" + new String(duplicate, ISO_8859_1)
+                + "OE_PROJECT:DONE\n";
         assertThrows(IOException.class, () -> mock(running() + reply).snapshot("demo"));
         assertThrows(IOException.class, () -> mock("\n".repeat(17000) + running()).snapshot("demo"));
         assertThrows(IOException.class, () ->
@@ -126,6 +124,7 @@ public class TerminalProjectProtocolTest {
             ProcessBuilder builder = new ProcessBuilder(binary.toString()).directory(root.toFile());
             builder.environment().clear();
             builder.environment().put("PATH", "/usr/bin:/bin");
+            builder.environment().put("SHELL", "/bin/sh");
             builder.environment().put("HOME", root.toString());
             server = builder.start();
             hub = new TerminalPtyHub(server.getInputStream(), server.getOutputStream(), server.getOutputStream());
@@ -136,14 +135,14 @@ public class TerminalProjectProtocolTest {
 
         Map<String, byte[]> exchange(String name, Map<String, byte[]> upload, Edit edit, BooleanSupplier current)
                 throws Exception {
-            ExecutionSession child = hub.open(132, 32);
+            ExecutionSession child = hub.openTransfer(132, 32);
             try {
                 OutputStream out = new OutputStream() {
                     boolean first = true;
                     @Override public void write(int b) { throw new AssertionError(); }
-                    @Override public void write(byte[] bytes) throws IOException {
-                        assertTrue("unpaced stage: " + bytes.length, bytes.length <= 1025);
-                        String row = new String(bytes, US_ASCII);
+                    @Override public void write(byte[] bytes, int offset, int length) throws IOException {
+                        assertTrue("unpaced stage: " + length, length <= TerminalProjectProtocol.WINDOW);
+                        String row = new String(bytes, offset, length, ISO_8859_1);
                         if (first) {
                             assertTrue(row.contains("\"$1\" /mnt "));
                             assertTrue(row.contains("-s -- /mnt "));
@@ -151,7 +150,7 @@ public class TerminalProjectProtocolTest {
                             if (withoutPython) row = row.replace("/usr/bin/python3", "/no-python-for-test");
                             first = false;
                         }
-                        child.terminalInput().write(edit.apply(row).getBytes(US_ASCII));
+                        child.terminalInput().write(edit.apply(row).getBytes(ISO_8859_1));
                     }
                 };
                 var protocol = new TerminalProjectProtocol(child.terminalOutput(), out, current);
@@ -169,6 +168,17 @@ public class TerminalProjectProtocolTest {
 
         Map<String, byte[]> get(String name) throws Exception {
             return exchange(name, null, row -> row, () -> true);
+        }
+
+        void awaitCleanup() throws Exception {
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (true) {
+                try (var paths = Files.list(base)) {
+                    if (paths.noneMatch(path -> path.getFileName().toString().startsWith(".oe-project"))) return;
+                }
+                if (System.nanoTime() >= until) fail("staging directory left behind");
+                Thread.sleep(5);
+            }
         }
 
         @Override public void close() throws Exception {
@@ -259,20 +269,22 @@ public class TerminalProjectProtocolTest {
         }
     }
 
-    @Test(timeout = 30000) public void linuxRoundTripsFullBudgetAndEmptyDirectoriesAsDataOnly() throws Exception {
+    @Test(timeout = 60000) public void linuxRoundTripsFullBudgetAndEmptyDirectoriesAsDataOnly() throws Exception {
         try (Guest guest = new Guest()) {
             Map<String, byte[]> files = new LinkedHashMap<>();
             String path = "a".repeat(60);
             Random random = new Random(7);
             for (int i = 1; i <= 5; i++) files.put((path + "/").repeat(i - 1) + path, null);
-            for (int i = 0; i < 3; i++) {
-                byte[] data = new byte[65536];
+            for (int i = 0; i < 2; i++) {
+                byte[] data = new byte[ProjectRules.EACH];
                 random.nextBytes(data);
                 files.put((path + "/").repeat(5) + "b".repeat(59) + i, data);
             }
             files.put(".gitignore", new byte[0]);
             files.put(".editorconfig", new byte[0]);
-            while (files.size() < 64) files.put("empty" + files.size(), null);
+            while (files.size() < ProjectRules.COUNT) {
+                files.put((path + "/").repeat(5) + "e".repeat(57) + files.size(), null);
+            }
             guest.put("Demo", files);
             Map<String, byte[]> result = guest.get("Demo");
             assertEquals(files.keySet(), result.keySet());
@@ -285,6 +297,100 @@ public class TerminalProjectProtocolTest {
             assertFalse(Files.exists(guest.root.resolve("executed")));
             assertThrows(IOException.class, () -> guest.put("demo", Map.of()));
             assertThrows(IOException.class, () -> guest.put("blank", Map.of()));
+        }
+    }
+
+    @Test(timeout = 30000) public void linuxMiBFileUsesOneCreditPerWindowAndSurvivesRepeatedHangups() throws Exception {
+        try (Guest guest = new Guest()) {
+            byte[] data = new byte[1024 * 1024];
+            new Random(123).nextBytes(data);
+            byte[] markers = "\0\003\004\r\nOE_PROJECT:DONE\nPUBLISH\nCHECK\n".getBytes(US_ASCII);
+            System.arraycopy(markers, 0, data, 0, markers.length);
+            Map<String, byte[]> files = Map.of("payload", data);
+            int window = TerminalProjectProtocol.WINDOW;
+            int bytes = data.length + 8 + "payload".length();
+            int[] sentBytes = {0};
+            boolean[] sending = {false};
+            guest.exchange("blob", files, row -> {
+                if (row.startsWith("PUT ")) sending[0] = true;
+                else if (sending[0] && sentBytes[0] < bytes) {
+                    assertEquals(Math.min(window, bytes - sentBytes[0]), row.length());
+                    sentBytes[0] += row.length();
+                }
+                return row;
+            }, () -> true);
+            assertEquals(bytes, sentBytes[0]);
+
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                int stop = attempt * window;
+                int[] written = {0};
+                assertThrows(IOException.class, () -> guest.exchange("cancel", files, row -> {
+                    if (row.length() == window && (written[0] += window) > stop) throw new IOException("disconnect");
+                    return row;
+                }, () -> true));
+                assertEquals(stop + window, written[0]);
+                guest.awaitCleanup();
+                assertFalse(Files.exists(guest.base.resolve("cancel")));
+                boolean[] dropped = {false};
+                assertThrows(IOException.class, () -> guest.exchange("blob", null, row -> {
+                    if (row.equals("NEXT " + stop + "\n")) {
+                        dropped[0] = true;
+                        throw new IOException("disconnect");
+                    }
+                    return row;
+                }, () -> true));
+                assertTrue(dropped[0]);
+                guest.awaitCleanup();
+                assertTrue(guest.hub.available());
+            }
+            int[] credits = {0};
+            Map<String, byte[]> downloaded = guest.exchange("blob", null, row -> {
+                if (row.startsWith("NEXT ")) assertEquals("NEXT " + credits[0]++ * window + "\n", row);
+                return row;
+            }, () -> true);
+            assertEquals(9, credits[0]);
+            assertArrayEquals(data, downloaded.get("payload"));
+            assertEquals(1, guest.base.toFile().list().length);
+        }
+    }
+
+    @Test(timeout = 20000) public void linuxSplitsHeadersAndPathsAcrossWindows() throws Exception {
+        try (Guest guest = new Guest()) {
+            int window = TerminalProjectProtocol.WINDOW;
+            Map<String, byte[]> files = Map.of("a", new byte[window - 9 - 3],
+                    "b", new byte[window + 3 - 9 - 10], "child", new byte[]{1, 2});
+            guest.put("boundary", files);
+            var back = guest.get("boundary");
+            files.forEach((key, value) -> assertArrayEquals(value, back.get(key)));
+        }
+    }
+
+    @Test public void staleCreditStopsTheUploadBeforeTheNextWindow() {
+        int window = TerminalProjectProtocol.WINDOW;
+        Map<String, byte[]> files = Map.of("a", new byte[2 * window]);
+        String wrongOffset = running() + "OE_PROJECT:NEXT 0\nOE_PROJECT:NEXT 0\n";
+        assertThrows(IOException.class, () -> mock(wrongOffset).publish("work", files));
+        String wire = sent.toString(ISO_8859_1);
+        int start = wire.indexOf('\n', wire.indexOf("PUT work ")) + 1;
+        assertTrue(start > 0);
+        assertEquals(window, wire.length() - start);
+    }
+
+    @Test(timeout = 20000) public void linuxRejectsADamagedLengthBeforeGrantingCredit() throws Exception {
+        try (Guest guest = new Guest()) {
+            Map<String, byte[]> files = Map.of("a", new byte[100]);
+            boolean[] requested = {false};
+            assertThrows(IOException.class, () -> guest.exchange("demo", files, row -> {
+                assertFalse("data after corrupted header", requested[0]);
+                if (row.startsWith("PUT ")) {
+                    requested[0] = true;
+                    assertTrue(row.contains(" 109 "));
+                    return row.replace(" 109 ", " 110 ");
+                }
+                return row;
+            }, () -> true));
+            assertTrue(requested[0]);
+            assertFalse(Files.exists(guest.base.resolve("demo")));
         }
     }
 
@@ -314,10 +420,18 @@ public class TerminalProjectProtocolTest {
                 assertThrows(IOException.class, () -> guest.get("work"));
                 Files.delete(project.resolve(path));
             }
-            Files.write(bad, new byte[65537]);
-            assertThrows(IOException.class, () -> guest.get("work"));
+            Files.write(bad, new byte[ProjectRules.EACH + 1]);
+            assertTrue(assertThrows(IOException.class, () -> guest.get("work")).getMessage().contains("4 MiB"));
             Files.delete(bad);
-            for (int i = 0; i < 64; i++) Files.createFile(project.resolve("extra" + i));
+            byte[] full = new byte[ProjectRules.EACH];
+            Files.write(project.resolve("nested"), full);
+            Files.write(bad, full);
+            Files.write(project.resolve("overflow"), new byte[]{1});
+            assertTrue(assertThrows(IOException.class, () -> guest.get("work")).getMessage().contains("8 MiB"));
+            Files.delete(project.resolve("overflow"));
+            Files.delete(bad);
+            Files.write(project.resolve("nested"), new byte[0]);
+            for (int i = 0; i < ProjectRules.COUNT; i++) Files.createFile(project.resolve("extra" + i));
             assertThrows(IOException.class, () -> guest.get("work"));
             assertArrayEquals(new byte[]{1}, Files.readAllBytes(file));
             assertEquals(1, outside.toFile().list().length);

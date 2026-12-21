@@ -11,6 +11,7 @@ class DockerServiceProtocolTest {
     private val id = "1a".repeat(32)
     private val handshake = "login...\r\nOE_DOCKER:READY\r\nOE_DOCKER:SETUP\r\n"
     private val wire = ByteArrayOutputStream()
+    private val pauses = mutableListOf<Long>()
 
     private fun row(
         status: String = "running 0 healthy",
@@ -25,7 +26,9 @@ class DockerServiceProtocolTest {
         action: String = "list",
         target: String? = null,
         current: () -> Boolean = { true },
-    ) = DockerServiceProtocol.exchange((handshake + answer).byteInputStream(), wire, action, target, current)
+    ) = DockerServiceProtocol.exchange((handshake + answer).byteInputStream(), wire, action, target, current) {
+        pauses += it
+    }
 
     @Test fun statusUsesOnlyBoundedQueriesAndNoConfigOrLogsAreReturned() {
         val record = exchange(reply(row())).single()
@@ -79,6 +82,58 @@ class DockerServiceProtocolTest {
         wire.reset()
         assertThrows(IllegalStateException::class.java) { exchange(stopped + "OE_DOCKER:CHANGED\n" + stopped, "start", id) }
         assertEquals(1, wire.toString().lines().count { it.startsWith("d container start") })
+        assertTrue(pauses.isEmpty())
+    }
+
+    private fun starting(other: String = "") = reply(row("created 0 none")) + "OE_DOCKER:CHANGED\n" +
+        reply(other + row("running 0 starting"))
+
+    private fun probe(status: String, target: String = id) = "OE_DOCKER:H $target $status\r\nOE_DOCKER:END\r\n"
+
+    @Test fun initialProbeRechecksOnlyTheStartedIdAndKeepsTheRestOfTheList() {
+        val other = "2".repeat(64)
+        val answer = starting(row("running 0 unhealthy", target = other)) +
+            probe("running starting") + probe("running healthy")
+        val result = exchange(answer, "start", id)
+        assertEquals(listOf(other, id), result.map { it.id })
+        assertEquals(listOf("unhealthy", "healthy"), result.map { it.health })
+        assertEquals(listOf(2_000L, 2_000L), pauses)
+        val commands = wire.toString().lines().filter { it.startsWith("d container ") }
+        assertEquals(1, commands.count { it.startsWith("d container start $id ") })
+        val probes = commands.filter { it.startsWith("d container inspect ") }
+        assertEquals(2, probes.size)
+        assertTrue(probes.all { it.contains(" $id &&") && !it.contains(other) && !it.contains(".Log") })
+    }
+
+    @Test fun failedOrSlowChecksAreReportedWithoutRetriesOfTheStartCommand() {
+        assertEquals("unhealthy", exchange(starting() + probe("running unhealthy"), "start", id).single().health)
+        assertEquals(1, pauses.size)
+        pauses.clear()
+        assertEquals("starting", exchange(starting() + probe("running starting").repeat(2), "start", id).single().health)
+        assertEquals(2, pauses.size)
+        assertEquals(2, wire.toString().lines().count { it.startsWith("d container start") })
+        pauses.clear()
+        exchange(reply(row("running 0 starting")))
+        exchange(reply(row("exited 0 none")) + "OE_DOCKER:CHANGED\n" + reply(row("running 0 none")), "start", id)
+        assertTrue(pauses.isEmpty())
+    }
+
+    @Test fun aStaleSessionOrUnconfirmedProbeNeverProducesAHealthReceipt() {
+        for (bad in listOf(
+            "", probe("running healthy", "2".repeat(64)), probe("exited healthy"),
+            probe("running unknown"), probe("running none"), probe("running healthy extra"),
+            "OE_DOCKER:H $id running healthy\n", "OE_DOCKER:H $id running healthy\nunexpected\n",
+        )) {
+            wire.reset()
+            assertThrows(IllegalStateException::class.java) { exchange(starting() + bad, "start", id) }
+            assertEquals(1, wire.toString().lines().count { it.startsWith("d container start") })
+        }
+        wire.reset()
+        pauses.clear()
+        assertThrows(IllegalStateException::class.java) {
+            exchange(starting() + probe("running healthy"), "start", id) { pauses.isEmpty() }
+        }
+        assertFalse(wire.toString().lines().any { it.startsWith("d container inspect ") })
     }
 
     @Test fun staleUnlistedDuplicateMalformedOrOversizedRepliesCannotAuthorizeAChange() {

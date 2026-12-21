@@ -28,6 +28,7 @@ final class TerminalPtyHub implements Closeable {
     private static final int CHUNK = 4096;
     private static final int ID_LENGTH = 16;
     private static final int MAX_CHILDREN = 15;
+    private static final int WRITE_SLOTS = 128;
     private static final byte[] END = new byte[0];
     private static final byte READY = 5;
     private final ConcurrentHashMap<String, Channel> channels = new ConcurrentHashMap<>();
@@ -35,7 +36,7 @@ final class TerminalPtyHub implements Closeable {
     private volatile boolean closed;
     private final java.util.concurrent.CopyOnWriteArraySet<Runnable> availabilityListeners =
             new java.util.concurrent.CopyOnWriteArraySet<>();
-    private final ArrayBlockingQueue<byte[]> writes = new ArrayBlockingQueue<>(128 + MAX_CHILDREN);
+    private final ArrayBlockingQueue<byte[]> writes = new ArrayBlockingQueue<>(WRITE_SLOTS + MAX_CHILDREN);
     private final Closeable transport;
     private final Thread writer;
     private final Thread reader;
@@ -46,7 +47,9 @@ final class TerminalPtyHub implements Closeable {
         writer = new Thread(() -> {
             try {
                 while (!closed) {
-                    output.write(writes.take());
+                    byte[] frame = writes.take();
+                    synchronized (TerminalPtyHub.this) { TerminalPtyHub.this.notifyAll(); }
+                    output.write(frame);
                     output.flush();
                 }
             } catch (IOException | InterruptedException stopped) {
@@ -89,6 +92,16 @@ final class TerminalPtyHub implements Closeable {
     }
 
     ExecutionSession open(int columns, int rows, long timeoutMs) throws IOException, InterruptedException {
+        return open(columns, rows, timeoutMs, false);
+    }
+
+    /** Only project transfers run on an interruptible worker and may wait for write space. */
+    ExecutionSession openTransfer(int columns, int rows) throws IOException, InterruptedException {
+        return open(columns, rows, 8000, true);
+    }
+
+    private ExecutionSession open(int columns, int rows, long timeoutMs, boolean transfer)
+            throws IOException, InterruptedException {
         Channel child;
         boolean full;
         // SSH and interactive tabs compete for the same slots. Reserve before sending CREATE,
@@ -96,7 +109,7 @@ final class TerminalPtyHub implements Closeable {
         synchronized (this) {
             if (!available()) throw new IOException("secondary terminal unavailable");
             String id = String.format(Locale.ROOT, "%016x", ++counter);
-            child = new Channel(id);
+            child = new Channel(id, transfer);
             channels.put(id, child);
             if (!send(child, PtyMultiplexerProtocol.encodeFrame(PtyMultiplexerProtocol.FRAME_TYPE_CREATE,
                     id, grid(columns, rows)))) {
@@ -131,6 +144,18 @@ final class TerminalPtyHub implements Closeable {
         // must not prevent another shell from being closed cleanly.
         return !closed && !child.ended && (frame[2] == PtyMultiplexerProtocol.FRAME_TYPE_CLOSE
                 || writes.remainingCapacity() > MAX_CHILDREN) && writes.offer(frame);
+    }
+
+    // Several transfers can share a slow serial port. Leave half of the normal
+    // queue for interactive traffic, in addition to the reserved CLOSE slots.
+    private synchronized boolean sendTransfer(Channel child, byte[] frame) throws IOException {
+        try {
+            while (!closed && !child.ended && writes.size() >= WRITE_SLOTS / 2) wait();
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            throw new IOException("PTY write interrupted", stopped);
+        }
+        return send(child, frame);
     }
 
     /* Strict bounded streaming decoder. Do not use the offline decoder's
@@ -188,6 +213,7 @@ final class TerminalPtyHub implements Closeable {
         synchronized (this) {
             if (closed) return;
             closed = true;
+            notifyAll();
         }
         publishAvailability();
         availabilityListeners.clear();
@@ -198,6 +224,7 @@ final class TerminalPtyHub implements Closeable {
 
     private final class Channel implements ExecutionSession {
         private final String id;
+        private final boolean transfer;
         private volatile boolean ended;
         private final CountDownLatch ack = new CountDownLatch(1);
         private final CountDownLatch done = new CountDownLatch(1);
@@ -243,7 +270,9 @@ final class TerminalPtyHub implements Closeable {
                 checkRange(bytes, start, count);
                 while (count > 0) {
                     int size = Math.min(count, CHUNK);
-                    if (!send(Channel.this, PtyMultiplexerProtocol.encodeDataFrame(id, bytes, start, size))) {
+                    byte[] frame = PtyMultiplexerProtocol.encodeDataFrame(id, bytes, start, size);
+                    boolean queued = transfer ? sendTransfer(Channel.this, frame) : send(Channel.this, frame);
+                    if (!queued) {
                         Channel.this.close();
                         throw new IOException("PTY input unavailable");
                     }
@@ -253,7 +282,10 @@ final class TerminalPtyHub implements Closeable {
             }
         };
 
-        Channel(String id) { this.id = id; }
+        Channel(String id, boolean transfer) {
+            this.id = id;
+            this.transfer = transfer;
+        }
 
         @Override public boolean resizeTerminalHost(int columns, int rows) {
             return send(this, PtyMultiplexerProtocol.encodeFrame(
@@ -275,6 +307,7 @@ final class TerminalPtyHub implements Closeable {
                 closeFailed = notify && !closed && !send(this, PtyMultiplexerProtocol.encodeCloseFrame(id));
                 ended = true;
                 channels.remove(id, this);
+                if (transfer) TerminalPtyHub.this.notifyAll();
             }
             ack.countDown();
             received.offer(END); // if full, reader sees ended after draining
