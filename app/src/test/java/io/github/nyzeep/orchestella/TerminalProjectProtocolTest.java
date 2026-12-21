@@ -6,8 +6,11 @@ import static org.junit.Assert.*;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -64,6 +67,65 @@ public class TerminalProjectProtocolTest {
         return "OE_PROJECT:BOOT\nOE_PROJECT:READY\n";
     }
 
+    private String umlHelper() {
+        String program = withoutPython ? TerminalProjectShell.PROGRAM.trim() : TerminalProjectGuest.PROGRAM;
+        return Base64.getEncoder().encodeToString(program.replace("%UPLOAD%", "2048").getBytes(US_ASCII));
+    }
+
+    private String umlBoot() {
+        return withoutPython ? "OE_PROJECT:SHELL\nOE_PROJECT:LOAD\n" : "OE_PROJECT:BOOT\n";
+    }
+
+    @Test public void umlRejectsEarlyOrOutOfSequenceLoaderCredits() {
+        assertEquals(2048, TerminalProjectProtocol.UML_WINDOW);
+        String helper = umlHelper();
+        for (String bad : List.of("READY", "PART 0", "PART 4096", "NEXT 0")) {
+            sent.reset();
+            String ack = umlBoot() + "OE_PROJECT:" + bad + "\n";
+            var wire = new TerminalProjectProtocol(new ByteArrayInputStream(ack.getBytes(US_ASCII)), sent,
+                    () -> true, true);
+            assertThrows(IOException.class, () -> wire.publish("demo", Map.of()));
+            String writes = sent.toString(US_ASCII);
+            assertTrue(writes.endsWith(helper.substring(0, 2048)));
+            assertFalse(writes.contains("PUT demo "));
+        }
+    }
+
+    @Test(timeout = 5000) public void umlSilentLoaderAndMissingFirstCreditCloseOnlyTheBlockedChannel() throws Exception {
+        for (boolean ready : List.of(false, true)) {
+            sent.reset();
+            StringBuilder replies = new StringBuilder(umlBoot());
+            String helper = umlHelper();
+            if (ready) {
+                for (int pos = 2048; pos < helper.length(); pos += 2048) {
+                    replies.append("OE_PROJECT:PART ").append(pos).append('\n');
+                }
+                replies.append("OE_PROJECT:READY\n");
+            }
+            try (PipedInputStream input = new PipedInputStream();
+                 PipedOutputStream peer = new PipedOutputStream(input)) {
+                peer.write(replies.toString().getBytes(US_ASCII));
+                var wire = new TerminalProjectProtocol(input, sent, () -> true, true);
+                try (var guard = wire.watchStall(150, () -> {
+                    try { peer.close(); } catch (IOException ignored) { }
+                })) {
+                    assertThrows(IOException.class, () -> wire.publish("demo", Map.of("a", new byte[2048])));
+                }
+                assertTrue(wire.timedOut());
+                String writes = sent.toString(US_ASCII);
+                if (ready) {
+                    int request = writes.indexOf("PUT demo ");
+                    assertTrue(request > 0);
+                    assertTrue(writes.substring(0, request).endsWith(helper));
+                    assertEquals(writes.length() - 1, writes.indexOf('\n', request));
+                } else {
+                    assertTrue(writes.endsWith(helper.substring(0, 2048)));
+                }
+                assertFalse(writes.contains("PUBLISH\n"));
+            }
+        }
+    }
+
     @Test public void loginCommandMarkerCanExceedControlLineWidthOnlyBeforeHandshake() throws Exception {
         // Match the OSC emitted by guest-assets/shell/20-orchestella-terminal-integration.sh.
         assertThrows(IOException.class, () -> mock("").snapshot("demo"));
@@ -104,6 +166,7 @@ public class TerminalProjectProtocolTest {
     private interface Edit { String apply(String row) throws IOException; }
 
     private final class Guest implements AutoCloseable {
+        final boolean uml;
         final Path root = temp.getRoot().toPath();
         final Path mount = Files.createDirectory(root.resolve("mnt"));
         final Path base = mount.resolve("exchange");
@@ -111,6 +174,11 @@ public class TerminalProjectProtocolTest {
         final TerminalPtyHub hub;
 
         Guest() throws Exception {
+            this(false);
+        }
+
+        Guest(boolean uml) throws Exception {
+            this.uml = uml;
             Assume.assumeTrue(Files.isExecutable(Path.of("/usr/bin/cc")) &&
                     (withoutPython || Files.isExecutable(Path.of("/usr/bin/python3"))) &&
                     Files.isExecutable(Path.of("/bin/bash")));
@@ -137,11 +205,23 @@ public class TerminalProjectProtocolTest {
                 throws Exception {
             ExecutionSession child = hub.openTransfer(132, 32);
             try {
+                // Simulate the outer UML serial line, which is absent from
+                // the Linux forkpty fixture. Even the loader must wait for ACKs.
+                int[] pending = {0};
+                var input = new FilterInputStream(child.terminalOutput()) {
+                    @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+                        int count = super.read(bytes, offset, length);
+                        if (count > 0) pending[0] = 0;
+                        return count;
+                    }
+                };
                 OutputStream out = new OutputStream() {
                     boolean first = true;
                     @Override public void write(int b) { throw new AssertionError(); }
                     @Override public void write(byte[] bytes, int offset, int length) throws IOException {
-                        assertTrue("unpaced stage: " + length, length <= TerminalProjectProtocol.WINDOW);
+                        pending[0] += length;
+                        int limit = uml ? TerminalProjectProtocol.UML_WINDOW : TerminalProjectProtocol.WINDOW;
+                        assertTrue("unpaced stage: " + pending[0], pending[0] <= limit);
                         String row = new String(bytes, offset, length, ISO_8859_1);
                         if (first) {
                             assertTrue(row.contains("\"$1\" /mnt "));
@@ -153,7 +233,7 @@ public class TerminalProjectProtocolTest {
                         child.terminalInput().write(edit.apply(row).getBytes(ISO_8859_1));
                     }
                 };
-                var protocol = new TerminalProjectProtocol(child.terminalOutput(), out, current);
+                var protocol = new TerminalProjectProtocol(input, out, current, uml);
                 if (upload == null) return protocol.snapshot(name);
                 protocol.publish(name, upload);
                 return null;
@@ -270,7 +350,15 @@ public class TerminalProjectProtocolTest {
     }
 
     @Test(timeout = 60000) public void linuxRoundTripsFullBudgetAndEmptyDirectoriesAsDataOnly() throws Exception {
-        try (Guest guest = new Guest()) {
+        roundTripBudget(false);
+    }
+
+    @Test(timeout = 90000) public void linuxUmlPacesEveryStageThroughEightMiB() throws Exception {
+        roundTripBudget(true);
+    }
+
+    private void roundTripBudget(boolean uml) throws Exception {
+        try (Guest guest = new Guest(uml)) {
             Map<String, byte[]> files = new LinkedHashMap<>();
             String path = "a".repeat(60);
             Random random = new Random(7);
@@ -301,13 +389,21 @@ public class TerminalProjectProtocolTest {
     }
 
     @Test(timeout = 30000) public void linuxMiBFileUsesOneCreditPerWindowAndSurvivesRepeatedHangups() throws Exception {
-        try (Guest guest = new Guest()) {
+        roundTripMiB(false);
+    }
+
+    @Test(timeout = 45000) public void linuxUmlMiBFileSurvivesRepeatedHangupsAndKeepsLargeDownloads() throws Exception {
+        roundTripMiB(true);
+    }
+
+    private void roundTripMiB(boolean uml) throws Exception {
+        try (Guest guest = new Guest(uml)) {
             byte[] data = new byte[1024 * 1024];
             new Random(123).nextBytes(data);
             byte[] markers = "\0\003\004\r\nOE_PROJECT:DONE\nPUBLISH\nCHECK\n".getBytes(US_ASCII);
             System.arraycopy(markers, 0, data, 0, markers.length);
             Map<String, byte[]> files = Map.of("payload", data);
-            int window = TerminalProjectProtocol.WINDOW;
+            int window = uml ? TerminalProjectProtocol.UML_WINDOW : TerminalProjectProtocol.WINDOW;
             int bytes = data.length + 8 + "payload".length();
             int[] sentBytes = {0};
             boolean[] sending = {false};
@@ -324,16 +420,21 @@ public class TerminalProjectProtocolTest {
             for (int attempt = 1; attempt <= 3; attempt++) {
                 int stop = attempt * window;
                 int[] written = {0};
+                sending[0] = false;
                 assertThrows(IOException.class, () -> guest.exchange("cancel", files, row -> {
-                    if (row.length() == window && (written[0] += window) > stop) throw new IOException("disconnect");
+                    if (row.startsWith("PUT ")) sending[0] = true;
+                    else if (sending[0] && row.length() == window && (written[0] += window) > stop) {
+                        throw new IOException("disconnect");
+                    }
                     return row;
                 }, () -> true));
                 assertEquals(stop + window, written[0]);
                 guest.awaitCleanup();
                 assertFalse(Files.exists(guest.base.resolve("cancel")));
                 boolean[] dropped = {false};
+                int downloadStop = attempt * TerminalProjectProtocol.WINDOW;
                 assertThrows(IOException.class, () -> guest.exchange("blob", null, row -> {
-                    if (row.equals("NEXT " + stop + "\n")) {
+                    if (row.equals("NEXT " + downloadStop + "\n")) {
                         dropped[0] = true;
                         throw new IOException("disconnect");
                     }
@@ -345,7 +446,9 @@ public class TerminalProjectProtocolTest {
             }
             int[] credits = {0};
             Map<String, byte[]> downloaded = guest.exchange("blob", null, row -> {
-                if (row.startsWith("NEXT ")) assertEquals("NEXT " + credits[0]++ * window + "\n", row);
+                if (row.startsWith("NEXT ")) {
+                    assertEquals("NEXT " + credits[0]++ * TerminalProjectProtocol.WINDOW + "\n", row);
+                }
                 return row;
             }, () -> true);
             assertEquals(9, credits[0]);
