@@ -357,12 +357,17 @@ class _DistrosScreenState extends State<DistrosScreen> {
       itemCount: _loading ? 0 : filtered.length,
       itemBuilder: (context, index) {
         final item = filtered[index];
-        return _DistroCatalogCard(
-          key: ValueKey('distro_card_${item.id}'),
-          entry: item,
-          showReason: sharedReason == null,
-          sizeLabel: _formatSize(item.rootfsSizeBytes),
-          onInstall: () => widget.viewModel.openWizard(distroId: item.id),
+        return Semantics(
+          container: true,
+          explicitChildNodes: true,
+          identifier: 'distro_card_${item.id}',
+          child: _DistroCatalogCard(
+            key: ValueKey('distro_card_${item.id}'),
+            entry: item,
+            showReason: sharedReason == null,
+            sizeLabel: _formatSize(item.rootfsSizeBytes),
+            onInstall: () => widget.viewModel.openWizard(distroId: item.id),
+          ),
         );
       },
     );
