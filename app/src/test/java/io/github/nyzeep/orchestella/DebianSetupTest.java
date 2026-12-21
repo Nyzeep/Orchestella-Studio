@@ -78,6 +78,19 @@ public class DebianSetupTest {
         assertFalse(wire.contains("openssh-server"));
     }
 
+    @Test public void onlyOfferRecoveryForAnIdlePortAndWorkingPython() throws Exception {
+        for (String state : List.of("UP", "OTHER", "UNKNOWN", "CLOSED")) {
+            var report = guest("OE_ENV:TOOLS 100\nOE_ENV:SERVICES " + state + " 01\nOE_ENV:PLAN unknown\n")
+                    .inspect(DebianSetup.Profile.SERVER);
+            assertEquals(state.equals("CLOSED"), report.canStartNotes());
+            assertFalse(report.serving("some-other-run"));
+        }
+        var missing = guest("OE_ENV:TOOLS 011\nOE_ENV:SERVICES CLOSED 00\nOE_ENV:PLAN unknown\n")
+                .inspect(DebianSetup.Profile.SERVER);
+        assertFalse(missing.canStartNotes());
+        assertFalse(sent.toString(US_ASCII).contains("systemctl start"));
+    }
+
     @Test public void cachedInstallSkipsRefreshAndFailsIfVerificationFails() throws Exception {
         String cached = "OE_ENV:TOOLS 0111\nOE_ENV:PLAN 0\n";
         DebianSetup.Report approval = guest(cached).inspect(DebianSetup.Profile.DEVELOPMENT);
