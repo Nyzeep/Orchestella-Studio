@@ -250,7 +250,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
         confirmLabel: '确认暴露到局域网',
         destructive: true,
       );
-      if (!mounted || confirmed != true || _selectedInstanceId != targetId) {
+      if (!mounted || confirmed == null || _selectedInstanceId != targetId) {
         return;
       }
     }
