@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella;
 
 import androidx.annotation.Keep;
 import io.github.nyzeep.orchestella.runtime.contract.display.RfbDisplayChannel;
+import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -29,7 +30,10 @@ final class DesktopLayerBlend implements AutoCloseable {
     }
 
     void start(RfbDisplayChannel.StreamConnector connector, String token) {
-        if (connector == null || token == null || !token.matches("[a-f0-9]{64}")) return;
+        if (connector == null || token == null || !token.matches("[a-f0-9]{64}")) {
+            closed.set(true);
+            return;
+        }
         Thread worker = new Thread(() -> {
             long gpu = 0;
             try {
@@ -43,12 +47,11 @@ final class DesktopLayerBlend implements AutoCloseable {
                     streams = opened;
                     if (closed.get()) return;
                     opened.setReadTimeoutMillis(5000);
-                    var input = new DataInputStream(opened.input());
+                    var input = new DataInputStream(new BufferedInputStream(opened.input()));
                     var output = new DataOutputStream(opened.output());
                     output.write(("ORCHESTELLA/BLEND 1 " + token + "\n").getBytes(StandardCharsets.US_ASCII));
                     output.flush();
                     for (byte b : READY) if (input.readByte() != b) return;
-                    opened.setReadTimeoutMillis(0);
                     serve(input, output, (pair, n) -> nativeApply(handle, pair, n));
                 }
             } catch (IOException | RuntimeException | LinkageError failure) {
@@ -69,8 +72,15 @@ final class DesktopLayerBlend implements AutoCloseable {
         int previous = 0;
         boolean first = true;
         while (!closed.get()) {
+            // An idle desktop has no deadline. After a request begins, a
+            // truncated header, payload or acknowledgement must release the GPU.
+            var connection = streams;
+            if (connection != null) connection.setReadTimeoutMillis(0);
             state = "ready";
-            if (input.readInt() != MAGIC) throw new IOException("blend header");
+            int firstByte = input.readUnsignedByte();
+            if (connection != null) connection.setReadTimeoutMillis(2000);
+            if (firstByte != (MAGIC >>> 24) || input.readUnsignedByte() != ((MAGIC >>> 16) & 255)
+                    || input.readUnsignedShort() != (MAGIC & 65535)) throw new IOException("blend header");
             Evidence current = evidence;
             state = "request";
             int serial = input.readInt();
@@ -94,11 +104,14 @@ final class DesktopLayerBlend implements AutoCloseable {
             state = "ack";
             // The peer checks a sample and copies the result to wlroots' clipped
             // render target before acknowledging. Dispatches alone never count.
-            if (input.readInt() != serial || closed.get()) throw new IOException("blend not applied");
+            if (input.readInt() != serial) throw new IOException("blend not applied");
             previous = serial;
             first = false;
-            current.pixels += n;
-            current.applied++;
+            synchronized (this) {
+                if (closed.get()) return;
+                current.pixels += n;
+                current.applied++;
+            }
         }
     }
 
@@ -109,7 +122,7 @@ final class DesktopLayerBlend implements AutoCloseable {
     String stage() { return state; }
 
     @Override public void close() {
-        closed.set(true);
+        synchronized (this) { closed.set(true); }
         var current = streams;
         if (current != null) current.close();
     }

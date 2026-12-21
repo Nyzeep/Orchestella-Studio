@@ -1765,6 +1765,13 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     startedGpu.daemonPid(),
                     true);
             liveSessionRef.set(session);
+            if (session.displayChannel != null && userGpuEnabled && umlGpuPreLaunch.available()
+                    && startedGpu.state() == UmlGpuBackendSupervisor.State.RUNNING
+                    && startedGpu.daemonPid() > 0) {
+                // The desktop compute queue has no dependency on the optional
+                // AHB socket or on an application's Vulkan swapchain.
+                session.displayChannel.setDesktopGpuEnabled(true);
+            }
             if (startedGpu.compositorBridge() != null) {
                 session.attachHostCompositorBridge(startedGpu.compositorBridge());
             }
@@ -3229,6 +3236,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 listener = umlGpuVerdictChangeListener;
             }
             if (displayChannel != null) {
+                displayChannel.setDesktopGpuEnabled(false);
                 displayChannel.downgradeHostComposite(
                         HostCompositePolicy.ReasonCode.HOST_COMPOSITE_SOCKET_DISCONNECTED);
                 displayChannel.setHostCompositorBridge(null);
