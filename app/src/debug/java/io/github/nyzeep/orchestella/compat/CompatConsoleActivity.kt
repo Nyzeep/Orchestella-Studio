@@ -65,7 +65,7 @@ class CompatConsoleActivity : ComponentActivity() {
             return
         }
         PhoneDocuments.show(
-            this, "文件和项目保存在 /home。单个文件最多 64 KiB。导入不会覆盖或运行文件。",
+            this, "普通文件交换上限为 64 KiB。较大文件请选「项目目录与开发模板」，每个文件最多 4 MiB，合计 8 MiB。导入到 /home 后不会自动运行。",
             console::importFile, console::listFiles,
             onProjects = { projects.show(target) },
             onUsb = { projects.usb(target) },
@@ -245,7 +245,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
             val result = withContext(Dispatchers.IO) { owner.transfer(name) }
             when (result.exitCode) {
                 0 -> FileStep.Picker(owner, PhoneDocuments.Document(name, result.data))
-                CompatFiles.TOO_LARGE -> FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导出。")
+                CompatFiles.TOO_LARGE -> FileStep.Message("文件超过 64 KiB", "可将文件移到项目目录，再用 projects 导出项目。单个文件最多 4 MiB。")
                 else -> FileStep.Message("无法读取文件", "请确认文件仍在 /home 中，再重新选择。")
             }
         }
@@ -297,7 +297,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
             val file = try {
                 runInterruptible(Dispatchers.IO) { PhoneDocuments.read(getApplication(), uri, CompatFiles.LIMIT) }
             } catch (_: PhoneDocuments.TooLarge) {
-                return@transfer FileStep.Message("文件超过 64 KiB", "请选择较小的文件再导入。")
+                return@transfer FileStep.Message("文件超过 64 KiB", "请用 projects 浏览手机目录，选择要提取的文件。单个文件最多 4 MiB。")
             } catch (_: PhoneDocuments.Incomplete) {
                 return@transfer FileStep.Message("文件读取不完整", "请检查存储设备或网络后再试。")
             } catch (_: PhoneDocuments.AccessDenied) {
@@ -444,7 +444,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                     buffer.finish(if (command?.trim() == "help" && result.exitCode == 0) {
                         result.copy(output = result.output +
                             "\nfiles 从手机导入或导出 /home 文件（最多 64 KiB）" +
-                            "\nprojects 管理项目目录和开发模板。先 cd 到项目目录，再运行可信脚本。" +
+                            "\nprojects 浏览手机目录、管理项目和模板（单文件 4 MiB，项目 8 MiB）" +
+                            "\n用 wc -c 文件名 查看字节数，或用 cp 源文件 目标文件 复制。" +
                             "\nedit [文件] 编辑文本、.lua 或 .sh 脚本\nvkview 打开 Vulkan 视图 · clear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result

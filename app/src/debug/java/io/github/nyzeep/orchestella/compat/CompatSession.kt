@@ -3,10 +3,10 @@ package io.github.nyzeep.orchestella.compat
 import android.content.Context
 import io.github.nyzeep.orchestella.ProjectProblem
 import io.github.nyzeep.orchestella.ProjectTarget
+import io.github.nyzeep.orchestella.flutterbridge.CompatLaunchPolicy
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.io.File
 import java.io.IOException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -36,13 +36,8 @@ class CompatSession(context: Context) : Closeable {
     fun start(): CompatResult {
         if (closed.get() || process.get() != null) throw IOException("Session already used")
         val startNs = System.nanoTime()
-        val dir = app.applicationInfo.nativeLibraryDir ?: throw IOException("No native library directory")
-        val shell = File(dir, "liborchestella_compat.so")
-        val wc = File(dir, "liborchestella_wc.so")
-        val lua = File(dir, "liborchestella_lua.so")
-        if (!shell.isAbsolute || !shell.canExecute() || !wc.canExecute() || !lua.canExecute()) {
-            throw IOException("Packaged arm64 Linux commands are unavailable")
-        }
+        val shell = CompatLaunchPolicy.shell(app)
+            ?: throw IOException("Packaged arm64 Linux commands are unavailable")
         // Only executables installed with this APK. No host shell, PATH lookup,
         // user-controlled argv, writable executable directory or downloaded code.
         val child = ProcessBuilder(shell.absolutePath)
@@ -89,14 +84,19 @@ class CompatSession(context: Context) : Closeable {
                     false
                 } else same
             },
-        ) { frame, snapshot ->
+        ) { request ->
             // Serialize a complete OCP1 exchange with terminal, editor and OCX1 traffic.
             synchronized(this) {
                 if (owner == null || process.get() !== owner || closed.get() || Thread.currentThread().isInterrupted) {
                     throw ProjectProblem("轻量会话已更换或操作已取消，请重新打开项目。")
                 }
                 try {
-                    exchange(owner, frame, System.nanoTime(), framed = true, projectSnapshot = snapshot)
+                    withWatchdog(30) {
+                        val output = DataOutputStream(owner.outputStream.buffered())
+                        request.writeTo(output)
+                        output.flush()
+                        request.readFrom(DataInputStream(owner.inputStream))
+                    }
                 } catch (_: IOException) {
                     onDisconnect()
                     throw ProjectProblem("轻量会话已断开。请点按「重连」，用 ls /home 检查项目后再试。")
@@ -120,23 +120,27 @@ class CompatSession(context: Context) : Closeable {
         bytes: ByteArray?,
         startNs: Long,
         framed: Boolean = false,
-        projectSnapshot: Boolean = false,
-    ): CompatProtocol.Reply {
+    ): CompatProtocol.Reply = withWatchdog(5) {
+        if (bytes != null) {
+            DataOutputStream(child.outputStream).apply {
+                if (!framed) writeInt(bytes.size)
+                write(bytes)
+                flush()
+            }
+        }
+        CompatProtocol.readReply(DataInputStream(child.inputStream), startNs).also { cwd = it.cwd }
+    }
+
+    // A partial write or read loses framing. Never reuse that child, even
+    // when the caller cancelled rather than the remote end closing the pipe.
+    private inline fun <T> withWatchdog(seconds: Long, block: () -> T): T {
         val done = AtomicBoolean()
         val timeout = watchdog.schedule({
             if (done.compareAndSet(false, true)) close()
-        }, 5, TimeUnit.SECONDS)
+        }, seconds, TimeUnit.SECONDS)
         try {
-            if (bytes != null) {
-                DataOutputStream(child.outputStream).apply {
-                    if (!framed) writeInt(bytes.size)
-                    write(bytes)
-                    flush()
-                }
-            }
-            val result = CompatProtocol.readReply(DataInputStream(child.inputStream), startNs, projectSnapshot)
+            val result = block()
             if (!done.compareAndSet(false, true)) throw IOException("Session timed out")
-            cwd = result.cwd
             return result
         } catch (e: IOException) {
             close()
@@ -188,18 +192,25 @@ internal object CompatProtocol {
     fun read(input: DataInputStream, startNs: Long, preserveOutput: Boolean = false): CompatResult =
         readReply(input, startNs).text(preserveOutput)
 
-    fun readReply(input: DataInputStream, startNs: Long, projectSnapshot: Boolean = false): Reply {
+    class Header(val code: Int, val cwd: String, val size: Int)
+
+    fun readHeader(input: DataInputStream, maxSuccessBytes: Int): Header {
         if (input.readInt() != MAGIC) throw IOException("Unknown session protocol")
         val code = input.readInt()
         val cwdSize = input.readInt()
         val size = input.readInt()
-        val limit = if (projectSnapshot && code == 0) CompatProjectTarget.MAX_BODY else CompatFiles.LIMIT
+        val limit = if (code == 0) maxSuccessBytes else CompatFiles.LIMIT
         if (code !in 0..255 || cwdSize !in 1..1023 || size !in 0..limit) {
             throw IOException("Invalid session frame")
         }
         val cwd = ByteArray(cwdSize).also { input.readFully(it) }.toString(Charsets.UTF_8)
         if (!cwd.startsWith('/') || cwd.any { it < ' ' }) throw IOException("Invalid session path")
-        val bytes = ByteArray(size).also { input.readFully(it) }
-        return Reply(code, bytes, (System.nanoTime() - startNs) / 1000, cwd)
+        return Header(code, cwd, size)
+    }
+
+    fun readReply(input: DataInputStream, startNs: Long): Reply {
+        val header = readHeader(input, CompatFiles.LIMIT)
+        val bytes = ByteArray(header.size).also { input.readFully(it) }
+        return Reply(header.code, bytes, (System.nanoTime() - startNs) / 1000, header.cwd)
     }
 }

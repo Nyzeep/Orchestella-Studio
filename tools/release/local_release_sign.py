@@ -774,6 +774,10 @@ def run_post_sign_verification(
         ],
     )
     _run_gate(
+        "check_compat_release",
+        [py, "-B", "tools/release/check_compat_release.py", "--apk", str(apk_path)],
+    )
+    _run_gate(
         "repack_pvm_payload_verify_aligned",
         [py, "tools/release/repack_pvm_payload.py", "--verify-aligned", "--apk", str(apk_path)],
     )
