@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/services/secondary_page_service.dart';
 import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
@@ -20,8 +21,7 @@ import 'lan_ssh_card.dart';
 
 enum _HardwareSection { host, ssh, ports, tuning }
 
-/// Phase 2 Stage 2A — Hardware Telemetry, Engine Matrix, SSH Manager,
-/// Port Forwarding & VM Tuning tab replacing Compose Hardware + `ConnectionPagesActivity`.
+/// Host telemetry, saved SSH profiles, port forwarding and quota shortcuts.
 class HardwareScreen extends StatefulWidget {
   const HardwareScreen({
     super.key,
@@ -49,7 +49,8 @@ class _HardwareScreenState extends State<HardwareScreen> {
   String? _feedback;
   bool _feedbackError = false;
 
-  // SSH quick-add fields
+  SshProfileData? _editingSsh;
+  final _sshForm = GlobalKey();
   final TextEditingController _sshLabelCtrl = TextEditingController();
   final TextEditingController _sshHostCtrl = TextEditingController(
     text: '127.0.0.1',
@@ -61,7 +62,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
     text: 'ubuntu',
   );
 
-  // Port forward add fields
+  String? _editingRuleId;
+  String? _portError;
+  final _portForm = GlobalKey();
   final TextEditingController _pfHostCtrl = TextEditingController();
   final TextEditingController _pfGuestCtrl = TextEditingController();
   final TextEditingController _pfDescCtrl = TextEditingController();
@@ -129,25 +132,70 @@ class _HardwareScreenState extends State<HardwareScreen> {
     }
   }
 
+  void _setSshDraft(SshProfileData? profile) {
+    _editingSsh = profile;
+    _sshLabelCtrl.text = profile?.label ?? '';
+    _sshHostCtrl.text = profile?.host ?? '127.0.0.1';
+    _sshPortCtrl.text = profile?.port.toString() ?? '2222';
+    _sshUserCtrl.text = profile?.username ?? 'ubuntu';
+  }
+
+  Future<void> _openClient(SshProfileData profile) async {
+    try {
+      await secondaryPages.invokeMethod<void>('ssh.open', profile.id);
+    } on Exception {
+      if (!mounted || _section != _HardwareSection.ssh) return;
+      setState(() {
+        _feedback = '无法打开 SSH 客户端，请检查配置或复制命令。';
+        _feedbackError = true;
+      });
+    }
+  }
+
+  Future<void> _deleteSsh(SshProfileData profile) async {
+    final answer = await OpticalConfirmDialog.show(
+      context,
+      title: '删除 SSH 配置',
+      message: '仅删除本机保存的「${profile.label}」，远端主机不受影响。',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (answer == null || !mounted) return;
+    final result = await widget.viewModel.deleteSshProfile(profile.id);
+    if (!mounted) return;
+    setState(() {
+      _feedback = result.message;
+      _feedbackError = result.status != CommandStatus.completed;
+      if (!_feedbackError && _editingSsh?.id == profile.id) _setSshDraft(null);
+    });
+    await _loadData();
+  }
+
   Future<void> _addSshProfile() async {
-    final port = int.tryParse(_sshPortCtrl.text.trim()) ?? -1;
-    final host = _sshHostCtrl.text.trim();
-    final user = _sshUserCtrl.text.trim();
+    final editing = _editingSsh;
+    final text = _sshPortCtrl.text.trim();
+    final port = text.isEmpty ? 22 : int.tryParse(text) ?? -1;
+    final host = _sshHostCtrl.text.trim().isEmpty
+        ? '127.0.0.1'
+        : _sshHostCtrl.text.trim();
+    final user = _sshUserCtrl.text.trim().isEmpty
+        ? 'root'
+        : _sshUserCtrl.text.trim();
     final label = _sshLabelCtrl.text.trim().isEmpty
         ? '$user@$host'
         : _sshLabelCtrl.text.trim();
-    final portFlag = port == 22 ? '' : '-p $port ';
     final res = await widget.viewModel.saveSshProfile(
       SshProfileData(
-        id: 'ssh-${DateTime.now().millisecondsSinceEpoch}',
+        id: editing?.id ?? '',
         label: label,
         host: host,
         port: port,
         username: user,
-        authMode: 'PASSWORD',
-        instanceId: _selectedInstanceId,
-        cliCommand: 'ssh $portFlag$user@$host',
-        uriString: 'ssh://$user@$host:$port',
+        authMode: editing?.authMode ?? 'PASSWORD',
+        instanceId: editing == null ? _selectedInstanceId : editing.instanceId,
+        // Android constructs both from the validated, saved profile.
+        cliCommand: '',
+        uriString: '',
       ),
     );
     if (!mounted) return;
@@ -156,9 +204,27 @@ class _HardwareScreenState extends State<HardwareScreen> {
       _feedbackError = res.status != CommandStatus.completed;
     });
     if (res.status == CommandStatus.completed) {
-      _sshLabelCtrl.clear();
+      _setSshDraft(null);
       await _loadData();
     }
+  }
+
+  void _setRuleDraft(PortForwardRuleData? rule, {bool keepFeedback = false}) {
+    _editingRuleId = rule?.id;
+    _pfHostCtrl.text = rule?.hostPort.toString() ?? '';
+    _pfGuestCtrl.text = rule?.guestPort.toString() ?? '';
+    _pfDescCtrl.text = rule?.description ?? '';
+    _pfProtocol = rule?.protocol ?? PortProtocolValue.tcp;
+    _pfBindAddress = rule?.lanExposed == true || rule?.bindAddress == '0.0.0.0'
+        ? '0.0.0.0'
+        : '127.0.0.1';
+    _portError = null;
+    if (!keepFeedback) _feedback = null;
+  }
+
+  void _clearPortError() {
+    _portError = null;
+    _feedback = null;
   }
 
   Future<void> _addPortForward() async {
@@ -184,11 +250,14 @@ class _HardwareScreenState extends State<HardwareScreen> {
         confirmLabel: '确认暴露到局域网',
         destructive: true,
       );
-      if (!mounted || confirmed == null) return;
+      if (!mounted || confirmed != true || _selectedInstanceId != targetId) {
+        return;
+      }
     }
     await _applyPortChange(
       widget.viewModel.addPortForward(
         instanceId: targetId,
+        ruleId: _editingRuleId,
         protocol: _pfProtocol,
         hostPort: hostPort,
         guestPort: guestPort,
@@ -210,6 +279,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
     final res = await operation;
     if (!mounted || revision != _dataRevision) return;
     final completed = res.status == CommandStatus.completed;
+    _portError = adding && !completed ? res.errorCode : null;
     if (_section == _HardwareSection.ports) {
       setState(() {
         _feedback = res.message ?? (completed ? '已处理端口转发规则' : '端口转发操作失败');
@@ -218,9 +288,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
     }
     if (adding) {
       if (!completed) return;
-      _pfHostCtrl.clear();
-      _pfGuestCtrl.clear();
-      _pfDescCtrl.clear();
+      _setRuleDraft(null, keepFeedback: true);
     }
     await _loadData();
   }
@@ -631,7 +699,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                profile.cliCommand,
+                                profile.cliCommand.isEmpty
+                                    ? '请检查主机和用户名'
+                                    : profile.cliCommand,
                                 style: Theme.of(context).textTheme.bodySmall
                                     ?.copyWith(
                                       color: theme.primaryOnRaised,
@@ -647,15 +717,17 @@ class _HardwareScreenState extends State<HardwareScreen> {
                           child: IconButton(
                             key: ValueKey('ssh_copy_${profile.id}'),
                             tooltip: '复制 SSH 命令',
-                            onPressed: () {
-                              Clipboard.setData(
-                                ClipboardData(text: profile.cliCommand),
-                              );
-                              setState(() {
-                                _feedback = '已复制：${profile.cliCommand}';
-                                _feedbackError = false;
-                              });
-                            },
+                            onPressed: profile.cliCommand.isEmpty
+                                ? null
+                                : () {
+                                    Clipboard.setData(
+                                      ClipboardData(text: profile.cliCommand),
+                                    );
+                                    setState(() {
+                                      _feedback = '已复制：${profile.cliCommand}';
+                                      _feedbackError = false;
+                                    });
+                                  },
                             icon: OrchestellaIcon(
                               OrchestellaIconAssets.icSymContentCopy,
                               size: 17,
@@ -672,12 +744,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                           child: IconButton(
                             key: ValueKey('ssh_delete_${profile.id}'),
                             tooltip: '删除配置',
-                            onPressed: () async {
-                              await widget.viewModel.deleteSshProfile(
-                                profile.id,
-                              );
-                              await _loadData();
-                            },
+                            onPressed: () => _deleteSsh(profile),
                             icon: OrchestellaIcon(
                               OrchestellaIconAssets.icSymDelete,
                               size: 17,
@@ -688,9 +755,30 @@ class _HardwareScreenState extends State<HardwareScreen> {
                       ],
                     ),
                   ),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      TextButton(
+                        key: ValueKey('ssh_edit_${profile.id}'),
+                        onPressed: () {
+                          setState(() => _setSshDraft(profile));
+                          Scrollable.ensureVisible(_sshForm.currentContext!);
+                        },
+                        child: const Text('编辑配置'),
+                      ),
+                      TextButton(
+                        key: ValueKey('ssh_open_${profile.id}'),
+                        onPressed: profile.uriString.isEmpty
+                            ? null
+                            : () => _openClient(profile),
+                        child: const Text('用 SSH 客户端打开'),
+                      ),
+                    ],
+                  ),
                 ],
               const SizedBox(height: 10),
               LayoutBuilder(
+                key: _sshForm,
                 builder: (context, box) {
                   final compactScale =
                       box.maxWidth < 340 ||
@@ -756,9 +844,14 @@ class _HardwareScreenState extends State<HardwareScreen> {
                             backgroundColor: theme.primary,
                             foregroundColor: theme.onPrimary,
                           ),
-                          child: const Text('保存 SSH'),
+                          child: Text(_editingSsh == null ? '保存 SSH' : '保存修改'),
                         ),
                       ),
+                      if (_editingSsh != null)
+                        TextButton(
+                          onPressed: () => setState(() => _setSshDraft(null)),
+                          child: const Text('取消编辑'),
+                        ),
                     ],
                   );
                 },
@@ -813,6 +906,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     selected: inst.id == _selectedInstanceId,
                     onTap: () {
                       setState(() {
+                        if (inst.id != _selectedInstanceId) _setRuleDraft(null);
                         _selectedInstanceId = inst.id;
                         _portRules = const [];
                       });
@@ -860,11 +954,24 @@ class _HardwareScreenState extends State<HardwareScreen> {
                             '${rule.description.isEmpty ? '${rule.protocol.name.toUpperCase()} 转发' : rule.description}'
                             '${rule.lanExposed || rule.bindAddress == '0.0.0.0' ? ' · 局域网暴露' : ''}'
                             ' · ${rule.statusLabel}',
-                            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: rule.lanExposed || rule.bindAddress == '0.0.0.0'
-                                  ? theme.statusError
-                                  : theme.textDim,
-                            ),
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: rule.lanExposed || rule.bindAddress == '0.0.0.0'
+                                      ? theme.statusError
+                                      : theme.textDim,
+                                ),
+                          ),
+                          TextButton(
+                            key: ValueKey('hw_pf_edit_${rule.id}'),
+                            onPressed: rule.instanceId != _selectedInstanceId
+                                ? null
+                                : () {
+                                    setState(() => _setRuleDraft(rule));
+                                    Scrollable.ensureVisible(
+                                      _portForm.currentContext!,
+                                    );
+                                  },
+                            child: const Text('编辑规则'),
                           ),
                         ],
                       ),
@@ -912,6 +1019,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
             ],
           const SizedBox(height: 10),
           Wrap(
+            key: _portForm,
             spacing: 12,
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
@@ -923,7 +1031,10 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   (PortProtocolValue.udp, 'UDP'),
                 ],
                 value: _pfProtocol,
-                onChanged: (next) => setState(() => _pfProtocol = next),
+                onChanged: (next) => setState(() {
+                  _pfProtocol = next;
+                  _clearPortError();
+                }),
               ),
               GlassChoices<String>(
                 keyPrefix: 'hw_pf_bind_',
@@ -932,7 +1043,10 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   ('0.0.0.0', '0.0.0.0 局域网'),
                 ],
                 value: _pfBindAddress == '0.0.0.0' ? '0.0.0.0' : '127.0.0.1',
-                onChanged: (next) => setState(() => _pfBindAddress = next),
+                onChanged: (next) => setState(() {
+                  _pfBindAddress = next;
+                  _clearPortError();
+                }),
               ),
             ],
           ),
@@ -964,10 +1078,18 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     child: TextField(
                       key: const ValueKey('hw_pf_host_input'),
                       controller: _pfHostCtrl,
+                      onChanged: (_) => setState(_clearPortError),
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         labelText: '宿主端口 (1024+)',
-                        border: OutlineInputBorder(),
+                        border: const OutlineInputBorder(),
+                        errorText: switch (_portError) {
+                          'INVALID_HOST_PORT' => '范围 1024–65535',
+                          'CONFLICT_HOST_PORT' => '端口已占用',
+                          'RESERVED_HOST_PORT' => '编译通道保留端口',
+                          'RETARGET_UNSUPPORTED' => '请更换宿主端口',
+                          _ => null,
+                        },
                       ),
                     ),
                   ),
@@ -976,10 +1098,14 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     child: TextField(
                       key: const ValueKey('hw_pf_guest_input'),
                       controller: _pfGuestCtrl,
+                      onChanged: (_) => setState(_clearPortError),
                       keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(
+                      decoration: InputDecoration(
                         labelText: 'Guest 端口',
-                        border: OutlineInputBorder(),
+                        border: const OutlineInputBorder(),
+                        errorText: _portError == 'INVALID_GUEST_PORT'
+                            ? '范围 1–65535'
+                            : null,
                       ),
                     ),
                   ),
@@ -988,6 +1114,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     child: TextField(
                       key: const ValueKey('hw_pf_desc_input'),
                       controller: _pfDescCtrl,
+                      onChanged: (_) => setState(_clearPortError),
                       decoration: const InputDecoration(
                         labelText: '备注',
                         border: OutlineInputBorder(),
@@ -1003,9 +1130,15 @@ class _HardwareScreenState extends State<HardwareScreen> {
                         backgroundColor: theme.primary,
                         foregroundColor: theme.onPrimary,
                       ),
-                      child: const Text('新增规则'),
+                      child: Text(_editingRuleId == null ? '新增规则' : '保存修改'),
                     ),
                   ),
+                  if (_editingRuleId != null)
+                    TextButton(
+                      key: const ValueKey('hw_pf_cancel_edit'),
+                      onPressed: () => setState(() => _setRuleDraft(null)),
+                      child: const Text('取消编辑'),
+                    ),
                 ],
               );
             },

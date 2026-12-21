@@ -1,8 +1,7 @@
-package io.github.nyzeep.orchestella.ui.screens.connections
-
-import io.github.nyzeep.orchestella.ssh.SshProfile
+package io.github.nyzeep.orchestella.ssh
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -28,10 +27,12 @@ class SshProfileDraftTest {
             port = 2200,
             username = "dev",
             instanceId = "inst-9",
+            authMode = SshProfile.AuthMode.AGENT_NONE,
         )
         val draft = SshProfileDraftSpec.edit(existing)
-        val applied = draft.toProfile(existing, instanceId = "inst-9", defaultLabel = "SSH 连接")
+        val applied = draft.toProfile(existing, instanceId = "elsewhere", defaultLabel = "SSH 连接")
         assertEquals("profile-1", applied.id)
+        assertEquals(existing.authMode, applied.authMode)
         assertEquals("inst-9", applied.instanceId)
         assertEquals("My VM", applied.label)
         assertEquals(2200, applied.port)
@@ -59,5 +60,17 @@ class SshProfileDraftTest {
         assertTrue(SshProfileDraft("conn", "host", "70000", "root").portError)
         assertTrue(SshProfileDraft("conn", "host", "0", "root").portError)
         assertFalse(SshProfileDraft("conn", "host", "65535", "root").portError)
+    }
+
+    @Test
+    fun clientLaunchUsesOnlyASingleSavedAddress() {
+        val profile = SshProfile(label = "local", username = "dev", host = "localhost")
+        assertEquals("ssh://dev@localhost:22", profile.clientUri())
+        assertEquals("ssh://dev@[::1]:22", profile.copy(host = "::1").clientUri())
+        for (bad in listOf("-p", "x y", "host/path", "host?arg", "host#x", "user@host", "a\nb")) {
+            assertNull(profile.copy(host = bad).clientUri())
+            assertNull(profile.copy(username = bad).clientUri())
+        }
+        assertNull(profile.copy(port = 0).clientUri())
     }
 }
