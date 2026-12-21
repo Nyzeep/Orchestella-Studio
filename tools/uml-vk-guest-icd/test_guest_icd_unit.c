@@ -49,6 +49,8 @@ static void clear_vk_env(void) {
     unsetenv("ORCHESTELLA_VK_TOKEN_FILE");
     unsetenv("ORCHESTELLA_VK_HOSTFS_DIR");
     unsetenv("ORCHESTELLA_VK_DEBUG");
+    unsetenv("ORCHESTELLA_VK_BATCH_RPC");
+    unsetenv("ORCHESTELLA_VK_WAYLAND_TRACE");
 }
 
 /* -------------------------------------------------------------------------
@@ -74,6 +76,7 @@ typedef struct MockHostState {
     bool            kill_on_next_submit;
     atomic_bool     timeline_wait_started;
     uint64_t        timeline_value;
+    bool            reject_signal_submit;
     uint32_t        last_submit_wait_count;
     uint32_t        last_comp_present_wait_count;
     uint32_t        next_comp_slot;
@@ -406,6 +409,9 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         (void)rr_u64(&r);
         (void)rr_u64(&r);
         m->timeline_value = rr_u64(&r);
+        return VK_SUCCESS;
+    case OP_GET_SEMAPHORE_COUNTER_VALUE:
+        rb_u64(resp, m->timeline_value);
         return VK_SUCCESS;
 
     case OP_ENUMERATE_PHYSICAL_DEVICES:
@@ -768,6 +774,7 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         return VK_SUCCESS;
     }
     case OP_QUEUE_SUBMIT: {
+        if (m->reject_signal_submit) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         m->seen_queue_submit++;
         (void)rr_u64(&r); (void)rr_u64(&r);
         uint32_t scnt = rr_u32(&r);
@@ -789,6 +796,8 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         }
         return VK_SUCCESS;
     }
+    case OP_QUEUE_SUBMIT2:
+        return m->reject_signal_submit ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
     case OP_COMPOSITOR_SURFACE_CTRL: {
         m->seen_compositor_surface_ctrl++;
         (void)rr_u64(&r); /* dev_id */
@@ -1590,6 +1599,7 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
 
     MockHostState mock;
     mock_host_start(&mock, true, hfs_dir);
+    mock.enable_batch_rpc = true;
 
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", mock.port);
@@ -1598,6 +1608,7 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
     setenv("ORCHESTELLA_VK_PORT", port_s, 1);
     setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
     setenv("ORCHESTELLA_VK_HOSTFS_DIR", hfs_dir, 1);
+    setenv("ORCHESTELLA_VK_BATCH_RPC", "0", 1);
 
     PFN_vkCreateInstance fn_ci = (PFN_vkCreateInstance)vk_icdGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
@@ -1640,6 +1651,7 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
     for (size_t i = 0; i < BULK_SZ; ++i) ptr[i] = (uint8_t)((i * 7u + 3u) & 0xFFu);
     fn_um(dev, mem);
     assert(mock.seen_hostfs_write == 1u);
+    assert(mock.seen_batch_rpcs == 0u);
 
     /* Mutate mock host backing store, then invalidate via hostfs read */
     for (size_t i = 0; i < BULK_SZ; ++i) mock.mem_store[i] = (uint8_t)((i ^ 0xA5u) & 0xFFu);
@@ -1697,7 +1709,7 @@ static void *signal_during_wait(void *arg) {
     return NULL;
 }
 
-static void test_concurrent_timeline_signal(MockHostState *mock, VkDevice dev, PFN_vkGetDeviceProcAddr get) {
+static void test_concurrent_timeline_signal(MockHostState *mock, VkDevice dev, VkQueue queue, PFN_vkGetDeviceProcAddr get) {
     PFN_vkCreateSemaphore create = (PFN_vkCreateSemaphore)get(dev, "vkCreateSemaphore");
     PFN_vkDestroySemaphore destroy = (PFN_vkDestroySemaphore)get(dev, "vkDestroySemaphore");
     PFN_vkWaitSemaphores wait = (PFN_vkWaitSemaphores)get(dev, "vkWaitSemaphores");
@@ -1717,8 +1729,95 @@ static void test_concurrent_timeline_signal(MockHostState *mock, VkDevice dev, P
     assert(wait(dev, &wi, 500000000u) == VK_SUCCESS);
     assert(pthread_join(thread, NULL) == 0);
     assert(wait(dev, &wi, UINT64_MAX) == VK_SUCCESS);
+    /* A rejected signal must be reported to the submitting thread, never
+     * discarded in an unrelated later batch before its consumer waits. */
+    value = 2;
+    mock->reject_signal_submit = true;
+    VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &value};
+    VkSubmitInfo submit_info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &timeline,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &worker.semaphore};
+    PFN_vkQueueSubmit submit = (PFN_vkQueueSubmit)get(dev, "vkQueueSubmit");
+    assert(submit(queue, 1, &submit_info, VK_NULL_HANDLE) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    VkSemaphoreSubmitInfo signal = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = worker.semaphore, .value = value, .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+    VkSubmitInfo2 submit_info2 = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = &signal};
+    PFN_vkQueueSubmit2 submit2 = (PFN_vkQueueSubmit2)get(dev, "vkQueueSubmit2");
+    assert(submit2(queue, 1, &submit_info2, VK_NULL_HANDLE) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    mock->reject_signal_submit = false;
+    assert(wait(dev, &wi, 0) == VK_TIMEOUT);
     destroy(dev, worker.semaphore, NULL);
     puts("PASS test_concurrent_timeline_signal");
+}
+
+static void test_mapped_readback(MockHostState *mock, VkDevice dev, VkQueue queue,
+                                 VkDeviceMemory mem, uint8_t *pixels, PFN_vkGetDeviceProcAddr get) {
+    PFN_vkCreateBuffer create = (PFN_vkCreateBuffer)get(dev, "vkCreateBuffer");
+    PFN_vkBindBufferMemory bind = (PFN_vkBindBufferMemory)get(dev, "vkBindBufferMemory");
+    PFN_vkDestroyBuffer destroy = (PFN_vkDestroyBuffer)get(dev, "vkDestroyBuffer");
+    PFN_vkGetSemaphoreCounterValue counter = (PFN_vkGetSemaphoreCounterValue)get(dev, "vkGetSemaphoreCounterValue");
+    PFN_vkWaitSemaphores wait = (PFN_vkWaitSemaphores)get(dev, "vkWaitSemaphores");
+    PFN_vkQueueSubmit submit = (PFN_vkQueueSubmit)get(dev, "vkQueueSubmit");
+    PFN_vkCreateSemaphore make_sem = (PFN_vkCreateSemaphore)get(dev, "vkCreateSemaphore");
+    PFN_vkDestroySemaphore free_sem = (PFN_vkDestroySemaphore)get(dev, "vkDestroySemaphore");
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    VkSemaphore sem;
+    assert(make_sem(dev, &ci, NULL, &sem) == VK_SUCCESS);
+    VkBufferCreateInfo buffer_info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = 8192, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    VkBuffer buf;
+    assert(create(dev, &buffer_info, NULL, &buf) == VK_SUCCESS);
+    assert(bind(dev, buf, mem, 0) == VK_SUCCESS);
+    uint64_t value = 3, observed = 0;
+    VkTimelineSemaphoreSubmitInfo timeline = {.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1, .pSignalSemaphoreValues = &value};
+    VkSubmitInfo info = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &timeline,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &sem};
+    assert(submit(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
+    /* Two completed batches can share one persistently mapped allocation.
+     * A query of the earlier completion must not consume the later update. */
+    value = 4;
+    assert(submit(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
+    pixels[6] = 0x53;
+    mock->mem_store[3] = 0x82;
+    mock->timeline_value = 3;
+    assert(counter(dev, sem, &observed) == VK_SUCCESS && observed == 3);
+    assert(pixels[3] == 0x82 && pixels[6] == 0x53);
+    uint32_t reads = mock->seen_inline_read;
+    assert(counter(dev, sem, &observed) == VK_SUCCESS && mock->seen_inline_read == reads);
+    mock->mem_store[4] = 0xa5;
+    mock->timeline_value = 4;
+    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                              .pSemaphores = &sem, .pValues = &value};
+    assert(wait(dev, &wi, 0) == VK_SUCCESS);
+    assert(pixels[4] == 0xa5 && pixels[6] == 0x53);
+    value = 5;
+    assert(submit(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
+    assert(mock->mem_store[3] == 0x82 && mock->mem_store[4] == 0xa5 && mock->mem_store[6] == 0x53);
+    /* Diagnostic reads must never turn an unfinished signal into success.
+     * The mock accepts submit 5 while its completed counter stays at 4. */
+    int logs[2], saved = dup(STDERR_FILENO);
+    assert(saved >= 0 && pipe(logs) == 0);
+    assert(dup2(logs[1], STDERR_FILENO) >= 0);
+    close(logs[1]);
+    VkResult pending = wait(dev, &wi, 1200000000ull);
+    fflush(stderr);
+    assert(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    char receipt[2048] = {0};
+    assert(read(logs[0], receipt, sizeof(receipt) - 1) > 0);
+    close(logs[0]);
+    assert(pending == VK_TIMEOUT);
+    assert(strstr(receipt, "signal=5 same=1 commands=0 result=0"));
+    assert(strstr(receipt, "timeline target=5 current=4 count=1"));
+    mock->timeline_value = value;
+    assert(wait(dev, &wi, 0) == VK_SUCCESS);
+    free_sem(dev, sem, NULL);
+    destroy(dev, buf, NULL);
+    puts("PASS test_mapped_readback");
 }
 
 static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
@@ -1729,6 +1828,7 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", mock.port);
     clear_vk_env();
+    setenv("ORCHESTELLA_VK_WAYLAND_TRACE", "1", 1);
     setenv("ORCHESTELLA_VK_HOST", "127.0.0.1", 1);
     setenv("ORCHESTELLA_VK_PORT", port_s, 1);
     setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
@@ -1828,7 +1928,8 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     assert(fn_wf(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(mock.seen_mem_write == 2u);
 
-    test_concurrent_timeline_signal(&mock, dev, fn_gdpa);
+    test_concurrent_timeline_signal(&mock, dev, q, fn_gdpa);
+    test_mapped_readback(&mock, dev, q, mem, ptr, fn_gdpa);
 
     /* Destroy/Free queued and flushed on DeviceWaitIdle / DestroyDevice */
     fn_um(dev, mem);

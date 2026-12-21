@@ -412,6 +412,51 @@ public final class DesktopSessionCoordinatorTest {
     }
 
     @Test
+    public void resumeAfterRotationNegotiatesCurrentViewportInsteadOfLaunchSize() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient("ORCHESTELLA/OK display", "ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        RecordingFailureSink sink = new RecordingFailureSink();
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 1080, 2400, 2.0, new FakeHost(), sink, new DirectExecutor());
+        coordinator.onForeground(1080, 2400);
+        coordinator.negotiateOnce(session, coordinator.generationForTest());
+        coordinator.onBackground();
+        coordinator.onForeground(2400, 1080);
+        coordinator.negotiateOnce(session, coordinator.generationForTest());
+
+        assertNull(sink.message);
+        String requests = client.requests();
+        assertTrue(requests.contains("ORCHESTELLA/DISPLAY MODE 1080 2400 2.0"));
+        assertTrue(requests.lastIndexOf("ORCHESTELLA/DISPLAY MODE 2400 1080 2.0")
+                > requests.lastIndexOf("ORCHESTELLA/DISPLAY MODE 1080 2400 2.0"));
+    }
+
+    @Test
+    public void surfaceResizeDuringResumeWinsOverStaleMetrics() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient("ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        RecordingFailureSink sink = new RecordingFailureSink();
+        DesktopSessionCoordinator coordinator = coordinator(session, new FakeHost(), sink, new DirectExecutor());
+        coordinator.onForeground(1080, 2400);
+        assertTrue(coordinator.requestLiveResize(2400, 1080, 1.25));
+        coordinator.negotiateOnce(session, coordinator.generationForTest());
+
+        assertNull(sink.message);
+        assertTrue(client.requests().contains("ORCHESTELLA/DISPLAY MODE 2400 1080 1.25"));
+        assertFalse(client.requests().contains("ORCHESTELLA/DISPLAY MODE 1080 2400"));
+    }
+
+    @Test
     public void negotiationPreservesPortraitAspectRatioAndFits2kPlusWithinBudget() throws Exception {
         FakeSession portraitSession = registeredSession();
         FakeChannel portraitChannel = new FakeChannel();

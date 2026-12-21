@@ -1101,7 +1101,12 @@ public class DesktopActivity extends ComponentActivity
         }
         // Order preserved from the pre-split activity: guard re-arm first, then the
         // per-foreground-entry negotiation thread.
-        sessionCoordinator.onForeground();
+        if (session instanceof UmlInstanceLauncher.Session) {
+            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+            sessionCoordinator.onForeground(metrics.widthPixels, metrics.heightPixels);
+        } else {
+            sessionCoordinator.onForeground();
+        }
         desktopForeground = true;
         sessionCoordinator.runStartupNegotiation();
         enableImmersiveMode();

@@ -111,6 +111,15 @@ struct IcdPhysDev {
     bool                             has_mem_props;
 };
 
+typedef struct {
+    uint64_t wait_value, signal_value;
+    VkSemaphore signal_sem;
+    uint32_t commands, seq;
+    VkResult result;
+} SubmitTrace;
+
+#define SUBMIT_HISTORY 8u
+
 struct IcdDevice {
     VK_LOADER_DATA   loader_data;
     uint64_t         remote_id;
@@ -121,12 +130,16 @@ struct IcdDevice {
     bool             batch_rpc_enabled;
     bool             async_present_enabled;
     bool             trace_wayland;
+    atomic_uint      traced_submits;
+    SubmitTrace      recent[SUBMIT_HISTORY]; /* diagnostic only, under batch_lock */
     pthread_mutex_t  batch_lock;
     RemBuf           batch_buf;
     uint32_t         batch_count;
     uint64_t         pending_acq_sem;
     uint64_t         pending_acq_queue_id;
     pthread_mutex_t  mem_lock;
+    VkSemaphore      observed_semaphore;
+    uint64_t         observed_value;
     IcdMem          *mems;
     IcdBufMeta      *bufs;
     IcdDescTemplate *templates;
@@ -658,29 +671,64 @@ static VkResult dev_push_coherent_before_submit(IcdDevice *dev) {
             vr = mem_push_dirty_chunks(dev, m, m->mapped_offset, m->mapped_size);
             if (vr != VK_SUCCESS) break;
         }
+        /* Another thread can observe completion as soon as the RPC returns. */
+        if (m->is_host_visible && m->can_gpu_write) m->gpu_dirty = true;
     }
     pthread_mutex_unlock(&dev->mem_lock);
     return vr;
 }
 
-static void dev_mark_gpu_dirty(IcdDevice *dev) {
-    pthread_mutex_lock(&dev->mem_lock);
-    for (IcdMem *m = dev->mems; m; m = m->next) {
-        if (m->is_host_visible && m->can_gpu_write) m->gpu_dirty = true;
+/* Mesa can keep a single allocation mapped for both a readback and the next
+ * upload. Merge remote writes against the last common copy, so reading a
+ * completed frame cannot erase unrelated, not-yet-submitted CPU writes. */
+static VkResult pull_coherent(IcdDevice *dev, IcdMem *m) {
+    if (!m->mapped_size) return VK_SUCCESS;
+    size_t capacity = m->mapped_size > 1048576u ? 1048576u : (size_t)m->mapped_size;
+    uint8_t *remote = malloc(capacity);
+    if (!remote) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    VkResult vr = VK_SUCCESS;
+    for (uint64_t pos = 0; pos < m->mapped_size; pos += capacity) {
+        uint64_t off = m->mapped_offset + pos;
+        uint64_t left = m->mapped_size - pos;
+        size_t size = left > capacity ? capacity : (size_t)left;
+        vr = mem_read_into_dst(dev, m->remote_id, off, size, remote);
+        if (vr != VK_SUCCESS) break;
+        uint8_t *local = m->shadow + off, *base = m->last_synced + off;
+        if (!memcmp(remote, base, size)) continue;
+        if (!memcmp(local, base, size)) {
+            memcpy(local, remote, size);
+        } else {
+            for (size_t i = 0u; i < size; ++i)
+                if (remote[i] != base[i] && local[i] == base[i]) local[i] = remote[i];
+        }
+        memcpy(base, remote, size);
     }
-    pthread_mutex_unlock(&dev->mem_lock);
+    free(remote);
+    return vr;
 }
 
-static void dev_pull_mapped_coherent_after_wait(IcdDevice *dev) {
+static VkResult refresh_coherent(IcdDevice *dev, VkSemaphore semaphore, uint64_t value, bool idle) {
+    VkResult vr = VK_SUCCESS;
     pthread_mutex_lock(&dev->mem_lock);
+    if (semaphore && dev->observed_semaphore == semaphore && dev->observed_value == value) {
+        pthread_mutex_unlock(&dev->mem_lock);
+        return VK_SUCCESS;
+    }
     for (IcdMem *m = dev->mems; m; m = m->next) {
         if (m->mapped && m->is_host_coherent && m->gpu_dirty && m->can_gpu_write) {
-            if (mem_pull_range(dev, m, m->mapped_offset, m->mapped_size) == VK_SUCCESS) {
-                m->gpu_dirty = false;
-            }
+            vr = pull_coherent(dev, m);
+            if (vr != VK_SUCCESS) break;
+            /* One satisfied fence can predate another write to the same
+             * allocation. Only a whole-device idle retires all such writes. */
+            if (idle && m->mapped_size == m->size) m->gpu_dirty = false;
         }
     }
+    if (vr == VK_SUCCESS && semaphore) {
+        dev->observed_semaphore = semaphore;
+        dev->observed_value = value;
+    }
     pthread_mutex_unlock(&dev->mem_lock);
+    return vr;
 }
 
 #include "uml_vk_icd_cmd.inc"
@@ -1514,7 +1562,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     if (pd->inst->host_supports_host_composite && pd->inst->enable_host_composite) {
         want |= VKREM_FLAG_HOST_COMPOSITE;
     }
-    if (pd->inst->host_supports_batch_rpc) {
+    const char *batch = getenv("ORCHESTELLA_VK_BATCH_RPC");
+    if (pd->inst->host_supports_batch_rpc && !(batch && !strcmp(batch, "0"))) {
         want |= VKREM_FLAG_BATCH_RPC;
     }
     if (pd->inst->host_supports_async_present) {
@@ -1554,6 +1603,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             pthread_mutex_init(&dev->mem_lock, NULL);
             const char *trace = getenv("ORCHESTELLA_VK_WAYLAND_TRACE");
             dev->trace_wayland = trace && !strcmp(trace, "1");
+            atomic_init(&dev->traced_submits, 0u);
             if (dev->trace_wayland) {
                 VkPhysicalDeviceProperties props = {0};
                 icd_GetPhysicalDeviceProperties(physicalDevice, &props);
@@ -1695,7 +1745,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_DeviceWaitIdle(VkDevice device) {
     VkResult vr = icd_dev_rpc(dev, OP_DEVICE_WAIT_IDLE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, true);
     return vr;
 }
 
@@ -1711,7 +1761,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueWaitIdle(VkQueue queue) {
     VkResult vr = icd_dev_rpc(q->dev, OP_QUEUE_WAIT_IDLE, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(q->dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(q->dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -1838,7 +1888,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_MapMemory(
     VkResult vr = VK_SUCCESS;
     if (m->gpu_dirty) {
         vr = mem_pull_range(dev, m, offset, actual);
-        if (vr == VK_SUCCESS) m->gpu_dirty = false;
     }
     if (vr == VK_SUCCESS) {
         m->mapped = true;
@@ -1929,7 +1978,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_InvalidateMappedMemoryRanges(
         if (sz > m->size - off) sz = m->size - off;
         vr = mem_pull_range(dev, m, off, sz);
         if (vr != VK_SUCCESS) break;
-        m->gpu_dirty = false;
     }
     pthread_mutex_unlock(&dev->mem_lock);
     return vr;
@@ -3881,12 +3929,45 @@ static uint64_t wait_now_ns(void) {
     return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
+static void trace_timeline_wait(IcdDevice *dev, const VkSemaphoreWaitInfo *info) {
+    if (!info || !info->semaphoreCount) return;
+    SubmitTrace history[SUBMIT_HISTORY];
+    pthread_mutex_lock(&dev->batch_lock);
+    uint32_t count = atomic_load(&dev->traced_submits);
+    memcpy(history, dev->recent, sizeof(history));
+    pthread_mutex_unlock(&dev->batch_lock);
+    uint32_t start = count > SUBMIT_HISTORY ? count - SUBMIT_HISTORY : 0;
+    for (uint32_t n = start; n < count; ++n) {
+        const SubmitTrace *s = &history[n % SUBMIT_HISTORY];
+        if (s->seq != n + 1u) continue;
+        fprintf(stderr, "[uml-vk] queue seq=%u wait=%llu signal=%llu same=%u commands=%u result=%d\n",
+                s->seq, (unsigned long long)s->wait_value, (unsigned long long)s->signal_value,
+                (unsigned)(s->signal_sem == info->pSemaphores[0]), s->commands, (int)s->result);
+    }
+    /* Observe the counter for diagnosis only. It never satisfies the wait. */
+    RemBuf req, resp;
+    rb_init(&req, 16u);
+    rb_init(&resp, 8u);
+    rb_u64(&req, dev->remote_id);
+    rb_u64(&req, (uint64_t)info->pSemaphores[0]);
+    VkResult vr = icd_dev_rpc(dev, OP_GET_SEMAPHORE_COUNTER_VALUE, 0u, &req, &resp, NULL);
+    if (vr == VK_SUCCESS && resp.len == 8u) {
+        RemReader reader;
+        rr_init(&reader, resp.data, resp.len);
+        fprintf(stderr, "[uml-vk] timeline target=%llu current=%llu count=%u\n",
+                (unsigned long long)info->pValues[0], (unsigned long long)rr_u64(&reader),
+                info->semaphoreCount);
+    }
+    rb_free(&req);
+    rb_free(&resp);
+}
+
 /* The device batch lock and the instance socket serialize each round trip.
  * A Zink worker can signal the very semaphore another thread is waiting on.
  * Release both locks between bounded waits so the signal/submit can reach
  * the host. Preserve polls and the original deadline across all retries. */
 static VkResult wait_rpc(IcdDevice *dev, uint32_t opcode, RemBuf *req,
-                         size_t timeout_pos, uint64_t timeout) {
+                         size_t timeout_pos, uint64_t timeout, const VkSemaphoreWaitInfo *info) {
     const uint64_t quantum = 8000000ull;
     if (req->oom || req->len < timeout_pos + sizeof(timeout)) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint64_t remaining = timeout;
@@ -3899,6 +3980,7 @@ static VkResult wait_rpc(IcdDevice *dev, uint32_t opcode, RemBuf *req,
         if (vr != VK_TIMEOUT || remaining <= quantum) return vr;
         if (dev->trace_wayland && !reported && wait_now_ns() - start >= 1000000000ull) {
             fprintf(stderr, "[uml-vk] waiting=%s\n", opcode == OP_WAIT_FOR_FENCES ? "fence" : "semaphore");
+            trace_timeline_wait(dev, info);
             reported = true;
         }
         /* Give a runnable submitter a chance even with an unfair mutex. */
@@ -3925,9 +4007,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
     size_t timeout_pos = req.len;
     rb_u64(&req, timeout);
     for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
-    VkResult vr = wait_rpc(dev, OP_WAIT_FOR_FENCES, &req, timeout_pos, timeout);
+    VkResult vr = wait_rpc(dev, OP_WAIT_FOR_FENCES, &req, timeout_pos, timeout, NULL);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -3955,7 +4037,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetFenceStatus(VkDevice device, VkFenc
     VkResult vr = icd_dev_rpc(dev, OP_GET_FENCE_STATUS, 0u, &req, &resp, NULL);
     rb_free(&req);
     rb_free(&resp);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -4012,10 +4094,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetSemaphoreCounterValue(
     RemBuf resp;
     rb_init(&resp, 32u);
     VkResult vr = icd_dev_rpc(dev, OP_GET_SEMAPHORE_COUNTER_VALUE, 0u, &req, &resp, NULL);
-    if (vr == VK_SUCCESS && resp.len >= 8u) {
+    if (vr == VK_SUCCESS && resp.len != 8u) vr = VK_ERROR_DEVICE_LOST;
+    if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         *pValue = rr_u64(&rr);
+        if (*pValue) vr = refresh_coherent(dev, semaphore, *pValue, false);
     }
     rb_free(&req);
     rb_free(&resp);
@@ -4036,9 +4120,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitSemaphores(
         rb_u64(&req, (uint64_t)pWaitInfo->pSemaphores[i]);
         rb_u64(&req, pWaitInfo->pValues[i]);
     }
-    VkResult vr = wait_rpc(dev, OP_WAIT_SEMAPHORES, &req, timeout_pos, timeout);
+    VkResult vr = wait_rpc(dev, OP_WAIT_SEMAPHORES, &req, timeout_pos, timeout, pWaitInfo);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_pull_mapped_coherent_after_wait(dev);
+    if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
 
@@ -4219,6 +4303,26 @@ static VKAPI_ATTR void VKAPI_CALL icd_ResetQueryPool(
     rb_free(&resp);
 }
 
+static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req, bool timeline, SubmitTrace trace) {
+    /* A timeline signal can unblock an independent consumer immediately.
+     * Keep preceding commands batched but require host acknowledgement for
+     * the submit. Do not report success for a failed command or lost signal. */
+    VkResult vr = timeline ? icd_dev_rpc(dev, op, 0u, req, NULL, NULL)
+                           : dev_batch_enqueue(dev, op, 0u, req);
+    if (dev->trace_wayland) {
+        pthread_mutex_lock(&dev->batch_lock);
+        uint32_t n = atomic_fetch_add(&dev->traced_submits, 1u);
+        trace.seq = n + 1u;
+        trace.result = vr;
+        dev->recent[n % SUBMIT_HISTORY] = trace;
+        pthread_mutex_unlock(&dev->batch_lock);
+        if (vr != VK_SUCCESS || n < 4u)
+            fprintf(stderr, "[uml-vk] submit=%s timeline=%u result=%d\n",
+                    op == OP_QUEUE_SUBMIT ? "legacy" : "sync2", (unsigned)timeline, (int)vr);
+    }
+    return vr;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
         VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
     IcdQueue *q = (IcdQueue *)queue;
@@ -4231,8 +4335,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
     rb_u64(&req, q->remote_id);
     rb_u32(&req, submitCount);
     rb_u64(&req, (uint64_t)fence);
+    bool timeline = false;
+    SubmitTrace trace = {0};
     for (uint32_t i = 0u; i < submitCount; ++i) {
         const VkSubmitInfo *si = &pSubmits[i];
+        trace.commands += si->commandBufferCount;
         const VkTimelineSemaphoreSubmitInfo *tsi = NULL;
         for (const VkBaseInStructure *p = (const VkBaseInStructure *)si->pNext; p; p = p->pNext) {
             if (p->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
@@ -4253,15 +4360,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
             rb_u64(&req, (uint64_t)si->pSignalSemaphores[j]);
         }
         if (tsi) {
+            if (tsi->signalSemaphoreValueCount) timeline = true;
+            for (uint32_t j = 0; j < tsi->waitSemaphoreValueCount; ++j)
+                if (tsi->pWaitSemaphoreValues[j] > trace.wait_value) trace.wait_value = tsi->pWaitSemaphoreValues[j];
+            for (uint32_t j = 0; j < tsi->signalSemaphoreValueCount && j < si->signalSemaphoreCount; ++j) {
+                if (tsi->pSignalSemaphoreValues[j] > trace.signal_value) {
+                    trace.signal_value = tsi->pSignalSemaphoreValues[j];
+                    trace.signal_sem = si->pSignalSemaphores[j];
+                }
+            }
             rb_u32(&req, tsi->waitSemaphoreValueCount);
             rb_u32(&req, tsi->signalSemaphoreValueCount);
             for (uint32_t j = 0u; j < tsi->waitSemaphoreValueCount; ++j) rb_u64(&req, tsi->pWaitSemaphoreValues[j]);
             for (uint32_t j = 0u; j < tsi->signalSemaphoreValueCount; ++j) rb_u64(&req, tsi->pSignalSemaphoreValues[j]);
         }
     }
-    VkResult vr = dev_batch_enqueue(q->dev, OP_QUEUE_SUBMIT, 0u, &req);
+    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT, &req, timeline, trace);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
     return vr;
 }
 
@@ -4277,13 +4392,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
     rb_u64(&req, q->remote_id);
     rb_u32(&req, submitCount);
     rb_u64(&req, (uint64_t)fence);
+    bool timeline = false;
+    SubmitTrace trace = {0};
     for (uint32_t i = 0u; i < submitCount; ++i) {
         const VkSubmitInfo2 *si = &pSubmits[i];
+        trace.commands += si->commandBufferInfoCount;
         rb_u32(&req, si->flags);
         rb_u32(&req, si->waitSemaphoreInfoCount);
         rb_u32(&req, si->commandBufferInfoCount);
         rb_u32(&req, si->signalSemaphoreInfoCount);
         for (uint32_t j = 0u; j < si->waitSemaphoreInfoCount; ++j) {
+            if (si->pWaitSemaphoreInfos[j].value > trace.wait_value)
+                trace.wait_value = si->pWaitSemaphoreInfos[j].value;
             rb_u64(&req, (uint64_t)si->pWaitSemaphoreInfos[j].semaphore);
             rb_u64(&req, si->pWaitSemaphoreInfos[j].value);
             rb_u64(&req, si->pWaitSemaphoreInfos[j].stageMask);
@@ -4294,15 +4414,19 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
             rb_u32(&req, si->pCommandBufferInfos[j].deviceMask);
         }
         for (uint32_t j = 0u; j < si->signalSemaphoreInfoCount; ++j) {
+            if (si->pSignalSemaphoreInfos[j].value) timeline = true;
+            if (si->pSignalSemaphoreInfos[j].value > trace.signal_value) {
+                trace.signal_value = si->pSignalSemaphoreInfos[j].value;
+                trace.signal_sem = si->pSignalSemaphoreInfos[j].semaphore;
+            }
             rb_u64(&req, (uint64_t)si->pSignalSemaphoreInfos[j].semaphore);
             rb_u64(&req, si->pSignalSemaphoreInfos[j].value);
             rb_u64(&req, si->pSignalSemaphoreInfos[j].stageMask);
             rb_u32(&req, si->pSignalSemaphoreInfos[j].deviceIndex);
         }
     }
-    VkResult vr = dev_batch_enqueue(q->dev, OP_QUEUE_SUBMIT2, 0u, &req);
+    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT2, &req, timeline, trace);
     rb_free(&req);
-    if (vr == VK_SUCCESS) dev_mark_gpu_dirty(q->dev);
     return vr;
 }
 
