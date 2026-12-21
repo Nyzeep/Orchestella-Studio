@@ -2117,15 +2117,31 @@ public class TerminalActivity extends ComponentActivity {
     /** The folder bridge belongs to a single tab. An old dialog cannot submit
      * a setting to a different guest or after the share has been disconnected. */
     void offerPhoneSetup(String draft, java.util.function.BooleanSupplier connected) {
-        if (!terminalResumed || !connected.getAsBoolean()) return;
-        showCommandEntryDialog(draft, connected);
+        if (!terminalResumed || !terminalConnected || !connected.getAsBoolean()) return;
+        final var holder = attachedHolder;
+        final int generation = bindingGeneration;
+        // The complete command is generated from a validated temporary path. A
+        // read-only confirmation avoids an IME covering the actions or editing the alias.
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && terminalView.getWindowToken() != null) {
+            imm.hideSoftInputFromWindow(terminalView.getWindowToken(), 0);
+        }
+        OeDialogs.confirm(this, "设置手机目录", "请先确认当前 Shell 正在等待输入，且命令行为空。\n\n" + draft,
+                "发送", "取消", false, true, () -> {
+                    if (!terminalResumed || !terminalConnected || holder != attachedHolder
+                            || generation != bindingGeneration || !connected.getAsBoolean()) return;
+                    TerminalInputConnection connection = terminalView.getCurrentInputConnection();
+                    if (connection != null && connection.pasteText(draft)) {
+                        terminalView.sendTerminalKey(android.view.KeyEvent.KEYCODE_ENTER);
+                    } else {
+                        android.widget.Toast.makeText(this, "终端暂时无法接收，请重新打开共享菜单。",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                    }
+                    terminalView.requestTerminalFocus();
+                }, null);
     }
 
     private void showCommandEntryDialog(String draft) {
-        showCommandEntryDialog(draft, () -> true);
-    }
-
-    private void showCommandEntryDialog(String draft, java.util.function.BooleanSupplier connected) {
         if (!terminalConnected) return;
         final var commandSession = attachedHolder;
         final int commandGeneration = bindingGeneration;
@@ -2142,7 +2158,7 @@ public class TerminalActivity extends ComponentActivity {
                 true,
                 text -> {
                     if (!terminalConnected || attachedHolder != commandSession
-                            || bindingGeneration != commandGeneration || text.isEmpty() || !connected.getAsBoolean()) return;
+                            || bindingGeneration != commandGeneration || text.isEmpty()) return;
                     TerminalInputConnection connection = terminalView.getCurrentInputConnection();
                     if (connection != null && connection.pasteText(text))
                         terminalView.sendTerminalKey(android.view.KeyEvent.KEYCODE_ENTER);
