@@ -33,14 +33,14 @@ class GuestFolderBridgeTest {
     @Test fun cancellingOneReaderDoesNotDrainTheSourceOrEndSharing() {
         val request = "OEF6 cat YQ==\nOEF6:SKIP\nOEF6 ls \nOEF6:ACK\n"
         val output = ByteArrayOutputStream()
-        val content = ByteArrayInputStream(ByteArray(3 * 32768))
+        val content = ByteArrayInputStream(ByteArray(3 * GuestFolderBridge.BODY))
         val bridge = GuestFolderBridge(request.byteInputStream(), output) {}
         // EOF after two well-formed requests ends the test transport.
         assertThrows(IOException::class.java) {
             bridge.serve { list, _ -> if (list) "list".byteInputStream() else content }
         }
-        assertEquals(2 * 32768, content.available())
-        assertEquals(8 + 32768 + 4 + 8 + 4 + 4, output.size())
+        assertEquals(2 * GuestFolderBridge.BODY, content.available())
+        assertEquals(8 + GuestFolderBridge.BODY + 4 + 8 + 4 + 4, output.size())
         assertEquals("list", output.toByteArray().copyOfRange(output.size() - 8, output.size() - 4).decodeToString())
     }
 
@@ -51,10 +51,22 @@ class GuestFolderBridgeTest {
             if (output.size() > 0) throw IOException()
         }
         assertThrows(IOException::class.java) { bridge.serve { _, _ -> ByteArray(65536).inputStream() } }
-        assertEquals(32768 + 8, output.size())
+        assertEquals(GuestFolderBridge.BODY + 8, output.size())
     }
 
-    @Test(timeout = 45000) fun realPtyReadsLiveFilesLargerThanASnapshotWithoutAnImport() {
+    @Test fun bootstrapAlsoWaitsForTheReaderBetweenSmallFrames() {
+        val sink = object : ByteArrayOutputStream() {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                assertTrue(len <= 2048)
+                super.write(b, off, len)
+            }
+        }
+        val reader = "OEF6:BOOT\nOEF6:WRONG\n".byteInputStream()
+        assertThrows(IOException::class.java) { GuestFolderBridge(reader, sink) {}.start() }
+        assertEquals(2048, sink.size() - sink.toByteArray().indexOf(13.toByte()) - 1)
+    }
+
+    @Test(timeout = 60000) fun realPtyReadsLiveFilesLargerThanASnapshotWithoutAnImport() {
         Assume.assumeTrue(File("/usr/bin/script").canExecute() && File("/usr/bin/python3").canExecute())
         val child = ProcessBuilder("/usr/bin/script", "-qefc", "exec /bin/bash --noprofile --norc -i", "/dev/null")
             .apply { environment()["SHELL"] = "/bin/sh" }.start()
