@@ -133,9 +133,18 @@ void main() {
       await tap(tester, 'dock_item_instances');
       final entry = key('instances_open_compat');
       expect(tester.getSize(entry).height, greaterThanOrEqualTo(48));
+      expect(tester.getSize(key('compat_usage')), const Size.square(48));
+      await tap(tester, 'compat_usage');
+      expect(find.textContaining('共享 Android 内核和应用权限'), findsOneWidget);
+      expect(find.textContaining('4 MiB'), findsOneWidget);
+      expect(find.textContaining('清除应用数据'), findsOneWidget);
+      await tap(tester, 'confirm_dialog_cancel_btn');
+      expect(attempts, 0);
       await tap(tester, 'instances_open_compat');
       expect(key('compat_open_error'), findsOneWidget);
-      await tap(tester, 'instances_open_compat');
+      expect(find.textContaining('ARM64 命令行工具'), findsOneWidget);
+      await tap(tester, 'compat_usage');
+      await tap(tester, 'confirm_dialog_confirm_btn');
       expect(attempts, 2);
       expect(key('compat_open_error'), findsNothing);
       expect(key('instances_empty_create_btn'), findsOneWidget);
@@ -145,6 +154,26 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('an unavailable lite payload does not offer a terminal', (
+    tester,
+  ) async {
+    const channel = MethodChannel('orchestella/compat/v1');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'available');
+      return false;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await pumpApp(
+      tester,
+      FakeWorkspaceBridgeService(initialSnapshot: _fixture(0)),
+    );
+    await tap(tester, 'dock_item_instances');
+    expect(key('instances_open_compat'), findsNothing);
+    expect(key('compat_usage'), findsNothing);
+    expect(key('instances_empty_create_btn'), findsOneWidget);
+  });
 
   testWidgets(
     '100 rows: search below the fold by name, ID and host; details restore query and filters',

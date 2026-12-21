@@ -3,10 +3,10 @@ package io.github.nyzeep.orchestella.compat
 import android.content.Context
 import io.github.nyzeep.orchestella.ProjectProblem
 import io.github.nyzeep.orchestella.ProjectTarget
+import io.github.nyzeep.orchestella.flutterbridge.CompatLaunchPolicy
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
-import java.io.File
 import java.io.IOException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -36,13 +36,8 @@ class CompatSession(context: Context) : Closeable {
     fun start(): CompatResult {
         if (closed.get() || process.get() != null) throw IOException("Session already used")
         val startNs = System.nanoTime()
-        val dir = app.applicationInfo.nativeLibraryDir ?: throw IOException("No native library directory")
-        val shell = File(dir, "liborchestella_compat.so")
-        val wc = File(dir, "liborchestella_wc.so")
-        val lua = File(dir, "liborchestella_lua.so")
-        if (!shell.isAbsolute || !shell.canExecute() || !wc.canExecute() || !lua.canExecute()) {
-            throw IOException("Packaged arm64 Linux commands are unavailable")
-        }
+        val shell = CompatLaunchPolicy.shell(app)
+            ?: throw IOException("Packaged arm64 Linux commands are unavailable")
         // Only executables installed with this APK. No host shell, PATH lookup,
         // user-controlled argv, writable executable directory or downloaded code.
         val child = ProcessBuilder(shell.absolutePath)

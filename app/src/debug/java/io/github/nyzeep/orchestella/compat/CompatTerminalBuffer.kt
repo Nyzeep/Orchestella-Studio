@@ -11,7 +11,7 @@ internal class CompatTerminalBuffer {
 
     fun connected() {
         cwd = "/home"
-        screen.append("\u001b[5 q轻量 Linux · ARM64\r\n输入 help 查看命令\r\n\r\n")
+        screen.append("\u001b[5 q轻量 Linux · ARM64\r\n共享应用权限，仅运行可信脚本。\r\nhelp 查看命令 · projects 管理项目\r\n\r\n")
     }
 
     fun clear() {

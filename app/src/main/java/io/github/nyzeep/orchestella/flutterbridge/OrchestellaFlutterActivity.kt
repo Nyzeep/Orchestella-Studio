@@ -485,20 +485,41 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         entryChannel = WorkstationRoute.attach(messenger, this)
         aboutChannel = AboutChannel(this, messenger)
-        if (io.github.nyzeep.orchestella.BuildConfig.DEBUG) {
-            val console = Intent().setClassName(this, "io.github.nyzeep.orchestella.compat.CompatConsoleActivity")
-            if (console.resolveActivityInfo(packageManager, 0)?.enabled == true) {
-                compatChannel = MethodChannel(messenger, "orchestella/compat/v1").also { channel ->
-                    channel.setMethodCallHandler { call, reply ->
-                        when (call.method) {
-                            "available" -> reply.success(true)
-                            "open" -> try {
+        if (io.github.nyzeep.orchestella.BuildConfig.DEBUG && CompatLaunchPolicy.availableIn(this)) {
+            val context = applicationContext
+            compatChannel = MethodChannel(
+                messenger, "orchestella/compat/v1", StandardMethodCodec.INSTANCE,
+                messenger.makeBackgroundTaskQueue(),
+            ).also { channel ->
+                channel.setMethodCallHandler { call, reply ->
+                    // Only an explicit local launch. The channel accepts no path, URL or command.
+                    if (call.arguments != null || (call.method != "available" && call.method != "open")) {
+                        reply.notImplemented()
+                        return@setMethodCallHandler
+                    }
+                    val console = Intent().setClassName(context, "io.github.nyzeep.orchestella.compat.CompatConsoleActivity")
+                    val ready = try {
+                        val info = console.resolveActivityInfo(context.packageManager, 0)
+                        info != null && info.enabled && !info.exported && info.packageName == context.packageName &&
+                            CompatLaunchPolicy.shell(context) != null
+                    } catch (_: SecurityException) {
+                        false
+                    }
+                    mainHandler.post {
+                        if (compatChannel !== channel || isFinishing || isDestroyed) return@post
+                        when {
+                            call.method == "available" -> reply.success(ready)
+                            !ready -> reply.error("UNAVAILABLE", "轻量引擎未安装或不可用", null)
+                            !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) ->
+                                reply.error("INACTIVE", "请返回工作站后再打开", null)
+                            else -> try {
                                 startActivity(console)
                                 reply.success(null)
                             } catch (_: android.content.ActivityNotFoundException) {
                                 reply.error("UNAVAILABLE", "轻量引擎未安装", null)
+                            } catch (_: SecurityException) {
+                                reply.error("UNAVAILABLE", "系统未允许打开轻量引擎", null)
                             }
-                            else -> reply.notImplemented()
                         }
                     }
                 }
