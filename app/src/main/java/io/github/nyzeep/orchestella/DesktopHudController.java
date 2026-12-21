@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
@@ -113,7 +114,7 @@ public final class DesktopHudController {
     private Supplier<Signals> signals;
     private Consumer<Boolean> stableLayer;
     private final RecoveryTracker tracker = new RecoveryTracker();
-    private boolean collapsed, narrow;
+    private boolean collapsed, narrow, side;
     private String lastCopy, detail = "";
     private Recovery recovery = Recovery.CONNECTING;
     private long phaseStarted = -1;
@@ -130,10 +131,20 @@ public final class DesktopHudController {
     }
 
     String recoveryDetail() { return detail; }
-    void setNarrow(boolean value) {
-        if (narrow == value) return;
+    void setNarrow(boolean value, boolean rail) {
+        if (narrow == value && side == rail) return;
         narrow = value;
-        if (hudTextView != null) hudTextView.setText(narrow ? (collapsed ? "▴" : "▾") : lastCopy);
+        side = rail;
+        if (hudTextView != null) {
+            hudTextView.setGravity(narrow ? Gravity.CENTER : Gravity.START);
+            hudTextView.setText(narrow ? compactLabel() : lastCopy);
+        }
+    }
+
+    private String compactLabel() {
+        if (!side) return collapsed ? "▴" : "▾";
+        boolean rtl = hudContainer.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+        return collapsed != rtl ? "◀" : "▶";
     }
     boolean needsRecovery() { return recovery != Recovery.LIVE && recovery != Recovery.FALLBACK; }
 
@@ -220,7 +231,7 @@ public final class DesktopHudController {
                 + " · " + c.controlRendererLabel();
         String copy = collapsed ? status + "  " + dims + "  ▴" : detail + "\n" + dims + "  ▾";
         if (!copy.equals(lastCopy)) {
-            hudTextView.setText(narrow ? (collapsed ? "▴" : "▾") : copy);
+            hudTextView.setText(narrow ? compactLabel() : copy);
             hudContainer.setContentDescription(copy + (collapsed ? "，展开桌面控制" : "，收拢桌面控制"));
             if (previous != recovery && hudContainer.isShown()) hudContainer.announceForAccessibility(status);
             lastCopy = copy;

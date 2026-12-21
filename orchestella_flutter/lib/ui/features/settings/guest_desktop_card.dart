@@ -339,6 +339,20 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
               ),
             ],
           ),
+          if (_profile == _desktop &&
+              (buttons.containsKey('OPEN') ||
+                  buttons.containsKey('ENABLE_OPEN')))
+            const OpticalDisclosure(
+              key: ValueKey('guest_desktop_landscape_help'),
+              embedded: true,
+              icon: Icons.view_week_outlined,
+              title: '横屏布局与键盘',
+              detail:
+                  '横屏时点侧栏的「窗口」排列应用。用默认 labwc 快捷键时，'
+                  'Super + ← 或 → 可左右分屏，Alt + Tab 可切换窗口。\n'
+                  '点「按键」显示虚拟按键。工具栏获得焦点后，点桌面或按 Esc 继续输入。'
+                  '按 Ctrl + Alt + H 可收起或展开工具栏。',
+            ),
           if (choices.length > 1 || _profile != _desktop) ...[
             const SizedBox(height: 12),
             Text(
