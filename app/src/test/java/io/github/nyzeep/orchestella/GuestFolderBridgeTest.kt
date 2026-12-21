@@ -175,11 +175,11 @@ class GuestFolderBridgeTest {
         val exec = Executors.newSingleThreadExecutor()
         try {
             val bridge = GuestFolderBridge(child.inputStream, child.outputStream) {}
-            val mount = System.getenv("ORCHESTELLA_TEST_PHONE_MOUNT") == "1"
-            val adapter = if (mount) listOf("app/src/main/assets", "src/main/assets")
+            val mode = System.getenv("ORCHESTELLA_TEST_PHONE_MOUNT")
+            val adapter = if (mode == "1" || mode == "fallback") listOf("app/src/main/assets", "src/main/assets")
                 .map { File(it, "phone_mount.py") }.first { it.isFile }.readText() else ""
             val command = bridge.start(adapter, writing = true)
-            assertEquals(mount, bridge.mountPoint != null)
+            assertEquals(mode == "1", bridge.mountPoint != null)
             val bytes = ByteArray(9 * 1024 * 1024 + 7) { it.toByte() }
             val reads = AtomicInteger()
             val created = java.util.concurrent.ConcurrentHashMap<String, ByteArray>()

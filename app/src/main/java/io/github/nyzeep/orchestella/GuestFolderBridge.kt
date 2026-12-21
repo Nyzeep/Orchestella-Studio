@@ -344,9 +344,13 @@ internal class GuestFolderBridge(
                 os.chmod(path,0o700)
                 server.bind(root+"/pipe")
                 server.listen(2)
-                if "PhoneMount" in globals() and os.path.exists("/dev/fuse"):
+                if "PhoneMount" in globals() and hasattr(signal,"pthread_sigmask") and os.path.exists("/dev/fuse"):
+                    # Do not lose the mount handle to a hangup between mount(2)
+                    # returning and assignment. Initialization has a two-second limit.
+                    mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGHUP,signal.SIGTERM})
                     try: volume=PhoneMount(root,download,create if can_create else None)
                     except (OSError,ImportError,AttributeError): pass
+                    finally: signal.pthread_sigmask(signal.SIG_SETMASK,mask)
                 print("OEF6:"+path+(" mounted" if volume else ""))
                 while True:
                     ready=select.select([0,server]+([volume.fd] if volume else []),[],[])[0]
