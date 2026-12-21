@@ -11,6 +11,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
+import io.github.nyzeep.orchestella.DesktopGraphicsEvidence
 import io.github.nyzeep.orchestella.DesktopLaunchIntent
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
@@ -115,9 +116,30 @@ internal class GuestDesktopChannel(
         val (id, profile, action) = request
         val changed = "实例会话已变更，请刷新状态。"
         if (!active()) return { unavailable(request, changed) }
-        if (request.generation == null) return { unavailable(request, "请先启动此实例，再刷新状态。") }
         val target = store.load(id).takeIf { it.id() == id }
             ?: return { unavailable(request, "找不到所选实例，请返回实例列表。") }
+        val declared = target.executionIdentity().strategy()
+        val strategy = if (declared.isAbsent) ExecutionStrategy.SOFTWARE_VIRTUALIZATION else declared.strategy()
+        val fullQa = DesktopEntryPolicy.isolatedWaylandProfile
+        fun profiles(kernel: String?) = GuestDesktopPolicy.supported(
+            strategy, target.distro().id(), target.distro().version(), kernel, fullQa,
+        )
+        val allowed = profiles(target.kernelProfile())
+        fun unsupported() = GuestDesktopPolicy.unsupportedDesktop(
+            strategy, target.kernelProfile(), BuildConfig.UML_BUNDLED_FULL_PROFILE, fullQa,
+        )
+        if (request.generation == null) {
+            // Static blockers can be explained without asking the user to boot a guest.
+            return {
+                val message = if (profile == DESKTOP && profile !in allowed) {
+                    unsupported()
+                } else "请先启动此实例，再刷新状态。"
+                val missingBackend = profile == DESKTOP && strategy == ExecutionStrategy.USER_MODE_KERNEL &&
+                    !BuildConfig.UML_BUNDLED_GPU_BACKEND
+                val detail = if (missingBackend) InstanceGraphicsOption.UML_BACKEND_MISSING else null
+                unavailable(request, message) + ("graphicsDetail" to detail)
+            }
+        }
         val live = ExecutionSessionRegistry.getLiveSession(id)
             ?: return { unavailable(request, "请先启动此实例，再刷新状态。") }
         val session = live.rawSession()
@@ -142,19 +164,29 @@ internal class GuestDesktopChannel(
                 mapOf("instanceId" to id, "drafted" to true)
             }
         }
-        val declared = target.executionIdentity().strategy()
-        val strategy = if (declared.isAbsent) ExecutionStrategy.SOFTWARE_VIRTUALIZATION else declared.strategy()
-        val fullQa = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE &&
-            BuildConfig.APPLICATION_ID == "io.github.nyzeep.orchestella.qa.w04"
-        fun profiles(kernel: String?) = GuestDesktopPolicy.supported(
-            strategy, target.distro().id(), target.distro().version(), kernel, fullQa,
-        )
-        val allowed = profiles(target.kernelProfile())
         fun failure(message: String): () -> Map<String, Any?> = { unavailable(request, message, allowed) }
-        if (profile !in allowed) {
-            return failure("当前实例不支持此组件。Wayland 桌面支持 Debian 13 的 QEMU，以及 W04 测试版中运行 Debian 13 或 Ubuntu 24.04 的 UML 完整档。")
+        if (session.capabilityMatrix().executionStrategy() != strategy) {
+            return failure("运行环境与实例配置不一致，请返回实例列表核对。")
         }
-        if (session.capabilityMatrix().executionStrategy() != strategy || profile !in profiles(session.kernelProfile())) {
+        fun graphics(pixman: Boolean = false): String? = when {
+            profile != DESKTOP -> null
+            strategy == ExecutionStrategy.USER_MODE_KERNEL -> InstanceGraphicsOption.umlDesktop(
+                session.umlGpuRuntimeVerdict(),
+                BuildConfig.UML_BUNDLED_FULL_PROFILE && session.kernelProfile() == "full-smp-arm64",
+                BuildConfig.UML_BUNDLED_GPU_BACKEND, pixman,
+            )
+            strategy == ExecutionStrategy.SOFTWARE_VIRTUALIZATION ->
+                InstanceGraphicsOption.qemuDesktop(session.gpuAccelerationStatus())
+            else -> null
+        }
+        if (profile !in allowed) {
+            if (profile != DESKTOP) return failure("当前实例不支持此组件。")
+            return {
+                if (!sameBoot()) unavailable(request, changed)
+                else unavailable(request, unsupported(), allowed) + ("graphicsDetail" to graphics())
+            }
+        }
+        if (profile !in profiles(session.kernelProfile())) {
             return failure("运行环境与实例配置不一致，请返回实例列表核对。")
         }
         val offline = action == Action.INSTALL && hostOffline()
@@ -173,8 +205,10 @@ internal class GuestDesktopChannel(
         fun entryAllowed() = session.displayChannel() != null && DesktopEntryPolicy.effectiveCanLaunchDesktop(
             true, session.capabilityMatrix().supportsRfbDisplay(),
         )
-        fun hasQaTransport() = fullQa && session is UmlInstanceLauncher.Session && session.displayChannel() != null
-        fun canEnable() = hasQaTransport() && !DesktopEntryPolicy.isQaDesktopEntryEnabled()
+        val qaSetup = session is UmlInstanceLauncher.Session && DesktopEntryPolicy.offersWaylandSetup(
+            live.isAlive, strategy, target.distro().id(), session.kernelProfile(),
+        )
+        fun canEnable() = qaSetup && session.displayChannel() != null && !DesktopEntryPolicy.isQaDesktopEntryEnabled()
 
         // A stale button cannot start an operation in a different state. Re-read
         // before a mutation or OPEN. Never resend a mutation after a lost reply.
@@ -204,9 +238,20 @@ internal class GuestDesktopChannel(
             val phase = json.optString("phase", json.optString("stage", "none"))
                 .takeIf { it.matches(Regex("[a-z0-9-]{1,64}")) } ?: "none"
             if (!current()) return failure(changed)
-            if (profile == DESKTOP) session.markDesktopFeatureReady(status.captureVerified())
+            val evidence = if (profile == DESKTOP) DesktopGraphicsEvidence.read(json) else null
+            if (evidence != null) {
+                session.markDesktopFeatureReady(evidence.interactive())
+                if (session is UmlInstanceLauncher.Session) session.updateUmlGpuRuntimeReceipt(evidence.gpu())
+            }
             val allowedEntry = profile == DESKTOP && entryAllowed()
-            val actions = GuestDesktopPolicy.actions(status, phase, allowedEntry, canEnable())
+            val optIn = profile == DESKTOP && canEnable()
+            val blocker = evidence?.let {
+                GuestDesktopPolicy.entryBlocker(
+                    status, it, hasDisplay = session.displayChannel() != null,
+                    channelAllowed = allowedEntry, canOptIn = optIn, qaSetup = qaSetup,
+                )
+            }
+            val actions = GuestDesktopPolicy.actions(status, phase, allowedEntry && blocker == null, optIn && blocker == null)
             if (operation == Action.STATUS && action != Action.STATUS && action in actions && !request.opening) {
                 operation = action
                 continue
@@ -220,13 +265,15 @@ internal class GuestDesktopChannel(
                     versions?.opt(name) ?: if (name == "code-server") json.opt("code_server_version") else null
                 },
                 "recovery" to GuestDesktopPolicy.needsRecovery(status, phase),
-                "entryLimited" to (profile == DESKTOP && !allowedEntry && !hasQaTransport()),
+                "entryLimited" to (blocker != null),
+                "entryBlocker" to blocker,
+                "graphicsDetail" to graphics(evidence?.pixman() == true),
                 "changed" to (operation == Action.STATUS && action != Action.STATUS && action !in actions),
             )
             return finish@{
                 if (!current()) return@finish unavailable(request, changed)
                 if (request.opening && action in actions) {
-                    if (!client.isReady) return@finish unavailable(request, changed)
+                    if (!client.isReady || evidence?.interactive() != true) return@finish unavailable(request, changed)
                     val enable = action == Action.ENABLE_OPEN && canEnable()
                     if (enable) check(DesktopEntryPolicy.setQaDesktopEntryEnabled(true))
                     try {

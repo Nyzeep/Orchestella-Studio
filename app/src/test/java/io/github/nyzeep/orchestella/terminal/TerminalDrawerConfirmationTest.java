@@ -7,9 +7,15 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import io.github.nyzeep.orchestella.ExecutionSession;
+import io.github.nyzeep.orchestella.ExecutionSessionRegistry;
 import io.github.nyzeep.orchestella.ModernTerminalView;
 import io.github.nyzeep.orchestella.R;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.PipedInputStream;
+import java.io.PipedOutputStream;
 import java.util.ArrayList;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -18,6 +24,46 @@ import org.robolectric.annotation.Config;
 
 @RunWith(AndroidJUnit4.class) @Config(sdk = 35)
 public class TerminalDrawerConfirmationTest {
+    @Test public void headlessGuestOnlyNavigatesToItsOwnDiagnostics() throws Exception {
+        var controller = Robolectric.buildActivity(Activity.class).create().start();
+        var context = new ContextThemeWrapper(controller.get(), R.style.Theme_Orchestella);
+        String id = "wayland-diagnostics";
+        try (var input = new PipedInputStream(); var writer = new PipedOutputStream(input)) {
+            var session = new ExecutionSession() {
+                public int waitFor() { return 0; }
+                public OutputStream terminalInput() { return OutputStream.nullOutputStream(); }
+                public InputStream terminalOutput() { return input; }
+                public OutputStream controlInput() { return OutputStream.nullOutputStream(); }
+                public InputStream controlOutput() { return InputStream.nullInputStream(); }
+                public void close() {}
+            };
+            ExecutionSessionRegistry.register(id, session);
+            var inspected = new ArrayList<ExecutionSession>();
+            var panel = new TerminalDrawerPanel(context, id, new TerminalDrawerPanel.DrawerCallback() {
+                public void onSessionSelected(TerminalSessionInstance s) {}
+                public void onNewSessionRequested() {}
+                public void onSessionRenamed(TerminalSessionInstance s, String n) {}
+                public void onSessionClosed(TerminalSessionInstance s) {}
+                public void onCloseDrawerRequested() {}
+                public void onDesktopModeRequested() { fail("No display channel"); }
+                public void onDesktopSetupRequested(ExecutionSession expected) { inspected.add(expected); }
+            });
+            panel.setInstanceRunningProvider(() -> true);
+            var button = find(panel, context.getString(R.string.terminal_drawer_wayland_setup_desc),
+                    View.FIND_VIEWS_WITH_CONTENT_DESCRIPTION);
+            assertTrue(button.isEnabled());
+            button.performClick();
+            assertEquals(java.util.List.of(session), inspected);
+            panel.setInstanceId("other-guest");
+            assertFalse(button.isEnabled());
+            button.performClick();
+            assertEquals(1, inspected.size());
+        } finally {
+            ExecutionSessionRegistry.unregister(id);
+            controller.stop().destroy();
+        }
+    }
+
     @Test @Config(qualifiers="w360dp-h320dp-mdpi")
     public void lastRowClickRevealsCancelAndConfirmAtDoubleFontWithoutChangingImeTarget() {
         var controller = Robolectric.buildActivity(Activity.class).create().start();

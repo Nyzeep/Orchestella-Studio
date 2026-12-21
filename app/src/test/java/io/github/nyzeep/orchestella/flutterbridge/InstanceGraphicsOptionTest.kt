@@ -48,6 +48,31 @@ class InstanceGraphicsOptionTest {
 
     private val assessment = Uml.evaluatePreLaunch(true, true, true, "vulkan-zink", true, "Host Vulkan")
 
+    @Test fun desktopSeparatesClientRenderingFromPixmanAndOmitsUntrustedGuestFields() {
+        val active = Uml.evaluateRuntime(assessment, true, UmlGpuRuntimeReceipt(
+            "vulkan-zink", "4.5", "1.3.0", true, "", true, true,
+        ))
+        val mixed = InstanceGraphicsOption.umlDesktop(active, true, true, true)
+        assertTrue(mixed.contains("应用渲染 · GPU 硬件加速"))
+        assertTrue(mixed.contains("桌面合成 · Pixman（CPU）"))
+        assertFalse(InstanceGraphicsOption.umlDesktop(active, false, true, false).contains("GPU 硬件加速"))
+        assertFalse(InstanceGraphicsOption.umlDesktop(active, true, false, false).contains("GPU 硬件加速"))
+        assertFalse(InstanceGraphicsOption.uml(null, active).detail.contains("GPU 硬件加速"))
+        val pending = Uml.evaluateRuntime(assessment, true, null)
+        assertTrue(InstanceGraphicsOption.umlDesktop(pending, true, true, false).contains("尚未收到"))
+        for (reason in listOf("HOST_SUPERVISOR_FALLBACK", "cpu-vulkan-rejected", "private-guest-field")) {
+            val fallback = Uml.evaluateRuntime(assessment, true, UmlGpuRuntimeReceipt.softwareFallback(
+                "llvmpipe (private-renderer)", reason,
+            ))
+            val text = InstanceGraphicsOption.umlDesktop(fallback, true, true, false)
+            assertTrue(text.contains("2D 回退"))
+            assertFalse(text.contains("private"))
+            assertFalse(text.contains(reason))
+        }
+        assertTrue(InstanceGraphicsOption.qemuDesktop(Session.active(1024)).contains("未验证"))
+        assertTrue(InstanceGraphicsOption.qemuDesktop(Session.disabled()).contains("未启用 VirGL"))
+    }
+
     @Test fun umlHostProbeIsIndependentOfQemuAndDoesNotClaimLiveAcceleration() {
         val option = InstanceGraphicsOption.uml(assessment, null)
         assertTrue(option.available)

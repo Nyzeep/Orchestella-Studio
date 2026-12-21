@@ -54,7 +54,19 @@ object DesktopEntryPolicy {
     @JvmStatic
     fun supportsDesktop(): Boolean = false
 
-    /** Access to setup alone. GuestFeaturesActivity rechecks the instance and requires opt-in. */
+    /** Route to the selected guest's status page only. Grants no install, input or display permission. */
+    @JvmStatic
+    fun offersWaylandDiagnostics(running: Boolean, strategy: ExecutionStrategy?): Boolean =
+        running && (strategy == ExecutionStrategy.USER_MODE_KERNEL ||
+            strategy == ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+
+    private val isolatedWaylandBuild: Boolean
+        get() = BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.APPLICATION_ID == "io.github.nyzeep.orchestella.qa.w04"
+
+    internal val isolatedWaylandProfile: Boolean
+        get() = isolatedWaylandBuild && BuildConfig.UML_BUNDLED_FULL_PROFILE
+
+    /** The Flutter host rechecks the live profile and requires explicit opt-in before presentation. */
     @JvmStatic
     fun offersWaylandSetup(
         running: Boolean,
@@ -62,7 +74,7 @@ object DesktopEntryPolicy {
         distro: String?,
         kernel: String?,
     ): Boolean = canConfigureWayland(
-        BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.APPLICATION_ID == "io.github.nyzeep.orchestella.qa.w04",
+        isolatedWaylandBuild,
         BuildConfig.UML_BUNDLED_FULL_PROFILE, running, strategy, distro, kernel,
     )
 

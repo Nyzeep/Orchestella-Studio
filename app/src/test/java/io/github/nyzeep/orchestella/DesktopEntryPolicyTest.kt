@@ -19,6 +19,21 @@ import org.junit.Test
  */
 class DesktopEntryPolicyTest {
     @Test
+    fun diagnosticsOnlyNavigateAndNeverGrantSetupOrDisplay() {
+        for (strategy in ExecutionStrategy.entries) {
+            assertFalse(DesktopEntryPolicy.offersWaylandDiagnostics(false, strategy))
+            assertEquals(
+                strategy == ExecutionStrategy.USER_MODE_KERNEL || strategy == ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+                DesktopEntryPolicy.offersWaylandDiagnostics(true, strategy),
+            )
+            assertFalse(DesktopEntryPolicy.canConfigureWayland(false, true, true, strategy, "debian", "full-smp-arm64"))
+        }
+        assertFalse(DesktopEntryPolicy.offersWaylandDiagnostics(true, null))
+        assertFalse(DesktopEntryPolicy.supportsDesktop())
+        assertFalse(DesktopEntryPolicy.canLaunchDesktop(true))
+    }
+
+    @Test
     fun setupRequiresACompatibleRunningW04GuestAndNeverEnablesPresentation() {
         fun allowed(
             w04: Boolean = true, bundled: Boolean = true, live: Boolean = true,
