@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Fixed ordinary-user service executables. Never accepts a shell command."""
+import contextlib
 import ipaddress
 import json
 import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import signal
 import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -56,6 +59,71 @@ def wait_wayland(runtime, inherited=False):
     raise ValueError("wayland-socket-timeout")
 
 
+def stock_workspace(home):
+    """An optional session overlay must never mask a user's own bar or terminal."""
+    defaults = {
+        "foot/foot.ini": b"[main]\nfont=monospace:size=12\n",
+        "waybar/config": b'{"layer":"top","modules-left":["wlr/taskbar"],"modules-right":["clock"],"clock":{"format":"{:%H:%M}"}}\n',
+    }
+    config = home / ".config"
+    try:
+        for relative, expected in defaults.items():
+            path = config / relative
+            if config.is_symlink() or path.parent.is_symlink():
+                return False
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_size != len(expected) or path.read_bytes() != expected):
+                return False
+        return all(not os.path.lexists(config / "waybar" / name)
+                   for name in ("config.jsonc", "style.css", "light.css", "dark.css"))
+    except OSError:
+        return False
+
+
+def write_workspace(directory, theme):
+    """Only fixed launchers. No periodic shell, hardware queries or application title in a command."""
+    night = theme == "night"
+    base, ink, soft, accent, on_accent = (
+        ("101b2e", "e7f1ff", "243952", "74e4ce", "082c2b") if night else
+        ("edf5ff", "132942", "d4e5f9", "12645f", "ffffff"))
+    terminal = directory / (theme + ".ini")
+    terminal.write_text(
+        "[main]\nfont=monospace:size=12\npad=10x6\n"
+        f"[colors]\nbackground={base}\nforeground={ink}\n"
+        f"selection-background={accent}\nselection-foreground={on_accent}\n"
+        + ("regular2=74e4ce\nregular4=90bfff\nregular6=7cdff8\n" if night else
+           "regular2=12645f\nregular4=214e98\nregular6=095d78\n"), encoding="ascii")
+    switch = shlex.quote(str(directory / "switch"))
+    config = {
+        "layer": "top", "position": "top", "height": 36, "exclusive": True, "spacing": 4,
+        "modules-left": ["custom/shell", "wlr/taskbar"],
+        "modules-right": ["custom/palette", "custom/restore", "clock"],
+        "custom/shell": {"format": "+ Shell", "on-click": "/usr/bin/foot --config " + shlex.quote(str(terminal))},
+        "wlr/taskbar": {"format": "{app_id:.8}", "tooltip-format": "{title}",
+                        "on-click": "activate", "on-click-right": "maximize"},
+        "custom/palette": {"format": "Day" if night else "Night",
+                           "on-click": ("printf d > " if night else "printf n > ") + switch},
+        "custom/restore": {"format": "Classic", "on-click": "printf c > " + switch},
+        "clock": {"format": "{:%H:%M}", "interval": 60, "tooltip-format": "{:%a, %d %b}"},
+    }
+    (directory / (theme + ".json")).write_text(json.dumps(config), encoding="ascii")
+    (directory / (theme + ".css")).write_text(f"""
+* {{ min-height: 0; border: none; font: 600 14px "DejaVu Sans"; transition: none; }}
+window#waybar {{ background: #{base}; color: #{ink}; border-bottom: 1px solid #{soft}; }}
+#custom-shell, #custom-palette, #custom-restore, #taskbar button {{
+  margin: 3px 0; padding: 0 10px; border-radius: 10px; background: #{soft}; color: #{ink};
+}}
+#custom-shell {{ margin-left: 6px; background: #{accent}; color: #{on_accent}; }}
+#taskbar button {{ margin-left: 3px; min-width: 20px; }}
+#taskbar button.active {{ box-shadow: inset 0 -3px #{accent}; }}
+#taskbar button:hover, #custom-restore:hover, #custom-palette:hover {{
+  background: #{accent}; color: #{on_accent};
+}}
+#clock {{ padding: 0 10px 0 5px; }}
+""", encoding="ascii")
+
+
 def desktop_apps(runtime):
     display = wait_wayland(runtime, inherited=True)
     # labwc can export a lazy X socket even on a Wayland-only desktop.
@@ -72,11 +140,50 @@ def desktop_apps(runtime):
     signal.signal(signal.SIGINT, stop)
     children = {}
     marker = runtime / "orchestella/desktop-clients.json"
+    resources = contextlib.ExitStack()
+    home = Path(ordinary_user().pw_dir)
+    presets = {"classic": ["--config", str(home / ".config/waybar/config")]}
+    terminal = ["--config", str(home / ".config/foot/foot.ini")]
+    panel = "classic"
+    switch = None
+
+    silent = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def launch(name, args):
+        return subprocess.Popen(["/usr/bin/" + name, *args], **silent)
+
+    def publish():
+        with tempfile.NamedTemporaryFile(mode="w", dir=marker.parent, delete=False) as output:
+            json.dump({**{name: child.pid for name, child in children.items()},
+                       "display": display, "panel": panel}, output)
+        os.replace(output.name, marker)
+
     try:
-        home = ordinary_user().pw_dir
-        for name, arguments in (("foot", ["--config", home + "/.config/foot/foot.ini"]),
-                                ("waybar", ["--config", home + "/.config/waybar/config"])):
-            children[name] = subprocess.Popen(["/usr/bin/" + name, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if os.environ.pop("ORCHESTELLA_DESKTOP_PANEL", "") == "1" and stock_workspace(home):
+            try:
+                directory = Path(resources.enter_context(tempfile.TemporaryDirectory(
+                    prefix="panel-", dir=marker.parent)))
+                for theme in ("night", "day"):
+                    write_workspace(directory, theme)
+                    presets[theme] = ["--config", str(directory / (theme + ".json")),
+                                      "--style", str(directory / (theme + ".css"))]
+                os.mkfifo(directory / "switch", 0o600)
+                switch = os.open(directory / "switch", os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+                resources.callback(os.close, switch)
+                panel = "night"
+            except OSError:
+                panel = "classic"
+        # Reuse the default profile untouched on disk. A rejected preset never
+        # prevents login. Existing shells retain their palette across bar changes.
+        if panel != "classic":
+            styled = ["--config", str(directory / "night.ini")]
+            try:
+                subprocess.run(["/usr/bin/foot", "--check-config", *styled], timeout=2, check=True, **silent)
+                terminal = [*styled, "--maximized"]
+            except (OSError, subprocess.SubprocessError):
+                panel = "classic"
+        children["foot"] = launch("foot", terminal)
+        children["waybar"] = launch("waybar", presets[panel])
         clipboard_fifo = Path("/run/orchestella/clipboard-inbound.fifo")
         clipboard_agent = Path("/usr/local/lib/orchestella/orchestella-clipboard-agent")
         if not clipboard_fifo.is_symlink() and clipboard_fifo.is_fifo() and clipboard_agent.is_file():
@@ -84,14 +191,44 @@ def desktop_apps(runtime):
                 [str(clipboard_agent)], env={**os.environ, "ORCHESTELLA_CLIPBOARD_FIFO": str(clipboard_fifo)},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-        temporary = marker.with_suffix(".temporary")
-        with temporary.open("w") as output:
-            os.chmod(temporary, 0o600)
-            json.dump({**{name: child.pid for name, child in children.items()}, "display": display}, output)
-        os.replace(temporary, marker)
+        publish()
         while not stopped.wait(0.1):
-            if any(children[name].poll() is not None for name in ("foot", "waybar")):
+            if children["foot"].poll() is not None:
                 return 1
+            bar = children["waybar"]
+            if panel == "classic":
+                if bar.poll() is not None:
+                    return 1
+                continue
+            # Only switch among prepared files. Never interpret FIFO data as a path,
+            # command, or PID. A failed preset returns to the original Waybar once.
+            target = None
+            if bar.poll() is not None:
+                target = "classic"
+            else:
+                try:
+                    target = {b"d": "day", b"n": "night", b"c": "classic"}.get(os.read(switch, 4096)[-1:])
+                except BlockingIOError:
+                    continue
+            if target and target != panel:
+                try:
+                    replacement = launch("waybar", presets[target])
+                except OSError:
+                    if bar.poll() is None:
+                        continue
+                    raise
+                children["waybar"] = replacement
+                panel = target
+                try:
+                    publish()
+                finally:
+                    if bar.poll() is None:
+                        bar.terminate()
+                        try:
+                            bar.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            bar.kill()
+                            bar.wait(timeout=1)
         return 0
     finally:
         marker.unlink(missing_ok=True)
@@ -104,6 +241,7 @@ def desktop_apps(runtime):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=1)
+        resources.close()
 
 
 def pulseaudio(runtime):

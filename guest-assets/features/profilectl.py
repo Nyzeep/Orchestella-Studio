@@ -1308,6 +1308,8 @@ class Controller:
             "Environment=WLR_HEADLESS_OUTPUTS=1\n",
             "Environment=GALLIUM_DRIVER=%s\n" % graphics["gallium_driver"],
         ]
+        if self.is_uml_runtime():
+            lines.append("Environment=ORCHESTELLA_DESKTOP_PANEL=1\n")
         if graphics.get("hardware_accelerated") and graphics.get("vk_icd_filenames"):
             lines.append("Environment=VK_ICD_FILENAMES=%s\n" % graphics["vk_icd_filenames"])
             if graphics.get("vk_host"):

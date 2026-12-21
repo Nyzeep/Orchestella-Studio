@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import runpy
 import socket
 import tarfile
 import os
@@ -2939,6 +2940,41 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("pixman", ready["renderer"])
         self.assertIs(False, ready["hardware_accelerated"])
         self.assertEqual("compositor-init-failed", ready["fallback_reason"])
+
+    @unittest.skipUnless(os.name == "posix", "desktop applications use POSIX accounts")
+    def test_uml_desktop_presets_are_private_and_leave_existing_profiles_alone(self):
+        self._configure_uml_baseline("debian", "13")
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        home = self.root / "home/orchestella"
+        unit = home / ".config/systemd/user/orchestella-desktop-compositor.service"
+        session = runpy.run_path(str(FEATURES / "feature-session.py"))
+        stock = session["stock_workspace"]
+        self.assertTrue(stock(home))
+        self.assertIn("Environment=ORCHESTELLA_DESKTOP_PANEL=1", unit.read_text())
+        panel = self.root / "panel"
+        panel.mkdir()
+        config = home / ".config/waybar/config"
+        original = config.read_bytes()
+        for theme in ("night", "day"):
+            session["write_workspace"](panel, theme)
+            bar = json.loads((panel / (theme + ".json")).read_text())
+            self.assertTrue(bar["exclusive"])
+            self.assertEqual("activate", bar["wlr/taskbar"]["on-click"])
+            self.assertIn("/usr/bin/foot", bar["custom/shell"]["on-click"])
+            self.assertNotIn("exec", bar["custom/shell"])
+            self.assertTrue((panel / (theme + ".css")).is_file())
+            self.assertIn("[colors]", (panel / (theme + ".ini")).read_text())
+        self.assertEqual(original, config.read_bytes())
+        style = config.with_name("style.css")
+        style.write_text("/* user style */")
+        self.assertFalse(stock(home))
+        style.unlink()
+        config.write_text("{}")
+        self.assertFalse(stock(home))
+        config.write_bytes(original)
+        (home / ".config/foot/foot.ini").write_text("[main]\nfont=MyFont\n")
+        self.assertFalse(stock(home))
 
     def test_uml_blend_preloads_only_the_system_driver_on_labwc_not_user_apps(self):
         self._configure_uml_baseline("debian", "13")

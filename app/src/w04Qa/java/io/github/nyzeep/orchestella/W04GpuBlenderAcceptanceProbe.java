@@ -837,7 +837,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         String root = "/usr/local/lib/orchestella/";
         int updated = 0;
         for (var file : bundle.files()) {
-            if (!Set.of("profilectl.py", "display-relay.py").contains(file.fileName())) continue;
+            if (!Set.of("profilectl.py", "display-relay.py", "feature-session.py").contains(file.fileName())) continue;
             String destination = root + file.fileName();
             var existing = guestShell.run("test ! -L " + destination + " && test -f " + destination
                     + " && sha256sum " + destination + " | cut -d' ' -f1", 5000L);
@@ -871,8 +871,15 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         require(display.isShmActive() && session.getGpuDaemonPid() > 0, "desktop_blend_requires_gpu_shm");
         var check = guestShell.run(W04GuestShell.asDesktopUser(
                 "test ! -d /dev/dri && test -S \"$XDG_RUNTIME_DIR/orchestella/desktop-blend.sock\""
-                + " && command -v foot >/dev/null && command -v timeout >/dev/null"), 5000L);
+                + " && command -v foot >/dev/null && command -v timeout >/dev/null || exit 1; "
+                + "python3 -IB -c 'import json, os, pathlib as p; "
+                + "d=json.loads((p.Path(os.environ[\"XDG_RUNTIME_DIR\"])/\"orchestella/desktop-clients.json\").read_text()); "
+                + "a=(p.Path(\"/proc\")/str(int(d[\"waybar\"]))/\"cmdline\").read_bytes().split(b\"\\0\"); "
+                + "v=d.get(\"panel\",\"classic\"); print(v if v in (\"night\",\"day\") and "
+                + "any(x.endswith((\"/\"+v+\".json\").encode()) for x in a) else \"classic\")' 2>/dev/null || true"), 5000L);
         require(check.completed() && check.exitCode() == 0, "desktop_blend_no_drm_socket");
+        String panel = check.output().trim();
+        if (!Set.of("night", "day", "classic").contains(panel)) panel = "unknown";
         DesktopLayerBlend blend = display.desktopBlend();
         require(blend != null, "desktop_blend_worker_missing");
         await(() -> "ready".equals(blend.stage()) || !blend.live(), 8000, "desktop_blend_handshake");
@@ -905,6 +912,7 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 && session.getGpuDaemonPid() > 0, "desktop_blend_fallback");
         requireWaylandOnly();
         return new JSONObject().put("base_renderer", "pixman").put("host_blend", "vulkan_compute")
+                .put("waybar_panel", panel)
                 .put("client", "foot").put("drm", false).put("applied_blends", applied)
                 .put("processed_pixels", area).put("desktop_frames", accelerated.getInt("desktop_frames"))
                 .put("fallback_frames", fallback.getInt("desktop_frames"))
