@@ -527,10 +527,16 @@ class Tier1FeatureCoverageTest {
     }
 
     @Test
-    fun t1_r2_06_legacyXmlParityAndZeroHardcodedVisualPrimitives_baseline() {
+    fun t1_r2_06_prismWorkstationAndNoHardcodedVisualPrimitives() {
         val mainDir = AcceptanceTestSupport.appMainDir()
-        val layouts = File(mainDir, "res/layout").walkTopDown().filter { it.isFile && it.extension == "xml" }.toList()
-        assertTrue(layouts.isNotEmpty())
+        val manifest = File(mainDir, "AndroidManifest.xml").readText()
+        assertTrue(manifest.contains(".flutterbridge.OrchestellaFlutterActivity"))
+        assertTrue(manifest.contains(".flutterbridge.NativeInstallActivity"))
+        assertFalse(manifest.contains(".SettingsSubActivity"))
+        val layouts = File(mainDir, "res").walkTopDown().filter {
+            it.isFile && it.extension == "xml" && it.parentFile.name.startsWith("layout")
+        }.toList()
+        assertTrue(layouts.none { it.name in setOf("activity_main.xml", "activity_instance_detail.xml") })
         layouts.forEach { xml ->
             val text = xml.readText()
             assertFalse("${xml.name} has cornerRadius=0dp", text.contains("cornerRadius=\"0dp\""))
