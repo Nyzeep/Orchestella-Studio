@@ -45,6 +45,11 @@ def exercise(adapter, writable):
         worker.start()
         try:
             point = os.fsdecode(mount.point)
+            with open("/proc/self/mountinfo", encoding="utf-8") as info:
+                record = next(row for row in info if row.split()[4] == point)
+            flags = set(record.split()[5].split(","))
+            assert {"nosuid", "nodev", "noexec", "rw" if writable else "ro"} <= flags
+            assert "allow_other" not in record
 
             def run(*argv, ok=True):
                 proc = subprocess.run(argv, cwd=point, capture_output=True, timeout=5)
@@ -59,6 +64,8 @@ def exercise(adapter, writable):
             run("sh", "-c", "printf BAD > hello", ok=False)
             run("rm", "hello", ok=False)
             run("mv", "hello", "renamed", ok=False)
+            run("ln", "-s", "hello", "link", ok=False)
+            run("sh", "-c", "printf BAD >> hello", ok=False)
             run("sh", "-c", "printf BAD > .secret", ok=False)
             run("cp", "docs/data.bin", "copy", ok=writable)
             if writable:

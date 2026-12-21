@@ -31,6 +31,7 @@ class PhoneMount:
         self.paths = {1: b""}
         self.ids = {b"": 1}
         self.pending = None
+        self.listing = None
         self.uid, self.gid = os.getuid(), os.getgid()
         self.point = os.fsencode(root + "/files")
         self.fd = os.open("/dev/fuse", os.O_RDWR | os.O_CLOEXEC)
@@ -107,7 +108,11 @@ class PhoneMount:
         return struct.pack("=4Q2I", node, 1, 0, 0, 0, 0) + self.attrs(node)
 
     def readdir(self, path, offset, size):
-        rows = [b"./", b"../"] + self.fetch("ls", path).split(b"\n")
+        # A directory can span many kernel buffers. Reuse only this enumeration,
+        # so paging does not repeatedly transfer thousands of names over the PTY.
+        if not offset or self.listing is None or self.listing[0] != path:
+            self.listing = (path, [b"./", b"../"] + self.fetch("ls", path).split(b"\n"))
+        rows = self.listing[1]
         result = bytearray()
         for index in range(offset, len(rows)):
             row = rows[index]
@@ -138,6 +143,8 @@ class PhoneMount:
         if not stat.S_ISREG(mode):
             fail(errno.EACCES)
         child = self.child(path, body[16:-1])
+        if child.endswith(b".") or any(c in body[16:-1] for c in b':*?"<>|'):
+            fail(errno.EINVAL)
         # The kernel looked up a missing name. The phone checks again at commit.
         node = self.inode(child)
         self.pending = dict(node=node, data=bytearray(), error=0, done=False, flags=flags)
@@ -219,6 +226,8 @@ class PhoneMount:
         if op in (self.FLUSH, self.FSYNC, self.RELEASE):
             return self.finish(op, node, body)
         if op == self.RELEASEDIR:
+            if self.listing is not None and self.listing[0] == path:
+                self.listing = None
             return b""
         if op == self.STATFS:
             return struct.pack("=5Q3I28x", 0, 0, 0, 0, 0, 4096, 255, 4096)
