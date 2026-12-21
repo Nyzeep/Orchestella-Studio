@@ -10,7 +10,9 @@ class ServiceReceiptTest(unittest.TestCase):
                             cleanup_pending=False,
                             container_listed=True, container_stopped=True, container_started=True,
                             same_backend=True, same_volume=True, recovered_http=True, cleaned=True,
-                            background_checks=6, background_ms=15100, lan_http=True,
+                            background_target_s=15, background_checks=6, background_ms=15100,
+                            max_gap_ms=2600, noninteractive_checks=0, network_changes=0,
+                            first_listener_closed=True, lan_http=True,
                             lan_stayed_closed=True)
         self.phases = dict(service=self.service, first_stop=dict(stopped=True, forced=False),
                            stop=dict(stopped=True, forced=False))
@@ -30,6 +32,25 @@ class ServiceReceiptTest(unittest.TestCase):
             for bad in ({"stopped": True}, {"stopped": True, "forced": True},
                         {"stopped": False, "forced": False}):
                 self.assertFalse(valid_receipt({**self.phases, step: bad}, True, False, False))
+
+    def test_long_run_cannot_reuse_a_short_receipt_or_hide_a_pause(self):
+        def valid():
+            return valid_receipt(self.phases, True, False, False, background_seconds=600)
+
+        self.assertFalse(valid())
+        self.service.update(background_target_s=600, background_checks=20, background_ms=600120,
+                            max_gap_ms=30080, noninteractive_checks=8, network_changes=1,
+                            first_listener_closed=True)
+        self.assertTrue(valid())
+        for key, bad in (("background_target_s", 15), ("background_checks", 19),
+                         ("background_ms", 599999), ("max_gap_ms", 80000),
+                         ("noninteractive_checks", 21), ("network_changes", -1),
+                         ("first_listener_closed", False)):
+            with self.subTest(key=key):
+                previous = self.service[key]
+                self.service[key] = bad
+                self.assertFalse(valid())
+                self.service[key] = previous
 
     def test_lan_is_optional_but_must_be_revoked_if_requested(self):
         self.service.pop("lan_stayed_closed")
