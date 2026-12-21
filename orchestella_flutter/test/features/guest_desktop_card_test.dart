@@ -564,6 +564,69 @@ void main() {
   );
 
   testWidgets(
+    'a blocked display never waits for pixels or launches a stale action',
+    (tester) async {
+      final host = _Host()..attach(tester);
+      host.responses.addAll([
+        {
+          'state': 'installed',
+          'entryLimited': true,
+          'entryBlocker': '此版本未开放手机桌面。',
+          'graphicsDetail': '本次启动未启用 VirGL 加速。',
+          'actions': ['START'],
+        },
+        {
+          'state': 'awaiting-frame',
+          'entryBlocker': '显示连接尚未就绪。',
+          'graphicsDetail': '桌面合成 · Pixman（CPU）',
+          'actions': ['STOP', 'OPEN', 'ENABLE_OPEN'],
+        },
+      ]);
+      await _mount(tester, dark: false);
+      expect(find.textContaining('未开放手机桌面'), findsOneWidget);
+      expect(find.textContaining('未启用 VirGL'), findsOneWidget);
+      await _tap(tester, 'guest_feature_START');
+      expect(find.textContaining('不会在手机上显示'), findsOneWidget);
+      await _tap(tester, 'confirm_dialog_cancel_btn');
+      expect(host.methods, ['STATUS']);
+      await _tap(tester, 'guest_feature_START');
+      await _tap(tester, 'confirm_dialog_confirm_btn');
+      expect(find.textContaining('显示连接尚未就绪'), findsOneWidget);
+      expect(find.textContaining('Pixman'), findsOneWidget);
+      expect(find.textContaining('等待手机显示首帧'), findsNothing);
+      expect(find.textContaining('首帧已确认'), findsNothing);
+      expect(workspaceTarget('guest_feature_OPEN'), findsNothing);
+      expect(workspaceTarget('guest_feature_ENABLE_OPEN'), findsNothing);
+      expect(workspaceTarget('guest_feature_STOP'), findsOneWidget);
+      await _tick(tester);
+      expect(host.methods, ['STATUS', 'START']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a static blocker needs no running boot and cannot enable a GPU or desktop',
+    (tester) async {
+      final host = _Host()..attach(tester);
+      host.responses.add({
+        'message': '此版本未包含 UML 完整档，无法配置 Wayland 桌面。可继续使用终端。',
+        'sessionGeneration': null,
+        'graphicsDetail': '此版本未包含 Vulkan 加速组件。',
+        'actions': ['INSTALL', 'START', 'OPEN', 'ENABLE_OPEN'],
+      });
+      await _mount(tester);
+      expect(find.textContaining('未包含 UML 完整档'), findsOneWidget);
+      expect(find.textContaining('未包含 Vulkan'), findsOneWidget);
+      expect(find.textContaining('就绪时可打开桌面'), findsNothing);
+      for (final action in ['INSTALL', 'START', 'OPEN', 'ENABLE_OPEN']) {
+        expect(workspaceTarget('guest_feature_$action'), findsNothing);
+      }
+      await _tick(tester);
+      expect(host.methods, ['STATUS']);
+    },
+  );
+
+  testWidgets(
     'old page replies and paused timers cannot drive another session',
     (tester) async {
       final host = _Host()..attach(tester);

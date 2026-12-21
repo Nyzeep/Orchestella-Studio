@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import io.github.nyzeep.orchestella.DesktopGraphicsEvidence
 import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.instance.features.GuestFeatureStatus
@@ -95,6 +96,43 @@ internal object GuestDesktopPolicy {
         if (!(distro == "debian" && version == "13" || distro == "ubuntu" && version == "24.04")) return emptyList()
         return GuestFeatureSessionPolicy.supportedProfilesFor(strategy, distro, kernel, fullQa)
             .filter { it in profiles }
+    }
+
+    /** Explanation only. Profile admission still uses supported() on both stored and live configurations. */
+    fun unsupportedDesktop(
+        strategy: ExecutionStrategy?, kernel: String?, fullBundled: Boolean, fullQa: Boolean,
+    ): String = when {
+        strategy == ExecutionStrategy.SOFTWARE_VIRTUALIZATION ->
+            "QEMU 仅支持在 Debian 13 中管理 labwc。此实例可继续使用终端。"
+        strategy != ExecutionStrategy.USER_MODE_KERNEL ->
+            "当前引擎不支持 Wayland 桌面管理。请使用终端。"
+        !fullBundled -> "此版本未包含 UML 完整档，无法配置 Wayland 桌面。可继续使用终端。"
+        !kernel.equals("full-smp-arm64", ignoreCase = true) ->
+            "当前实例未使用 UML 完整档，无法配置 Wayland 桌面。可继续使用终端。"
+        !fullQa -> "此版本尚未开放 UML 桌面。使用完整档也不会开启桌面，请继续使用终端。"
+        else -> "UML 完整档仅支持在 Debian 13 或 Ubuntu 24.04 中管理 labwc。请使用终端。"
+    }
+
+    /** A usable capture is necessary for both OPEN and the explicit QA opt-in.
+     * A missing permission never blocks stopping a headless desktop. */
+    fun entryBlocker(
+        status: GuestFeatureStatus,
+        evidence: DesktopGraphicsEvidence,
+        hasDisplay: Boolean,
+        channelAllowed: Boolean,
+        canOptIn: Boolean,
+        qaSetup: Boolean,
+    ): String? = when {
+        !channelAllowed && !qaSetup ->
+            "当前版本未开放此实例的手机桌面。可管理 Linux 中的 labwc，启动后仍需使用终端。"
+        !hasDisplay -> "当前会话没有显示连接。请使用终端，或保存工作后重启实例。"
+        status.captureVerified() && !evidence.captured() ->
+            "桌面画面尺寸或捕获状态无效。请刷新状态，必要时停止并重新启动桌面。"
+        status.captureVerified() && !evidence.interactive() ->
+            "键盘或指针尚未就绪。请刷新状态，或返回终端。"
+        status.captureVerified() && !channelAllowed && !canOptIn ->
+            "显示连接尚未就绪。请刷新状态，或返回终端。"
+        else -> null
     }
 
     fun verify(profile: String, payload: String): GuestFeatureStatus {

@@ -371,16 +371,18 @@ public final class TerminalDrawerPanel extends LinearLayout {
         boolean supportsRfb = capabilities != null && capabilities.supportsRfbDisplay();
         DesktopEntryPolicy.EntryState state = DesktopEntryPolicy.effectiveDrawerEntry(
                 hasBoundInstance, running, supportsRfb);
-        boolean setup = !state.enabled && capabilities != null && DesktopEntryPolicy.offersWaylandSetup(
-                running, capabilities.executionStrategy(), distroId, session.kernelProfile());
-        desktopSetupOwner = setup ? session : null;
-        btnDesktopMode.setText(setup ? R.string.terminal_drawer_wayland_setup : R.string.terminal_drawer_desktop);
-        btnDesktopMode.setContentDescription(getContext().getString(setup
+        // A closed display can still explain why it is closed. This route only
+        // opens the instance-bound feature page, never DesktopActivity.
+        boolean inspect = !state.enabled && capabilities != null && DesktopEntryPolicy.offersWaylandDiagnostics(
+                running, capabilities.executionStrategy());
+        desktopSetupOwner = inspect ? session : null;
+        btnDesktopMode.setText(inspect ? R.string.terminal_drawer_wayland_setup : R.string.terminal_drawer_desktop);
+        btnDesktopMode.setContentDescription(getContext().getString(inspect
                 ? R.string.terminal_drawer_wayland_setup_desc : R.string.terminal_drawer_desktop_content_desc));
         int visibility = state.visible ? View.VISIBLE : View.GONE;
         btnDesktopMode.setVisibility(visibility);
-        btnDesktopMode.setEnabled(state.enabled || setup);
-        if (state.reasonRes != null && !setup) {
+        btnDesktopMode.setEnabled(state.enabled || inspect);
+        if (state.reasonRes != null && !inspect) {
             tvDesktopReason.setText(getContext().getString(state.reasonRes));
             tvDesktopReason.setVisibility(visibility);
         } else {
