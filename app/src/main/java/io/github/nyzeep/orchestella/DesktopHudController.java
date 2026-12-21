@@ -136,6 +136,12 @@ public final class DesktopHudController {
         narrow = value;
         side = rail;
         if (hudTextView != null) {
+            if (hudContainer != null) {
+                int pad = hudContainer.getResources().getDimensionPixelSize(
+                        narrow ? R.dimen.oe_space_xs : R.dimen.oe_space_md);
+                hudContainer.setPadding(pad, hudContainer.getPaddingTop(), pad, hudContainer.getPaddingBottom());
+                hudContainer.setGravity(narrow ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
+            }
             hudTextView.setGravity(narrow ? Gravity.CENTER : Gravity.START);
             hudTextView.setText(narrow ? compactLabel() : lastCopy);
         }
