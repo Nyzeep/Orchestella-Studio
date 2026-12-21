@@ -363,6 +363,8 @@ public final class UmlGpuCapabilityEvaluator {
                     UmlGpuRuntimeReceipt.meetsMinVersion(guestReceipt.glVersion(), 4, 3);
             boolean productivityReady =
                     guestTier.isProductivityGl43OrVk12Ready()
+                            && (preLaunch == null || (preLaunch.tier().isProductivityGl43OrVk12Ready()
+                                    && preLaunch.productivityGl43OrVk12Ready()))
                             && vk12Allowed
                             && gl43Allowed
                             && guestReceipt.blenderGl43Supported()
