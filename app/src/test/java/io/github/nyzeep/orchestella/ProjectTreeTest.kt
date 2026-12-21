@@ -7,6 +7,7 @@ import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -14,6 +15,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -28,6 +30,11 @@ class ProjectTreeTest {
     private val authority = "project.test.documents"
     private val tree = DocumentsContract.buildTreeDocumentUri(authority, "root")
     private val source = File(app.cacheDir, "notes.txt")
+    private val added = File(app.cacheDir, "new-file")
+    private var addedName: String? = null
+    private var onCreate: (String) -> String = { "new" }
+    private var beforeOpen: () -> Unit = {}
+    private var writes = 0
     private var reported: Long? = null
     private var repeated = false
     private var rootName = "demo"
@@ -50,7 +57,10 @@ class ProjectTreeTest {
                 if (id == "root" && list || id == "src" && !list) {
                     result.addRow(arrayOf("src", "src", Document.MIME_TYPE_DIR, null))
                 } else if (id == "src" && list || id == "file" && !list) {
-                    result.addRow(arrayOf("file", "notes.txt", "text/plain", reported))
+                    result.addRow(arrayOf<Any?>("file", "notes.txt", "text/plain", reported))
+                    if (list && addedName != null) {
+                        result.addRow(arrayOf<Any?>("new", addedName, "application/octet-stream", added.length()))
+                    }
                     if (repeated) result.addRow(arrayOf("root", "loop", Document.MIME_TYPE_DIR, null))
                 } else {
                     result.addRow(arrayOf("root", rootName, Document.MIME_TYPE_DIR, null))
@@ -58,7 +68,25 @@ class ProjectTreeTest {
                 return result
             }
 
+            override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+                check(method == "android:createDocument")
+                check(extras?.getParcelable("uri", Uri::class.java) == DocumentsContract.buildDocumentUriUsingTree(tree, "src"))
+                val name = checkNotNull(extras?.getString(Document.COLUMN_DISPLAY_NAME))
+                addedName = name
+                added.writeBytes(byteArrayOf())
+                val id = onCreate(name)
+                return Bundle().apply { putParcelable("uri", DocumentsContract.buildDocumentUriUsingTree(tree, id)) }
+            }
+
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+                if (DocumentsContract.getDocumentId(uri) == "new") {
+                    if (mode != "r") {
+                        check(mode == "wa")
+                        writes++
+                        beforeOpen()
+                    }
+                    return ParcelFileDescriptor.open(added, ParcelFileDescriptor.parseMode(mode))
+                }
                 check(DocumentsContract.getDocumentId(uri) == "file")
                 return ParcelFileDescriptor.open(source, ParcelFileDescriptor.parseMode(mode))
             }
@@ -88,6 +116,43 @@ class ProjectTreeTest {
         repeated = false
         open = false
         assertThrows(IOException::class.java) { folder.open("src/notes.txt") }
+    }
+
+    private fun writable() = PhoneFolder(app.contentResolver, tree, { if (!open) throw SecurityException() }) {}
+
+    @Test fun newFilesRequireSeparateConsentAndVerifiedReadback() {
+        val bytes = ByteArray(70001) { it.toByte() }
+        val path = "src/new.bin"
+        assertThrows(IOException::class.java) { PhoneFolder(app.contentResolver, tree) {}.create(path, bytes) }
+        val folder = writable()
+        for (name in listOf("notes.txt", "Notes.TXT")) {
+            assertThrows(FileAlreadyExistsException::class.java) { folder.create("src/$name", bytes) }
+        }
+        assertNull(addedName)
+        folder.create(path, bytes)
+        assertArrayEquals(bytes, folder.open(path).use { it.readBytes() })
+        assertThrows(FileAlreadyExistsException::class.java) { folder.create(path, byteArrayOf()) }
+        assertEquals(1, writes)
+        assertEquals("one", source.readText())
+    }
+
+    @Test fun renamedReusedOrRevokedDocumentNeverGetsOpenedForWriting() {
+        val folder = writable()
+        onCreate = { "file" }
+        assertThrows(IOException::class.java) { folder.create("src/a", byteArrayOf(1)) }
+        onCreate = { addedName = "b (1)"; "new" }
+        assertThrows(IOException::class.java) { folder.create("src/b", byteArrayOf(2)) }
+        addedName = null
+        onCreate = { open = false; "new" }
+        assertThrows(SecurityException::class.java) { folder.create("src/c", byteArrayOf(3)) }
+        assertEquals(0, writes)
+        assertEquals("one", source.readText())
+    }
+
+    @Test fun contentArrivingAfterTheEmptyCheckIsNotTruncated() {
+        beforeOpen = { added.writeText("concurrent") }
+        assertThrows(IOException::class.java) { writable().create("src/new", byteArrayOf(1)) }
+        assertEquals("concurrent", added.readText())
     }
 
     @Test fun nestedDocumentRoundTripChecksBothRevisions() {
