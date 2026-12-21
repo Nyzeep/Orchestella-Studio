@@ -571,6 +571,42 @@ public final class UmlPasstNetworkTest {
     }
 
     @Test(timeout = 15000)
+    public void helperCrashCannotReopenALanListenerOnTheSameNetwork() throws Exception {
+        var routes = new FakeRouteMonitor("wifi", null);
+        var running = new AtomicReference<UmlPasstNetwork.PasstProcess>();
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            var launcher = createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false);
+            var network = new UmlPasstNetwork(tmp.newFolder("runtime-crash").toPath(),
+                    tmp.newFolder("network-crash").toPath(), "inst-crash", TOKEN,
+                    () -> "/fake/libuml_passt.so", 10, () -> {}, (args, pidFile) -> {
+                        var child = launcher.spawn(args, pidFile);
+                        running.set(child);
+                        return child;
+                    }, routes);
+            try {
+                network.restoreBeforePublish();
+                var lan = rule("lan", Protocol.TCP, freePort(), 9002, true);
+                assertThrows(IOException.class, () -> network.addRule(lan));
+                network.start();
+                assertTrue(network.awaitReady(5000));
+                network.addRule(lan);
+                long previous = network.loopbackEpoch();
+                running.get().stopPump();
+                assertTrue(routes.lan.unregistered.await(3, TimeUnit.SECONDS));
+                assertTrue(network.awaitReady(5000));
+                assertTrue(network.loopbackEpoch() > previous);
+                assertFalse(network.isApplied(lan));
+                assertThrows(IOException.class, () -> new Socket("127.0.0.1", lan.hostPort()).close());
+                // A fresh, explicit grant on the new transport can still be used.
+                network.addRule(lan);
+                assertEquals("guest:9002", echoRoundTrip(lan.hostPort(), "again"));
+            } finally {
+                network.closeAfterGuestExit();
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
     public void invalidRelayTokenFailsAuthAndMarksGuestSetupUnavailable() throws Exception {
         Path runtimeDir = tmp.newFolder("runtime-badauth").toPath();
         Path netRoot = tmp.newFolder("network-badauth").toPath();
