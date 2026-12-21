@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import io
+import os
+import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,6 +59,7 @@ class NestedDesktopTest(unittest.TestCase):
                       ORCHESTELLA_VK_HOST_COMPOSITE="1", ORCHESTELLA_VK_TOKEN="stale")
         env = session.configured(parent, None, True)
         self.assertEqual(env["GALLIUM_DRIVER"], "zink")
+        self.assertEqual(env["MESA_LOADER_DRIVER_OVERRIDE"], "zink")
         self.assertEqual(env["VK_DRIVER_FILES"], "/etc/orchestella/vulkan/orchestella_icd.json")
         self.assertEqual(env["VK_ICD_FILENAMES"], env["VK_DRIVER_FILES"])
         self.assertEqual(env["ORCHESTELLA_VK_HOST_COMPOSITE"], "0")
@@ -64,7 +68,7 @@ class NestedDesktopTest(unittest.TestCase):
         for key in ("MESA_GLES_VERSION_OVERRIDE", "MESA_GL_VERSION_OVERRIDE",
                     "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN"):
             self.assertNotIn(key, env)
-        self.assertNotEqual(env.get("MESA_LOADER_DRIVER_OVERRIDE"), "swrast")
+        self.assertNotIn("MESA_LOADER_DRIVER_OVERRIDE", session.dms_environment(env))
         fallback = session.configured(env, None, False, True)
         self.assertEqual(fallback["GALLIUM_DRIVER"], "llvmpipe")
         self.assertEqual(fallback["QSG_RHI_BACKEND"], "opengl")
@@ -178,6 +182,40 @@ class NestedDesktopTest(unittest.TestCase):
             for bad in ("", startup.replace("zink", "llvmpipe"), startup + "\nQueuePresent failed vr=-4"):
                 with self.assertRaises(ValueError):
                     session.driver_status(bad, folder, True)
+
+    @patch.object(session.time, "sleep")
+    @patch.object(session.sp, "check_output")
+    def test_slow_first_swap_does_not_kill_the_clients_on_one_ipc_timeout(self, command, sleep):
+        command.side_effect = [subprocess.TimeoutExpired("niri", 4),
+                               b'[{"app_id":"orchestella-nested"}]', b'[{"namespace":"dms:bar"}]']
+        self.assertTrue(session.wait_for_clients(lambda: True))
+        self.assertEqual(command.call_count, 3)
+        command.reset_mock()
+        self.assertFalse(session.wait_for_clients(lambda: False))
+        command.assert_not_called()
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups")
+    def test_shutdown_collects_stuck_compositor_even_after_session_leader_exits(self):
+        import select
+        # Model dbus-run-session exiting while a compositor ignores SIGTERM.
+        child = ("import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                 "print('ready',flush=True); time.sleep(10)")
+        leader = ("import subprocess,sys; "
+                  "subprocess.Popen([sys.executable,'-c',sys.argv[1]])")
+        with subprocess.Popen([sys.executable, "-c", leader, child], stdout=subprocess.PIPE,
+                              start_new_session=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                self.assertEqual(proc.stdout.readline(), b"ready\n")
+                proc.wait(3)
+                session.stop_session(proc, grace=0.1)
+                self.assertTrue(select.select([proc.stdout], [], [], 2)[0])
+                self.assertEqual(proc.stdout.read(), b"")
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
     @patch.object(session.sp, "check_output")
     def test_never_resize_an_ambiguous_window(self, listing):
