@@ -52,19 +52,17 @@ class Oe3EnterMotionTest {
     }
 
     @Test
-    fun everyFloatingLayerHostConsumesTheDialogEnterMotion() {
-        listOf(
-            "src/main/java/io/github/nyzeep/orchestella/ui/screens/theme/CustomSlotEditorDialog.kt",
-            "src/main/java/io/github/nyzeep/orchestella/ui/screens/hardware/HardwareScreen.kt",
-        ).forEach { path ->
-            assertTrue(
-                "dialog host must consume Oe3DialogEnterMotion: $path",
-                File(path).readText().contains("Oe3DialogEnterMotion"),
-            )
-        }
-        val sheet = File("src/main/java/io/github/nyzeep/orchestella/ui/screens/instances/InstancesScreen.kt").readText()
-        assertTrue(sheet.contains("Oe3AnchoredGlassSheet(state, reduced"))
-        assertTrue(sheet.contains("state.settle(Oe3SheetAnchor.Expanded, reduced)"))
-        assertTrue(!sheet.contains("ModalBottomSheet(") && !sheet.contains("Oe3DialogEnterMotion("))
+    fun nativeDialogAndPrismSheetRespectCurrentMotionPolicy() {
+        val app = if (File("src/main").isDirectory) File(".") else File("app")
+        val overlay = File(app, "src/main/java/io/github/nyzeep/orchestella/ui/design/components/OeDialogHost.kt")
+            .readText()
+        assertTrue(overlay.contains("Oe3MotionSystem.isReducedMotion"))
+        assertTrue(overlay.contains("OeSpring.SheetSettle"))
+        assertTrue(overlay.contains("transition.moveTo(if (open) 1f else 0f, instant)"))
+        val sheet = File(app, "../orchestella_flutter/lib/ui/core/motion/interruptible_detail_sheet.dart").readText()
+        assertTrue(sheet.contains("widget.reduceMotion"))
+        assertTrue(sheet.contains("MediaQuery.maybeDisableAnimationsOf"))
+        assertTrue(sheet.contains("_controller.value = widget.isOpen ? 1.0 : 0.0"))
+        assertTrue(sheet.contains("_controller.forward()") && sheet.contains("_controller.reverse()"))
     }
 }
