@@ -85,7 +85,13 @@ public final class DesktopHudController {
     private String lastConnectionGuidance;
     record Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
             boolean fallback, String reason, long inputs, boolean resizing, String errorCode,
-            long compositeNs, boolean shm, boolean displayedResize) {
+            long compositeNs, boolean shm, boolean displayedResize, long desktopBlends) {
+        Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
+                boolean fallback, String reason, long inputs, boolean resizing, String errorCode,
+                long compositeNs, boolean shm, boolean displayedResize) {
+            this(confirmed, alive, epoch, diagnostic, fallback, reason, inputs, resizing, errorCode,
+                    compositeNs, shm, displayedResize, 0);
+        }
         Signals(boolean confirmed, boolean alive, long epoch, String diagnostic,
                 boolean fallback, String reason, long inputs, boolean resizing, String errorCode) {
             this(confirmed, alive, epoch, diagnostic, fallback, reason, inputs, resizing, errorCode, 0, false, false);
@@ -187,6 +193,8 @@ public final class DesktopHudController {
                     ? "◷ 等待已确认的桌面首帧" : "◷ 正在连接桌面";
             case LIVE -> s.resizing() ? "● 新尺寸已显示，等待来宾确认"
                     : s.compositing() ? "● 全屏应用已呈现 · Android 合成"
+                    : s.shm() && s.confirmed() && s.desktopBlends() > 0
+                    ? "● 桌面已呈现 · Vulkan 透明混合 " + s.desktopBlends() + " 次 · Pixman"
                     : s.shm() ? "● 桌面已呈现 · 共享内存" : "● 已呈现";
             case FALLBACK -> s.shm() ? "▽ 已回退至共享内存桌面" : "▽ 已切换至兼容传输";
             case STALE -> "△ 输入后画面暂未更新";

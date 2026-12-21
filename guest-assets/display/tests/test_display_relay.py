@@ -90,6 +90,22 @@ class Peer:
 
 
 class AuthenticatedWireTests(unittest.TestCase):
+    def test_desktop_blend_requires_explicit_support_and_auth(self):
+        for enabled, token, expected in ((True, TOKEN, "blend"), (True, b"f" * 64, None),
+                                         (False, TOKEN, None)):
+            a, b = socket.socketpair()
+            with a, b:
+                a.sendall(relay.BLEND_PREAMBLE + token + b"\n")
+                self.assertEqual(expected, relay.authorize_mode(
+                    b.fileno(), b.fileno(), TOKEN, max_attempts=1, allow_blend=enabled))
+
+    def test_desktop_blend_rejects_an_ordinary_client_with_the_same_uid(self):
+        client, server = socket.socketpair()
+        with client, server, patch.object(relay, "_connect_private_unix_socket", return_value=server):
+            with self.assertRaises(relay.Rejected):
+                relay.connect_desktop_blend(SimpleNamespace(pw_uid=os.geteuid()))
+            self.assertEqual(-1, server.fileno())
+
     def test_auth_error_recovers_then_forwards_pixels_and_input_without_touching_control(self):
         with Peer() as peer:
             peer.send(b"ORCHESTELLA/DISPLAY 1 " + b"f" * 64 + b"\n")

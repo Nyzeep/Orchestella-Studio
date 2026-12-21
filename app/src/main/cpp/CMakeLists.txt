@@ -4,14 +4,29 @@ project("orchestella_gles" C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+find_program(DESKTOP_GLSLC glslc
+    HINTS "${CMAKE_ANDROID_NDK}/shader-tools/${ANDROID_HOST_TAG}"
+          "${CMAKE_ANDROID_NDK}/shader-tools/windows-x86_64"
+          "${CMAKE_ANDROID_NDK}/shader-tools/linux-x86_64"
+          "${CMAKE_ANDROID_NDK}/shader-tools/darwin-x86_64"
+    REQUIRED)
+add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/desktop_blend_spv.inc"
+    COMMAND "${DESKTOP_GLSLC}" -O --target-env=vulkan1.0 -mfmt=num
+            "${CMAKE_CURRENT_SOURCE_DIR}/graphics/desktop_blend.comp"
+            -o "${CMAKE_CURRENT_BINARY_DIR}/desktop_blend_spv.inc"
+    DEPENDS graphics/desktop_blend.comp VERBATIM)
+
 add_library(orchestella_gles SHARED
     native_gles_presenter.cpp
     graphics/native_gles_presenter.cpp
     graphics/host_compositor.cpp
+    graphics/desktop_blend.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/desktop_blend_spv.inc"
     uml_ahb_compositor_jni.cpp
 )
 
 target_include_directories(orchestella_gles PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/graphics
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/uml-vk-host
@@ -23,6 +38,7 @@ target_link_options(orchestella_gles PRIVATE
 
 target_link_libraries(orchestella_gles
     android
+    dl
     EGL
     GLESv3
     log
