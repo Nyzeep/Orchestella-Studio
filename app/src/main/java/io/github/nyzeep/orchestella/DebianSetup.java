@@ -329,6 +329,65 @@ final class DebianSetup {
         request("\003", "STOPPED");
     }
 
+    // Copy a live database via SQLite, including committed WAL pages. Publish
+    // only after verification, in a fresh private directory. No row contents
+    // or guest paths are returned to the Android process.
+    private static final String BACKUP = """
+            umask 077
+            timeout 20 /usr/bin/python3 -ISB -c '
+            import os, sqlite3, stat, sys
+            def check(ok):
+                if not ok:
+                    sys.exit(1)
+            def safe(s):
+                check(s.st_uid == os.geteuid() and not s.st_mode & 0o022)
+            def enter(part):
+                fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW)
+                safe(os.fstat(fd))
+                os.fchdir(fd)
+                os.close(fd)
+            enter("/mnt")
+            enter("exchange")
+            root = os.open(".", os.O_DIRECTORY)
+            enter(sys.argv[1])
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                name = "notes.sqlite3" + suffix
+                if not suffix or os.path.lexists(name):
+                    s = os.lstat(name)
+                    safe(s)
+                    check(stat.S_ISREG(s.st_mode) and s.st_nlink == 1)
+            db = sqlite3.connect("file:notes.sqlite3?mode=ro", uri=True)
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            def one(q):
+                return db.execute(q).fetchone()[0]
+            check(one("PRAGMA page_size") * one("PRAGMA page_count") <= 4194304)
+            os.fchdir(root)
+            os.mkdir(sys.argv[2], 0o700)
+            enter(sys.argv[2])
+            dst = sqlite3.connect(".partial")
+            db.backup(dst)
+            db.close()
+            dst.execute("PRAGMA trusted_schema=OFF")
+            check(dst.execute("PRAGMA quick_check(1)").fetchone() == ("ok",))
+            dst.execute("SELECT id,body FROM notes LIMIT 1")
+            count = dst.execute("SELECT count(*) FROM notes").fetchone()[0]
+            check(count <= 1000)
+            dst.close()
+            os.link(".partial", "notes.sqlite3")
+            os.unlink(".partial")
+            print("OE_ENV:COPY", count)
+            '\s""";
+
+    int backupNotes(String name, String destination) throws IOException {
+        if (!isNotesProject(name) || !destination.matches("notes-backup-[0-9a-f]{6}"))
+            throw new Problem("请重新选择便签项目。");
+        begin();
+        String receipt = request(BACKUP + name + " " + destination + " </dev/null || fail BACKUP\n",
+                "COPY ([0-9]{1,3}|1000)");
+        return Integer.parseInt(receipt.substring(5));
+    }
+
     private void checkCurrent() throws Problem {
         if (Thread.currentThread().isInterrupted() || !current.getAsBoolean()) {
             throw new Problem("会话已切换或停止。请返回原实例重新检测。");
@@ -356,6 +415,7 @@ final class DebianSetup {
             case "OE_ENV:TRUST" -> throw new Problem("软件源配置无法验证。请先恢复 Debian 的签名源设置。");
             case "OE_ENV:INDEX" -> throw new Problem("无法刷新并验证软件源索引。请检查实例网络、时间和软件源，再重试。");
             case "OE_ENV:INSTALL" -> throw new Problem("APT 安装未完成。请检查网络、剩余空间及其他安装任务，再重新检测。");
+            case "OE_ENV:BACKUP" -> throw new Problem("未能核验备份。请检查数据库、目录权限与可用空间。请勿使用未完成的副本。");
         }
         if (!line.matches("OE_ENV:" + expected)) throw new Problem(INVALID);
         return line.substring(7);

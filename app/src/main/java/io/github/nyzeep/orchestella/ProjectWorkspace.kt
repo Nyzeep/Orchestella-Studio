@@ -35,7 +35,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val setup = DebianWorkspace(activity,
         projects = { store },
         templates = { templates(it, debian = true) },
-        newNotes = { create(it, ProjectTemplates.notes, debian = true) })
+        newNotes = { create(it, ProjectTemplates.notes, debian = true) },
+        backupNotes = ::backupNotes)
     private class Request(val target: ProjectTarget, val export: String?, val destination: String?)
     private var request: Request? = null
     private var job: Job? = null
@@ -234,14 +235,45 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             positive = OeDialogAction("下一步") { name ->
                 try {
                     ProjectRules.checkRoot(name)
-                    pick(target, name)
+                    if (target is TerminalProjectTarget && setup.manages(target, name)) {
+                        backupNotes(target, name)
+                    } else pick(target, name)
                 } catch (e: ProjectProblem) {
                     message("目录名不可用", e.message.orEmpty())
                 }
             }, negative = OeDialogAction("取消"), modal = true))
     }
 
+    private fun backupNotes(target: TerminalProjectTarget, name: String) {
+        val destination = unique("notes-backup")
+        val path = "${target.basePath}/$destination"
+        confirm("备份便签数据库？",
+            "将 $name 中已提交的便签备份到 $path。\n\n服务可继续运行。只复制数据库，最多 4 MiB，不覆盖文件。完成后可单独选择是否另存到手机。",
+            "在实例内备份") {
+            if (!setup.manages(target, name)) return@confirm toast("便签服务已变化，请重新检测。")
+            work(target, "正在备份并核验便签", timeoutMs = 60_000L) {
+                val child = target.openGuestPort()
+                val count = try {
+                    DebianSetup(child.terminalOutput(), child.terminalInput(), target::current)
+                        .backupNotes(name, destination)
+                } catch (problem: DebianSetup.Problem) {
+                    throw ProjectProblem(problem.message.orEmpty())
+                } finally { child.close() }
+                checkTarget(target)
+                val done: () -> Unit = {
+                    host.show(OeDialogSpec("备份已核验", "$count 条便签\n$path/notes.sqlite3\n\n副本仅保存在实例内。请在删除实例前另存。",
+                        positive = OeDialogAction("另存到手机") { pick(target, destination) },
+                        negative = OeDialogAction("完成"), modal = true))
+                }
+                done
+            }
+        }
+    }
+
     private fun export(target: ProjectTarget, name: String, destination: String, uri: Uri, flags: Int) {
+        if (target is TerminalProjectTarget && setup.manages(target, name)) {
+            return message("便签服务正在运行", "请使用本机服务器中的「备份便签数据库」，或停止服务后再另存整个项目。")
+        }
         work(target, "正在另存项目") {
             if (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) throw PhoneDocuments.AccessDenied()
             val files = target.snapshot(name)
@@ -292,7 +324,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         if (!target.current() || Thread.currentThread().isInterrupted) throw ProjectProblem("会话已切换或停止。请重新打开项目。")
     }
 
-    private fun work(target: ProjectTarget, title: String, operation: () -> (() -> Unit)) {
+    private fun work(target: ProjectTarget, title: String, timeoutMs: Long = 600_000L, operation: () -> (() -> Unit)) {
         if (job?.isActive == true) return toast("请先完成当前操作。")
         val progress = OeDialogSpec(title, "请保持当前会话。停止等待不会撤销已完成的写入。",
             positive = OeDialogAction("停止等待") {
@@ -302,7 +334,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         host.show(progress)
         job = activity.lifecycleScope.launch {
             val next = try {
-                withTimeout(600_000) { runInterruptible(Dispatchers.IO) {
+                withTimeout(timeoutMs) { runInterruptible(Dispatchers.IO) {
                     checkTarget(target)
                     // One in-process transaction at a time, including across
                     // instances linked to the same tree and cancelled workers.
