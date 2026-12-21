@@ -13,7 +13,7 @@ import org.junit.Test
 
 class GuestDesktopPolicyTest {
     private val policy = GuestDesktopPolicy
-    private val read = mapOf("instanceId" to UUID.randomUUID().toString(), "profile" to DESKTOP)
+    private val read = mapOf("instanceId" to UUID.randomUUID().toString(), "profile" to DESKTOP, "page" to 1)
     private val pinned = read + ("sessionGeneration" to "observed-boot")
 
     @Test fun onlyInitialStatusMayDiscoverABoot() {
@@ -26,12 +26,44 @@ class GuestDesktopPolicyTest {
             assertFalse(request.matches(""))
         }
         assertNull(policy.decode("STATUS", read + ("sessionGeneration" to 4)))
+        assertNull(policy.decode("STATUS", read - "page"))
+        assertNull(policy.decode("STATUS", read + ("page" to 0)))
+        assertNull(policy.decode("STATUS", read + ("page" to "1")))
         assertNull(policy.decode("OPEN", pinned + ("instanceId" to "../instance")))
         assertNull(policy.decode("ENABLE_OPEN", pinned + ("profile" to "code-server")))
         assertNull(policy.decode("INSTALL", pinned + ("command" to "ignored")))
         assertNull(policy.decode("START", pinned + ("profile" to "docker-engine")))
         assertNull(policy.decode("EXPOSE", pinned + ("profile" to "code-server")))
         assertNull(policy.decode("CONFIRM-FRAME", pinned))
+    }
+
+    @Test fun newPageCanReadBeforeOldDisposeAndLateCompletionsCannotClearItsWork() {
+        val requests = GuestDesktopPolicy.PageRequests()
+        val first = requireNotNull(policy.decode("STATUS", read))
+        val second = first.copy(page = 2)
+        assertTrue(requests.begin(first))
+        assertFalse(requests.begin(first.copy()))
+        assertFalse(requests.begin(second.copy(action = Action.OPEN, generation = "boot")))
+        assertTrue(requests.begin(second))
+        assertFalse(requests.current(first))
+        requests.leave(first.page)
+        requests.finish(first)
+        assertTrue(requests.current(second))
+        requests.finish(second)
+        assertFalse(requests.begin(first))
+        assertFalse(requests.begin(second.copy(id = UUID.randomUUID().toString())))
+        val open = second.copy(action = Action.ENABLE_OPEN, generation = "boot")
+        assertTrue(requests.begin(open))
+        requests.pause()
+        assertFalse(requests.current(open))
+        val resumed = second.copy()
+        assertTrue(requests.begin(resumed))
+        requests.finish(second)
+        assertTrue(requests.current(resumed))
+        requests.leave(resumed.page)
+        assertFalse(requests.current(resumed))
+        assertFalse(requests.begin(open))
+        assertFalse(requests.begin(resumed.copy()))
     }
 
     @Test fun terminalDraftAcceptsOnlyTheSelectedIdAndNoCommandText() {
@@ -81,7 +113,9 @@ class GuestDesktopPolicyTest {
         assertEquals(listOf(Action.STOP), policy.actions(waiting, "host-frame-confirmation", false, false))
         assertEquals(listOf(Action.ENABLE_OPEN, Action.STOP), policy.actions(waiting, "host-frame-confirmation", false, true))
         assertEquals(listOf(Action.OPEN, Action.STOP), policy.actions(waiting, "host-frame-confirmation", true, false))
-        assertTrue(policy.verify(DESKTOP, status("ready", capture)).ready())
+        val ready = policy.verify(DESKTOP, status("ready", capture))
+        assertTrue(ready.ready())
+        assertFalse(policy.needsRecovery(ready, "complete"))
         val stale = capture.replace("capture_generation\":\"a", "capture_generation\":\"b")
         assertThrows(IllegalArgumentException::class.java) { policy.verify(DESKTOP, status("awaiting-frame", stale)) }
     }
@@ -96,5 +130,48 @@ class GuestDesktopPolicyTest {
         assertTrue(allowed("cancelled", "cancelling").isEmpty())
         assertEquals(listOf(Action.INSTALL), allowed("failed", "recovery-required"))
         assertEquals(listOf(Action.INSTALL), allowed("failed", "stop"))
+    }
+
+    @Test fun recoveryRetainsTheReportedCauseAndNeverInstallsOverAnActiveJob() {
+        fun observed(state: String, reason: String) =
+            policy.verify(DESKTOP, status(state, ""","reason":"$reason""""))
+        for ((state, phase, reason) in listOf(
+            Triple("failed", "install", "apt-failed"),
+            Triple("installing", "recovery-required", "none"),
+            Triple("planned", "none", "interrupted"),
+            Triple("installing", "packages", "busy"),
+            Triple("failed", "identity", "ordinary-user-missing"),
+        )) {
+            val snapshot = observed(state, reason)
+            assertEquals(reason, snapshot.reason())
+            assertTrue(policy.needsRecovery(snapshot, phase))
+            val available = policy.actions(snapshot, phase, false, false)
+            assertEquals(state != "installing", Action.INSTALL in available)
+        }
+        assertFalse(policy.needsRecovery(observed("planned", "none"), "none"))
+        val installed = policy.verify(DESKTOP, status("installed", ""","installed":true"""))
+        assertFalse(policy.needsRecovery(installed, "complete"))
+    }
+
+    @Test fun packageVersionsKeepExactValuesInStableOrderWithoutOtherGuestFields() {
+        val packages = linkedMapOf(
+            "wayvnc" to "0.9.1+dfsg1-9+deb13u1+b1",
+            "labwc" to "0.8.3~rc1-1",
+            "foot" to "1:1.20.2-2+b1",
+            "grim" to "1.4.1-1",
+            "private" to "unrelated",
+            "podman" to "5.4.2",
+            "waybar" to "0.11\ninvalid",
+            "python3" to 3,
+        )
+        assertEquals(
+            "foot 1:1.20.2-2+b1 · grim 1.4.1-1 · labwc 0.8.3~rc1-1 · wayvnc 0.9.1+dfsg1-9+deb13u1+b1",
+            policy.versions(DESKTOP, packages::get),
+        )
+        assertEquals("podman 5.4.2", policy.versions("podman", packages::get))
+        assertNull(policy.versions(DESKTOP) { null })
+        assertNull(policy.versions(DESKTOP) { "" })
+        assertNull(policy.versions(DESKTOP) { "1".repeat(97) })
+        assertNull(policy.versions("other", packages::get))
     }
 }

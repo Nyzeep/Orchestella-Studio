@@ -49,18 +49,25 @@ class GuestDesktopCard extends StatefulWidget {
 
 class _GuestDesktopCardState extends State<GuestDesktopCard>
     with WidgetsBindingObserver {
+  static int _nextPage = 0;
+  static const _pollDelay = Duration(milliseconds: 2500);
+  int? _page;
+  String? _observedBoot;
   String _profile = _desktop;
   String? _pending;
   _Status? _status;
   Timer? _timer;
   int _revision = 0;
-  bool _visible = true;
+  bool _visible = false;
   bool _confirming = false;
+  bool _retrying = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final state = WidgetsBinding.instance.lifecycleState;
+    _visible = state == null || state == AppLifecycleState.resumed;
     _refresh();
   }
 
@@ -68,12 +75,14 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
     _timer?.cancel();
     _revision++;
     _pending = null;
-    unawaited(_leave());
+    final page = _page;
+    _page = null;
+    if (page != null) unawaited(_leave(page));
   }
 
-  Future<void> _leave() async {
+  Future<void> _leave(int page) async {
     try {
-      await _channel.invokeMethod<void>('leave');
+      await _channel.invokeMethod<void>('leave', page);
     } on MissingPluginException {
       // The host was detached.
     } on PlatformException {
@@ -87,6 +96,7 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
     if (oldWidget.instanceId != widget.instanceId) {
       _retire();
       _profile = _desktop;
+      _observedBoot = null;
       _status = null;
       _refresh();
     }
@@ -109,15 +119,22 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
     super.dispose();
   }
 
-  void _refresh({bool pinned = false}) {
-    _request('STATUS', pinned: pinned);
+  void _refresh({bool pinned = false, int attempt = 0}) {
+    _request('STATUS', pinned: pinned, attempt: attempt);
   }
 
-  Future<void> _request(String action, {bool pinned = true}) async {
+  Future<void> _request(
+    String action, {
+    bool pinned = true,
+    int attempt = 0,
+  }) async {
     if (!_visible || _pending != null) return;
     final id = widget.instanceId;
-    final boot = pinned ? _status?.boot : null;
-    if (action != 'STATUS' && boot == null) return;
+    final boot = pinned ? _observedBoot : null;
+    if (action != 'STATUS' &&
+        (boot == null || _status?.boot != boot || _status?.message != null)) {
+      return;
+    }
     _timer?.cancel();
     final revision = ++_revision;
     setState(() => _pending = action);
@@ -126,6 +143,7 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
       final reply = await _channel.invokeMapMethod<String, Object?>(action, {
         'instanceId': id,
         'profile': _profile,
+        'page': _page ??= ++_nextPage,
         'sessionGeneration': ?boot,
       });
       if (reply == null ||
@@ -137,23 +155,41 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
         throw const FormatException();
       }
       result = _Status.from(reply);
+      if (result.message == null && (result.boot?.isEmpty ?? true)) {
+        throw const FormatException();
+      }
     } catch (_) {
       result = const _Status(message: '未能确认此实例的状态，请刷新后再操作。');
     }
     if (!mounted || !_visible || revision != _revision) return;
+    // A failed read removes the controls but never unpins an observed session.
+    if (result.boot != null && result.boot!.isNotEmpty) {
+      _observedBoot = result.boot;
+    }
+    final retry =
+        action == 'STATUS' &&
+        result.retryable &&
+        result.message != null &&
+        result.boot != null &&
+        result.boot == _observedBoot &&
+        attempt < 2;
     setState(() {
       _status = result;
+      _retrying = retry;
       _pending = null;
     });
-    if (result.poll) {
+    if (retry) {
       _timer = Timer(
-        const Duration(milliseconds: 2500),
-        () => _refresh(pinned: true),
+        _pollDelay * (attempt + 1),
+        () => _refresh(pinned: true, attempt: attempt + 1),
       );
+    } else if (result.poll) {
+      _timer = Timer(_pollDelay, () => _refresh(pinned: true));
     }
   }
 
   Future<void> _act(String action, String label) async {
+    if (!_visible || _pending != null || _confirming) return;
     final revision = _revision;
     final name = widget.instanceName;
     final feature = _names[_profile];
@@ -227,17 +263,29 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
           Semantics(
             liveRegion: true,
             child: Text(
-              progress ?? status?.summary(_profile) ?? '正在读取状态…',
+              progress ??
+                  (_retrying
+                      ? '暂未收到状态，正在重新查询…'
+                      : status?.summary(_profile) ?? '正在读取状态…'),
               style: Theme.of(context).textTheme.bodyMedium
                   ?.copyWith(color: primary),
             ),
           ),
           if (status?.versions case final versions?)
-            Text(
-              versions,
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: secondary),
-            ),
+            if (versions.contains(' · '))
+              OpticalDisclosure(
+                key: ValueKey('guest_versions_$_profile'),
+                embedded: true,
+                icon: Icons.inventory_2_outlined,
+                title: '软件包版本',
+                detail: versions.replaceAll(' · ', '\n'),
+              )
+            else
+              Text(
+                versions,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: secondary),
+              ),
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
@@ -296,7 +344,7 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
                           : () {
                               _profile = profile;
                               _status = null;
-                              _refresh();
+                              _refresh(pinned: true);
                             },
                       child: Text(_names[profile]!),
                     ),
@@ -319,6 +367,8 @@ class _Status {
     this.message,
     this.changed = false,
     this.entryLimited = false,
+    this.retryable = false,
+    this.recovery = false,
     this.actions = const [],
     this.profiles = const [],
   });
@@ -332,6 +382,8 @@ class _Status {
     message: map['message'] as String?,
     changed: map['changed'] == true,
     entryLimited: map['entryLimited'] == true,
+    retryable: map['retryable'] == true,
+    recovery: map['recovery'] == true,
     actions:
         (map['actions'] as List?)?.whereType<String>().toList() ?? const [],
     profiles:
@@ -344,7 +396,7 @@ class _Status {
 
   final String? state, phase, reason, boot, versions, message;
   final List<String> actions, profiles;
-  final bool changed, entryLimited;
+  final bool changed, entryLimited, retryable, recovery;
 
   bool get poll =>
       boot != null &&
@@ -354,10 +406,6 @@ class _Status {
   Map<String, String> labels(String profile) {
     if (boot == null || message != null) return {};
     final desktop = profile == _desktop;
-    final retry =
-        state == 'failed' ||
-        phase == 'recovery-required' ||
-        reason == 'interrupted';
     return {
       if (desktop && actions.contains('ENABLE_OPEN'))
         'ENABLE_OPEN': '启用并打开 QA 桌面',
@@ -369,7 +417,7 @@ class _Status {
             ? '验证客户端'
             : '启动',
       if (actions.contains('INSTALL'))
-        'INSTALL': retry
+        'INSTALL': recovery
             ? '清理并重试安装'
             : desktop
             ? '安装 labwc'
@@ -396,7 +444,7 @@ class _Status {
       'container-run' => '正在验证容器启动',
       'container-dns-tls' => '正在检查容器网络',
       'guest-capture' => '正在检查桌面捕获',
-      'stop' => '正在停止服务…',
+      'stop' => desktop ? '正在停止桌面…' : '正在停止服务…',
       'cancelling' => '正在取消任务…',
       _ => null,
     };
@@ -406,7 +454,7 @@ class _Status {
       'starting' => detail ?? '正在启动…',
       'installed' when phase == 'stopped' => '已停止，可重新启动。',
       'installed' when phase == 'cli-verified' => '客户端已验证。',
-      'installed' => '已安装',
+      'installed' => desktop ? '桌面已安装，请先启动。' : '已安装',
       'awaiting-frame' => '正在等待手机显示首帧。',
       'ready' => desktop ? '桌面首帧已确认。' : '已通过运行验证。',
       'cancelled' => phase == 'cancelling' ? '正在取消任务…' : '任务已取消。',
@@ -425,7 +473,7 @@ class _Status {
       'disk-full' => '请先清理实例的磁盘空间。',
       'package-index-failed' || 'package-install-failed' => '请检查实例网络和软件源。',
       'service-not-active' => '服务已停止，请重新启动。',
-      _ => null,
+      _ => recovery ? '上次任务未完成，请检查后重试。' : null,
     };
     final disabled =
         desktop &&
