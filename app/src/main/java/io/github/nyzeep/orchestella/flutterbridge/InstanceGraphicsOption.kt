@@ -61,6 +61,7 @@ internal data class InstanceGraphicsOption(
 
         fun umlDesktop(
             verdict: Uml.RuntimeVerdict?, fullProfile: Boolean, backendBundled: Boolean, pixman: Boolean,
+            desktopBlends: Long = 0,
         ): String {
             val client = when {
                 !backendBundled -> UML_BACKEND_MISSING
@@ -72,7 +73,11 @@ internal data class InstanceGraphicsOption(
                     "应用渲染 · " + verdict.statusBadgeText()
                 else -> fallback(verdict.fallbackReason())
             }
-            return if (pixman) "$client\n桌面合成 · Pixman（CPU）" else client
+            if (!pixman) return client
+            return if (desktopBlends > 0 && fullProfile && backendBundled &&
+                verdict?.state() == Uml.RuntimeState.ACTIVE && verdict.hardwareAccelerated()
+            ) "$client\n桌面合成 · 宿主 Vulkan 已混合透明图层 ${desktopBlends} 次，其余由 Pixman 处理"
+            else "$client\n桌面合成 · Pixman（CPU）"
         }
 
         private fun fallback(reason: String?): String {

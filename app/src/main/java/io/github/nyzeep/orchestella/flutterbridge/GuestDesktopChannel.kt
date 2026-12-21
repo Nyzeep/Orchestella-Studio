@@ -18,6 +18,7 @@ import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool.StopIntent
 import io.github.nyzeep.orchestella.TerminalActivity
+import io.github.nyzeep.orchestella.UmlDisplaySession
 import io.github.nyzeep.orchestella.UmlInstanceLauncher
 import io.github.nyzeep.orchestella.flutterbridge.GuestDesktopPolicy.Action
 import io.github.nyzeep.orchestella.flutterbridge.GuestDesktopPolicy.DESKTOP
@@ -174,6 +175,7 @@ internal class GuestDesktopChannel(
                 session.umlGpuRuntimeVerdict(),
                 BuildConfig.UML_BUNDLED_FULL_PROFILE && session.kernelProfile() == "full-smp-arm64",
                 BuildConfig.UML_BUNDLED_GPU_BACKEND, pixman,
+                (session.displayChannel() as? UmlDisplaySession)?.desktopVulkanBlends() ?: 0L,
             )
             strategy == ExecutionStrategy.SOFTWARE_VIRTUALIZATION ->
                 InstanceGraphicsOption.qemuDesktop(session.gpuAccelerationStatus())

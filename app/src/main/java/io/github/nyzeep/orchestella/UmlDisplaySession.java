@@ -60,6 +60,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private volatile long layersGeneration;
     private boolean layersPaused;
     private volatile HostCompositorBridge hostCompositorBridge;
+    private volatile DesktopLayerBlend desktopBlend;
     private volatile FrameData latestFrame;
     private volatile long shmDimensions;
     private volatile String expectedGeneration;
@@ -310,6 +311,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         activeShm = candidate;
         activeTransport = ActiveTransport.SHM;
         if (candidate.connect()) {
+            startDesktopBlendLocked();
             message = candidate.statusMessage();
             if (compositePolicyState.current().tier()
                     != HostCompositePolicy.PresentationTier.HOST_COMPOSITE_ACTIVE) {
@@ -384,6 +386,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     }
 
     private void closeActiveShmLocked() {
+        stopDesktopBlendLocked();
         UmlShmDisplayChannel prev = activeShm;
         activeShm = null;
         shmDimensions = 0L;
@@ -402,6 +405,8 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
         if (!generation.equals(this.expectedGeneration)) {
             this.expectedGeneration = generation;
             latestFrame = null;
+            DesktopLayerBlend blend = desktopBlend;
+            if (blend != null) blend.reset();
         }
         UmlShmDisplayChannel current = activeShm;
         if (current != null && activeTransport == ActiveTransport.SHM && !closed) {
@@ -645,6 +650,7 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
                 return;
             }
             closed = true;
+            stopDesktopBlendLocked();
             shmToClose = activeShm;
             activeShm = null;
             layersToClose = detachLayersLocked(hostCompositorBridge);
@@ -678,6 +684,8 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
             HostCompositorBridge previous = this.hostCompositorBridge;
             this.hostCompositorBridge = bridge;
             if (previous != bridge) {
+                stopDesktopBlendLocked();
+                startDesktopBlendLocked();
                 if (previous != null) {
                     previous.setFirstCompositeListener(null);
                     previous.setErrorListener(null);
@@ -720,6 +728,31 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
 
     public HostCompositorBridge hostCompositorBridge() {
         return hostCompositorBridge;
+    }
+
+    private void startDesktopBlendLocked() {
+        if (closed || desktopBlend != null || !isShmActive() || layersConnector == null
+                || hostCompositorBridge == null || !hostCompositorBridge.isSocketListening()
+                || !HostCompositorBridge.isNativeAvailable()) return;
+        DesktopLayerBlend blend = new DesktopLayerBlend();
+        desktopBlend = blend;
+        blend.start(layersConnector, layersToken);
+    }
+
+    private void stopDesktopBlendLocked() {
+        DesktopLayerBlend blend = desktopBlend;
+        desktopBlend = null;
+        if (blend != null) blend.close();
+    }
+
+    DesktopLayerBlend desktopBlend() { return desktopBlend; }
+
+    /** Count only completed labwc OVER operations on the current SHM connection. */
+    public long desktopVulkanBlends() {
+        DesktopLayerBlend blend = desktopBlend;
+        if (blend == null || !isShmActive() || closed || latestFrame == null) return 0;
+        long applied = blend.applied();
+        return blend.live() && desktopBlend == blend ? applied : 0;
     }
 
     /** Only the optional metadata stream changes. Call off the UI thread, since

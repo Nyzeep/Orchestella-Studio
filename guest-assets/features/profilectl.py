@@ -80,6 +80,7 @@ DEFAULT_LABWC_MENU_XML = '<?xml version="1.0" encoding="UTF-8"?>\n<openbox_menu>
 STATES = ("planned", "installing", "installed", "starting", "awaiting-frame", "ready", "failed", "cancelled")
 STATE_DIR = "/var/lib/orchestella/features"
 PAYLOAD = "/usr/local/lib/orchestella"
+DESKTOP_DRIVER = PAYLOAD + "/libvulkan_orchestella.so"
 IDENTITY_FILE = "/etc/orchestella/instance-user"
 MAX_LINE = 4096
 MAX_OUTPUT = 65536
@@ -1279,6 +1280,21 @@ class Controller:
             pass
         return "-S"
 
+    def desktop_blend_available(self):
+        # Only the fixed, system-owned library staged for this UML boot. Never
+        # preload a path from an ICD manifest, an environment or a QA launcher.
+        if not self.is_uml_runtime():
+            return False
+        try:
+            path = self.path(DESKTOP_DRIVER)
+            info = path.lstat()
+            return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and (self.testing or info.st_uid == 0) and not info.st_mode & 0o022
+                    and 0 < info.st_size <= 1048576
+                    and b"ORCHESTELLA_DESKTOP_BLEND\x00" in path.read_bytes())
+        except OSError:
+            return False
+
     def desktop_compositor_unit_body(self, graphics):
         lines = [
             "Environment=WLR_BACKENDS=headless\n",
@@ -1301,8 +1317,11 @@ class Controller:
                 if graphics.get("vk_hostfs_dir"):
                     lines.append("Environment=ORCHESTELLA_VK_HOSTFS_DIR=%s\n" % graphics["vk_hostfs_dir"])
         flag = self.desktop_compositor_session_flag()
+        launch = ""
+        if graphics.get("desktop_blend"):
+            launch = "/usr/bin/env ORCHESTELLA_DESKTOP_BLEND=1 LD_PRELOAD=" + DESKTOP_DRIVER + " "
         return self.user_service_body(
-            "/usr/bin/dbus-run-session -- /usr/bin/labwc -C " + self.home
+            "/usr/bin/dbus-run-session -- " + launch + "/usr/bin/labwc -C " + self.home
             + "/.config/labwc " + flag + " '/usr/bin/python3 -B /usr/local/lib/orchestella/feature-session.py desktop-apps'",
             "".join(lines),
         )
@@ -1953,6 +1972,13 @@ class Controller:
             if not self.testing and not Path(PAYLOAD + "/display-relay.py").is_file():
                 raise Failure("display-relay-unavailable")
             graphics = self.probe_desktop_graphics()
+            # wlroots' own Vulkan and GLES2 renderers both need a DRM fd.
+            # Keep the real renderer name: a live host must independently
+            # acknowledge any offloaded blend, even after a successful start.
+            if (graphics.get("vk_host") and self.desktop_blend_available()
+                    and self._can_preserve_client_vulkan_remoting(uid, gid, graphics)):
+                graphics.update(compositor_renderer="pixman", desktop_blend=True,
+                                compositor_fallback_reason="headless-compositor-pixman")
             self.save(phase="compositor", capture="unverified", protocols="unverified",
                       **self._desktop_graphics_state_fields(graphics))
             # Linger keeps the user manager boot-persistent; starting it explicitly
@@ -1973,6 +1999,7 @@ class Controller:
                 if self._can_preserve_client_vulkan_remoting(uid, gid, graphics):
                     graphics = {
                         **graphics,
+                        "desktop_blend": False,
                         "compositor_renderer": "pixman",
                         "fallback_reason": "",
                         "compositor_fallback_reason": "headless-compositor-pixman",
