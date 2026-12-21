@@ -112,7 +112,7 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
             val hint = if (target.bindingKey == "lite") "在此收发串口数据，可将接收内容保存到轻量工作区。"
                 else "通过独立通道连接到 Linux 伪终端，需要 Python 3。"
             host.show(OeDialogSpec("USB 设备与串口",
-                "$summary\n\n支持单功能 CDC ACM 和 CP210x 串口。$hint 已挂载 U 盘请用文件导入。键盘、存储和复合设备由 Android 管理。",
+                "$summary\n\n支持 CDC ACM、CP210x，另可试用单口 CH340 和 FT232R。$hint 已挂载 U 盘可从项目目录访问。其他设备由 Android 管理。",
                 items = options.mapIndexed { i, item -> "连接 ${item.driver.label}  ·  ${i + 1}" },
                 onItemSelected = { rates(target, options[it]) },
                 positive = OeDialogAction("刷新") { show(target) },
@@ -123,8 +123,8 @@ internal class UsbWorkspace(private val activity: ComponentActivity) : DefaultLi
     private fun rates(target: ProjectTarget, choice: UsbSerialPort.Candidate) {
         host.show(OeDialogSpec("连接 ${choice.driver.label} 串口？",
             "仅在当前终端前台连接，离开即断开。串口参数为 8N1。打开控制线可能让开发板复位。请只连接可信设备。",
-            items = listOf("115200 波特", "9600 波特"),
-            onItemSelected = { request(Connection(target, choice, if (it == 0) 115200 else 9600)) },
+            items = SerialDriver.rates.map { "$it 波特" },
+            onItemSelected = { request(Connection(target, choice, SerialDriver.rates[it])) },
             negative = OeDialogAction("取消"), modal = true))
     }
 
