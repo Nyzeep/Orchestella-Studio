@@ -227,6 +227,12 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             try (var lab = new io.github.nyzeep.orchestella.compat.CompatSession(target)) {
                 var start = lab.start();
                 require(start.getExitCode() == 0 && start.getOutput().contains("aarch64"), "compat_start");
+                var checks = lab.execute("isolation");
+                require(checks.getExitCode() == 0
+                        && checks.getOutput().contains("seccomp-v1 no_new_privs=1")
+                        && checks.getOutput().contains("broker + interpreter + lua + wc: socket/ioctl denied")
+                        && checks.getOutput().contains("interpreter + lua + wc: openat/execve/PROT_EXEC denied"),
+                        "compat_seccomp");
                 var wc = lab.execute("wc /etc/os-release");
                 require(wc.getExitCode() == 0 && wc.getOutput().trim().matches("3\\s+7\\s+102(\\s+.*)?"), "compat_wc");
                 require(lab.execute("cat /../../proc/self/status").getExitCode() != 0, "compat_path");
@@ -250,6 +256,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 var bench = lab.execute("bench");
                 require(bench.getExitCode() == 0, "compat_bench");
                 results.put("compat", new JSONObject().put("start_us", start.getElapsedUs())
+                        .put("seccomp_probes", true).put("workspace_broker", true)
                         .put("wc_us", wc.getElapsedUs()).put("bench_us", bench.getElapsedUs())
                         .put("path_rejected", true).put("lua_us", lua.getElapsedUs())
                         .put("linux_filters", true).put("vulkan_plot_pixels", hardwarePlot)

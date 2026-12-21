@@ -1,8 +1,9 @@
 """Exercise the debug ELF targets as a regular user on Linux arm64.
 
 After building all three targets, point ORCHESTELLA_COMPAT_BIN_DIR at their
-trusted CMake output directory. An x86 Linux host with arm64 binfmt support
-can also check behavior. Timings on an emulator are not device evidence.
+trusted CMake output directory. Use a native kernel or a full arm64 VM with
+seccomp filters enabled. qemu-user cannot install the guest's BPF filters.
+Timings on an emulator are not device evidence.
 """
 
 import hashlib
@@ -86,7 +87,83 @@ class CompatNativeTest(unittest.TestCase):
         status, cwd, ready = replies.pop(0)
         self.assertEqual((status, cwd), (0, "/home"))
         self.assertIn(f"uid={os.getuid()} ".encode(), ready)
+        self.assertTrue(ready.endswith(b"\nseccomp-v1 broker interpreter lua wc"))
         return replies
+
+    def test_worker_has_a_second_kernel_filter_and_no_new_privileges(self):
+        def status(pid):
+            lines = Path(f"/proc/{pid}/status").read_text().splitlines()
+            return {key: int(value) for key, value in (line.split(":", 1) for line in lines)
+                    if key in ("NoNewPrivs", "Seccomp", "Seccomp_filters")}
+
+        with subprocess.Popen([self.shell], cwd=self.base, env={}, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            def reply():
+                magic, code, cwd_size, size = struct.unpack(">4I", child.stdout.read(16))
+                self.assertEqual((magic, code), (0x4f435331, 0))
+                self.assertEqual(child.stdout.read(cwd_size), b"/home")
+                return child.stdout.read(size)
+
+            try:
+                reply()
+                child.stdin.write(request(b"id"))
+                child.stdin.flush()
+                worker = int(reply().split(b"pid=")[1])
+                self.assertNotEqual(child.pid, worker)
+                broker, interpreter = status(child.pid), status(worker)
+                for process in (broker, interpreter):
+                    self.assertEqual((process["NoNewPrivs"], process["Seccomp"]), (1, 2))
+                if "Seccomp_filters" in broker:
+                    self.assertGreater(broker["Seccomp_filters"], status("self")["Seccomp_filters"])
+                    self.assertGreater(interpreter["Seccomp_filters"], broker["Seccomp_filters"])
+            finally:
+                child.kill()
+        self.assertEqual(self.session("pwd"), [(0, "/home", b"/home")])
+
+    def test_live_isolation_probes_and_pipeline_can_be_repeated(self):
+        commands = ["isolation", "lua -e 'print(42)' | wc -c", "isolation bad", "pwd"]
+        checks = self.session(*(commands * 2))
+        self.assertEqual(checks[:4], checks[4:])
+        self.assertEqual([status for status, _, _ in checks[:4]], [0, 0, 2, 0])
+        self.assertIn(b"socket/ioctl denied", checks[0][2])
+        self.assertIn(b"openat/execve/PROT_EXEC denied", checks[0][2])
+        self.assertEqual(checks[1][2], b"3\n")
+
+    def test_tools_self_check_before_reading_and_no_fallback_if_filter_install_is_denied(self):
+        import ctypes
+
+        for tool in (self.wc, self.lua):
+            self.assertEqual(self.run_binary(tool, "--check-restrictions"), b"restricted-v1\n")
+
+        # Simulate a device that has seccomp already, but rejects adding
+        # another layer. Install only in each disposable subprocess.
+        class Instruction(ctypes.Structure):
+            _fields_ = [("code", ctypes.c_ushort), ("jt", ctypes.c_ubyte),
+                        ("jf", ctypes.c_ubyte), ("k", ctypes.c_uint)]
+
+        class Program(ctypes.Structure):
+            _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.POINTER(Instruction))]
+
+        # AArch64 prctl (167), PR_SET_SECCOMP (22), EPERM. All other calls pass.
+        instructions = (Instruction * 6)(
+            (0x20, 0, 0, 0), (0x15, 0, 3, 167), (0x20, 0, 0, 16),
+            (0x15, 0, 1, 22), (0x06, 0, 0, 0x50001), (0x06, 0, 0, 0x7fff0000))
+        program = Program(len(instructions), instructions)
+        prctl = ctypes.CDLL(None).prctl
+
+        def deny_filter():
+            if prctl(38, 1, 0, 0, 0) or prctl(22, 2, ctypes.byref(program), 0, 0):
+                os._exit(90)
+
+        for command in ([self.wc], [self.lua, "-e", "print(42)"], [self.shell]):
+            proc = subprocess.run(command, cwd=self.base, input=request(b"touch leaked"), env={},
+                                  stdout=subprocess.PIPE, preexec_fn=deny_filter, timeout=10)
+            if command[0] == self.shell:
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(struct.unpack_from(">II", proc.stdout), (0x4f435331, 122))
+            else:
+                self.assertEqual((proc.returncode, proc.stdout), (122, b""))
+        self.assertFalse(self.root.exists())
 
     def test_arm64_elfs_have_no_interpreter_and_support_16k_pages(self):
         for program in (self.shell, self.wc, self.lua):
@@ -457,9 +534,12 @@ wc -l items
         # Start the trusted test shell under an alias with no sibling tools.
         alias = self.base / self.shell.name
         alias.symlink_to(self.shell)
-        self.shell = alias
-        results = self.session("wc /etc/os-release", "lua -v", "echo hi | wc -c", "pwd")
-        self.assertEqual([r[0] for r in results], [126, 126, 126, 0])
+        for available in (None, self.wc):
+            if available:
+                (self.base / available.name).symlink_to(available)
+            raw = self.run_binary(alias, data=request(b"touch leaked"), rc=1)
+            self.assertEqual(struct.unpack_from(">II", raw), (0x4f435331, 122))
+            self.assertFalse(self.root.exists())
 
     def test_owner_and_path_limits(self):
         results = self.session(

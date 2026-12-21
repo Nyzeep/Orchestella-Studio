@@ -10,6 +10,7 @@
 #include <lauxlib.h>
 #include <lualib.h>
 #include "compat_notices.h"
+#include "compat_seccomp.h"
 
 #define BYTE_LIMIT 65536
 #define HEAP_LIMIT (8 * 1024 * 1024)
@@ -80,6 +81,10 @@ static void init_libraries(lua_State *L) {
 }
 
 int main(int argc, char **argv) {
+    if (restrict_tool(1)) return ISOLATION_FAILURE;
+    if (argc == 2 && !strcmp(argv[1], TOOL_PROBE)) {
+        return fwrite(TOOL_READY, 1, sizeof(TOOL_READY) - 1, stdout) != sizeof(TOOL_READY) - 1;
+    }
     if (argc == 2 && !strcmp(argv[1], "-v")) {
         puts(LUA_COPYRIGHT);
         return 0;

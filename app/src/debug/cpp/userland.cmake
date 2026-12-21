@@ -129,3 +129,13 @@ target_link_libraries(orchestella_lua PRIVATE compat_musl "${builtins}")
 target_link_options(orchestella_lua PRIVATE -nostdlib
     -Wl,-e,_start,--as-needed,--gc-sections,-Bsymbolic,--exclude-libs,ALL,--pack-dyn-relocs=none
     -Wl,-z,defs,-z,max-page-size=16384)
+
+# Build the filter with NDK UAPI headers, including for the freestanding musl ELF.
+add_library(compat_seccomp OBJECT "${CMAKE_CURRENT_LIST_DIR}/compat_seccomp.c")
+target_compile_options(compat_seccomp PRIVATE -O2 -Wall -Wextra -Werror -ffreestanding
+    -fstack-protector-strong -mstack-protector-guard=global -fvisibility=hidden
+    -mbranch-protection=standard -ffunction-sections -fdata-sections)
+foreach(program IN ITEMS compat wc lua)
+    target_sources(orchestella_${program} PRIVATE $<TARGET_OBJECTS:compat_seccomp>)
+    target_link_options(orchestella_${program} PRIVATE -Wl,--gc-sections)
+endforeach()
