@@ -15,6 +15,9 @@ Use --service-reboot after the managed Docker check. It needs a previously
 validated Alpine image or cached rootfs and an enabled docker.service. It
 exercises a read-only HTTP container while the app is in the background,
 shuts the guest down, and checks automatic recovery with no second docker run.
+For a longer local run add --background-seconds 600. During the background
+phase you may turn off the screen or change the default network manually.
+The receipt counts observations only. No network addresses or handles are saved.
 """
 import argparse
 import http.client
@@ -87,7 +90,23 @@ def exchange(adb, peer, token, process, service_reboot=False):
     return False
 
 
-def valid_receipt(phases, service_reboot, verify_lan, forward_only):
+def background_ok(service, seconds):
+    # Match the on-device sample schedule. A frozen process must not catch up
+    # with a burst of successful checks at the end of the requested duration.
+    if not 15 <= seconds <= 3600:
+        return False
+    count = max(6, (seconds + 29) // 30)
+    interval_ms = (seconds * 1000 + count - 1) // count
+    keys = ("background_target_s", "background_checks", "background_ms", "max_gap_ms",
+            "noninteractive_checks", "network_changes")
+    return (all(type(service.get(k)) is int for k in keys)
+            and service["background_target_s"] == seconds and service["background_checks"] == count
+            and seconds * 1000 <= service["background_ms"] <= count * service["max_gap_ms"]
+            and 0 < service["max_gap_ms"] <= interval_ms + 10000
+            and 0 <= service["noninteractive_checks"] <= count and 0 <= service["network_changes"] <= count)
+
+
+def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_seconds=15):
     def stopped(name):
         receipt = phases.get(name, {})
         return receipt.get("stopped") is True and receipt.get("forced") is False
@@ -101,7 +120,8 @@ def valid_receipt(phases, service_reboot, verify_lan, forward_only):
                 and all(service.get(k) is True for k in ("guest_http", "initial_http", "new_kernel", "same_container",
                                                          "same_backend", "same_volume", "recovered_http", "cleaned",
                                                          "container_listed", "container_stopped", "container_started"))
-                and service.get("background_checks") == 6 and service.get("background_ms", 0) >= 15000
+                and service.get("first_listener_closed") is True
+                and background_ok(service, background_seconds)
                 and (not verify_lan or (service.get("lan_http") is True and service.get("lan_stayed_closed") is True)))
     forwarding = phases.get("forwarding", {})
     return (all(forwarding.get(k) is True for k in ("tcp_round_trip", "udp_round_trip",
@@ -118,7 +138,11 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--forward-only", action="store_true")
     scope.add_argument("--service-reboot", action="store_true")
+    parser.add_argument("--background-seconds", type=int, help="15-3600 seconds, with --service-reboot only")
     args = parser.parse_args()
+    if args.background_seconds is not None and (not args.service_reboot or not 15 <= args.background_seconds <= 3600):
+        parser.error("--background-seconds requires --service-reboot and a value from 15 to 3600")
+    seconds = args.background_seconds or 15
     adb = [args.adb, "-d"]
     peer = verified_peer(adb) if args.verify_lan else None
     token = uuid.uuid4().hex
@@ -126,11 +150,12 @@ def main():
                "-e", "run_token", token, "-e", "instance_id", str(args.instance_id),
                "-e", "verify_lan", str(args.verify_lan).lower(),
                "-e", "forward_only", str(args.forward_only).lower(),
+               "-e", "background_seconds", str(seconds),
                "-e", "service_reboot", str(args.service_reboot).lower(), RUNNER]
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
         try:
             lan_ok = not peer or exchange(adb, peer, token, process, args.service_reboot)
-            output, _ = process.communicate(timeout=2400)
+            output, _ = process.communicate(timeout=2400 + seconds)
         except BaseException:
             process.kill()
             raise
@@ -140,7 +165,7 @@ def main():
         raise RuntimeError("Missing or stale W04 receipt")
     phases = result.get("phases", {})
     valid = (process.returncode == 0 and result.get("status") == "ok" and lan_ok
-             and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only))
+             and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only, seconds))
     print(json.dumps({"passed": valid, "phases": phases, "stage": result.get("failed_stage"),
                       "error": result.get("error")}, ensure_ascii=True))
     return 0 if valid else 1
