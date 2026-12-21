@@ -6,6 +6,7 @@ import java.io.DataInputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.FileAlreadyExistsException
 import java.security.MessageDigest
 import java.util.Base64
@@ -73,6 +74,62 @@ class GuestFolderBridgeTest {
         assertTrue(received.isEmpty())
         assertEquals(listOf(1, 2, 3, 4, 0), transfer(full))
         assertArrayEquals(bytes, received.single())
+    }
+
+    @Test fun senderNeverAdvancesBeforeTheCorrespondingPermissionOrRowAck() {
+        val payload = ByteArray(2 * GuestFolderBridge.FRAME + 1) { it.toByte() }
+        val input = ArrayDeque<ByteArray>()
+        input += uploadHeader(payload)
+        for (offset in payload.indices step GuestFolderBridge.FRAME) {
+            input += payload.copyOfRange(offset, minOf(payload.size, offset + GuestFolderBridge.FRAME))
+        }
+        input += "OEF6:COMMIT\n".toByteArray()
+        val output = ByteArrayOutputStream()
+        var delivered = 0
+        val gated = object : InputStream() {
+            override fun read(): Int = error("unexpected unbuffered read")
+            override fun read(bytes: ByteArray, off: Int, len: Int): Int {
+                assertEquals(4 * delivered, output.size())
+                if (input.isEmpty()) return -1
+                val row = input.removeFirst()
+                assertTrue(row.size <= GuestFolderBridge.FRAME && row.size <= len)
+                row.copyInto(bytes, off)
+                delivered++
+                return row.size
+            }
+        }
+        val bridge = GuestFolderBridge(gated, output) {}
+        var committed = false
+        assertThrows(IOException::class.java) {
+            bridge.serve({ _, data ->
+                assertTrue(input.isEmpty())
+                assertArrayEquals(payload, data)
+                committed = true
+            }) { _, _ -> error("unexpected read") }
+        }
+        assertTrue(committed)
+        assertFalse(bridge.stalled(System.nanoTime() + TimeUnit.MINUTES.toNanos(1)))
+    }
+
+    @Test fun sessionQuotaIsCheckedBeforeAnotherProviderCallOrBufferAllocation() {
+        val empty = uploadHeader(byteArrayOf()) + "OEF6:COMMIT\n".toByteArray()
+        val input = ByteArrayOutputStream()
+        repeat(GuestFolderBridge.MAX_FILES) { input.write(empty) }
+        input.write(uploadHeader(byteArrayOf()))
+        input.write("OEF6 put YQ== 2147483647 x\n".toByteArray())
+        val sink = ByteArrayOutputStream()
+        val bridge = GuestFolderBridge(input.toByteArray().inputStream(), sink) {}
+        var calls = 0
+        assertThrows(IOException::class.java) {
+            bridge.serve({ _, _ -> calls++ }) { _, _ -> error("unexpected read") }
+        }
+        assertEquals(GuestFolderBridge.MAX_FILES, calls)
+        val replies = DataInputStream(sink.toByteArray().inputStream())
+        repeat(calls) {
+            assertEquals(1, replies.readInt())
+            assertEquals(0, replies.readInt())
+        }
+        repeat(2) { assertEquals(-5, replies.readInt()) }
     }
 
     @Test fun cancellingOneReaderDoesNotDrainTheSourceOrEndSharing() {
@@ -164,10 +221,11 @@ class GuestFolderBridgeTest {
             assertArrayEquals(bytes, run(true, "cat", "bin.dat"))
             assertEquals("new bytes", run(true, "cat", "bin.dat").decodeToString())
             assertEquals(2, reads.get())
-            fun put(path: String, input: ByteArray, success: Boolean) {
-                val proc = ProcessBuilder("/usr/bin/python3", "-I", command, "put", path).start()
+            fun put(path: String, input: ByteArray, success: Boolean, operation: String = "put"): String {
+                val proc = ProcessBuilder("/usr/bin/python3", "-I", command, operation, path).start()
                 proc.outputStream.use { it.write(input) }
                 assertEquals(proc.errorStream.bufferedReader().readText(), success, proc.waitFor() == 0)
+                return proc.inputStream.bufferedReader().readText().trimEnd()
             }
             val name = "目录/binary data.bin"
             val data = bytes.copyOf(GuestFolderBridge.MAX_FILE)
@@ -178,6 +236,14 @@ class GuestFolderBridgeTest {
             put("overflow", data + 0.toByte(), false)
             put("empty", byteArrayOf(), true)
             assertEquals(setOf(name, "empty"), created.keys.toSet())
+            val versions = (1..2).map { sequence ->
+                val content = "revision $sequence".toByteArray()
+                val path = put(name, content, true, "version")
+                assertTrue(path.startsWith("目录/binary data.v") && path.endsWith(".bin"))
+                assertArrayEquals(content, run(true, "cat", path))
+                path
+            }
+            assertNotEquals(versions.first(), versions.last())
             assertArrayEquals(data, run(true, "cat", name))
             assertArrayEquals(byteArrayOf(), run(true, "cat", "empty"))
             bridge.mountPoint?.let { point ->
@@ -196,11 +262,18 @@ class GuestFolderBridgeTest {
                 tool(false, "rm", "copied")
                 assertArrayEquals(sample, tool(true, "cat", "copied"))
             }
-            child.outputStream.close()
-            if (!child.waitFor(2, TimeUnit.SECONDS)) child.destroy()
-            service.get(6, TimeUnit.SECONDS)
-            bridge.mountPoint?.let { point ->
-                assertFalse(File("/proc/self/mountinfo").readText().contains(" $point "))
+            val unfinished = bridge.mountPoint?.let { File(it, "unfinished").outputStream() }
+            try {
+                unfinished?.write("partial".toByteArray())
+                child.outputStream.close()
+                if (!child.waitFor(2, TimeUnit.SECONDS)) child.destroy()
+                service.get(6, TimeUnit.SECONDS)
+                bridge.mountPoint?.let { point ->
+                    assertFalse(File("/proc/self/mountinfo").readText().contains(" $point "))
+                    assertFalse(created.containsKey("unfinished"))
+                }
+            } finally {
+                try { unfinished?.close() } catch (_: IOException) { /* unmounted */ }
             }
         } finally {
             child.destroyForcibly()

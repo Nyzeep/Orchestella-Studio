@@ -8,6 +8,7 @@ import android.provider.DocumentsContract.Document
 import android.webkit.MimeTypeMap
 import java.io.DataInputStream
 import java.io.FileNotFoundException
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.FileAlreadyExistsException
@@ -22,17 +23,34 @@ internal class PhoneFolder(
 ) {
     data class Entry(val name: String, val directory: Boolean, val bytes: Long?, val uri: Uri)
     private val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+    private var selectedName: String? = null
+
+    private fun metadata(uri: Uri): Entry {
+        validate()
+        val cursor = resolver.query(uri, COLUMNS, null, null, null) ?: throw IOException()
+        return cursor.use {
+            val cols = COLUMNS.map(it::getColumnIndexOrThrow)
+            if (!it.moveToFirst() || it.getString(cols[0]) != DocumentsContract.getDocumentId(uri) ||
+                it.extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+                it.extras.containsKey(DocumentsContract.EXTRA_ERROR)) throw IOException()
+            val name = it.getString(cols[1]) ?: throw IOException()
+            val entry = Entry(name, it.getString(cols[2]) == Document.MIME_TYPE_DIR,
+                if (it.isNull(cols[3])) null else it.getLong(cols[3]).takeIf { n -> n >= 0 }, uri)
+            if (it.moveToNext()) throw IOException()
+            entry
+        }
+    }
 
     fun title(): String {
-        validate()
-        val cursor = resolver.query(root, COLUMNS, null, null, null) ?: throw IOException()
-        return cursor.use {
-            if (!it.moveToFirst() || it.getString(it.getColumnIndexOrThrow(COLUMNS[0])) != DocumentsContract.getDocumentId(root) ||
-                it.getString(it.getColumnIndexOrThrow(COLUMNS[2])) != Document.MIME_TYPE_DIR) throw IOException()
-            val name = it.getString(it.getColumnIndexOrThrow(COLUMNS[1])) ?: throw IOException()
-            if (!safeName(name) || it.moveToNext()) throw ProjectProblem("请选择普通项目目录，不能共享隐藏目录或存储根目录。")
-            name
+        val entry = metadata(root)
+        val storageRoot = tree.authority == "com.android.externalstorage.documents" &&
+            DocumentsContract.getTreeDocumentId(tree).trimEnd('/').endsWith(':')
+        if (!entry.directory || !safeName(entry.name) || storageRoot) {
+            throw ProjectProblem("请选择普通项目目录，不能共享隐藏目录或存储根目录。")
         }
+        if (selectedName != null && selectedName != entry.name) throw ProjectProblem("目录名称已变化，请重新选择。")
+        selectedName = entry.name
+        return entry.name
     }
 
     private fun children(uri: Uri, knownIds: MutableSet<String> = hashSetOf()): List<Entry> {
@@ -72,7 +90,8 @@ internal class PhoneFolder(
         for (part in parts) {
             if (!current.directory) throw IOException()
             current = children(current.uri).singleOrNull { it.name == part } ?: throw FileNotFoundException()
-            if (!visited.add(current.uri)) throw IOException()
+            // A directory alias can also conceal a hidden subtree.
+            if (!visited.add(current.uri) || metadata(current.uri) != current) throw IOException()
         }
         return current
     }
@@ -87,7 +106,21 @@ internal class PhoneFolder(
         val file = resolve(path)
         if (file.directory || (expected != null && file != expected)) throw ProjectProblem("文件已变化，请刷新后重新选择。")
         validate()
-        return resolver.openInputStream(file.uri) ?: throw IOException()
+        val input = resolver.openInputStream(file.uri) ?: throw IOException()
+        val expectedBytes = file.bytes ?: return input
+        return object : FilterInputStream(input) {
+            var remaining = expectedBytes
+            override fun read(bytes: ByteArray, off: Int, len: Int): Int {
+                val count = super.read(bytes, off, len)
+                if ((count < 0 && remaining != 0L) || count > remaining) throw PhoneDocuments.Incomplete()
+                if (count > 0) remaining -= count
+                return count
+            }
+            override fun read(): Int {
+                val one = ByteArray(1)
+                return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 255
+            }
+        }
     }
 
     /** Create only through SAF. Never open an existing path for writing, rename over it,
@@ -107,6 +140,7 @@ internal class PhoneFolder(
         if (known.size >= 4096) throw IOException()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
             name.substringAfterLast('.', "").lowercase(Locale.ROOT)) ?: "application/octet-stream"
+        if (metadata(parent.uri).let { !it.directory || it.name != parent.name }) throw IOException()
         checkWrite()
         val created = DocumentsContract.createDocument(resolver, parent.uri, mime, name) ?: throw IOException()
         checkWrite()
@@ -180,7 +214,7 @@ internal class PhoneFolder(
 
         fun components(path: String): List<String> {
             if (path.isEmpty()) return emptyList()
-            if (path.length > 1024) throw IOException()
+            if (path.length > 1024 || path.toByteArray().size > 1440) throw IOException()
             val parts = path.split('/')
             if (parts.size > 16 || !parts.all(::safeName)) throw IOException()
             return parts
