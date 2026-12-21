@@ -267,6 +267,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     void restoreBeforePublish() {
         synchronized (lock) {
+            if (closed || listenersStarted) return;
             if (guestFd < 0) {
                 setStatus(Status.TRANSPORT_UNAVAILABLE);
                 lock.notifyAll();
@@ -404,7 +405,14 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             if (closed) return;
             HostRoute latest = routeMonitor.snapshot();
             if (!Objects.equals(latest, route)) {
+                // The LAN observer can lag behind this callback. Never carry an
+                // old grant across a default-network switch, even at the same IP.
+                if (route != null && !Objects.equals(route.networkKey(), latest.networkKey())) {
+                    lan.defaultNetworkChanged();
+                }
                 route = latest;
+                attemptCount = 0;
+                if (worker != null) setStatus(Status.STARTING);
                 cancelAttemptLocked(true);
                 lock.notifyAll();
             }
@@ -771,6 +779,18 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         final Thread running;
         synchronized (lock) {
             closed = true;
+            // A stuck helper must not retain user-facing listeners, accepted
+            // clients or LAN power leases while the supervisor awaits a reap.
+            loopbackReadyListener = null;
+            if (listenersStarted) {
+                lan.close();
+                forwarding.close();
+                for (LoopbackEndpointRegistry.EndpointLease lease : ownedEndpoints.values()) {
+                    endpointRegistry.release(lease);
+                }
+                ownedEndpoints.clear();
+                listenersStarted = false;
+            }
             cancelAttemptLocked(true);
             lock.notifyAll();
             running = worker;
@@ -792,13 +812,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     }
 
     private void finishClose() {
-        loopbackReadyListener = null;
-        forwarding.close();
-        lan.close();
-        for (LoopbackEndpointRegistry.EndpointLease lease : ownedEndpoints.values()) {
-            endpointRegistry.release(lease);
-        }
-        ownedEndpoints.clear();
+        // The worker and the joining owner can both reach this point. The
+        // guest descriptor must stay pinned until the pump has finished.
+        if (status == Status.STOPPED) return;
         closeQuietly(guestSocketCloser);
         setStatus(Status.STOPPED);
     }

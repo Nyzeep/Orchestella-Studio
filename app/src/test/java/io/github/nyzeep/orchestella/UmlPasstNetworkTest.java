@@ -497,6 +497,40 @@ public final class UmlPasstNetworkTest {
     }
 
     @Test(timeout = 15000)
+    public void routeChangeAloneRevokesLanButKeepsLocalRulesWhenLanCallbackIsMissed() throws Exception {
+        var routes = new FakeRouteMonitor("first", null);
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            var network = new UmlPasstNetwork(tmp.newFolder("runtime-switched").toPath(),
+                    tmp.newFolder("network-switched").toPath(), "inst-switch", TOKEN,
+                    () -> "/fake/libuml_passt.so", 10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false), routes);
+            try {
+                network.restoreBeforePublish();
+                network.start();
+                assertTrue(network.awaitReady(5000));
+                long previous = network.loopbackEpoch();
+                var local = rule("local", Protocol.TCP, freePort(), 9001, false);
+                network.addRule(local);
+                var lan = rule("lan", Protocol.TCP, freePort(), 9002, true);
+                network.addRule(lan);
+                assertEquals("guest:9002", echoRoundTrip(lan.hostPort(), "hello"));
+                // Simulate only the default-route callback arriving. Two private
+                // networks can assign the same address to the phone.
+                routes.current.set(new UmlPasstNetwork.HostRoute("second", null));
+                routes.callback.run();
+                assertFalse(network.isApplied(lan));
+                assertTrue(routes.lan.unregistered.await(2, TimeUnit.SECONDS));
+                assertTrue(network.awaitReady(5000));
+                assertTrue(network.loopbackEpoch() > previous);
+                assertEquals("guest:9001", echoRoundTrip(local.hostPort(), "hello"));
+                assertThrows(IOException.class, () -> new Socket("127.0.0.1", lan.hostPort()).close());
+            } finally {
+                network.closeAfterGuestExit();
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
     public void invalidRelayTokenFailsAuthAndMarksGuestSetupUnavailable() throws Exception {
         Path runtimeDir = tmp.newFolder("runtime-badauth").toPath();
         Path netRoot = tmp.newFolder("network-badauth").toPath();
@@ -528,6 +562,7 @@ public final class UmlPasstNetworkTest {
             AtomicInteger spawnCount = new AtomicInteger();
             AtomicBoolean failSpawns = new AtomicBoolean(true);
             AtomicBoolean refuseReap = new AtomicBoolean(false);
+            AtomicInteger transportCloses = new AtomicInteger();
 
             UmlPasstNetwork.PasstLauncher launcher = (argv, pidFile) -> {
                 int attempt = spawnCount.incrementAndGet();
@@ -540,7 +575,7 @@ public final class UmlPasstNetworkTest {
             UmlPasstNetwork network = new UmlPasstNetwork(
                     runtimeDir, netRoot, "inst-retry", TOKEN,
                     () -> "/fake/libuml_passt.so",
-                    10, () -> {}, launcher, routes);
+                    10, transportCloses::incrementAndGet, launcher, routes);
             try {
                 network.restoreBeforePublish();
                 network.start();
@@ -556,18 +591,27 @@ public final class UmlPasstNetworkTest {
                 awaitStatus(network, UmlPasstNetwork.Status.NO_IPV4_DNS, 5_000L);
                 assertTrue(spawnCount.get() >= 4);
 
+                var local = rule("retry-local", Protocol.TCP, freePort(), 9001, false);
+                network.addRule(local);
+                var lan = rule("retry-lan", Protocol.TCP, freePort(), 9002, true);
+                network.addRule(lan);
+                assertEquals("guest:9002", echoRoundTrip(lan.hostPort(), "before-stop"));
                 refuseReap.set(true);
                 IllegalStateException unconfirmed = assertThrows(
                         IllegalStateException.class, network::closeAfterGuestExit);
                 assertTrue(unconfirmed.getMessage().contains("unconfirmed"));
+                // A stuck helper keeps its transport reservation, never a user listener.
+                assertEquals(0, transportCloses.get());
+                for (var rule : List.of(local, lan)) {
+                    assertThrows(IOException.class, () -> new Socket("127.0.0.1", rule.hostPort()).close());
+                }
+                assertTrue(routes.lan.unregistered.await(1, TimeUnit.SECONDS));
+                assertFalse(ServerLeaseRegistry.getInstance().hasNetworkServingLease());
             } finally {
                 refuseReap.set(false);
-                try {
-                    network.closeAfterGuestExit();
-                } catch (IllegalStateException ignored) {
-                    // Already closed above if unconfirmed test ran.
-                }
+                network.closeAfterGuestExit();
             }
+            assertEquals(1, transportCloses.get());
         }
     }
 
