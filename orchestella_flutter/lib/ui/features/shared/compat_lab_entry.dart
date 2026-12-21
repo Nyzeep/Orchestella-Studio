@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/services.dart'
     show MethodChannel, MissingPluginException, PlatformException;
 import 'package:material_ui/material_ui.dart';
@@ -29,15 +28,17 @@ class _CompatLabEntryState extends State<CompatLabEntry> {
   @override
   void initState() {
     super.initState();
-    if (kDebugMode) _probe();
+    // Preview also uses a release Flutter engine. The Android host verifies
+    // package identity, build channel and ABI before registering the channel.
+    _probe();
   }
 
   Future<void> _probe() async {
     try {
-      final available = await _channel.invokeMethod<bool>('available');
+      final available = await _channel.invokeMethod<Object?>('available');
       if (mounted && available == true) setState(() => _available = true);
     } on MissingPluginException {
-      // Internal Android builds only.
+      // A formal release has no lightweight Linux channel.
     } on PlatformException {
       // A failed probe must not advertise a working engine.
     }
@@ -69,8 +70,8 @@ class _CompatLabEntryState extends State<CompatLabEntry> {
       context,
       title: '轻量 Linux 使用说明',
       message:
-          '终端共享 Android 内核和应用权限，无法隔离第三方程序。请只运行可信脚本。'
-          '\n\n输入 help 查看命令。试试 echo hi | wc -c，结果应为 3。'
+          '终端共享 Android 内核，仍以应用身份运行。系统调用受限，无法完全隔离第三方程序。仅运行可信脚本。'
+          '\n\n输入 isolation 检查运行限制，输入 help 查看命令。试试 echo hi | wc -c，结果应为 3。'
           '\n\n用 files 交换小文件（最多 64 KiB）。用 projects 提取文件或同步项目'
           '（每个文件最多 4 MiB，合计 8 MiB）。'
           '\n\n所有轻量会话共用 /home。清除应用数据会删除这里的文件，请先导出。',
