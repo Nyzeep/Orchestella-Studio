@@ -30,6 +30,20 @@ class GuestFolderBridgeTest {
         assertArrayEquals(ByteArray(4) { -1 }, output.toByteArray())
     }
 
+    @Test fun cancellingOneReaderDoesNotDrainTheSourceOrEndSharing() {
+        val request = "OEF6 cat YQ==\nOEF6:SKIP\nOEF6 ls \nOEF6:ACK\n"
+        val output = ByteArrayOutputStream()
+        val content = ByteArrayInputStream(ByteArray(3 * 32768))
+        val bridge = GuestFolderBridge(request.byteInputStream(), output) {}
+        // EOF after two well-formed requests ends the test transport.
+        assertThrows(IOException::class.java) {
+            bridge.serve { list, _ -> if (list) "list".byteInputStream() else content }
+        }
+        assertEquals(2 * 32768, content.available())
+        assertEquals(8 + 32768 + 4 + 8 + 4 + 4, output.size())
+        assertEquals("list", output.toByteArray().copyOfRange(output.size() - 8, output.size() - 4).decodeToString())
+    }
+
     @Test fun stoppedSessionCannotWriteTheNextBlock() {
         val input = "OEF6 cat YQ==\nOEF6:ACK\n"
         val output = ByteArrayOutputStream()
@@ -55,6 +69,7 @@ class GuestFolderBridgeTest {
                     bridge.serve { list, path ->
                         when {
                             list && path == "" -> "bin.dat\n".byteInputStream()
+                            path == "large" -> bytes.inputStream()
                             path != "bin.dat" -> throw IOException()
                             reads.incrementAndGet() == 1 -> ByteArrayInputStream(bytes)
                             else -> "new bytes".byteInputStream()
@@ -71,6 +86,9 @@ class GuestFolderBridgeTest {
             assertEquals("bin.dat\n", run(true, "ls").decodeToString())
             assertEquals(0, reads.get())
             assertEquals(0, run(false, "cat", "../outside").size)
+            val early = ProcessBuilder("/usr/bin/python3", "-I", command, "cat", "large").start()
+            early.inputStream.use { assertEquals(0, it.read()) }
+            assertTrue(early.waitFor(5, TimeUnit.SECONDS))
             assertArrayEquals(bytes, run(true, "cat", "bin.dat"))
             assertEquals("new bytes", run(true, "cat", "bin.dat").decodeToString())
             assertEquals(2, reads.get())
