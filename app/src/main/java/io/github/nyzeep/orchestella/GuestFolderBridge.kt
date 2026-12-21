@@ -88,7 +88,11 @@ internal class GuestFolderBridge(
                     out.writeInt(CRC32().apply { update(buf, 0, n) }.value.toInt())
                     out.write(buf, 0, n)
                     out.flush()
-                    if (line(16) != "OEF6:ACK") throw IOException()
+                    when (line(16)) {
+                        "OEF6:ACK" -> Unit
+                        "OEF6:SKIP" -> break // e.g. the Linux reader piped one block to head.
+                        else -> throw IOException()
+                    }
                 }
             }
             out.writeInt(0)
@@ -100,7 +104,8 @@ internal class GuestFolderBridge(
         private val AGENT = """
             import base64,os,select,signal,socket,struct,tempfile,zlib
             client = r'''#!/usr/bin/python3 -I
-            import os,socket,sys,struct
+            import os,signal,socket,sys,struct
+            signal.signal(signal.SIGPIPE,signal.SIG_DFL)
             args=sys.argv[1:]
             if not (args and args[0] in ("ls","cat") and (len(args)==2 or args==["ls"])):
                 sys.exit("usage: phone ls [dir] | phone cat file")
@@ -143,14 +148,16 @@ internal class GuestFolderBridge(
                             header=exact(4)
                             size=struct.unpack("!i",header)[0]
                             if size in (-1,0):
-                                conn.sendall(header)
+                                try: conn.sendall(header)
+                                except OSError: pass
                                 break
                             if not 0<size<=32768: raise ValueError()
                             crc=struct.unpack("!I",exact(4))[0]
                             data=exact(size)
                             if zlib.crc32(data)!=crc: raise ValueError()
-                            conn.sendall(header+data)
-                            print("OEF6:ACK")
+                            try: conn.sendall(header+data)
+                            except OSError: print("OEF6:SKIP")
+                            else: print("OEF6:ACK")
         """.trimIndent()
     }
 }
