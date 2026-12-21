@@ -1,16 +1,15 @@
 #pragma once
+#include <linux/mman.h>
 
 // OCP1 uses the same name and body lengths as OCX1. The body starts with
 // a one-byte count, then (parent u8, leaf length u8, size u32 BE, leaf,
 // bytes) records. Parent 0 is the project, other indices refer to earlier
 // directories. No path supplied by the phone is passed to a syscall.
-#define PROJECT_COUNT 64
+#define PROJECT_COUNT 192
 #define PROJECT_DEPTH 6
 #define PROJECT_LEAF 60
-#define PROJECT_BYTES (3 * 65536u)
 #define PROJECT_DIR 0xffffffffu
-static char project_packet[1 + PROJECT_COUNT * (6 + PROJECT_LEAF) + PROJECT_BYTES];
-static unsigned project_reply_size;
+#define PROJECT_CAP (1 + PROJECT_COUNT * (6 + PROJECT_LEAF) + PROJECT_BYTES)
 
 struct ProjectEntry {
     char name[PROJECT_LEAF + 1];
@@ -39,7 +38,7 @@ static int add_entry(unsigned parent, const char *name, unsigned size, char *dat
         if (tree[i].parent == parent && same_leaf(tree[i].name, name)) return -EINVAL;
     }
     if (size != PROJECT_DIR) {
-        if (size > sizeof(output) || size > PROJECT_BYTES - project_bytes) return -EFBIG;
+        if (size > PROJECT_EACH || size > PROJECT_BYTES - project_bytes) return -EFBIG;
         project_bytes += size;
     }
     struct ProjectEntry *entry = &tree[++project_count];
@@ -53,7 +52,7 @@ static int add_entry(unsigned parent, const char *name, unsigned size, char *dat
     return 0;
 }
 
-static int decode_project(unsigned size) {
+static int decode_project(char *project_packet, unsigned size) {
     if (!size) return -EINVAL;
     unsigned count = (unsigned char)project_packet[0], pos = 1;
     if (count > PROJECT_COUNT) return -EFBIG;
@@ -75,19 +74,9 @@ static int decode_project(unsigned size) {
     return pos == size ? 0 : -EINVAL;
 }
 
-static int same_object(const struct stat *a, const struct stat *b) {
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_mode == b->st_mode;
-}
-
 // A file can be replaced or linked between enumeration and open. Compare
 // the pinned object with the no-follow lookup, then recheck the whole tree
 // after reading. Do not export a partial snapshot on any discrepancy.
-static int unchanged(const struct stat *a, const struct stat *b) {
-    return same_object(a, b) && a->st_nlink == b->st_nlink && a->st_size == b->st_size &&
-        a->st_mtime == b->st_mtime && a->st_mtime_nsec == b->st_mtime_nsec &&
-        a->st_ctime == b->st_ctime && a->st_ctime_nsec == b->st_ctime_nsec;
-}
-
 static int read_entry(int parent, const char *name, const struct stat *before) {
     int is_dir = S_ISDIR(before->st_mode);
     int flags = is_dir ? DIR_FLAGS : O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
@@ -113,7 +102,7 @@ static int read_entry(int parent, const char *name, const struct stat *before) {
     return rc;
 }
 
-static int snapshot_project(int home, const char *root) {
+static int snapshot_project(int home, const char *root, char *project_packet, unsigned *reply_size) {
     int fd = sys(openat, home, root, DIR_FLAGS, 0);
     if (fd < 0) return fd;
     tree[0].dir = fd;
@@ -136,11 +125,11 @@ static int snapshot_project(int home, const char *root) {
             if (!S_ISDIR(st.st_mode)) {
                 rc = check_regular(&st);
                 if (rc) return rc;
-                if (st.st_size < 0 || (unsigned long)st.st_size > sizeof(output)) return -EFBIG;
+                if (st.st_size < 0 || (unsigned long)st.st_size > PROJECT_EACH) return -EFBIG;
                 size = (unsigned)st.st_size;
             }
             unsigned bytes = size == PROJECT_DIR ? 0 : size;
-            if (sizeof(project_packet) - pos < 6u + n + bytes) return -EFBIG;
+            if (PROJECT_CAP - pos < 6u + n + bytes) return -EFBIG;
             rc = add_entry(parent, leaf, size, project_packet + pos + 6 + n);
             if (rc) return rc;
             project_packet[pos++] = (char)parent;
@@ -161,7 +150,7 @@ static int snapshot_project(int home, const char *root) {
         if (rc || !unchanged(&entry->before, &after)) return -ESTALE;
     }
     project_packet[0] = (char)project_count;
-    project_reply_size = pos;
+    *reply_size = pos;
     return 0;
 }
 
@@ -227,7 +216,7 @@ static int publish_project(int home, const char *root) {
     return rc;
 }
 
-static int project_transfer(int home, const char *name, int snapshot) {
+static int project_transfer(int home, const char *name, int snapshot, char *packet, unsigned *reply_size) {
     // Also reject aliases a case-insensitive document provider would merge.
     struct Directory d;
     d.pos = d.count = 0;
@@ -237,7 +226,7 @@ static int project_transfer(int home, const char *name, int snapshot) {
         if (same_leaf(other, name) && (!snapshot || !equal(other, name))) return -EEXIST;
     }
     if (n < 0) return n;
-    return snapshot ? snapshot_project(home, name) : publish_project(home, name);
+    return snapshot ? snapshot_project(home, name, packet, reply_size) : publish_project(home, name);
 }
 
 static int project_status(int rc) {
@@ -253,22 +242,28 @@ static int project_status(int rc) {
     }
 }
 
-static int project_request(int *status) {
+// Keep a single bounded, demand-paged frame per active transfer. No pages
+// survive a request. Never wait for a pipe while holding the workspace lock.
+static int project_request(void) {
     uint32_t fields[2];
     char name[PATH_CAP];
-    if (!read_all((char *)fields, sizeof(fields))) return 0;
+    if (!read_all((char *)fields, sizeof(fields))) return 2;
     unsigned n = __builtin_bswap32(fields[0]), size = __builtin_bswap32(fields[1]);
     int snapshot = size == READ_REQUEST;
-    if (n >= PATH_CAP || (!snapshot && size > sizeof(project_packet))) return 0;
-    if (!read_all(name, n) || (!snapshot && !read_all(project_packet, size))) return 0;
+    if (n >= PATH_CAP || (!snapshot && size > PROJECT_CAP) || !read_all(name, n)) return 2;
     name[n] = 0;
-    *status = 2;
-    if (length(name) != n || !transfer_name(name)) return 1;
-    project_count = project_bytes = project_reply_size = 0;
+    if (!size) return respond(2) ? 0 : 1;
+    unsigned capacity = snapshot ? PROJECT_CAP : size, reply_size = 0;
+    long address = sys6(mmap, 0, capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (address < 0) return 1;
+    char *packet = (char *)address;
+    if (!snapshot && !read_all(packet, size)) return 2; // partial frame ends the session
+    project_count = project_bytes = 0;
     tree[0].depth = 0;
     tree[0].size = PROJECT_DIR;
     tree[0].dir = -1;
-    int rc = snapshot ? 0 : decode_project(size);
+    int rc = length(name) != n || !transfer_name(name) ? -EINVAL : 0;
+    if (!rc && !snapshot) rc = decode_project(packet, size);
     // Exclusive against other projects and against ordinary shared command,
     // editor and OCX1 operations from every other compat session.
     if (!rc) rc = sys(flock, root_fd, LOCK_EX, 0, 0);
@@ -276,12 +271,13 @@ static int project_request(int *status) {
         int home = guest_open("/home", DIRECTORY);
         if (home < 0) rc = home;
         else {
-            rc = project_transfer(home, name, snapshot);
+            rc = project_transfer(home, name, snapshot, packet, &reply_size);
             close_fd(home);
         }
     }
     for (unsigned i = 0; i <= project_count; ++i)
         if (tree[i].dir >= 0) close_fd(tree[i].dir);
-    *status = project_status(rc);
-    return 1;
+    if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) return 1;
+    int sent = respond_bytes(project_status(rc), packet, rc ? 0 : reply_size);
+    return sys(munmap, packet, capacity, 0, 0) || !sent ? 1 : 0;
 }
