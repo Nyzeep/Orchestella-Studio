@@ -54,8 +54,8 @@ echo OE_DOCKER:SETUP
 
     // A named volume can also bind a host directory. Admit no mounts, and
     // encode network names as JSON so they cannot create protocol records.
-    private const val FORMAT = "OE_DOCKER:C {{.Id}} {{.Name}} {{.State.Status}} {{.State.ExitCode}} " +
-        "{{with index .State \"Health\"}}{{.Status}}{{else}}none{{end}} " +
+    private const val HEALTH = "{{with index .State \"Health\"}}{{.Status}}{{else}}none{{end}}"
+    private const val FORMAT = "OE_DOCKER:C {{.Id}} {{.Name}} {{.State.Status}} {{.State.ExitCode}} $HEALTH " +
         "{{if and (eq (index .Config.Labels \"io.orchestella.service\") \"true\") " +
         "(not .HostConfig.Privileged) (not .HostConfig.AutoRemove) (not .HostConfig.PublishAllPorts) " +
         "(not .Mounts) (not .HostConfig.CapAdd) (not .HostConfig.Devices) " +
@@ -80,6 +80,7 @@ echo OE_DOCKER:SETUP
         action: String,
         id: String?,
         current: () -> Boolean,
+        pause: (Long) -> Unit = Thread::sleep,
     ): List<Container> {
         validate(action, id)
         val reader = input.buffered()
@@ -97,7 +98,7 @@ echo OE_DOCKER:SETUP
             error("overflow")
         }
         fun send(command: String) {
-            check(current())
+            check(!Thread.currentThread().isInterrupted && current())
             output.write(command.toByteArray(Charsets.US_ASCII))
             output.flush()
         }
@@ -147,6 +148,24 @@ echo OE_DOCKER:SETUP
         val after = list()
         val observed = after.take(LIMIT).single { it.id == id }
         check(observed.state == if (action == "start") "running" else "exited")
+        if (action != "start" || observed.health != "starting" || !observed.controllable) return after
+
+        // A successful start may precede the first health probe. Stay inside
+        // the channel's interruptible deadline and inspect only this full ID.
+        // A slow probe stays "starting". Never replay the state change.
+        repeat(2) {
+            check(current())
+            pause(2_000L)
+            send("d container inspect --format 'OE_DOCKER:H {{.Id}} {{.State.Status}} $HEALTH' " +
+                "${observed.id} && echo OE_DOCKER:END || exit 1\n")
+            val fields = line().split(' ')
+            check(fields.size == 4 && fields[0] == "OE_DOCKER:H" && fields[1] == observed.id &&
+                fields[2] == "running" && fields[3] in health && fields[3] != "none")
+            check(line() == "OE_DOCKER:END" && current())
+            if (fields[3] != "starting") {
+                return after.map { if (it.id == observed.id) it.copy(health = fields[3]) else it }
+            }
+        }
         return after
     }
 
