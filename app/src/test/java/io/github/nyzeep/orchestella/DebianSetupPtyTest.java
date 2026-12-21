@@ -5,28 +5,37 @@ import static org.junit.Assert.*;
 import static org.junit.Assume.assumeTrue;
 
 import java.io.File;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-/** Real login PTY and POSIX shell. The fixture has no system package manager or VM privileges. */
+/** Real guest mux, forkpty, shell and Python. Stub package operations in an unprivileged fixture. */
 public class DebianSetupPtyTest {
     @Rule public TemporaryFolder temp = new TemporaryFolder();
+    private Process server;
+    private TerminalPtyHub hub;
 
     private File file(String name) { return new File(temp.getRoot(), name); }
 
     @Before public void fixture() throws Exception {
-        assumeTrue(new File("/usr/bin/script").canExecute() && new File("/bin/bash").canExecute()
+        assumeTrue(new File("/usr/bin/cc").canExecute() && new File("/bin/bash").canExecute()
                 && new File("/usr/bin/python3").canExecute() && !"root".equals(System.getProperty("user.name")));
+        Path source = Path.of("guest-assets/agent/terminal-pty.c");
+        if (!Files.isRegularFile(source)) source = Path.of("..").resolve(source);
+        assumeTrue(Files.isRegularFile(source));
         Files.writeString(file("os-release").toPath(), "ID=debian\nVERSION_ID=\"13\"\n");
         Files.writeString(file("state").toPath(), "runtime=uml\nstatus=ready\n");
         Files.writeString(file("comm").toPath(), "systemd\n");
@@ -34,26 +43,49 @@ public class DebianSetupPtyTest {
                 #!/bin/sh
                 case " $* " in
                   *" --print-uris "*) echo "'https://example.invalid/archive' git.deb 1234 checksum";;
-                  *" update "*) touch updated;;
+                  *" update "*) test ! -f offline && touch updated;;
                   *" install git ") test -f updated && touch installed;;
                   *) exit 1;;
                 esac
                 """);
         assumeTrue(file("apt-fixture").setExecutable(true) && file("apt-fixture").canExecute());
+        String mux = file("test-mux").getAbsolutePath();
+        assertEquals(0, new ProcessBuilder("/usr/bin/cc", "-DPTY_TEST", source.toString(), "-o",
+                mux, "-lutil").inheritIO().start().waitFor());
+        ProcessBuilder builder = new ProcessBuilder(mux).directory(temp.getRoot());
+        builder.environment().clear();
+        builder.environment().put("HOME", temp.getRoot().toString());
+        builder.environment().put("PATH", "/usr/bin:/bin");
+        server = builder.start();
+        hub = new TerminalPtyHub(server.getInputStream(), server.getOutputStream(), server.getOutputStream());
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (!hub.available() && System.nanoTime() < until) Thread.sleep(5);
+        assertTrue(hub.available());
+    }
+
+    @After public void closeMux() throws Exception {
+        if (hub != null) hub.close();
+        if (server != null && !server.waitFor(3, TimeUnit.SECONDS)) server.destroyForcibly();
     }
 
     private class Guest implements AutoCloseable {
-        final Process shell;
+        final ExecutionSession port;
         final DebianSetup setup;
+        int outstanding;
 
-        Guest() throws IOException {
-            ProcessBuilder builder = new ProcessBuilder("/usr/bin/script", "-qefc",
-                    "/bin/bash --norc --noprofile -i", "/dev/null").directory(temp.getRoot());
-            builder.environment().put("SHELL", "/bin/sh");
-            shell = builder.start();
-            setup = new DebianSetup(shell.getInputStream(), new OutputStream() {
+        Guest() throws Exception {
+            port = hub.open(132, 32);
+            setup = new DebianSetup(new FilterInputStream(port.terminalOutput()) {
+                @Override public int read(byte[] b, int off, int n) throws IOException {
+                    int count = super.read(b, off, n);
+                    if (count > 0) outstanding = 0;
+                    return count;
+                }
+            }, new OutputStream() {
                 @Override public void write(int b) { throw new AssertionError(); }
                 @Override public void write(byte[] b) throws IOException {
+                    outstanding += b.length;
+                    assertTrue("no unacknowledged UML burst above 2 KiB", outstanding <= 2048);
                     String stage = new String(b, US_ASCII)
                             .replace("cd / ||", "cd . ||")
                             .replace("/etc/os-release", "os-release")
@@ -65,19 +97,16 @@ public class DebianSetupPtyTest {
                             .replace("apt-get", "./apt-fixture")
                             .replace("probe git --version", "probe test -f installed")
                             .replace("probe editor", "probe true");
-                    shell.getOutputStream().write(stage.getBytes(US_ASCII));
-                    shell.getOutputStream().flush();
+                    port.terminalInput().write(stage.getBytes(US_ASCII));
                 }
             }, () -> true);
         }
 
-        @Override public void close() throws Exception {
-            shell.destroy();
-            if (!shell.waitFor(3, TimeUnit.SECONDS)) shell.destroyForcibly();
-        }
+        @Override public void close() { port.close(); }
     }
 
     @Test(timeout = 20000) public void probesInstallsRechecksAndReusesTheResult() throws Exception {
+        assumeTrue(new File("/usr/bin/git").canExecute());
         assumeTrue(new ProcessBuilder("/usr/bin/python3", "-ISB", "-c", "import ensurepip; ensurepip.version()")
                 .start().waitFor() == 0);
         DebianSetup.Report plan;
@@ -87,6 +116,13 @@ public class DebianSetupPtyTest {
             assertEquals(1234, plan.downloadBytes);
             assertFalse(file("updated").exists());
         }
+        Files.createFile(file("offline").toPath());
+        try (Guest guest = new Guest()) {
+            var interrupted = assertThrows(DebianSetup.Problem.class, () -> guest.setup.install(plan));
+            assertTrue(interrupted.getMessage().contains("网络"));
+            assertFalse(file("installed").exists());
+        }
+        Files.delete(file("offline").toPath());
         try (Guest guest = new Guest()) {
             assertTrue(guest.setup.install(plan).missing.isEmpty());
         }
@@ -94,6 +130,21 @@ public class DebianSetupPtyTest {
         try (Guest guest = new Guest()) {
             assertTrue(guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT).missing.isEmpty());
         }
+    }
+
+    @Test(timeout = 15000) public void rejectsOtherLinuxImagesAndOtherRuntimeMarkers() throws Exception {
+        Files.writeString(file("os-release").toPath(), "ID=debian\nVERSION_ID=\"12\"\n");
+        try (Guest guest = new Guest()) {
+            var issue = assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.SERVER));
+            assertTrue(issue.getMessage().contains("Debian 13"));
+        }
+        Files.writeString(file("os-release").toPath(), "ID=debian\nVERSION_ID=13\n");
+        Files.writeString(file("state").toPath(), "runtime=qemu\nstatus=ready\n");
+        try (Guest guest = new Guest()) {
+            var issue = assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT));
+            assertTrue(issue.getMessage().contains("基础系统"));
+        }
+        assertFalse(file("updated").exists());
     }
 
     @Test(timeout = 20000) public void refusesUnsignedSourceOverridesBeforeRefresh() throws Exception {
@@ -115,26 +166,71 @@ public class DebianSetupPtyTest {
         } catch (IOException busy) {
             assumeTrue("loopback test port unavailable", false);
         }
-        byte[] original = ProjectTemplates.INSTANCE.available(false).stream()
-                .filter(t -> t.getName().equals("notes-api")).findFirst().orElseThrow()
-                .getFiles().get("server.py");
+        ProjectTemplate notes = ProjectTemplates.INSTANCE.available(false).stream()
+                .filter(t -> t.getName().equals("notes-api")).findFirst().orElseThrow();
+        byte[] original = notes.getFiles().get("server.py");
         String name = "notes-api-af0012";
-        File directory = temp.newFolder("mnt", "exchange", name);
+        Path mount = temp.newFolder("mnt").toPath();
+        Files.setPosixFilePermissions(mount, PosixFilePermissions.fromString("rwx------"));
+        File directory = mount.resolve("exchange").resolve(name).toFile();
         File source = new File(directory, "server.py");
-        Files.write(source.toPath(), original);
+        ExecutionSession transfer = hub.openTransfer(132, 32);
+        try {
+            OutputStream toGuest = new OutputStream() {
+                boolean bootstrap = true;
+                @Override public void write(int b) { throw new AssertionError(); }
+                @Override public void write(byte[] b, int off, int len) throws IOException {
+                    if (bootstrap) {
+                        String prepare = new String(b, off, len, US_ASCII);
+                        assertTrue(prepare.contains(" /mnt "));
+                        transfer.terminalInput().write(prepare.replace(" /mnt ", " ./mnt ").getBytes(US_ASCII));
+                        bootstrap = false;
+                    } else transfer.terminalInput().write(b, off, len);
+                }
+            };
+            new TerminalProjectProtocol(transfer.terminalOutput(), toGuest, () -> true, true)
+                    .publish(name, notes.getFiles());
+        } finally { transfer.close(); }
+        assertFalse(new File(directory, "notes.sqlite3").exists());
         try (Guest guest = new Guest()) {
             guest.setup.startNotes(name, original);
             try (Guest monitor = new Guest()) {
                 assertEquals(DebianSetup.Api.UP, monitor.setup.inspect(DebianSetup.Profile.SERVER).api);
             }
+            checkNotebook(directory, true);
             assertTrue(new File(directory, "notes.sqlite3").isFile());
             guest.setup.stopNotes();
         }
         assertThrows(IOException.class, () -> new Socket("127.0.0.1", 8001).close());
+        try (Guest guest = new Guest()) {
+            guest.setup.startNotes(name, original);
+            checkNotebook(directory, false);
+            // Abrupt terminal teardown must release the child listener too.
+        }
+        try (Guest monitor = new Guest()) {
+            assertEquals(DebianSetup.Api.CLOSED, monitor.setup.inspect(DebianSetup.Profile.SERVER).api);
+        }
+        Path link = Files.createSymbolicLink(directory.toPath().resolve("notes.sqlite3-wal"), file("outside").toPath());
+        try (Guest guest = new Guest()) {
+            assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original));
+        }
+        assertFalse(file("outside").exists());
+        Files.delete(link);
         Files.writeString(source.toPath(), "open('changed','w').close()");
         try (Guest guest = new Guest()) {
             assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original));
         }
         assertFalse(new File(directory, "changed").exists());
+    }
+
+    private void checkNotebook(File directory, boolean write) throws Exception {
+        ProcessBuilder check = new ProcessBuilder("/usr/bin/python3", "-ISB", "check.py", "8001").directory(directory);
+        if (write) check.command().add("example");
+        Process process = check.start();
+        try {
+            assertTrue(process.waitFor(5, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue());
+            assertTrue(new String(process.getInputStream().readAllBytes(), US_ASCII).contains("SQLite OK | recent: 1"));
+        } finally { process.destroyForcibly(); }
     }
 }

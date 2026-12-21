@@ -63,7 +63,7 @@ internal class DebianWorkspace(
 
     private fun confirmCheck(target: TerminalProjectTarget, profile: Profile) {
         val detail = if (profile == Profile.DEVELOPMENT) {
-            "检查 Git、Python 3、venv、pip 和终端编辑器。已有 Vim 或 nano 时会继续使用。"
+            "检查 Git、Python 3、venv 和终端编辑器。工具齐全时会在临时目录试建 Git 仓库并运行虚拟环境，完成后清理。"
         } else {
             "检查 Python 3、SQLite、curl、ss 和服务状态。向实例内 127.0.0.1:8001 发送一次 GET /health。不会启动服务或开放端口。"
         }
@@ -87,7 +87,7 @@ internal class DebianWorkspace(
         val server = state.profile == Profile.SERVER
         val detail = buildString {
             val labels = if (server) listOf("Python 3 与 SQLite", "curl", "ss")
-                else listOf("Git", "Python 3", "venv 与 pip", "nano 或 Vim")
+                else listOf("Git", "Python 3", "venv 与 ensurepip", "nano 或 Vim")
             val ready = labels.filterIndexed { i, _ -> state.profile.packages[i] !in state.missing }
             if (ready.isNotEmpty()) append("可用工具  " + ready.joinToString("、"))
             if (state.missing.isNotEmpty()) append("\n待安装  " + state.missing.joinToString("、"))
@@ -102,7 +102,7 @@ internal class DebianWorkspace(
                 append("\nDocker " + unit(state.dockerActive) + " · ssh.service " + unit(state.sshActive))
                 append("\n局域网接入状态以实例详情为准。")
             } else if (state.missing.isEmpty()) {
-                append("\n\n可新建项目，进入目录后用 python3 -m venv .venv 创建虚拟环境。")
+                append("\n\n临时 Git 仓库和虚拟环境已验证。可在交换目录外运行 python3 -m venv ~/myenv，方便单独同步项目源码。")
             }
         }.trim()
         val actions = mutableListOf<Pair<String, () -> Unit>>()
