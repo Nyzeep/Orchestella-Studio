@@ -72,6 +72,8 @@ typedef struct MockHostState {
     bool            fail_next_reset_fences;
     bool            corrupt_hostfs_read;
     bool            kill_on_next_submit;
+    atomic_bool     timeline_wait_started;
+    uint64_t        timeline_value;
     uint32_t        last_submit_wait_count;
     uint32_t        last_comp_present_wait_count;
     uint32_t        next_comp_slot;
@@ -382,6 +384,28 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
             rb_u32(resp, 999u);
             return VK_NOT_READY;
         }
+        return VK_SUCCESS;
+
+    case OP_WAIT_SEMAPHORES: {
+        (void)rr_u64(&r);
+        (void)rr_u32(&r);
+        assert(rr_u32(&r) == 1);
+        uint64_t timeout = rr_u64(&r);
+        (void)rr_u64(&r);
+        uint64_t value = rr_u64(&r);
+        assert(!r.err);
+        if (m->timeline_value >= value) return VK_SUCCESS;
+        if (timeout) {
+            atomic_store(&m->timeline_wait_started, true);
+            assert(timeout <= 500000000u);
+            usleep((useconds_t)(timeout / 1000));
+        }
+        return VK_TIMEOUT;
+    }
+    case OP_SIGNAL_SEMAPHORE:
+        (void)rr_u64(&r);
+        (void)rr_u64(&r);
+        m->timeline_value = rr_u64(&r);
         return VK_SUCCESS;
 
     case OP_ENUMERATE_PHYSICAL_DEVICES:
@@ -1657,6 +1681,46 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
     printf("PASS test_hostfs_bulk_transfer_and_device_lost\n");
 }
 
+typedef struct {
+    MockHostState *mock;
+    VkDevice device;
+    VkSemaphore semaphore;
+    PFN_vkSignalSemaphore signal;
+} TimelineWorker;
+
+static void *signal_during_wait(void *arg) {
+    TimelineWorker *worker = arg;
+    while (!atomic_load(&worker->mock->timeline_wait_started)) usleep(100);
+    VkSemaphoreSignalInfo si = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+                                 .semaphore = worker->semaphore, .value = 1};
+    assert(worker->signal(worker->device, &si) == VK_SUCCESS);
+    return NULL;
+}
+
+static void test_concurrent_timeline_signal(MockHostState *mock, VkDevice dev, PFN_vkGetDeviceProcAddr get) {
+    PFN_vkCreateSemaphore create = (PFN_vkCreateSemaphore)get(dev, "vkCreateSemaphore");
+    PFN_vkDestroySemaphore destroy = (PFN_vkDestroySemaphore)get(dev, "vkDestroySemaphore");
+    PFN_vkWaitSemaphores wait = (PFN_vkWaitSemaphores)get(dev, "vkWaitSemaphores");
+    TimelineWorker worker = {.mock = mock, .device = dev,
+                             .signal = (PFN_vkSignalSemaphore)get(dev, "vkSignalSemaphore")};
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    assert(create(dev, &ci, NULL, &worker.semaphore) == VK_SUCCESS);
+    uint64_t value = 1;
+    VkSemaphoreWaitInfo wi = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1,
+                              .pSemaphores = &worker.semaphore, .pValues = &value};
+    assert(wait(dev, &wi, 0) == VK_TIMEOUT);
+    assert(!atomic_load(&mock->timeline_wait_started));
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, signal_during_wait, &worker) == 0);
+    assert(wait(dev, &wi, 500000000u) == VK_SUCCESS);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(wait(dev, &wi, UINT64_MAX) == VK_SUCCESS);
+    destroy(dev, worker.semaphore, NULL);
+    puts("PASS test_concurrent_timeline_signal");
+}
+
 static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     MockHostState mock;
     mock_host_start(&mock, false, NULL);
@@ -1763,6 +1827,8 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     assert(fn_fl(dev, 1u, &mmr) == VK_SUCCESS);
     assert(fn_wf(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
     assert(mock.seen_mem_write == 2u);
+
+    test_concurrent_timeline_signal(&mock, dev, fn_gdpa);
 
     /* Destroy/Free queued and flushed on DeviceWaitIdle / DestroyDevice */
     fn_um(dev, mem);
