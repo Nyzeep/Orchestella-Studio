@@ -72,11 +72,11 @@ public final class VirtualKeyBarTest {
         keyBar.pressModifier(ModifierKey.CTRL);
         assertTrue(keyBar.pressWindowShortcut(VirtualKeyBar.WindowShortcut.LEFT));
         assertEquals(4, channel.events.size());
-        assertEquals(125, ((KeyEvent) channel.events.get(0)).keyCode());
+        assertEquals(126, ((KeyEvent) channel.events.get(0)).keyCode());
         assertEquals(KeyEvent.KEY_LEFT, ((KeyEvent) channel.events.get(1)).keyCode());
         assertEquals(KeyEvent.MOD_SUPER, ((KeyEvent) channel.events.get(1)).modifiers());
         assertEquals(KeyEvent.KEY_LEFT, ((KeyEvent) channel.events.get(2)).keyCode());
-        assertEquals(125, ((KeyEvent) channel.events.get(3)).keyCode());
+        assertEquals(126, ((KeyEvent) channel.events.get(3)).keyCode());
         assertEquals(0, ((KeyEvent) channel.events.get(3)).modifiers());
         for (int i = 0; i < 4; i++) assertEquals(i < 2, ((KeyEvent) channel.events.get(i)).isPressed());
         assertTrue(keyBar.pressWindowShortcut(VirtualKeyBar.WindowShortcut.NEXT));

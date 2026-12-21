@@ -98,7 +98,9 @@ public final class VirtualKeyBar {
         DisplayChannel target = channel;
         if (target == null || !target.isConnected()) return false;
         boolean next = shortcut == WindowShortcut.NEXT;
-        int modifier = next ? KeyEvent.KEY_LEFTALT : 125; // KEY_LEFTMETA
+        // The supplied labwc profile binds Super_L alone to ShowMenu. Super_R
+        // carries the same Mod4 mask without consuming the chord on key-down.
+        int modifier = next ? KeyEvent.KEY_LEFTALT : 126; // KEY_RIGHTMETA
         int mask = next ? KeyEvent.MOD_ALT : KeyEvent.MOD_SUPER;
         if (!target.sendInputEvent(KeyEvent.press(modifier, mask, System.nanoTime()))) return false;
         boolean sent = target.sendInputEvent(KeyEvent.press(shortcut.key, mask, System.nanoTime()));

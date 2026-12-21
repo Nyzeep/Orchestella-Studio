@@ -638,6 +638,17 @@ public class DesktopActivity extends ComponentActivity
         options.put("恢复详情", this::showDesktopStatus);
         options.put("刷新 / 重连", this::requestRecovery);
         options.put("窗口快捷键", this::showWindowLayout);
+        if (observedDisplayChannel instanceof UmlDisplaySession display && display.offersLayerBlend()) {
+            boolean enable = !display.layerBlendActive();
+            options.put(enable ? "试用 Vulkan 透明混合" : "恢复 Pixman 透明混合", () -> {
+                if (!desktopForeground || observedDisplayChannel != display || !display.offersLayerBlend()) return;
+                boolean accepted = display.requestLayerBlend(enable);
+                String text = !accepted ? "通道不可用，继续使用 Pixman"
+                        : enable ? "已请求透明混合。跨系统传输可能较慢，实际采用次数见状态栏。"
+                        : "已恢复 Pixman，应用仍可使用 Vulkan";
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+            });
+        }
         if (pill.singleTarget)
             options.put("屏幕键盘", () -> inputController.virtualKeyBar().toggleSoftKeyboard());
         else options.put("虚拟按键", this::showGuestKeys);

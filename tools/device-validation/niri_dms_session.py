@@ -89,7 +89,12 @@ def configured(env, prefix, native, qt_gl=False):
         env.pop("QT_QUICK_BACKEND", None)
         env["QSG_RHI_BACKEND"] = "opengl"
     if not native:
-        env.update(LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2")
+        # A foot launched by labwc may inherit a physical-device-only Zink
+        # selection. Keep that setting in the parent, not in this software child.
+        for key in ("MESA_LOADER_DRIVER_OVERRIDE", "VK_ICD_FILENAMES", "VK_DRIVER_FILES",
+                    "MESA_VK_DEVICE_SELECT", "ZINK_DESCRIPTORS"):
+            env.pop(key, None)
+        env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", LP_NUM_THREADS="2")
     if prefix:
         prefix = prefix.resolve(strict=True)
         if ":" in str(prefix)[len(prefix.drive):] or not prefix.is_dir():

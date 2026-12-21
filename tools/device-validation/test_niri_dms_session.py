@@ -19,12 +19,17 @@ class NestedDesktopTest(unittest.TestCase):
 
     def test_private_wayland_environment(self):
         parent = dict(WAYLAND_DISPLAY="wayland-0", PATH="/usr/bin", WAYLAND_SOCKET="4",
+                      GALLIUM_DRIVER="zink", MESA_LOADER_DRIVER_OVERRIDE="zink", VK_ICD_FILENAMES="host",
                       NIRI_SOCKET="old", DISPLAY=":0", XAUTHORITY="old", WAYLAND_DEBUG="1")
         env = session.configured(parent, None, False)
         self.assertEqual(env["OE_PARENT"], "wayland-0")
         self.assertEqual(env["QT_QPA_PLATFORM"], "wayland")
         self.assertEqual(env["QT_QUICK_BACKEND"], "software")
         self.assertEqual(env["LIBGL_ALWAYS_SOFTWARE"], "1")
+        self.assertEqual(env["GALLIUM_DRIVER"], "llvmpipe")
+        self.assertNotIn("MESA_LOADER_DRIVER_OVERRIDE", env)
+        self.assertNotIn("VK_ICD_FILENAMES", env)
+        self.assertEqual(session.configured(parent, None, True)["GALLIUM_DRIVER"], "zink")
         self.assertNotIn("LIBGL_ALWAYS_SOFTWARE", session.configured(parent, None, True))
         gl = session.configured(parent, None, False, True)
         self.assertNotIn("QT_QUICK_BACKEND", gl)
