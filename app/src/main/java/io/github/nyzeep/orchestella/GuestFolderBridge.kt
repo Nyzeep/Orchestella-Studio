@@ -5,6 +5,7 @@ import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.zip.CRC32
@@ -27,7 +28,9 @@ internal class GuestFolderBridge(
             "import sys,tty,hashlib;tty.setraw(0);print(\"\\nOEF6:\"+\"BOOT\");" +
             "exec(\"def exact(n):\\n b=bytearray()\\n while len(b)<n:\\n  p=sys.stdin.buffer.read(n-len(b))" +
             "\\n  if not p: raise EOFError\\n  b+=p\\n return bytes(b)\");" +
-            "s=exact(${bytes.size});hashlib.sha256(s).hexdigest()==\"$digest\" or sys.exit(1);exec(s)'\r"
+            "n=${bytes.size};s=bytearray();more=\"OEF6:MORE\";" +
+            "exec(\"while len(s)<n:\\n if s: print(more)\\n s+=exact(min($FRAME,n-len(s)))\");" +
+            "hashlib.sha256(s).hexdigest()==\"$digest\" or sys.exit(1);exec(s)'\r"
         check()
         out.write(cmd.toByteArray(Charsets.US_ASCII))
         out.flush()
@@ -38,9 +41,15 @@ internal class GuestFolderBridge(
             if (line == "OEF6:BOOT") break
             if (budget <= 0) throw IOException()
         }
-        check()
-        out.write(bytes)
-        out.flush()
+        // The UML secondary serial line can stop delivering input if its 4 KiB
+        // receive ring throttles, even if the entire previous write was received.
+        // Wait for the remote consumer during bootstrap as well as for file data.
+        for (offset in bytes.indices step FRAME) {
+            check()
+            if (offset > 0 && line(16) != "OEF6:MORE") throw IOException()
+            out.write(bytes, offset, minOf(FRAME, bytes.size - offset))
+            out.flush()
+        }
         val path = line(96).removePrefix("OEF6:")
         if (!path.matches(Regex("/tmp/oe-[a-z0-9_]{8}/phone"))) throw IOException()
         return path
@@ -60,7 +69,8 @@ internal class GuestFolderBridge(
 
     /** One block in flight bounds memory even when a Linux reader is paused. */
     fun serve(open: (Boolean, String) -> InputStream) {
-        val buf = ByteArray(32768)
+        val buf = ByteArray(FRAME)
+        val header = ByteBuffer.wrap(buf)
         while (true) {
             check()
             val request = line(8192).split(' ', limit = 3)
@@ -80,13 +90,13 @@ internal class GuestFolderBridge(
             source.use {
                 while (true) {
                     check()
-                    val n = it.read(buf)
+                    val n = it.read(buf, HEADER, BODY)
                     check()
                     if (n < 0) break
                     if (n == 0) throw IOException()
-                    out.writeInt(n)
-                    out.writeInt(CRC32().apply { update(buf, 0, n) }.value.toInt())
-                    out.write(buf, 0, n)
+                    header.putInt(0, n)
+                    header.putInt(4, CRC32().apply { update(buf, HEADER, n) }.value.toInt())
+                    out.write(buf, 0, HEADER + n)
                     out.flush()
                     when (line(16)) {
                         "OEF6:ACK" -> Unit
@@ -101,6 +111,9 @@ internal class GuestFolderBridge(
     }
 
     companion object {
+        internal const val FRAME = 2048
+        private const val HEADER = 8
+        internal const val BODY = FRAME - HEADER
         private val AGENT = """
             import base64,os,select,signal,socket,struct,tempfile,zlib
             client = r'''#!/usr/bin/python3 -I
@@ -118,7 +131,7 @@ internal class GuestFolderBridge(
                     while True:
                         size=struct.unpack("!i",f.read(4))[0]
                         if size==0: break
-                        if not 0<size<=32768: sys.exit("unavailable file or directory")
+                        if not 0<size<=$BODY: sys.exit("unavailable file or directory")
                         payload=f.read(size)
                         if len(payload)!=size: sys.exit("incomplete data")
                         sys.stdout.buffer.write(payload)
@@ -151,7 +164,7 @@ internal class GuestFolderBridge(
                                 try: conn.sendall(header)
                                 except OSError: pass
                                 break
-                            if not 0<size<=32768: raise ValueError()
+                            if not 0<size<=$BODY: raise ValueError()
                             crc=struct.unpack("!I",exact(4))[0]
                             data=exact(size)
                             if zlib.crc32(data)!=crc: raise ValueError()
