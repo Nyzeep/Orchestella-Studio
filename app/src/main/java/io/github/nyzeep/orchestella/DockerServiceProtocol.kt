@@ -74,6 +74,8 @@ echo OE_DOCKER:SETUP
             (action == "start" || action == "stop") && id != null && idPattern.matches(id))
     }
 
+    // W04ServiceContinuity also drives this production protocol from Java.
+    @JvmOverloads
     fun exchange(
         input: InputStream,
         output: OutputStream,
