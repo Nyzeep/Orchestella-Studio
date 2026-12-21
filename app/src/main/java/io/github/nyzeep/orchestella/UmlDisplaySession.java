@@ -62,6 +62,9 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     private volatile HostCompositorBridge hostCompositorBridge;
     private volatile DesktopLayerBlend desktopBlend;
     private boolean desktopGpuEnabled;
+    // Independent of client Vulkan. The round trip can cost more than a local
+    // Pixman OVER, so do not allocate the extra queue without a session opt-in.
+    private boolean layerBlendRequested;
     private volatile FrameData latestFrame;
     private volatile long shmDimensions;
     private volatile String expectedGeneration;
@@ -732,12 +735,31 @@ public final class UmlDisplaySession implements DisplayChannel, DisplayControl {
     synchronized void setDesktopGpuEnabled(boolean enabled) {
         desktopGpuEnabled = enabled;
         if (enabled) startDesktopBlendLocked();
-        else stopDesktopBlendLocked();
+        else {
+            layerBlendRequested = false;
+            stopDesktopBlendLocked();
+        }
+    }
+
+    synchronized boolean offersLayerBlend() {
+        return !closed && desktopGpuEnabled && isShmActive() && layersConnector != null
+                && HostCompositorBridge.isNativeAvailable();
+    }
+
+    synchronized boolean layerBlendActive() {
+        return layerBlendRequested && desktopBlend != null && desktopBlend.live();
+    }
+
+    synchronized boolean requestLayerBlend(boolean enabled) {
+        if (enabled && !offersLayerBlend()) return false;
+        layerBlendRequested = enabled;
+        if (!enabled || (desktopBlend != null && !desktopBlend.live())) stopDesktopBlendLocked();
+        if (enabled) startDesktopBlendLocked();
+        return !enabled || layerBlendActive();
     }
 
     private void startDesktopBlendLocked() {
-        if (closed || !desktopGpuEnabled || desktopBlend != null || !isShmActive() || layersConnector == null
-                || !HostCompositorBridge.isNativeAvailable()) return;
+        if (!layerBlendRequested || desktopBlend != null || !offersLayerBlend()) return;
         DesktopLayerBlend blend = new DesktopLayerBlend();
         desktopBlend = blend;
         blend.start(layersConnector, layersToken);

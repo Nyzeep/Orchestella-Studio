@@ -880,6 +880,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         require(check.completed() && check.exitCode() == 0, "desktop_blend_no_drm_socket");
         String panel = check.output().trim();
         if (!Set.of("night", "day", "classic").contains(panel)) panel = "unknown";
+        require(!display.layerBlendActive(), "desktop_blend_unexpected_default");
+        require(display.requestLayerBlend(true), "desktop_blend_opt_in");
         DesktopLayerBlend blend = display.desktopBlend();
         require(blend != null, "desktop_blend_worker_missing");
         await(() -> "ready".equals(blend.stage()) || !blend.live(), 8000, "desktop_blend_handshake");
@@ -904,10 +906,11 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 .put("acked_compute_ns", after.computeNs() - before.computeNs())
                 .put("acked_first_byte_to_ack_ns", after.exchangeNs() - before.exchangeNs());
         stage = "desktop_blend_fallback";
-        blend.close();
+        require(display.requestLayerBlend(false), "desktop_blend_opt_out");
         long stoppedAt = blend.applied();
         JSONObject fallback = measureDesktopTerminal(terminal);
-        require(display.isShmActive() && display.desktopBlend() == blend && display.desktopVulkanBlends() == 0
+        require(display.isShmActive() && display.desktopBlend() == null && !display.layerBlendActive()
+                && display.desktopVulkanBlends() == 0
                 && blend.applied() == stoppedAt
                 && session.getGpuDaemonPid() > 0, "desktop_blend_fallback");
         requireWaylandOnly();
