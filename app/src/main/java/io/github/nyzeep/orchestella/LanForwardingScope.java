@@ -110,15 +110,7 @@ final class LanForwardingScope {
                 Grant grant = new Grant(link);
                 current = grant;
                 grant.observer = monitor.observe(next -> {
-                    if (grant.matches(next)) return;
-                    // Stop admitting peers immediately. Unbinding can wait for a guest
-                    // handshake or gateway response, so keep it off Android's callback thread.
-                    grant.revoked = true;
-                    CLEANUP.execute(() -> {
-                        synchronized (engineLock) {
-                            revoke(grant);
-                        }
-                    });
+                    if (!grant.matches(next)) invalidate(grant);
                 });
                 if (grant.observer == null || !grant.matches(monitor.current())) {
                     throw new IOException("网络已变化，请重新确认局域网转发");
@@ -129,6 +121,22 @@ final class LanForwardingScope {
             if (current != null) revoke(current);
             throw new IOException("无法确认局域网状态，请检查网络权限", unavailable);
         }
+    }
+
+    /** The owning engine has independently observed a different default network. */
+    void defaultNetworkChanged() {
+        if (current != null) invalidate(current);
+    }
+
+    private void invalidate(Grant grant) {
+        // Stop admitting peers immediately. Unbinding can wait for a guest
+        // handshake or gateway response, so keep it off Android's callback thread.
+        grant.revoked = true;
+        CLEANUP.execute(() -> {
+            synchronized (engineLock) {
+                revoke(grant);
+            }
+        });
     }
 
     private void revoke(Grant grant) {
