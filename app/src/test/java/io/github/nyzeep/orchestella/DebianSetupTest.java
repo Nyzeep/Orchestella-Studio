@@ -133,4 +133,10 @@ public class DebianSetupTest {
                 () -> guest("").startNotes("notes-api-000000", new byte[0]));
         assertTrue(problem.getMessage().contains("8001"));
     }
+
+    @Test public void backupCannotSelectArbitraryGuestPaths() {
+        assertThrows(DebianSetup.Problem.class, () -> guest("").backupNotes("../source", "notes-backup-abcdef"));
+        assertThrows(DebianSetup.Problem.class, () -> guest("").backupNotes("notes-api-ab1234", "../other"));
+        assertEquals(0, sent.size());
+    }
 }

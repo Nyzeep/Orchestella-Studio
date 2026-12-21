@@ -207,6 +207,22 @@ public class DebianSetupPtyTest {
             }
             checkNotebook(directory, true);
             assertTrue(new File(directory, "notes.sqlite3").isFile());
+            String backup = "notes-backup-abc123";
+            try (Guest copy = new Guest()) {
+                assertEquals(1, copy.setup.backupNotes(name, backup));
+            }
+            var savedDb = directory.toPath().resolveSibling(backup).resolve("notes.sqlite3");
+            assertTrue(Files.isRegularFile(savedDb));
+            var verify = new ProcessBuilder("/usr/bin/python3", "-ISB", "-c",
+                    "import sqlite3,sys; db=sqlite3.connect(sys.argv[1]); "
+                            + "assert db.execute('SELECT body FROM notes').fetchall()==[('example',)]",
+                    savedDb.toString()).start();
+            assertTrue(verify.waitFor(4, TimeUnit.SECONDS));
+            assertEquals(0, verify.exitValue());
+            try (Guest copy = new Guest()) {
+                assertThrows(DebianSetup.Problem.class, () -> copy.setup.backupNotes(name, backup));
+            }
+            checkNotebook(directory, false);
             guest.setup.stopNotes();
         }
         assertThrows(IOException.class, () -> new Socket("127.0.0.1", 8001).close());
@@ -263,6 +279,44 @@ public class DebianSetupPtyTest {
             assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original));
         }
         assertFalse(new File(directory, "changed").exists());
+    }
+
+    @Test(timeout = 15000) public void onlineBackupIncludesCommittedWalPagesOnly() throws Exception {
+        var folder = temp.newFolder("mnt", "exchange", "notes-api-abc987");
+        Process writer = new ProcessBuilder("/usr/bin/python3", "-ISBu", "-c", """
+                import sqlite3, sys
+                db = sqlite3.connect("notes.sqlite3")
+                assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+                db.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT NOT NULL)")
+                db.execute("INSERT INTO notes(body) VALUES ('committed')")
+                db.commit()
+                db.execute("INSERT INTO notes(body) VALUES ('writing')")
+                print("ready")
+                sys.stdin.readline()
+                """).directory(folder).start();
+        try {
+            assertEquals('r', writer.getInputStream().read());
+            try (Guest guest = new Guest()) {
+                assertEquals(1, guest.setup.backupNotes(folder.getName(), "notes-backup-abcd99"));
+            }
+            var snapshot = folder.toPath().resolveSibling("notes-backup-abcd99").resolve("notes.sqlite3");
+            var read = new ProcessBuilder("/usr/bin/python3", "-ISB", "-c",
+                    "import sqlite3,sys; db=sqlite3.connect('file:'+sys.argv[1]+'?immutable=1',uri=True); "
+                            + "assert db.execute('SELECT body FROM notes').fetchall()==[('committed',)]",
+                    snapshot.toString()).start();
+            assertTrue(read.waitFor(4, TimeUnit.SECONDS));
+            assertEquals(0, read.exitValue());
+            var link = folder.toPath().resolveSibling("notes-backup-abc123");
+            Files.createSymbolicLink(link, folder.toPath());
+            try (Guest guest = new Guest()) {
+                assertThrows(DebianSetup.Problem.class,
+                        () -> guest.setup.backupNotes(folder.getName(), link.getFileName().toString()));
+            }
+            assertTrue(Files.isSymbolicLink(link));
+        } finally {
+            writer.getOutputStream().close();
+            if (!writer.waitFor(2, TimeUnit.SECONDS)) writer.destroyForcibly();
+        }
     }
 
     private void checkNotebook(File directory, boolean write) throws Exception {

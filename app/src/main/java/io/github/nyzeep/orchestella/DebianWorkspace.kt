@@ -40,6 +40,7 @@ internal class DebianWorkspace(
     private val projects: () -> ProjectLinks,
     private val templates: (TerminalProjectTarget) -> Unit,
     private val newNotes: (TerminalProjectTarget) -> Unit,
+    private val backupNotes: (TerminalProjectTarget, String) -> Unit,
 ) : DefaultLifecycleObserver {
     private class Demo(val generation: String, val name: String, val port: ExecutionSession, val run: String) {
         val started = SystemClock.elapsedRealtime()
@@ -94,6 +95,11 @@ internal class DebianWorkspace(
             interruptedGeneration = demo.generation
             if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) expireReport()
         }
+    }
+
+    fun manages(target: TerminalProjectTarget, name: String): Boolean {
+        val demo = running ?: return false
+        return target.bound.generation == demo.generation && name == demo.name
     }
 
     private fun expireReport() {
@@ -192,6 +198,9 @@ internal class DebianWorkspace(
         }
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (demo != null) {
+            if (state.serving(demo.run)) actions.add("备份便签数据库" to {
+                if (current(target)) backupNotes(target, demo.name)
+            })
             actions.add("停止本页便签服务" to { stop(target, demo) })
         } else if (state.canStartNotes()) {
             if (last != null) {
