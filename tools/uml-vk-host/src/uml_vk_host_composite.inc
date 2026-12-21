@@ -52,7 +52,7 @@ typedef struct {
 typedef struct {
     bool     active;
     uint64_t surface_id;
-    uint64_t dev_id;
+    HostDevice *owner; /* Distinct even when per-connection handle numbers match. */
     uint64_t generation;
     uint32_t width;
     uint32_t height;
@@ -248,7 +248,7 @@ static void comp_destroy_surface_slots(HostCompositeTable *tbl, HostDevice *hd, 
     }
     surf->active = false;
     surf->surface_id = 0u;
-    surf->dev_id = 0u;
+    surf->owner = NULL;
     surf->retired_mask_pending = 0u;
     if (destroyed_id != 0u) {
         comp_notify_surface_destroyed_locked(tbl, destroyed_id, destroyed_gen);
@@ -259,7 +259,7 @@ static void comp_destroy_device_surfaces(HostCompositeTable *tbl, HostDevice *hd
     if (!tbl || !hd) return;
     pthread_mutex_lock(&tbl->lock);
     for (uint32_t i = 0u; i < VKREM_COMP_MAX_SURFACES; ++i) {
-        if (tbl->surfaces[i].active && tbl->surfaces[i].dev_id == hd->id) {
+        if (tbl->surfaces[i].active && tbl->surfaces[i].owner == hd) {
             comp_destroy_surface_slots(tbl, hd, &tbl->surfaces[i]);
         }
     }
@@ -338,7 +338,7 @@ static void comp_disconnect_locked(HostCompositeTable *tbl) {
 }
 
 static CompSurface *comp_find_or_alloc_surface_locked(HostCompositeTable *tbl, uint64_t surface_id,
-                                                      uint64_t dev_id, bool create_if_missing) {
+                                                      HostDevice *owner, bool create_if_missing) {
     CompSurface *free_slot = NULL;
     for (uint32_t i = 0u; i < VKREM_COMP_MAX_SURFACES; ++i) {
         if (tbl->surfaces[i].active && tbl->surfaces[i].surface_id == surface_id) {
@@ -352,7 +352,7 @@ static CompSurface *comp_find_or_alloc_surface_locked(HostCompositeTable *tbl, u
     memset(free_slot, 0, sizeof(*free_slot));
     free_slot->active = true;
     free_slot->surface_id = surface_id;
-    free_slot->dev_id = dev_id;
+    free_slot->owner = owner;
     uint64_t gen = tbl->next_surface_gen++;
     if (gen == 0u) {
         gen = tbl->next_surface_gen++;
@@ -422,7 +422,7 @@ static void comp_poll_retire_acks_locked(HostCompositeTable *tbl) {
             continue;
         }
 
-        CompSurface *surf = comp_find_or_alloc_surface_locked(tbl, msg.surface_id, 0u, false);
+        CompSurface *surf = comp_find_or_alloc_surface_locked(tbl, msg.surface_id, NULL, false);
         if (!surf || msg.generation != surf->generation) {
             if (retire_fd >= 0) close(retire_fd);
             continue;
@@ -501,14 +501,14 @@ static uint32_t comp_pick_slot_ex_locked(HostCompositeTable *tbl, HostSession *s
     const int64_t budget_ms = 50;
     int64_t deadline_ms = 0;
     uint64_t expected_sid = surf->surface_id;
-    uint64_t expected_dev_id = surf->dev_id;
+    HostDevice *expected_owner = surf->owner;
     uint64_t expected_surf_gen = surf->generation;
     if (out_dropped_lock) *out_dropped_lock = false;
 
     for (;;) {
         if ((hd && hd->destroying) ||
             !surf->active || surf->surface_id != expected_sid ||
-            surf->dev_id != expected_dev_id || surf->generation != expected_surf_gen) {
+            surf->owner != expected_owner || surf->generation != expected_surf_gen) {
             return UINT32_MAX;
         }
         comp_poll_retire_acks_locked(tbl);
@@ -636,7 +636,7 @@ static uint32_t comp_pick_slot_ex_locked(HostCompositeTable *tbl, HostSession *s
 
         if ((hd && hd->destroying) ||
             !surf->active || surf->surface_id != expected_sid ||
-            surf->dev_id != expected_dev_id || surf->generation != expected_surf_gen ||
+            surf->owner != expected_owner || surf->generation != expected_surf_gen ||
             !tbl->connected || tbl->sock_fd < 0) {
             return UINT32_MAX;
         }
@@ -920,8 +920,8 @@ static VkResult comp_handle_surface_ctrl(HostSession *s, RemReader *r, RemBuf *r
 
     pthread_mutex_lock(&g_comp_table.lock);
     if (ctrl_op == VKREM_COMP_CTRL_DESTROY) {
-        CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, surface_id, hd->id, false);
-        if (surf && surf->dev_id == hd->id) {
+        CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, surface_id, hd, false);
+        if (surf && surf->owner == hd) {
             comp_destroy_surface_slots(&g_comp_table, hd, surf);
         }
         pthread_mutex_unlock(&g_comp_table.lock);
@@ -932,19 +932,19 @@ static VkResult comp_handle_surface_ctrl(HostSession *s, RemReader *r, RemBuf *r
         pthread_mutex_unlock(&g_comp_table.lock);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, surface_id, hd->id, true);
+    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, surface_id, hd, true);
     if (!surf) {
         pthread_mutex_unlock(&g_comp_table.lock);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    if (surf->dev_id != hd->id) {
+    if (surf->owner != hd) {
         pthread_mutex_unlock(&g_comp_table.lock);
         return VK_ERROR_UNKNOWN;
     }
     if (surf->width != width || surf->height != height || surf->format != format) {
         if (surf->width != 0u || surf->height != 0u || surf->format != 0u) {
             comp_wait_surface_presents_locked(&g_comp_table, surf);
-            if (!surf->active || surf->surface_id != surface_id || surf->dev_id != hd->id) {
+            if (!surf->active || surf->surface_id != surface_id || surf->owner != hd) {
                 pthread_mutex_unlock(&g_comp_table.lock);
                 return VK_ERROR_UNKNOWN;
             }
@@ -1096,14 +1096,14 @@ static VkResult comp_handle_queue_present(HostSession *s, RemReader *r, RemBuf *
         pthread_mutex_unlock(&g_comp_table.lock);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, surface_id, hd->id, true);
-    if (!surf || surf->dev_id != hd->id) {
+    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, surface_id, hd, true);
+    if (!surf || surf->owner != hd) {
         pthread_mutex_unlock(&g_comp_table.lock);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (surf->width != meta.width || surf->height != meta.height || surf->format != (uint32_t)meta.format) {
         comp_wait_surface_presents_locked(&g_comp_table, surf);
-        if (!surf->active || surf->surface_id != surface_id || surf->dev_id != hd->id) {
+        if (!surf->active || surf->surface_id != surface_id || surf->owner != hd) {
             pthread_mutex_unlock(&g_comp_table.lock);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -1123,7 +1123,7 @@ static VkResult comp_handle_queue_present(HostSession *s, RemReader *r, RemBuf *
     if (slot_idx >= VKREM_COMP_SLOTS_PER_SURFACE ||
         hd->destroying ||
         !surf->active || surf->surface_id != surface_id ||
-        surf->dev_id != hd->id || surf->generation != expected_gen) {
+        surf->owner != hd || surf->generation != expected_gen) {
         bool still_connected = g_comp_table.connected && g_comp_table.sock_fd >= 0;
         pthread_mutex_unlock(&g_comp_table.lock);
         return (still_connected && !hd->destroying) ? VK_NOT_READY : VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1222,7 +1222,7 @@ static VkResult comp_handle_queue_present(HostSession *s, RemReader *r, RemBuf *
      * can never deadlock waiting on slot_drain_cond. */
     pthread_mutex_lock(&g_comp_table.lock);
     if (submit_ok && surf->active && surf->surface_id == surface_id &&
-        surf->dev_id == hd->id && surf->generation == expected_gen) {
+        surf->owner == hd && surf->generation == expected_gen) {
         sl->foreign_owned = true;
     }
     if (surf->in_flight_presents > 0u) {
@@ -1240,7 +1240,7 @@ static VkResult comp_handle_queue_present(HostSession *s, RemReader *r, RemBuf *
 
     pthread_mutex_lock(&g_comp_table.lock);
     bool slot_valid = (surf->active && surf->surface_id == surface_id &&
-                       surf->dev_id == hd->id && surf->generation == expected_gen &&
+                       surf->owner == hd && surf->generation == expected_gen &&
                        sl->ahb != NULL);
     if (vr != VK_SUCCESS || !slot_valid || !g_comp_table.connected || g_comp_table.sock_fd < 0) {
         if (slot_valid) {

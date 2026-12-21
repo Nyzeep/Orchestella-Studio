@@ -167,7 +167,8 @@ static bool icd_connect(IcdInstance *inst) {
         snprintf(inst->hostfs_dir, sizeof(inst->hostfs_dir), "%s", cfg.hostfs_dir);
     }
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    /* Niri spawns clients after opening EGL. Never pass them its live RPC connection. */
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));

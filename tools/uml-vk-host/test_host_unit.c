@@ -571,6 +571,66 @@ static void append_batch_op(RemBuf *batch, uint32_t op, uint32_t flags, const Re
     }
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL make_test_instance(const VkInstanceCreateInfo *ci,
+        const VkAllocationCallbacks *allocator, VkInstance *instance) {
+    (void)ci; (void)allocator;
+    *instance = (VkInstance)malloc(1);
+    return *instance ? VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+static VKAPI_ATTR void VKAPI_CALL free_test_instance(VkInstance instance, const VkAllocationCallbacks *allocator) {
+    (void)allocator;
+    free(instance);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL test_instance_proc(VkInstance instance, const char *name) {
+    (void)instance;
+    return strcmp(name, "vkDestroyInstance") == 0 ? (PFN_vkVoidFunction)free_test_instance : NULL;
+}
+
+static void test_concurrent_icd_connections(void) {
+    /* Exercise the actual authentication and dispatch loop, with only the
+     * platform Vulkan loader replaced. Simulate Niri and its Qt shell. */
+    CHECK(uml_vk_quota_init(&g_quota, &g_quota_cfg));
+    g_vkCreateInstance = make_test_instance;
+    g_vkGetInstanceProcAddr = test_instance_proc;
+    int clients[2];
+    for (uintptr_t i = 0; i < 2; ++i) {
+        int pair[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        clients[i] = pair[0];
+        g_clients[i] = (ClientSlot){ .active = true, .fd = pair[1] };
+        CHECK(pthread_create(&g_clients[i].tid, NULL, client_thread, (void *)i) == 0);
+        VkRemAuthReq auth = {.magic = VKREM_MAGIC, .version = VKREM_PROTO_VERSION};
+        memcpy(auth.token, g_auth_token, VKREM_TOKEN_HEX_LEN);
+        VkRemAuthResp ack;
+        CHECK(sock_send_all(clients[i], &auth, sizeof(auth)));
+        CHECK(sock_recv_all(clients[i], &ack, sizeof(ack)) && ack.status == VKREM_AUTH_OK);
+        uint32_t payload[] = {VK_API_VERSION_1_1, 0};
+        VkRemReqHdr create = {.opcode = OP_CREATE_INSTANCE, .payload_len = sizeof(payload)};
+        CHECK(sock_send_all(clients[i], &create, sizeof(create)));
+        CHECK(sock_send_all(clients[i], payload, sizeof(payload)));
+        VkRemRespHdr reply = {0};
+        CHECK(sock_recv_all(clients[i], &reply, sizeof(reply)));
+        CHECK(reply.vk_result == VK_SUCCESS && reply.payload_len == sizeof(uint64_t));
+        uint64_t instance;
+        if (reply.payload_len == sizeof(instance))
+            CHECK(sock_recv_all(clients[i], &instance, sizeof(instance)) && instance);
+        CHECK(uml_vk_quota_handle_count(&g_quota) == i + 1u);
+    }
+    /* A disconnected client releases only its own instance and handle. */
+    for (unsigned i = 0; i < 2; ++i) {
+        close(clients[i]);
+        CHECK(pthread_join(g_clients[i].tid, NULL) == 0);
+        g_clients[i] = (ClientSlot){.fd = -1};
+        CHECK(uml_vk_quota_handle_count(&g_quota) == 1u - i);
+    }
+    g_vkCreateInstance = NULL;
+    g_vkGetInstanceProcAddr = NULL;
+    uml_vk_quota_destroy(&g_quota);
+    printf("PASS test_concurrent_icd_connections\n");
+}
+
 static void test_host_batch_rpc_dispatch(void) {
     UmlVkQuotaConfig cfg = {
         .quota_bytes = 64u * 1024u * 1024u,
@@ -815,6 +875,21 @@ static void test_host_composite_table_and_retire_state_machine(void) {
     rr_init(&rr, resp.data, resp.len);
     CHECK(rr_u64(&rr) == 1u);
 
+    /* Handle numbers repeat in independent ICD connections. A second device
+     * with the same numeric ID must not change or tear down the first layer. */
+    HostSession other = {0};
+    pthread_mutex_init(&other.lock, NULL);
+    CHECK(uml_vk_ht_init(&other.ht, 1024u));
+    HostDevice peer = {0};
+    peer.id = uml_vk_ht_insert(&other.ht, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)&peer, &peer);
+    CHECK(peer.id == hd1->id);
+    pthread_mutex_lock(&other.lock);
+    CHECK(handle_rpc(&other, OP_COMPOSITOR_SURFACE_CTRL, 0u, req.data, req.len, &resp, &rflags)
+          == VK_ERROR_UNKNOWN);
+    pthread_mutex_unlock(&other.lock);
+    uml_vk_ht_destroy(&other.ht);
+    pthread_mutex_destroy(&other.lock);
+
     /* Cross-device surface_id collision rejected */
     rb_reset(&req); rb_reset(&resp);
     rb_u64(&req, hd2->id); rb_u64(&req, 42u); rb_u32(&req, VKREM_COMP_CTRL_UPDATE);
@@ -857,7 +932,7 @@ static void test_host_composite_table_and_retire_state_machine(void) {
     pthread_mutex_lock(&g_comp_table.lock);
     g_comp_table.sock_fd = sv[0];
     g_comp_table.connected = true;
-    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, 42u, hd1->id, false);
+    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, 42u, hd1, false);
     CHECK(surf != NULL && surf->alpha_milli == 800u && surf->generation == 2u);
     for (uint32_t i = 0u; i < VKREM_COMP_SLOTS_PER_SURFACE; ++i) {
         uint32_t slot = comp_pick_slot_locked(&g_comp_table, surf);
@@ -1204,7 +1279,7 @@ static void test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll(
     pthread_mutex_lock(&g_comp_table.lock);
     g_comp_table.sock_fd = sv[0];
     g_comp_table.connected = true;
-    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, 77u, hd->id, true);
+    CompSurface *surf = comp_find_or_alloc_surface_locked(&g_comp_table, 77u, hd, true);
     CHECK(surf != NULL);
     surf->width = 64u;
     surf->height = 64u;
@@ -1304,7 +1379,7 @@ static void test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll(
     /* Verify monotonic surface generation across destroy+recreate (never reuses 1u) */
     uint64_t gen_before = surf->generation;
     comp_destroy_surface_slots(&g_comp_table, hd, surf);
-    CompSurface *recreated = comp_find_or_alloc_surface_locked(&g_comp_table, 77u, hd->id, true);
+    CompSurface *recreated = comp_find_or_alloc_surface_locked(&g_comp_table, 77u, hd, true);
     CHECK(recreated != NULL && recreated->generation > gen_before);
     surf = recreated;
     surf->width = 64u;
@@ -1416,6 +1491,7 @@ int main(void) {
     test_proto_buffers_overflow_and_ct_eq();
     test_probe_classification();
     test_spirv_pack_fragment_inputs();
+    test_concurrent_icd_connections();
     test_host_batch_rpc_dispatch();
     test_host_composite_table_and_retire_state_machine();
     test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll();
