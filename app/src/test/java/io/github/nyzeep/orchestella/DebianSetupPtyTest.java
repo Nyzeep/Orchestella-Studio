@@ -30,16 +30,20 @@ public class DebianSetupPtyTest {
 
     private File file(String name) { return new File(temp.getRoot(), name); }
 
+    private static void writeFixture(Path target, String value) throws IOException {
+        Files.write(target, value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
     @Before public void fixture() throws Exception {
         assumeTrue(new File("/usr/bin/cc").canExecute() && new File("/bin/bash").canExecute()
                 && new File("/usr/bin/python3").canExecute() && !"root".equals(System.getProperty("user.name")));
         Path source = Path.of("guest-assets/agent/terminal-pty.c");
         if (!Files.isRegularFile(source)) source = Path.of("..").resolve(source);
         assumeTrue(Files.isRegularFile(source));
-        Files.writeString(file("os-release").toPath(), "ID=debian\nVERSION_ID=\"13\"\n");
-        Files.writeString(file("state").toPath(), "runtime=uml\nstatus=ready\n");
-        Files.writeString(file("comm").toPath(), "systemd\n");
-        Files.writeString(file("apt-fixture").toPath(), """
+        writeFixture(file("os-release").toPath(), "ID=debian\nVERSION_ID=\"13\"\n");
+        writeFixture(file("state").toPath(), "runtime=uml\nstatus=ready\n");
+        writeFixture(file("comm").toPath(), "systemd\n");
+        writeFixture(file("apt-fixture").toPath(), """
                 #!/bin/sh
                 case " $* " in
                   *" --print-uris "*) echo "'https://example.invalid/archive' git.deb 1234 checksum";;
@@ -133,13 +137,13 @@ public class DebianSetupPtyTest {
     }
 
     @Test(timeout = 15000) public void rejectsOtherLinuxImagesAndOtherRuntimeMarkers() throws Exception {
-        Files.writeString(file("os-release").toPath(), "ID=debian\nVERSION_ID=\"12\"\n");
+        writeFixture(file("os-release").toPath(), "ID=debian\nVERSION_ID=\"12\"\n");
         try (Guest guest = new Guest()) {
             var issue = assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.SERVER));
             assertTrue(issue.getMessage().contains("Debian 13"));
         }
-        Files.writeString(file("os-release").toPath(), "ID=debian\nVERSION_ID=13\n");
-        Files.writeString(file("state").toPath(), "runtime=qemu\nstatus=ready\n");
+        writeFixture(file("os-release").toPath(), "ID=debian\nVERSION_ID=13\n");
+        writeFixture(file("state").toPath(), "runtime=qemu\nstatus=ready\n");
         try (Guest guest = new Guest()) {
             var issue = assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT));
             assertTrue(issue.getMessage().contains("基础系统"));
@@ -148,7 +152,7 @@ public class DebianSetupPtyTest {
     }
 
     @Test(timeout = 20000) public void refusesUnsignedSourceOverridesBeforeRefresh() throws Exception {
-        Files.writeString(file("sources.list").toPath(), "deb [trusted=yes] https://example.invalid stable main\n");
+        writeFixture(file("sources.list").toPath(), "deb [trusted=yes] https://example.invalid stable main\n");
         DebianSetup.Report plan;
         try (Guest guest = new Guest()) {
             plan = guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT);
@@ -216,7 +220,7 @@ public class DebianSetupPtyTest {
         }
         assertFalse(file("outside").exists());
         Files.delete(link);
-        Files.writeString(source.toPath(), "open('changed','w').close()");
+        writeFixture(source.toPath(), "open('changed','w').close()");
         try (Guest guest = new Guest()) {
             assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original));
         }
