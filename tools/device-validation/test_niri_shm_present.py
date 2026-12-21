@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline EGL integration test with a private Wayland socket pair.
+
+Linux, Mesa, libwayland and a host-architecture build of libniri_shm.so required.
+Run build_niri_shm_present.sh --test. Only known test colors
+are read from this test's own memfds. No display, VM or Android device needed.
+"""
+import array
+import ctypes as c
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import niri_dms_session as session
+
+
+def draw():
+    """Load the same platform and damage entrypoints used by Smithay."""
+    ptr, uint, integer = c.c_void_p, c.c_uint, c.c_int
+    wl = c.CDLL("libwayland-client.so.0")
+    wl.wl_display_connect_to_fd.restype = ptr
+    display = wl.wl_display_connect_to_fd(int(os.environ.pop("WAYLAND_SOCKET")))
+    marshal = wl.wl_proxy_marshal_flags
+    marshal.argtypes = [ptr, uint, ptr, uint, uint]
+    marshal.restype = ptr
+
+    def interface(name):
+        return c.addressof(c.c_byte.in_dll(wl, name + "_interface"))
+
+    registry = marshal(display, 1, interface("wl_registry"), 1, 0, None)
+    compositor = marshal(registry, 0, interface("wl_compositor"), 1, 0, 1, b"wl_compositor", 1, None)
+    surface = marshal(compositor, 0, interface("wl_surface"), 1, 0, None)
+    get = c.CDLL("libEGL.so.1").eglGetProcAddress
+    get.restype = ptr
+    get.argtypes = [c.c_char_p]
+
+    def proc(name, result, *args):
+        address = get(name.encode("ascii"))
+        if not address:
+            raise RuntimeError(name)
+        return c.CFUNCTYPE(result, *args)(address)
+
+    egl = proc("eglGetPlatformDisplayEXT", ptr, uint, ptr, ptr)(0x31D8, display, None)
+    assert egl and proc("eglInitialize", uint, ptr, ptr, ptr)(egl, None, None)
+    config, count = ptr(), integer()
+    attrs = (integer * 13)(0x3033, 4, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3040, 64, 0x3038)
+    assert proc("eglChooseConfig", uint, ptr, ptr, ptr, integer, ptr)(egl, attrs, c.byref(config), 1, c.byref(count))
+    assert count.value == 1
+    ctx = proc("eglCreateContext", ptr, ptr, ptr, ptr, ptr)(egl, config, None, (integer * 3)(0x3098, 3, 0x3038))
+    wegl = c.CDLL("libwayland-egl.so.1")
+    wegl.wl_egl_window_create.restype = ptr
+    window = wegl.wl_egl_window_create(ptr(surface), 128, 96)
+    target = proc("eglCreatePlatformWindowSurfaceEXT", ptr, ptr, ptr, ptr, ptr)(egl, config, window, None)
+    current = proc("eglMakeCurrent", uint, ptr, ptr, ptr, ptr)
+    swap = proc("eglSwapBuffersWithDamageKHR", uint, ptr, ptr, ptr, integer)
+    clear_color = proc("glClearColor", None, *([c.c_float] * 4))
+    clear = proc("glClear", None, uint)
+    store = proc("glPixelStorei", None, uint, integer)
+    query = proc("glGetIntegerv", None, uint, ptr)
+    assert ctx, "no GLES 3 context"
+    assert window, "no Wayland EGL window"
+    assert target, "no EGL surface"
+    for i in range(5):
+        if i == 2:
+            wegl.wl_egl_window_resize(ptr(window), 192, 96, 0, 0)
+        assert current(egl, target, target, ctx)
+        clear_color(i % 2, 1 - i % 2, 0, 1)
+        clear(0x4000)
+        if i == 4:
+            # A blue rectangle in the top left checks vertical orientation.
+            proc("glEnable", None, uint)(0x0C11)
+            proc("glScissor", None, *([integer] * 4))(0, 80, 16, 16)
+            clear_color(0, 0, 1, 1)
+            clear(0x4000)
+        store(0x0D02, 256)  # GL_PACK_ROW_LENGTH must survive the readback.
+        assert swap(egl, target, (integer * 4)(0, 0, 128 if i < 2 else 192, 96), 1)
+        row_length = integer()
+        query(0x0D02, c.byref(row_length))
+        assert row_length.value == 256
+    current(egl, None, None, None)
+    proc("eglDestroySurface", uint, ptr, ptr)(egl, target)
+    wegl.wl_egl_window_destroy(ptr(window))
+    proc("eglDestroyContext", uint, ptr, ptr)(egl, ctx)
+    proc("eglTerminate", uint, ptr)(egl)
+
+
+def receive_frames(peer):
+    """Minimal compositor for the test child. Only two globals are available."""
+    objects = {1: "wl_display"}
+    pending, pools, buffers = {}, {}, {}
+    fds, frames = [], []
+    target = None
+    data = b""
+
+    def event(obj, op, body):
+        peer.sendall(struct.pack("=II", obj, (len(body) + 8) << 16 | op) + body)
+
+    try:
+        while True:
+            chunk, ancillary, _, _ = peer.recvmsg(65536, 256)
+            if not chunk:
+                break
+            for level, kind, payload in ancillary:
+                assert level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS
+                fds.extend(array.array("i", payload))
+            data += chunk
+            while len(data) >= 8:
+                obj, header = struct.unpack_from("=II", data)
+                size, op = header >> 16, header & 65535
+                assert 8 <= size <= 65536
+                if len(data) < size:
+                    break
+                body, data = data[8:size], data[size:]
+                name = objects.get(obj)
+                arg = struct.unpack_from("=I", body)[0] if body else 0
+                if name == "wl_display" and op == 1:
+                    objects[arg] = "wl_registry"
+                    for index, tag in enumerate((b"wl_compositor\0", b"wl_shm\0"), 1):
+                        event(arg, 0, struct.pack("=II", index, len(tag)) + tag.ljust((len(tag) + 3) & ~3, b"\0")
+                              + struct.pack("=I", 1))
+                elif (name == "wl_display" and op == 0) or (name == "wl_surface" and op == 3):
+                    event(arg, 0, struct.pack("=I", 1))
+                    event(1, 1, body)
+                elif name == "wl_registry":
+                    new_id = struct.unpack_from("=I", body, len(body) - 4)[0]
+                    objects[new_id] = {1: "wl_compositor", 2: "wl_shm"}[arg]
+                    if arg == 2:
+                        for fmt in (0, 1):
+                            event(new_id, 0, struct.pack("=I", fmt))
+                elif name == "wl_compositor" and op == 0:
+                    objects[arg] = "wl_surface"
+                    target = target or arg
+                elif name == "wl_shm" and op == 0:
+                    objects[arg] = "wl_shm_pool"
+                    pools[arg] = fds.pop(0)
+                elif name == "wl_shm_pool" and op == 0:
+                    buf, off, w, h, stride, fmt = struct.unpack("=IIIIII", body)
+                    assert w in (128, 192) and h == 96 and fmt in (0, 1)
+                    objects[buf] = "wl_buffer"
+                    buffers[buf] = (os.dup(pools[obj]), off + 8 * stride + 32, w)
+                elif name == "wl_surface" and op == 1:
+                    pending[obj] = arg
+                elif name == "wl_surface" and op == 6 and obj in pending:
+                    buf = pending.pop(obj)
+                    if obj == target:
+                        fd, offset, width = buffers[buf]
+                        frames.append((width, os.pread(fd, 3, offset)))
+                    event(buf, 0, b"")
+                elif (name == "wl_shm_pool" and op == 1) or (name == "wl_buffer" and op == 0):
+                    os.close(pools.pop(obj) if name == "wl_shm_pool" else buffers.pop(obj)[0])
+                    del objects[obj]
+                    event(1, 1, struct.pack("=I", obj))
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        for fd in fds + list(pools.values()) + [b[0] for b in buffers.values()]:
+            os.close(fd)
+    return frames
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("NIRI_SHM_TEST_LIBRARY"),
+                     "set NIRI_SHM_TEST_LIBRARY to a native test build")
+class WindowTest(unittest.TestCase):
+    def test_real_gles_swaps_reach_the_original_wayland_surface(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            (folder / "niri").symlink_to(sys.executable)
+            cmd = session.compositor_command(folder, {"PATH": root}, Path(os.environ["NIRI_SHM_TEST_LIBRARY"]))
+            env = dict(os.environ, XDG_RUNTIME_DIR=root, LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="zink",
+                       MESA_LOADER_DRIVER_OVERRIDE="swrast", MESA_SHADER_CACHE_DISABLE="true")
+            env.pop("DISPLAY", None)
+            env.pop("WAYLAND_DISPLAY", None)
+            peer, client = socket.socketpair()
+            with peer, client:
+                peer.settimeout(10)
+                env["WAYLAND_SOCKET"] = str(client.fileno())
+                with subprocess.Popen([*cmd, "-B", __file__, "--draw"], env=env, pass_fds=[client.fileno()]) as proc:
+                    client.close()
+                    try:
+                        frames = receive_frames(peer)
+                        self.assertEqual(proc.wait(timeout=5), 0)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            self.assertEqual([color for _, color in frames], [b"\0\xff\0", b"\0\0\xff"] * 2 + [b"\xff\0\0"])
+            self.assertEqual((frames[0][0], frames[-1][0]), (128, 192))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--draw"]:
+        draw()
+    else:
+        unittest.main()

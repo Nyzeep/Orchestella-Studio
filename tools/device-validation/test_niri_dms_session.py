@@ -122,6 +122,25 @@ class NestedDesktopTest(unittest.TestCase):
         self.assertIn(history, captured.getvalue())
         self.assertNotIn("private", captured.getvalue())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "private glibc search path")
+    def test_readback_is_scoped_to_the_selected_niri_binary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            library = root / "libniri_shm.so"
+            library.touch()
+            niri = root / "niri"
+            niri.touch(mode=0o700)
+            env = {"PATH": str(root), "LD_LIBRARY_PATH": "/usr/lib"}
+            cmd = session.compositor_command(root, env, library)
+            self.assertEqual(cmd[-1], str(niri))
+            self.assertEqual(cmd[1], "--library-path")
+            self.assertEqual(cmd[2], f"{root}/present:/usr/lib")
+            self.assertEqual((root / "present" / "libEGL.so.1").resolve(), library)
+            self.assertEqual((root / "present" / "libwayland-egl.so.1").resolve(), library)
+            self.assertEqual(env, {"PATH": str(root), "LD_LIBRARY_PATH": "/usr/lib"})
+            self.assertEqual(session.compositor_command(root, env, None), ["niri"])
+            self.assertTrue(session.RECEIPT.fullmatch("[uml-vk] presenter=readback"))
+
     def test_zink_virtual_name_alone_cannot_distinguish_lavapipe_beyond_the_bridge(self):
         summary = ("GPU0:\n\tdeviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n"
                    "\tdeviceName         = Orchestella Virtual Vulkan GPU (Host NDK)\n")
@@ -233,6 +252,14 @@ class NestedDesktopTest(unittest.TestCase):
             self.assertIn("Niri=Zink", session.driver_status(trace, folder, False, require_device=True))
             trace += "\n[uml-vk] wayland=mixed"
             self.assertIn("Wayland buffer=mixed", session.driver_status(trace, folder, False))
+            # The optional presenter's owned Winit surface takes precedence
+            # over the real EGL swap on its private, roleless surface.
+            actual = trace + "\n[uml-vk] presenter=readback\n[uml-vk] presenter=flat"
+            self.assertIn("Wayland buffer=flat", session.driver_status(actual, folder, False))
+            self.assertIn("Wayland buffer=mixed", session.driver_status(
+                actual + "\n[uml-vk] presenter=mixed", folder, False))
+            with self.assertRaises(ValueError):
+                session.driver_status(actual + "\n[uml-vk] presenter=failed", folder, False)
             with self.assertRaises(ValueError):
                 session.driver_status(trace + "\n[uml-vk] wayland=failed", folder, True)
 

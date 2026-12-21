@@ -8,6 +8,8 @@ Use --fit to request fullscreen via wlrctl when there was no prior niri window.
 Use --driver for Niri on the managed UML Vulkan bridge. The optional vulkaninfo
 tool also checks the physical device before launch.
 Add --qt-gl to try Zink in DMS too. Use --qt-gl alone for CPU rendering.
+For black Mesa wl_shm windows, --driver --readback ./libniri_shm.so uses
+full-frame GLES readback for the single Winit window. It adds a CPU copy.
 Close the nested window or press Ctrl+C in the parent terminal to finish.
 """
 import argparse
@@ -29,6 +31,7 @@ BRIDGE = "Orchestella Virtual Vulkan GPU (Host NDK)"
 QUEUE_RECEIPT = re.compile(r"\[uml-vk\] queue seq=[0-9]{1,10} wait=[0-9]{1,20} signal=[0-9]{1,20} "
                            r"same=[01] commands=[0-9]{1,10} result=-?[0-9]{1,11}")
 RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
+                     r"presenter=(?:window|reading|swapping|readback|flat|mixed|failed)|"
                      r"swapchain=(?:wayland|overlay|headless)|waiting=(?:fence|semaphore)|"
                      r"submit=(?:legacy|sync2) timeline=[01] result=-?[0-9]{1,11}|"
                      r"timeline target=[0-9]{1,20} current=[0-9]{1,20} count=[0-9]{1,10}|"
@@ -116,6 +119,8 @@ def monitor(stream, evidence):
 
 
 def failure_stage(trace):
+    if "[uml-vk] presenter=failed" in trace:
+        return "GLES window readback"
     if "QueuePresent failed" in trace or "[uml-vk] wayland=failed" in trace:
         return "Vulkan present"
     if "[uml-vk] waiting=" in trace and "[uml-vk] wayland=mixed" not in trace:
@@ -131,6 +136,8 @@ def failure_stage(trace):
 
 def driver_status(trace, folder, qt_gl, require_device=False):
     renderer = niri_renderer(trace)
+    if "[uml-vk] presenter=failed" in trace:
+        raise ValueError("GLES window readback failed")
     if "[uml-vk] device=cpu" in trace or "[uml-vk] device=other" in trace:
         raise ValueError("Niri did not select a physical GPU")
     if ("QueuePresent failed" in trace or "[uml-vk] wayland=failed" in trace
@@ -152,9 +159,10 @@ def driver_status(trace, folder, qt_gl, require_device=False):
         except OSError:
             dms = "unverified"
     content = "unverified"
-    if "[uml-vk] wayland=mixed" in trace:
+    source = "presenter" if "[uml-vk] presenter=readback" in trace else "wayland"
+    if f"[uml-vk] {source}=mixed" in trace:
         content = "mixed"
-    elif "[uml-vk] wayland=flat" in trace:
+    elif f"[uml-vk] {source}=flat" in trace:
         content = "flat"
     return (f"Niri=Zink (Wayland, GLES 3), Wayland buffer={content}, DMS={dms}. "
             "Check visible content and input separately.")
@@ -340,6 +348,29 @@ def fit_target(env, tool):
         return None
 
 
+def compositor_command(folder, env, readback):
+    if not readback:
+        return ["niri"]
+    loaders = {"aarch64": "/lib/ld-linux-aarch64.so.1", "x86_64": "/lib64/ld-linux-x86-64.so.2"}
+    loader = loaders.get(os.uname().machine)
+    binary = shutil.which("niri", path=env["PATH"])
+    library = readback.resolve(strict=True)
+    if not loader or not Path(loader).is_file() or not binary:
+        raise ValueError("Readback requires Debian glibc and an installed niri")
+    if library.name != "libniri_shm.so" or not library.is_file() or ":" in str(folder):
+        raise ValueError("Expected a trusted local libniri_shm.so and a private runtime directory")
+    # glibc's --library-path applies to this executable only. DMS, foot, and
+    # processes launched with 'niri msg' inherit the normal system libraries.
+    private = folder / "present"
+    private.mkdir(mode=0o700)
+    for name in ("libEGL.so.1", "libwayland-egl.so.1", "libwayland-egl.so"):
+        (private / name).symlink_to(library)
+    search = str(private)
+    if env.get("LD_LIBRARY_PATH"):
+        search += ":" + env["LD_LIBRARY_PATH"]
+    return [loader, "--library-path", search, binary]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, help="trusted usr tree containing bin/niri and bin/dms")
@@ -347,10 +378,11 @@ def main():
     parser.add_argument("--qt-gl", action="store_true", help="try Qt Quick GL for DMS effects")
     parser.add_argument("--driver", action="store_true", help="try Niri on UML Zink with Wayland presentation")
     parser.add_argument("--icd", type=Path, help="trusted local libvulkan_orchestella.so for --driver only")
+    parser.add_argument("--readback", type=Path, help="trusted single-window libniri_shm.so for --driver only")
     parser.add_argument("--check", action="store_true", help="check setup and requested driver without rendering")
     args = parser.parse_args()
-    if args.icd and not args.driver:
-        parser.error("--icd requires --driver")
+    if (args.icd or args.readback) and not args.driver:
+        parser.error("--icd and --readback require --driver")
     if not sys.platform.startswith("linux"):
         parser.error("Run this utility in a Linux Wayland session.")
     if os.geteuid() == 0:
@@ -372,6 +404,7 @@ def main():
         folder = Path(temp)
         try:
             cfg = prepare_profile(folder, env, args.icd)
+            compositor = compositor_command(folder, env, args.readback)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         sp.run(["niri", "validate", "-c", str(cfg)], check=True, env=env, timeout=15)
@@ -392,7 +425,7 @@ def main():
             fit = None
         print("Starting a nested Wayland desktop. Press Ctrl+C here to close.", flush=True)
         evidence = []
-        proc = sp.Popen(["dbus-run-session", "--", "niri", "-c", str(cfg), "--",
+        proc = sp.Popen(["dbus-run-session", "--", *compositor, "-c", str(cfg), "--",
                          "/bin/sh", "-c", 'exec env OE_NIRI_CLIENT=1 "$@" >"$OE_SESSION/client.log" 2>&1',
                          "nested", sys.executable, "-I", str(Path(__file__).resolve())],
                         stderr=sp.PIPE if args.driver else None, env=env, start_new_session=True)
@@ -410,7 +443,10 @@ def main():
                 if (folder / "clients-failed").exists():
                     raise ValueError("Nested clients exited or Niri IPC did not respond")
                 if args.driver:
-                    status = driver_status("\n".join(evidence), folder, args.qt_gl, require_device=gpu is None)
+                    trace = "\n".join(evidence)
+                    status = driver_status(trace, folder, args.qt_gl, require_device=gpu is None)
+                    if args.readback and "[uml-vk] presenter=readback" not in trace:
+                        status = None
                 else:
                     status = "Software mode requested." if (folder / "ready").exists() else None
                 if status:

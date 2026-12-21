@@ -1,0 +1,303 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* Opt-in, one-window Smithay/Winit presenter. Some Mesa Wayland swrast
+ * loaders attach an all-zero wl_shm buffer when Gallium is Zink. Keep the
+ * real EGL window, context, swap and synchronization on a private, roleless
+ * surface. Send GLES readback to the original Winit surface. No X11, Android
+ * overlay, private wl_egl_window fields or changes to the system libraries. */
+#define _GNU_SOURCE
+#define EGL_NO_X11
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#if defined(__aarch64__)
+#define SYSTEM_LIB "/usr/lib/aarch64-linux-gnu/"
+#elif defined(__x86_64__)
+#define SYSTEM_LIB "/usr/lib/x86_64-linux-gnu/"
+#else
+#error This test adapter requires a Debian arm64 or amd64 runtime.
+#endif
+
+typedef __eglMustCastToProperFunctionPointerType Proc;
+static void *egl, *wegl, *wl;
+static Proc (*get_proc)(const char *);
+static void *(*marshal)(void *, uint32_t, const void *, uint32_t, uint32_t, ...);
+static void *(*new_queue)(void *), *(*wrap)(void *);
+static void (*destroy_queue)(void *), (*destroy_wrap)(void *), (*destroy_proxy)(void *);
+static void (*set_queue)(void *, void *);
+static int (*roundtrip)(void *, void *), (*flush)(void *);
+static int (*listen)(void *, void (**)(void), void *);
+static const void *registry_if, *compositor_if, *surface_if, *shm_if, *pool_if, *buffer_if;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static bool loaded;
+
+static void load_api(void) {
+    egl = dlopen(SYSTEM_LIB "libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+    wl = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!egl || !wl) return;
+    get_proc = dlsym(egl, "eglGetProcAddress");
+    if (!get_proc) return;
+#define LOAD(field, name) if (!(field = dlsym(wl, #name))) return
+    LOAD(marshal, wl_proxy_marshal_flags);
+    LOAD(new_queue, wl_display_create_queue);
+    LOAD(destroy_queue, wl_event_queue_destroy);
+    LOAD(wrap, wl_proxy_create_wrapper);
+    LOAD(destroy_wrap, wl_proxy_wrapper_destroy);
+    LOAD(destroy_proxy, wl_proxy_destroy);
+    LOAD(set_queue, wl_proxy_set_queue);
+    LOAD(roundtrip, wl_display_roundtrip_queue);
+    LOAD(flush, wl_display_flush);
+    LOAD(listen, wl_proxy_add_listener);
+    LOAD(registry_if, wl_registry_interface);
+    LOAD(compositor_if, wl_compositor_interface);
+    LOAD(surface_if, wl_surface_interface);
+    LOAD(shm_if, wl_shm_interface);
+    LOAD(pool_if, wl_shm_pool_interface);
+    LOAD(buffer_if, wl_buffer_interface);
+#undef LOAD
+    loaded = true;
+}
+
+static bool init(void) {
+    pthread_once(&once, load_api);
+    return loaded;
+}
+
+/* Winit creates, resizes and presents its single window on the event thread. */
+static _Thread_local struct {
+    void *display, *queue, *shm, *compositor, *target, *hidden, *window;
+    EGLSurface surface;
+    bool reported, mixed;
+} win;
+
+static void global(void *unused, void *registry, uint32_t name, const char *type, uint32_t version) {
+    (void)unused;
+    if (!version) return;
+    if (!win.compositor && !strcmp(type, "wl_compositor"))
+        win.compositor = marshal(registry, 0, compositor_if, 1, 0, name, type, 1u, NULL);
+    if (!win.shm && !strcmp(type, "wl_shm"))
+        win.shm = marshal(registry, 0, shm_if, 1, 0, name, type, 1u, NULL);
+}
+
+static void removed(void *data, void *registry, uint32_t name) {
+    (void)data; (void)registry; (void)name;
+}
+
+static void release_window(void) {
+    if (win.hidden) marshal(win.hidden, 0, NULL, 1, 1); /* wl_surface.destroy */
+    if (win.shm) destroy_proxy(win.shm);
+    if (win.compositor) destroy_proxy(win.compositor);
+    if (win.queue) destroy_queue(win.queue);
+    void *display = win.display;
+    memset(&win, 0, sizeof(win));
+    win.display = display;
+}
+
+static bool create_hidden_surface(void) {
+    win.queue = new_queue(win.display);
+    if (!win.queue) return false;
+    void *wrapper = wrap(win.display);
+    if (!wrapper) return false;
+    set_queue(wrapper, win.queue);
+    void *registry = marshal(wrapper, 1, registry_if, 1, 0, NULL);
+    destroy_wrap(wrapper);
+    if (!registry) return false;
+    static void (*listeners[])(void) = {(void (*)(void))global, (void (*)(void))removed};
+    bool ok = listen(registry, listeners, NULL) == 0 &&
+              roundtrip(win.display, win.queue) >= 0 && win.shm && win.compositor;
+    destroy_proxy(registry);
+    if (!ok) return false;
+    win.hidden = marshal(win.compositor, 0, surface_if, 1, 0, NULL);
+    return win.hidden != NULL;
+}
+
+void *wl_egl_window_create(void *target, int width, int height) {
+    if (!init() || !target || !win.display || win.window) return NULL;
+    /* Winit may open wayland-egl *after* initializing EGL. Opening the
+     * system SONAME earlier would make its dlopen skip our private alias. */
+    if (!wegl) wegl = dlopen(SYSTEM_LIB "libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!wegl) return NULL;
+    void *(*create)(void *, int, int) = dlsym(wegl, "wl_egl_window_create");
+    if (!create || !create_hidden_surface() || !(win.window = create(win.hidden, width, height))) {
+        release_window();
+        return NULL;
+    }
+    win.target = target;
+    fprintf(stderr, "[uml-vk] presenter=window\n");
+    return win.window;
+}
+
+void wl_egl_window_destroy(void *window) {
+    if (window != win.window || !window) return;
+    void (*destroy)(void *) = dlsym(wegl, "wl_egl_window_destroy");
+    if (destroy) destroy(window);
+    release_window();
+}
+
+void wl_egl_window_resize(void *window, int w, int h, int x, int y) {
+    if (window != win.window || !window) return;
+    void (*resize)(void *, int, int, int, int) = dlsym(wegl, "wl_egl_window_resize");
+    if (resize) resize(window, w, h, x, y);
+}
+
+void wl_egl_window_get_attached_size(void *window, int *w, int *h) {
+    if (window != win.window || !window) return;
+    void (*size)(void *, int *, int *) = dlsym(wegl, "wl_egl_window_get_attached_size");
+    if (size) size(window, w, h);
+}
+
+EGLDisplay eglGetPlatformDisplay(EGLenum platform, void *native, const EGLAttrib *attrs) {
+    if (!init()) return EGL_NO_DISPLAY;
+    PFNEGLGETPLATFORMDISPLAYPROC call = dlsym(egl, "eglGetPlatformDisplay");
+    if (platform == EGL_PLATFORM_WAYLAND_KHR && !win.window) win.display = native;
+    return call ? call(platform, native, attrs) : EGL_NO_DISPLAY;
+}
+
+static EGLDisplay platform_ext(EGLenum platform, void *native, const EGLint *attrs) {
+    PFNEGLGETPLATFORMDISPLAYEXTPROC call = (PFNEGLGETPLATFORMDISPLAYEXTPROC)get_proc("eglGetPlatformDisplayEXT");
+    if (platform == EGL_PLATFORM_WAYLAND_KHR && !win.window) win.display = native;
+    return call ? call(platform, native, attrs) : EGL_NO_DISPLAY;
+}
+
+static EGLSurface window_ext(EGLDisplay d, EGLConfig config, void *window, const EGLint *attrs) {
+    PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC call =
+        (PFNEGLCREATEPLATFORMWINDOWSURFACEEXTPROC)get_proc("eglCreatePlatformWindowSurfaceEXT");
+    if (!call || window != win.window || !window) return EGL_NO_SURFACE;
+    win.surface = call(d, config, window, attrs);
+    return win.surface;
+}
+
+EGLSurface eglCreateWindowSurface(EGLDisplay d, EGLConfig c, EGLNativeWindowType window, const EGLint *a) {
+    if (!init() || !window || (void *)window != win.window) return EGL_NO_SURFACE;
+    PFNEGLCREATEWINDOWSURFACEPROC call = dlsym(egl, "eglCreateWindowSurface");
+    win.surface = call ? call(d, c, window, a) : EGL_NO_SURFACE;
+    return win.surface;
+}
+
+static bool read_pixels(uint8_t *data, int w, int h) {
+#define GL(name) __typeof__(&name) name = (void *)get_proc(#name)
+    GL(glGetIntegerv); GL(glBindFramebuffer); GL(glPixelStorei); GL(glBindBuffer);
+    GL(glReadPixels); GL(glGetError);
+#undef GL
+    if (!glGetIntegerv || !glBindFramebuffer || !glPixelStorei || !glBindBuffer ||
+        !glReadPixels || !glGetError) return false;
+    GLint previous[6];
+    const GLenum params[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS};
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous[0]);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous[1]);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    for (unsigned i = 0; i < 4; ++i) {
+        glGetIntegerv(params[i], &previous[i + 2]);
+        glPixelStorei(params[i], i ? 0 : 4);
+    }
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    for (unsigned i = 0; i < 4; ++i) glPixelStorei(params[i], previous[i + 2]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, previous[1]);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, previous[0]);
+    if (glGetError() != GL_NO_ERROR) return false;
+    /* Bottom-up RGBA to top-down ARGB8888 in a single pass. */
+    uint32_t *pixels = (uint32_t *)data;
+    for (int y = 0; y < (h + 1) / 2; y++) {
+        uint32_t *top = pixels + y * w, *bottom = pixels + (h - 1 - y) * w;
+        for (int x = 0; x < w; x++) {
+            uint32_t a = top[x], b = bottom[x];
+            top[x] = (b & 0xff00ff00u) | ((b & 255u) << 16) | ((b >> 16) & 255u);
+            bottom[x] = (a & 0xff00ff00u) | ((a & 255u) << 16) | ((a >> 16) & 255u);
+        }
+    }
+    return true;
+}
+
+static EGLBoolean draw_window(EGLDisplay d, EGLSurface surface, const EGLint *damage, EGLint count,
+                              const char *swap_name) {
+    if (!init() || !win.window || surface != win.surface || !surface) return EGL_FALSE;
+    PFNEGLGETCURRENTSURFACEPROC current = dlsym(egl, "eglGetCurrentSurface");
+    PFNEGLQUERYSURFACEPROC query = dlsym(egl, "eglQuerySurface");
+    PFNEGLSWAPINTERVALPROC interval = dlsym(egl, "eglSwapInterval");
+    int w, h;
+    if (!current || !query || !interval || current(EGL_READ) != surface || current(EGL_DRAW) != surface ||
+        !query(d, surface, EGL_WIDTH, &w) || !query(d, surface, EGL_HEIGHT, &h) ||
+        w <= 0 || h <= 0 || w > 4096 || h > 4096 || !interval(d, 0)) return EGL_FALSE;
+    int bytes = w * h * 4;
+    int fd = memfd_create("nested-frame", MFD_CLOEXEC);
+    if (fd < 0) return EGL_FALSE;
+    void *data = ftruncate(fd, bytes) == 0 ? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                                           : MAP_FAILED;
+    if (!win.reported) fprintf(stderr, "[uml-vk] presenter=reading\n");
+    bool ok = data != MAP_FAILED && read_pixels(data, w, h);
+    bool mixed = false;
+    if (ok && !win.mixed) {
+        const uint32_t *pixels = data;
+        for (int i = 1; i < w * h; i += (w * h) / 1024 + 1) {
+            if ((pixels[i] ^ pixels[0]) & 0xffffffu) {
+                mixed = true;
+                break;
+            }
+        }
+    }
+    if (data != MAP_FAILED) munmap(data, bytes);
+    if (ok && !win.reported) fprintf(stderr, "[uml-vk] presenter=swapping\n");
+    if (ok && swap_name) {
+        PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swap = (PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC)get_proc(swap_name);
+        ok = swap && swap(d, surface, damage, count);
+    } else if (ok) {
+        PFNEGLSWAPBUFFERSPROC swap = dlsym(egl, "eglSwapBuffers");
+        ok = swap && swap(d, surface);
+    }
+    void *pool = ok ? marshal(win.shm, 0, pool_if, 1, 0, NULL, fd, bytes) : NULL;
+    close(fd);
+    if (!pool) return EGL_FALSE;
+    void *buf = marshal(pool, 0, buffer_if, 1, 0, NULL, 0, w, h, w * 4, 0u);
+    marshal(pool, 1, NULL, 1, 1);
+    if (!buf) return EGL_FALSE;
+    marshal(win.target, 1, NULL, 1, 0, buf, 0, 0);
+    marshal(win.target, 2, NULL, 1, 0, 0, 0, INT32_MAX, INT32_MAX);
+    marshal(win.target, 6, NULL, 1, 0);
+    /* Never overwrite a busy image. Each commit owns a new immutable memfd. */
+    marshal(buf, 0, NULL, 1, 1);
+    if (flush(win.display) < 0 && errno != EAGAIN) return EGL_FALSE;
+    if (!win.reported) fprintf(stderr, "[uml-vk] presenter=readback\n");
+    if (!win.reported || mixed) fprintf(stderr, "[uml-vk] presenter=%s\n", mixed ? "mixed" : "flat");
+    win.mixed |= mixed;
+    win.reported = true;
+    return EGL_TRUE;
+}
+
+static EGLBoolean present(EGLDisplay d, EGLSurface s, const EGLint *damage, EGLint count, const char *name) {
+    EGLBoolean result = draw_window(d, s, damage, count, name);
+    if (!result) fprintf(stderr, "[uml-vk] presenter=failed\n");
+    return result;
+}
+
+EGLBoolean eglSwapBuffers(EGLDisplay d, EGLSurface s) { return present(d, s, NULL, 0, NULL); }
+static EGLBoolean damage_ext(EGLDisplay d, EGLSurface s, const EGLint *r, EGLint n) {
+    return present(d, s, r, n, "eglSwapBuffersWithDamageEXT");
+}
+static EGLBoolean damage_khr(EGLDisplay d, EGLSurface s, const EGLint *r, EGLint n) {
+    return present(d, s, r, n, "eglSwapBuffersWithDamageKHR");
+}
+
+Proc eglGetProcAddress(const char *name) {
+    if (!init() || !name) return NULL;
+    if (!strcmp(name, "eglGetProcAddress")) return (Proc)eglGetProcAddress;
+    Proc real = get_proc(name);
+    if (!real) return NULL;
+    if (!strcmp(name, "eglGetPlatformDisplay")) return (Proc)eglGetPlatformDisplay;
+    if (!strcmp(name, "eglGetPlatformDisplayEXT")) return (Proc)platform_ext;
+    if (!strcmp(name, "eglCreatePlatformWindowSurfaceEXT")) return (Proc)window_ext;
+    if (!strcmp(name, "eglSwapBuffers")) return (Proc)eglSwapBuffers;
+    if (!strcmp(name, "eglSwapBuffersWithDamageEXT")) return (Proc)damage_ext;
+    if (!strcmp(name, "eglSwapBuffersWithDamageKHR")) return (Proc)damage_khr;
+    return real;
+}
