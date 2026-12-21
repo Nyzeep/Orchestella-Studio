@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import io.github.nyzeep.orchestella.DesktopGraphicsEvidence
 import io.github.nyzeep.orchestella.flutterbridge.GuestDesktopPolicy.Action
 import io.github.nyzeep.orchestella.flutterbridge.GuestDesktopPolicy.DESKTOP
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
@@ -92,6 +93,41 @@ class GuestDesktopPolicyTest {
 
     private fun status(state: String, fields: String = "") =
         """{"version":1,"profile":"desktop-labwc","state":"$state"$fields}"""
+
+    @Test fun staticDesktopBlockersExplainWhichPrerequisiteIsMissingWithoutOfferingQa() {
+        fun why(
+            engine: ExecutionStrategy = ExecutionStrategy.USER_MODE_KERNEL,
+            kernel: String? = "full-smp-arm64", bundled: Boolean = true, qa: Boolean = false,
+        ) = policy.unsupportedDesktop(engine, kernel, bundled, qa)
+        assertTrue(why(bundled = false).contains("未包含 UML 完整档"))
+        assertTrue(why(kernel = "fast-up-arm64").contains("未使用 UML 完整档"))
+        assertTrue(why().contains("尚未开放 UML 桌面"))
+        assertFalse(why().contains("QA"))
+        assertTrue(why(qa = true).contains("Ubuntu 24.04"))
+        assertTrue(why(ExecutionStrategy.SOFTWARE_VIRTUALIZATION).contains("Debian 13"))
+        assertTrue(why(ExecutionStrategy.HARDWARE_VIRTUALIZATION).contains("当前引擎不支持"))
+    }
+
+    @Test fun desktopNeedsBothACurrentCaptureAndInputBeforeOptInOrOpen() {
+        val generation = "a".repeat(32)
+        val captured = policy.verify(DESKTOP, status("awaiting-frame",
+            ""","installed":true,"capture":"verified","protocols":"verified","generation":"$generation","capture_generation":"$generation""""))
+        fun blocked(
+            capture: Boolean = true, input: Boolean = true, display: Boolean = true,
+            allowed: Boolean = false, optIn: Boolean = true, setup: Boolean = true,
+        ) = policy.entryBlocker(captured, DesktopGraphicsEvidence(capture, input, false, null),
+            display, allowed, optIn, setup)
+
+        assertNull(blocked())
+        assertNull(blocked(allowed = true, optIn = false))
+        assertTrue(blocked(setup = false)!!.contains("未开放"))
+        assertTrue(blocked(display = false)!!.contains("没有显示连接"))
+        assertTrue(blocked(optIn = false)!!.contains("显示连接尚未就绪"))
+        for (enabled in listOf(false, true)) {
+            assertTrue(blocked(capture = false, allowed = enabled)!!.contains("尺寸"))
+            assertTrue(blocked(input = false, allowed = enabled)!!.contains("键盘或指针"))
+        }
+    }
 
     @Test fun malformedOrUnverifiedReceiptsCannotEnableTheDesktop() {
         val duplicate = status("planned", ""","state":"installed"""")

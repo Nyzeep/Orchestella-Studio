@@ -193,8 +193,13 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
     final revision = _revision;
     final name = widget.instanceName;
     final feature = _names[_profile];
+    final limited = _profile == _desktop && _status?.entryLimited == true;
     final message = switch (action) {
-      'INSTALL' => '将在 $name 中联网安装 $feature，使用实例配置的普通 Linux 用户。请保留足够的磁盘空间。',
+      'INSTALL' =>
+        '将在 $name 中联网安装 $feature，使用实例配置的普通 Linux 用户。请保留足够的磁盘空间。'
+            '${limited ? '\n安装后仍无法在手机上打开桌面。' : ''}',
+      'START' when limited =>
+        '将在 $name 中启动 labwc。桌面会占用实例资源，当前不会在手机上显示。可稍后在此停止桌面。',
       'STOP' => '将停止 $name 中的 $feature。请先保存工作，相关应用可能关闭。',
       'ENABLE_OPEN' => '将在当前测试版应用进程中启用桌面入口，并打开 $name 的 Wayland 桌面。',
       _ => null,
@@ -224,9 +229,10 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
     final primary = OpticalSurfaceCard.inkOnCard(context, theme.text);
     final secondary = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
     final description = switch (_profile) {
+      _desktop when status?.message != null => null,
       _desktop when status?.entryLimited == true =>
-        '可使用普通 Linux 用户管理 labwc。当前版本或显示连接不支持打开桌面。',
-      _desktop => 'labwc 使用实例中的普通 Linux 用户。启动后，显示连接就绪时可打开桌面。',
+        status?.entryBlocker ?? '可使用普通 Linux 用户管理 labwc。当前版本或显示连接不支持打开桌面。',
+      _desktop => 'labwc 使用实例中的普通 Linux 用户。打开桌面前将核对画面和输入连接。',
       'podman' => '使用普通用户运行容器。启动时会验证容器和网络。',
       'docker-cli' => '仅安装和验证客户端，不包含 Docker 守护进程。',
       _ => '使用普通用户启动开发服务。请在终端查看该用户私有配置中的登录密码。',
@@ -253,12 +259,14 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
                 : Icons.extension_outlined,
             title: _names[_profile]!,
           ),
-          const SizedBox(height: 8),
-          Text(
-            description,
-            style: Theme.of(context).textTheme.bodySmall
-                ?.copyWith(color: secondary),
-          ),
+          if (description != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              description,
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: secondary),
+            ),
+          ],
           const SizedBox(height: 12),
           Semantics(
             liveRegion: true,
@@ -271,6 +279,15 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
                   ?.copyWith(color: primary),
             ),
           ),
+          if (_profile == _desktop && status?.graphicsDetail != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              status!.graphicsDetail!,
+              key: const ValueKey('guest_desktop_graphics'),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: secondary),
+            ),
+          ],
           if (status?.versions case final versions?)
             if (versions.contains(' · '))
               OpticalDisclosure(
@@ -367,6 +384,8 @@ class _Status {
     this.message,
     this.changed = false,
     this.entryLimited = false,
+    this.entryBlocker,
+    this.graphicsDetail,
     this.retryable = false,
     this.recovery = false,
     this.actions = const [],
@@ -381,7 +400,9 @@ class _Status {
     versions: map['versions'] as String?,
     message: map['message'] as String?,
     changed: map['changed'] == true,
-    entryLimited: map['entryLimited'] == true,
+    entryLimited: map['entryLimited'] == true || map['entryBlocker'] != null,
+    entryBlocker: map['entryBlocker'] as String?,
+    graphicsDetail: map['graphicsDetail'] as String?,
     retryable: map['retryable'] == true,
     recovery: map['recovery'] == true,
     actions:
@@ -395,6 +416,7 @@ class _Status {
   );
 
   final String? state, phase, reason, boot, versions, message;
+  final String? entryBlocker, graphicsDetail;
   final List<String> actions, profiles;
   final bool changed, entryLimited, retryable, recovery;
 
@@ -403,13 +425,18 @@ class _Status {
       message == null &&
       (state == 'starting' || state == 'installing' || phase == 'cancelling');
 
+  bool get _canPresent =>
+      !entryLimited &&
+      (state == 'ready' || state == 'awaiting-frame') &&
+      (actions.contains('OPEN') || actions.contains('ENABLE_OPEN'));
+
   Map<String, String> labels(String profile) {
     if (boot == null || message != null) return {};
     final desktop = profile == _desktop;
     return {
-      if (desktop && actions.contains('ENABLE_OPEN'))
+      if (desktop && _canPresent && actions.contains('ENABLE_OPEN'))
         'ENABLE_OPEN': '启用并打开 QA 桌面',
-      if (desktop && actions.contains('OPEN')) 'OPEN': '打开桌面',
+      if (desktop && _canPresent && actions.contains('OPEN')) 'OPEN': '打开桌面',
       if (actions.contains('START'))
         'START': desktop
             ? '启动桌面'
@@ -454,8 +481,11 @@ class _Status {
       'starting' => detail ?? '正在启动…',
       'installed' when phase == 'stopped' => '已停止，可重新启动。',
       'installed' when phase == 'cli-verified' => '客户端已验证。',
+      'installed' when desktop && entryLimited => 'labwc 已安装。',
       'installed' => desktop ? '桌面已安装，请先启动。' : '已安装',
+      'awaiting-frame' when !_canPresent => 'Linux 桌面已启动，手机尚未显示画面。',
       'awaiting-frame' => '正在等待手机显示首帧。',
+      'ready' when desktop && !_canPresent => 'Linux 桌面正在运行。',
       'ready' => desktop ? '桌面首帧已确认。' : '已通过运行验证。',
       'cancelled' => phase == 'cancelling' ? '正在取消任务…' : '任务已取消。',
       'failed' => '任务失败，请检查后重试。',
@@ -479,8 +509,7 @@ class _Status {
         desktop &&
         !entryLimited &&
         (state == 'ready' || state == 'awaiting-frame') &&
-        !actions.contains('OPEN') &&
-        !actions.contains('ENABLE_OPEN');
+        !_canPresent;
     return [
       if (changed) '状态已变化，未执行刚才的操作。',
       text,
