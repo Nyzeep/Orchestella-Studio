@@ -45,17 +45,39 @@ class _CompatLabEntryState extends State<CompatLabEntry> {
 
   Future<void> _open() async {
     if (_opening) return;
-    _opening = true;
-    if (_error != null) setState(() => _error = null);
+    setState(() {
+      _opening = true;
+      _error = null;
+    });
     try {
       await _channel.invokeMethod<void>('open');
     } on MissingPluginException {
-      if (mounted) setState(() => _error = '当前构建未包含轻量引擎。');
-    } on PlatformException {
-      if (mounted) setState(() => _error = '轻量引擎启动失败，请重新打开工作站。');
+      _error = '当前版本未包含轻量引擎。';
+    } on PlatformException catch (error) {
+      _error = switch (error.code) {
+        'UNAVAILABLE' => '当前设备无法启动随应用安装的 ARM64 命令行工具。',
+        'INACTIVE' => '请返回工作站后再打开终端。',
+        _ => '轻量引擎启动失败，请重新打开工作站。',
+      };
     } finally {
-      _opening = false;
+      if (mounted) setState(() => _opening = false);
     }
+  }
+
+  Future<void> _guide() async {
+    final action = await OpticalConfirmDialog.show(
+      context,
+      title: '轻量 Linux 使用说明',
+      message:
+          '终端共享 Android 内核和应用权限，无法隔离第三方程序。请只运行可信脚本。'
+          '\n\n输入 help 查看命令。试试 echo hi | wc -c，结果应为 3。'
+          '\n\n用 files 交换小文件（最多 64 KiB）。用 projects 提取文件或同步项目'
+          '（每个文件最多 4 MiB，合计 8 MiB）。'
+          '\n\n所有轻量会话共用 /home。清除应用数据会删除这里的文件，请先导出。',
+      confirmLabel: '打开终端',
+      cancelLabel: '返回',
+    );
+    if (mounted && action == 'confirmed') await _open();
   }
 
   @override
@@ -86,18 +108,36 @@ class _CompatLabEntryState extends State<CompatLabEntry> {
               ?.copyWith(fontWeight: FontWeight.w600, color: theme.text),
         ),
         subtitle: Text(
-          widget.standalone
-              ? '免下载打开终端 · 管线、Lua 与绘图'
-              : '共享 Android 内核，试用 ARM64 命令行',
+          _opening
+              ? '正在打开终端…'
+              : widget.standalone
+              ? '免下载镜像 · 仅运行可信脚本'
+              : '共享 Android 内核 · 仅运行可信脚本',
           style: Theme.of(context).textTheme.bodySmall?.copyWith(color: ink),
         ),
-        trailing: Icon(Icons.chevron_right_rounded, color: ink, size: 18),
       ),
     );
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        row,
+        Row(
+          children: [
+            Expanded(child: row),
+            SizedBox.square(
+              dimension: 48,
+              child: IconButton(
+                key: const ValueKey('compat_usage'),
+                tooltip: '轻量 Linux 使用说明',
+                onPressed: _opening ? null : _guide,
+                icon: OrchestellaIcon(
+                  OrchestellaIconAssets.icSymInfo,
+                  size: 20,
+                  color: ink,
+                ),
+              ),
+            ),
+          ],
+        ),
         if (_error case final message?)
           OpticalErrorBanner(
             key: const ValueKey('compat_open_error'),
