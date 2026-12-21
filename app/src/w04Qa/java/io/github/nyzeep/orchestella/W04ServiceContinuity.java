@@ -1,5 +1,8 @@
 package io.github.nyzeep.orchestella;
 
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.os.PowerManager;
 import android.os.SystemClock;
 
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine;
@@ -9,6 +12,7 @@ import io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog;
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager;
 
 import java.io.DataInputStream;
+import java.net.ConnectException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -19,6 +23,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -203,15 +208,47 @@ final class W04ServiceContinuity implements AutoCloseable {
         evidence.put("container_started", true);
     }
 
-    void backgroundChecks(BooleanSupplier background) throws Exception {
+    void backgroundChecks(Context context, int seconds, BooleanSupplier background) throws Exception {
+        var power = context.getSystemService(PowerManager.class);
+        var connectivity = context.getSystemService(ConnectivityManager.class);
+        var network = connectivity.getActiveNetwork();
+        int count = Math.max(6, (seconds + 29) / 30);
+        long interval = (seconds * 1000L + count - 1) / count;
+        int noninteractive = 0;
+        int changes = 0;
+        long maxGap = 0;
+        evidence.put("background_target_s", seconds);
         long start = SystemClock.elapsedRealtime();
-        for (int i = 0; i < 6; i++) {
-            SystemClock.sleep(2500);
+        long last = start;
+        for (int i = 1; i <= count; i++) {
+            long remaining = start + seconds * 1000L * i / count - SystemClock.elapsedRealtime();
+            if (remaining > 0) Thread.sleep(remaining);
             check(background.getAsBoolean(), "not_background");
+            check(owner.isRuntimeAlive() && engine.isApplied(local), "background_listener_lost");
+            if (!power.isInteractive()) noninteractive++;
+            var next = connectivity.getActiveNetwork();
+            if (!Objects.equals(network, next)) changes++;
+            network = next;
             expectHttp(0);
             check(background.getAsBoolean(), "not_background");
+            long now = SystemClock.elapsedRealtime();
+            maxGap = Math.max(maxGap, now - last);
+            evidence.put("background_checks", i).put("background_ms", now - start)
+                    .put("max_gap_ms", maxGap).put("noninteractive_checks", noninteractive)
+                    .put("network_changes", changes);
+            check(maxGap <= interval + 10_000L, "background_gap");
+            last = now;
         }
-        evidence.put("background_checks", 6).put("background_ms", SystemClock.elapsedRealtime() - start);
+    }
+
+    void verifyListenerClosed() throws Exception {
+        check(!engine.isApplied(local), "first_rule_still_applied");
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress("127.0.0.1", local.hostPort()), 2000);
+            throw new Failure("first_listener_still_open");
+        } catch (ConnectException refused) {
+            evidence.put("first_listener_closed", true);
+        }
     }
 
     void verifyLan(Path cache, String token) throws Exception {

@@ -36,6 +36,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /** Per-session passt owner and authenticated transport for local and scoped LAN TCP/UDP rules. */
 final class UmlPasstNetwork implements PortForwardingEngine.Live {
@@ -267,6 +268,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     void restoreBeforePublish() {
         synchronized (lock) {
+            if (closed || listenersStarted) return;
             if (guestFd < 0) {
                 setStatus(Status.TRANSPORT_UNAVAILABLE);
                 lock.notifyAll();
@@ -347,6 +349,46 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         }
     }
 
+    private Attempt readyAttempt() {
+        synchronized (lock) {
+            return closed || attempt == null || attempt.cancelled || !attempt.ready ? null : attempt;
+        }
+    }
+
+    /** A live, read-only check. No forwarded port is selected and no listeners are bound. */
+    boolean checkRelay() {
+        return checkRelay(readyAttempt());
+    }
+
+    private boolean checkRelay(Attempt active) {
+        if (active == null) return false;
+        try (Socket probe = authenticate(active.relayPort, null)) {
+            return active == readyAttempt();
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    /** Explicit foreground action only. A late failed probe cannot retire a replacement. */
+    boolean recoverRelay(BooleanSupplier current) throws IOException {
+        if (Thread.currentThread().isInterrupted() || !current.getAsBoolean()) return false;
+        refresh();
+        Attempt previous = readyAttempt();
+        if (checkRelay(previous)) return true;
+        if (Thread.currentThread().isInterrupted() || !current.getAsBoolean()) return false;
+        synchronized (lock) {
+            requireListeners();
+            if (previous != null && previous == readyAttempt()) {
+                lan.invalidateCurrent();
+                attemptCount = 0;
+                setStatus(Status.STARTING);
+                cancelAttemptLocked(true);
+                lock.notifyAll();
+            }
+        }
+        return awaitReady(START_TIMEOUT_MS + 4000L) && current.getAsBoolean() && checkRelay();
+    }
+
     private void run() {
         AutoCloseable observerHandle = null;
         try {
@@ -404,7 +446,14 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             if (closed) return;
             HostRoute latest = routeMonitor.snapshot();
             if (!Objects.equals(latest, route)) {
+                // The LAN observer can lag behind this callback. Never carry an
+                // old grant across a default-network switch, even at the same IP.
+                if (route != null && !Objects.equals(route.networkKey(), latest.networkKey())) {
+                    lan.invalidateCurrent();
+                }
                 route = latest;
+                attemptCount = 0;
+                if (worker != null) setStatus(Status.STARTING);
                 cancelAttemptLocked(true);
                 lock.notifyAll();
             }
@@ -448,6 +497,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         } finally {
             if (candidate != null) {
                 synchronized (lock) {
+                    // A replacement helper authenticates separately. Retire the
+                    // old LAN grant before waiting for an unexpectedly dead pump.
+                    if (candidate.ready && !candidate.intentionalCancel) lan.invalidateCurrent();
                     candidate.cancelled = true;
                     candidate.process.stopPump();
                     candidate.process.close();
@@ -771,6 +823,18 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         final Thread running;
         synchronized (lock) {
             closed = true;
+            // A stuck helper must not retain user-facing listeners, accepted
+            // clients or LAN power leases while the supervisor awaits a reap.
+            loopbackReadyListener = null;
+            if (listenersStarted) {
+                lan.close();
+                forwarding.close();
+                for (LoopbackEndpointRegistry.EndpointLease lease : ownedEndpoints.values()) {
+                    endpointRegistry.release(lease);
+                }
+                ownedEndpoints.clear();
+                listenersStarted = false;
+            }
             cancelAttemptLocked(true);
             lock.notifyAll();
             running = worker;
@@ -792,13 +856,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     }
 
     private void finishClose() {
-        loopbackReadyListener = null;
-        forwarding.close();
-        lan.close();
-        for (LoopbackEndpointRegistry.EndpointLease lease : ownedEndpoints.values()) {
-            endpointRegistry.release(lease);
-        }
-        ownedEndpoints.clear();
+        // The worker and the joining owner can both reach this point. The
+        // guest descriptor must stay pinned until the pump has finished.
+        if (status == Status.STOPPED) return;
         closeQuietly(guestSocketCloser);
         setStatus(Status.STOPPED);
     }
@@ -849,6 +909,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     private void applyRuleWithLeaseLocked(PortForwardingRule target, PortForwardingRule previous)
             throws IOException {
+        if (target.isLanExposed() && readyAttempt() == null) {
+            throw new IOException("实例转发通道尚未就绪，请复查后重新确认局域网访问");
+        }
         lan.apply(target, binding -> {
             LoopbackEndpointRegistry.EndpointLease existing = ownedEndpoints.get(target.id());
             LoopbackEndpointRegistry.EndpointLease acquired = endpointRegistry.acquire(

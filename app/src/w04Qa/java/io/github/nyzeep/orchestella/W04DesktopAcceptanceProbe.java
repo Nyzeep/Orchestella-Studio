@@ -290,6 +290,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 require(!requestedInstanceId.isEmpty(), "explicit_server_instance_required");
                 boolean reboot = Boolean.parseBoolean(arguments.getString("service_reboot", "false"));
                 boolean verifyLan = Boolean.parseBoolean(arguments.getString("verify_lan", "false"));
+                int seconds = Integer.parseInt(arguments.getString("background_seconds", "15"));
+                require(seconds >= 15 && seconds <= 3600 && (reboot || seconds == 15), "background_duration");
                 if (reboot) {
                     require(!skipStop && !Boolean.parseBoolean(arguments.getString("forward_only", "false")),
                             "service_reboot_incompatible_options");
@@ -298,7 +300,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 stage = "server_relay";
                 results.put("legacy_relay_refreshed", W04ServerForwarding.refreshLegacyRelay(guestShell));
                 if (reboot) {
-                    verifyServiceReboot(results, verifyLan);
+                    verifyServiceReboot(results, verifyLan, seconds);
                     return;
                 }
                 // A minimal Debian root may not have Python until the managed
@@ -1949,7 +1951,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
     // ------------------------------------------------------------------ Helpers
 
-    private void verifyServiceReboot(JSONObject results, boolean verifyLan) throws Exception {
+    private void verifyServiceReboot(JSONObject results, boolean verifyLan, int seconds) throws Exception {
         Path files = target.getFilesDir().toPath();
         var store = new InstanceLifecycle.FileStore(files.resolve("instances"));
         Path root = store.load(instanceId).rootVolume();
@@ -1968,10 +1970,14 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             require(device.pressHome(), "home_failed");
             BooleanSupplier background = () -> {
                 String visible = device.getCurrentPackageName();
-                return visible != null && !visible.isBlank() && !target.getPackageName().equals(visible);
+                return activities.started == 0 && visible != null && !visible.isBlank()
+                        && !target.getPackageName().equals(visible);
             };
             await(background, UI_TIMEOUT_MS, "did_not_background");
-            service.backgroundChecks(background);
+            // UI Automator may have no active window once the screen sleeps.
+            // Observe our own activities, including brief returns between samples.
+            int starts = activities.startCount;
+            service.backgroundChecks(target, seconds, () -> activities.started == 0 && activities.startCount == starts);
             var previous = session;
             var stopped = stopInstanceCleanly();
             results.put("first_stop", stopped);
@@ -1986,6 +1992,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                     return false;
                 }
             }, 30_000L, "service_release_timeout");
+            service.verifyListenerClosed();
             session = null;
             holder = null;
             guestShell = null;
@@ -2287,6 +2294,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
     }
 
     private static final class ActivityTracker implements Application.ActivityLifecycleCallbacks {
+        volatile int started;
+        volatile int startCount;
         volatile DesktopActivity desktop;
         volatile boolean desktopPaused;
         volatile TerminalActivity terminal;
@@ -2319,8 +2328,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             }
         }
 
-        @Override public void onActivityStarted(Activity activity) {}
-        @Override public void onActivityStopped(Activity activity) {}
+        @Override public void onActivityStarted(Activity activity) { started++; startCount++; }
+        @Override public void onActivityStopped(Activity activity) { started--; }
         @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
 
         @Override
