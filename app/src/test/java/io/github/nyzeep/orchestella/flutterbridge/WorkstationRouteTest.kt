@@ -15,6 +15,9 @@ import org.robolectric.annotation.Config
 class WorkstationRouteTest {
     @Test fun unissuedAndReplayedIntentsCannotSelectAWorkspaceDetail() {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        val detail = WorkstationRoute.instanceDetail(app, "selected")
+        assertEquals(listOf("instance_detail", "selected"), WorkstationRoute.take(detail))
+        assertNull(WorkstationRoute.take(detail))
         val stale = WorkstationRoute.advanced(app)
         val intent = WorkstationRoute.guestFeatures(app, "test-guest")
         assertNull(WorkstationRoute.take(stale))
