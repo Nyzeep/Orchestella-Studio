@@ -351,12 +351,16 @@ void main() {
       await _tap(tester, 'guest_feature_ENABLE_OPEN');
       await _tap(tester, 'confirm_dialog_confirm_btn');
       expect(find.text('打开桌面'), findsOneWidget);
+      await _tap(tester, 'guest_desktop_landscape_help');
+      expect(find.textContaining('Super + ←'), findsOneWidget);
+      expect(find.textContaining('Esc'), findsOneWidget);
       await _tap(tester, 'guest_feature_OPEN');
       expect(find.textContaining('首帧已确认'), findsOneWidget);
       await _tap(tester, 'guest_feature_STOP');
       await _tap(tester, 'confirm_dialog_confirm_btn');
       expect(find.textContaining('正在停止桌面'), findsOneWidget);
       expect(workspaceTarget('guest_feature_OPEN'), findsNothing);
+      expect(workspaceTarget('guest_desktop_landscape_help'), findsNothing);
       expect(workspaceTarget('guest_feature_START'), findsNothing);
       expect(workspaceTarget('guest_feature_CANCEL'), findsNothing);
       await _tick(tester);

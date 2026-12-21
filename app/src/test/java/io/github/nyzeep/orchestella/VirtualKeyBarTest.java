@@ -68,6 +68,27 @@ public final class VirtualKeyBarTest {
     }
 
     @Test
+    public void layoutActionsSendExplicitModifierEdgesAndLeaveTypedModifiersAlone() {
+        keyBar.pressModifier(ModifierKey.CTRL);
+        assertTrue(keyBar.pressWindowShortcut(VirtualKeyBar.WindowShortcut.LEFT));
+        assertEquals(4, channel.events.size());
+        assertEquals(125, ((KeyEvent) channel.events.get(0)).keyCode());
+        assertEquals(KeyEvent.KEY_LEFT, ((KeyEvent) channel.events.get(1)).keyCode());
+        assertEquals(KeyEvent.MOD_SUPER, ((KeyEvent) channel.events.get(1)).modifiers());
+        assertEquals(KeyEvent.KEY_LEFT, ((KeyEvent) channel.events.get(2)).keyCode());
+        assertEquals(125, ((KeyEvent) channel.events.get(3)).keyCode());
+        assertEquals(0, ((KeyEvent) channel.events.get(3)).modifiers());
+        for (int i = 0; i < 4; i++) assertEquals(i < 2, ((KeyEvent) channel.events.get(i)).isPressed());
+        assertTrue(keyBar.pressWindowShortcut(VirtualKeyBar.WindowShortcut.NEXT));
+        assertEquals(KeyEvent.KEY_LEFTALT, ((KeyEvent) channel.events.get(4)).keyCode());
+        assertEquals(KeyEvent.KEY_TAB, ((KeyEvent) channel.events.get(5)).keyCode());
+        assertEquals(KeyEvent.MOD_CTRL, stateMachine.getActiveModifiers());
+        channel.close();
+        assertFalse(keyBar.pressWindowShortcut(VirtualKeyBar.WindowShortcut.RIGHT));
+        assertEquals(8, channel.events.size());
+    }
+
+    @Test
     public void testPressEscGeneratesPressAndRelease() {
         keyBar.pressEsc();
 

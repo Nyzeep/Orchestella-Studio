@@ -84,6 +84,28 @@ public final class VirtualKeyBar {
         return pressKey(KeyEvent.KEY_ESC);
     }
 
+    enum WindowShortcut {
+        LEFT(KeyEvent.KEY_LEFT), RIGHT(KeyEvent.KEY_RIGHT), MAXIMIZE(50 /* KEY_M */),
+        TERMINAL(KeyEvent.KEY_ENTER), NEXT(KeyEvent.KEY_TAB);
+
+        final int key;
+        WindowShortcut(int key) { this.key = key; }
+    }
+
+    /** SHM carries evdev edges, not a modifier mask. Release on the same channel
+     * even when a later event is rejected. Leave latched typing modifiers intact. */
+    synchronized boolean pressWindowShortcut(WindowShortcut shortcut) {
+        DisplayChannel target = channel;
+        if (target == null || !target.isConnected()) return false;
+        boolean next = shortcut == WindowShortcut.NEXT;
+        int modifier = next ? KeyEvent.KEY_LEFTALT : 125; // KEY_LEFTMETA
+        int mask = next ? KeyEvent.MOD_ALT : KeyEvent.MOD_SUPER;
+        if (!target.sendInputEvent(KeyEvent.press(modifier, mask, System.nanoTime()))) return false;
+        boolean sent = target.sendInputEvent(KeyEvent.press(shortcut.key, mask, System.nanoTime()));
+        if (sent) sent = target.sendInputEvent(KeyEvent.release(shortcut.key, mask, System.nanoTime()));
+        return target.sendInputEvent(KeyEvent.release(modifier, KeyEvent.MOD_NONE, System.nanoTime())) && sent;
+    }
+
     public boolean pressTab() {
         return pressKey(KeyEvent.KEY_TAB);
     }
