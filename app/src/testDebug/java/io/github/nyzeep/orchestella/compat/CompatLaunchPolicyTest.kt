@@ -36,6 +36,18 @@ class CompatLaunchPolicyTest {
         assertFalse(allowed(abi = "x86_64"))
     }
 
+    @Test fun onlyDedicatedNonDebugPreviewCanUseTheTrial() {
+        val id = "$base.preview"
+        assertTrue(allowed("preview", id, debug = false, type = "preview"))
+        for (fakeId in listOf(base, "$base.dev", "$base.qa.w04", "$base.preview.extra"))
+            assertFalse(allowed("preview", fakeId, debug = false, type = "preview"))
+        assertFalse(allowed("preview", id, debug = true, type = "preview"))
+        assertFalse(allowed("preview", id, debug = false, type = "release"))
+        assertFalse(allowed("preview", id, isolated = true, debug = false, type = "preview"))
+        assertFalse(allowed("release", id, debug = false, type = "preview"))
+        assertFalse(allowed("preview", id, debug = false, type = "preview", is64Bit = false))
+    }
+
     @Test fun requiresAllCommandsInAReadOnlyInstallDirectory() {
         assertNull(CompatLaunchPolicy.installedShell(File("relative")))
         assumeTrue(System.getProperty("os.name") == "Linux")

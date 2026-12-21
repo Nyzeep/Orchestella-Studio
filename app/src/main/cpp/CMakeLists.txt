@@ -79,10 +79,12 @@ target_link_libraries(orchestella_uml_shm
     log
 )
 
-# Opt-in debug experiment. These are standalone, position-independent Linux
+# Explicit internal or preview builds only. Standalone, position-independent Linux
 # executables packaged as native libraries for installation in nativeLibraryDir.
 # They have no dynamic loader. musl's rcrt1 handles Lua's relative relocations.
-if(ORCHESTELLA_COMPAT_LAB AND CMAKE_BUILD_TYPE STREQUAL "Debug" AND ANDROID_ABI STREQUAL "arm64-v8a")
+if(ANDROID_ABI STREQUAL "arm64-v8a" AND
+   ((ORCHESTELLA_COMPAT_LAB AND CMAKE_BUILD_TYPE STREQUAL "Debug") OR
+    (ORCHESTELLA_COMPAT_PREVIEW AND CMAKE_BUILD_TYPE MATCHES "^(Release|RelWithDebInfo)$")))
     foreach(tool IN ITEMS compat wc)
         add_library(orchestella_${tool} SHARED ../../debug/cpp/${tool}.c)
         target_compile_options(orchestella_${tool} PRIVATE

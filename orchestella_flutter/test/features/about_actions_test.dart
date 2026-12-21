@@ -18,8 +18,9 @@ const profile = <String, dynamic>{
 
 Future<void> mount(
   WidgetTester tester,
-  Future<Object?> Function(MethodCall) handler,
-) async {
+  Future<Object?> Function(MethodCall) handler, {
+  bool preview = false,
+}) async {
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(channel, handler);
   addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
@@ -32,7 +33,7 @@ Future<void> mount(
         child: Scaffold(
           body: MediaQuery(
             data: const MediaQueryData(textScaler: TextScaler.linear(1.35)),
-            child: const SingleChildScrollView(child: AboutActions()),
+            child: SingleChildScrollView(child: AboutActions(preview: preview)),
           ),
         ),
       ),
@@ -45,6 +46,23 @@ void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     await ensureReadableTestFonts();
+  });
+
+  testWidgets('preview keeps project links without stable updates', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await mount(tester, (call) async {
+      calls.add(call.method);
+      return {...profile, 'due': true, 'version': 'v1.2.3'};
+    }, preview: true);
+    await tester.pumpAndSettle();
+    expect(find.text('独立体验版'), findsOneWidget);
+    expect(find.byKey(const ValueKey('about_check_update')), findsNothing);
+    expect(find.byKey(const ValueKey('about_releases')), findsNothing);
+    expect(find.byKey(const ValueKey('about_open_project')), findsOneWidget);
+    expect(calls, ['read']);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(

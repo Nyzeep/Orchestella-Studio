@@ -1,0 +1,75 @@
+import io
+import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as et
+import zipfile
+
+import check_preview_apk as gate
+from test_verify_three_apk_isolation import _build_dex
+
+
+def manifest():
+    a = gate.A
+    root = et.Element("manifest", {"package": gate.PACKAGE, a + "versionName": "0.7.1-preview.g1234567"})
+    app = et.SubElement(root, "application", {a + "allowBackup": "false"})
+    entry = et.SubElement(app, "activity", {a + "name": gate.LAUNCHER, a + "exported": "true"})
+    filt = et.SubElement(entry, "intent-filter")
+    for kind, name in (("action", "android.intent.action.MAIN"), ("category", "android.intent.category.LAUNCHER")):
+        et.SubElement(filt, kind, {a + "name": name})
+    for cls in sorted(gate.PRIVATE):
+        et.SubElement(app, "activity", {a + "name": cls, a + "exported": "false"})
+    return root
+
+
+class PreviewTest(unittest.TestCase):
+    def check(self, root=None, extra=None):
+        entries = {gate.ABI + name: b"content" for name in gate.REQUIRED}
+        entries[gate.ABI + "liborchestella_compat.so"] = b"seccomp-v1 broker interpreter lua wc"
+        entries["AndroidManifest.xml"] = b"test"
+        entries["classes.dex"] = _build_dex(["L" + c.replace(".", "/") + ";" for c in gate.PRIVATE | {gate.LAUNCHER}])
+        entries.update(extra or {})
+        blob = io.BytesIO()
+        with zipfile.ZipFile(blob, "w") as z:
+            for key, value in entries.items():
+                z.writestr(key, value)
+        with zipfile.ZipFile(blob) as z, patch.object(gate, "parse_axml_manifest", return_value=(
+                root if root is not None else manifest(), True)):
+            gate.check(z)
+
+    def test_standalone_preview(self):
+        self.check()
+
+    def test_debug_flags_stable_package_and_dirty_sources_are_rejected(self):
+        for key, value in (("debuggable", "true"), ("testOnly", "true"), ("allowBackup", "true")):
+            m = manifest()
+            m.find("application").set(gate.A + key, value)
+            with self.assertRaises(gate.InvalidPreview):
+                self.check(m)
+        for key, value in (("package", gate.BASE), ("package", gate.BASE + ".qa.w04"),
+                           (gate.A + "versionName", "0.7.1-preview.gabcdef0.dirty")):
+            m = manifest()
+            m.set(key, value)
+            with self.assertRaises(gate.InvalidPreview):
+                self.check(m)
+
+    def test_no_external_console_or_broad_storage(self):
+        for cls in gate.PRIVATE:
+            m = manifest()
+            next(n for n in m.find("application") if n.get(gate.A + "name") == cls).set(gate.A + "exported", "true")
+            with self.assertRaises(gate.InvalidPreview):
+                self.check(m)
+        m = manifest()
+        et.SubElement(m, "uses-permission", {gate.A + "name": "android.permission.MANAGE_EXTERNAL_STORAGE"})
+        with self.assertRaises(gate.InvalidPreview):
+            self.check(m)
+
+    def test_no_qa_runtime_probe_or_unrestricted_tool(self):
+        for extra in ({"classes2.dex": _build_dex(["Lio/github/nyzeep/orchestella/W04AcceptanceProbe;"])},
+                      {gate.ABI + "libuml_vk_host.so": b"qa"}, {gate.ABI + "liborchestella_compat.so": b"old"},
+                      {"assets/uml-gpu-guest/file": b"qa"}, {"assets/liborchestella_lua.so": b"duplicate"}):
+            with self.assertRaises(gate.InvalidPreview):
+                self.check(extra)
+
+
+if __name__ == "__main__":
+    unittest.main()

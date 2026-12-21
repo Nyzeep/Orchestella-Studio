@@ -8,7 +8,9 @@ import '../../core/theme/optical_tokens.dart';
 /// Uses the Android release selector and its cache. No URL from a release
 /// description or from this widget is passed to an Android intent.
 class AboutActions extends StatefulWidget {
-  const AboutActions({super.key});
+  const AboutActions({super.key, this.preview = false});
+
+  final bool preview;
 
   @override
   State<AboutActions> createState() => _AboutActionsState();
@@ -31,7 +33,7 @@ class _AboutActionsState extends State<AboutActions> {
       final cached = await _channel.invokeMapMethod<String, dynamic>('read');
       if (!mounted || cached == null || _checking || _info.isNotEmpty) return;
       setState(() => _info = cached);
-      if (cached['due'] == true) await _check(manual: false);
+      if (!widget.preview && cached['due'] == true) await _check(manual: false);
     } on Exception {
       // Keep the profile and the manual retry available on a detached host.
     }
@@ -151,67 +153,87 @@ class _AboutActionsState extends State<AboutActions> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        OpticalSurfaceCard(
-          flat: true,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Wrap(
-                spacing: 4,
-                children: [
-                  TextButton.icon(
-                    key: const ValueKey('about_check_update'),
-                    onPressed: _checking ? null : _check,
-                    style: action,
-                    icon: const Icon(Icons.refresh_rounded, size: 20),
-                    label: Text(_checking ? '正在检查…' : '检查更新'),
-                  ),
-                  TextButton(
-                    key: const ValueKey('about_releases'),
-                    onPressed: () => _open('releases'),
-                    style: action,
-                    child: const Text('查看发布记录'),
-                  ),
-                ],
-              ),
-              if (_feedback != null || _info['automatic'] == false)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
-                  child: Semantics(
-                    liveRegion: true,
-                    child: Text(_feedback ?? '自动检查已关闭，仍可手动检查', style: body),
-                  ),
+        if (widget.preview)
+          OpticalSurfaceCard(
+            flat: true,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const OpticalSectionHeading(
+                  icon: Icons.science_outlined,
+                  title: '独立体验版',
                 ),
-              if (version != null)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '发现新版本 $version',
-                        style: body?.copyWith(fontWeight: FontWeight.bold),
-                      ),
-                      if (summary.isNotEmpty)
+                const SizedBox(height: 8),
+                Text(
+                  '体验版与正式版分别保存数据。请从原安装来源更新，换包前先导出项目。'
+                  '轻量 Linux 可从实例页打开，请只运行可信脚本。',
+                  style: body,
+                ),
+              ],
+            ),
+          )
+        else
+          OpticalSurfaceCard(
+            flat: true,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Wrap(
+                  spacing: 4,
+                  children: [
+                    TextButton.icon(
+                      key: const ValueKey('about_check_update'),
+                      onPressed: _checking ? null : _check,
+                      style: action,
+                      icon: const Icon(Icons.refresh_rounded, size: 20),
+                      label: Text(_checking ? '正在检查…' : '检查更新'),
+                    ),
+                    TextButton(
+                      key: const ValueKey('about_releases'),
+                      onPressed: () => _open('releases'),
+                      style: action,
+                      child: const Text('查看发布记录'),
+                    ),
+                  ],
+                ),
+                if (_feedback != null || _info['automatic'] == false)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 2, 12, 8),
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Text(_feedback ?? '自动检查已关闭，仍可手动检查', style: body),
+                    ),
+                  ),
+                if (version != null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          summary,
-                          maxLines: 6,
-                          overflow: TextOverflow.ellipsis,
-                          style: body,
+                          '发现新版本 $version',
+                          style: body?.copyWith(fontWeight: FontWeight.bold),
                         ),
-                      TextButton(
-                        key: const ValueKey('about_download'),
-                        style: action,
-                        onPressed: () => _open('download', version),
-                        child: const Text('前往 GitHub 下载'),
-                      ),
-                    ],
+                        if (summary.isNotEmpty)
+                          Text(
+                            summary,
+                            maxLines: 6,
+                            overflow: TextOverflow.ellipsis,
+                            style: body,
+                          ),
+                        TextButton(
+                          key: const ValueKey('about_download'),
+                          style: action,
+                          onPressed: () => _open('download', version),
+                          child: const Text('前往 GitHub 下载'),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
-        ),
         const SizedBox(height: 12),
         OpticalSurfaceCard(
           key: const ValueKey('about_author_card'),

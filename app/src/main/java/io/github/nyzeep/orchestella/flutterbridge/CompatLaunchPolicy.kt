@@ -20,7 +20,9 @@ internal object CompatLaunchPolicy {
         debug: Boolean, buildType: String, channel: String, id: String, isolatedQa: Boolean,
         is64Bit: Boolean, abis: Array<String>,
     ): Boolean {
-        if (!debug || buildType != "debug" || !is64Bit || "arm64-v8a" !in abis) return false
+        if (!is64Bit || "arm64-v8a" !in abis) return false
+        if (channel == "preview") return !debug && !isolatedQa && buildType == "preview" && id == "$BASE.preview"
+        if (!debug || buildType != "debug") return false
         return when (channel) {
             "dev" -> !isolatedQa && id == "$BASE.dev"
             "qa" -> isolatedQa && qaId.matches(id)
