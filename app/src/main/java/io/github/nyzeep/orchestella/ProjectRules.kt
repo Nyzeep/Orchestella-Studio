@@ -22,9 +22,9 @@ internal interface ProjectTarget {
 internal class ProjectProblem(message: String) : IOException(message)
 
 internal object ProjectRules {
-    const val COUNT = 64
-    const val EACH = 65536
-    const val TOTAL = 196608
+    const val COUNT = 192
+    const val EACH = 4 * 1024 * 1024
+    const val TOTAL = 8 * 1024 * 1024
     const val DEPTH = 6
     private val part = Regex("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}")
     private val extra = setOf(".gitignore", ".editorconfig")
@@ -43,7 +43,7 @@ internal object ProjectRules {
 
     @Throws(IOException::class)
     fun check(entries: ProjectFiles) {
-        if (entries.size > COUNT) throw ProjectProblem("项目最多包含 64 个文件和子目录。")
+        if (entries.size > COUNT) throw ProjectProblem("项目最多包含 $COUNT 个文件和子目录。")
         val seen = mutableSetOf<String>()
         var bytes = 0
         for ((path, data) in entries) {
@@ -55,9 +55,9 @@ internal object ProjectRules {
                 if (parent !in entries || entries[parent] != null) throw ProjectProblem("目录结构不完整，请重新读取。")
             }
             if (data != null) {
-                if (data.size > EACH) throw ProjectProblem("单个项目文件不能超过 64 KiB。")
+                if (data.size > EACH) throw ProjectProblem("单个项目文件不能超过 4 MiB。")
                 bytes += data.size
-                if (bytes > TOTAL) throw ProjectProblem("项目总大小不能超过 192 KiB。")
+                if (bytes > TOTAL) throw ProjectProblem("项目总大小不能超过 8 MiB。")
             }
         }
     }

@@ -66,7 +66,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
         if (link != null) actions.add("解除目录关联" to { forget(target, link) })
         val label = link?.let { "已关联 ${target.basePath}/${it.name}。点比较后选择同步方向。" }
-            ?: "手机文件夹可与当前工作区手动同步。单文件 64 KiB，总计 192 KiB，最多 64 项、6 层。"
+            ?: "手机文件夹可与当前工作区手动同步。单文件 4 MiB，总计 8 MiB，最多 192 项、6 层。"
         menu("项目目录", label, actions)
     }
 
@@ -78,7 +78,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun pick(target: ProjectTarget, export: String?, destination: String? = export) {
         if (!target.current() || request != null || job?.isActive == true) return toast("请重新打开项目。")
         val rationale = if (export == null) {
-            "选择一个小型项目文件夹。应用会记住授权，并在 Linux 创建独立副本。写回前会再次确认。跳过 .git、.ssh 和 .env 系列。仅选择可信内容。"
+            "选择一个项目文件夹。应用会记住授权，并在 Linux 创建独立副本。写回前会再次确认。跳过 .git、.ssh 和 .env 系列。仅选择可信内容。"
         } else "选择保存位置，将把 $export 另存到新文件夹 $destination，保留已有文件。"
         confirm(if (export == null) "关联项目目录" else "另存项目", rationale, "选择文件夹") {
             if (!target.current()) return@confirm toast("会话已更换。")
@@ -268,7 +268,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         host.show(progress)
         job = activity.lifecycleScope.launch {
             val next = try {
-                withTimeout(180_000) { runInterruptible(Dispatchers.IO) {
+                withTimeout(600_000) { runInterruptible(Dispatchers.IO) {
                     checkTarget(target)
                     // One in-process transaction at a time, including across
                     // instances linked to the same tree and cancelled workers.
@@ -287,7 +287,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 val detail = when (e) {
                     is ProjectProblem -> e.message.orEmpty()
                     is PhoneDocuments.Occupied -> "已有同名目标，请选择其他文件夹。"
-                    is PhoneDocuments.TooLarge -> "请将每个文件控制在 64 KiB 以内，项目总计不超过 192 KiB。"
+                    is PhoneDocuments.TooLarge -> "请将每个文件控制在 4 MiB 以内，项目总计不超过 8 MiB。"
                     is PhoneDocuments.AccessDenied, is SecurityException -> "授权不可用，请重新关联目录。"
                     else -> "请检查目录访问权限、文件名和剩余空间。保存中断时目标可能不完整。"
                 }

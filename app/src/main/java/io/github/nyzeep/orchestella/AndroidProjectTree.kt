@@ -32,7 +32,7 @@ internal class AndroidProjectTree(
             while (it.moveToNext()) {
                 valid()
                 if (result.size >= if (children) ProjectRules.COUNT else 1) {
-                    throw ProjectProblem("文件夹条目过多。请选用单独的小项目目录。")
+                    throw ProjectProblem("项目目录超过 192 项。请选用子目录。")
                 }
                 val child = it.getString(index[0]) ?: throw IOException()
                 if (child.isEmpty() || child.length > 4096 || (!children && id != child)) throw IOException()
@@ -78,7 +78,7 @@ internal class AndroidProjectTree(
                 if (entry.name.lowercase() in setOf(".git", ".ssh", ".env") ||
                     entry.name.startsWith(".env.", ignoreCase = true)) continue
                 if (level > ProjectRules.DEPTH || files.size >= ProjectRules.COUNT) {
-                    throw ProjectProblem("请选择最多 6 层、64 项的小项目。")
+                    throw ProjectProblem("请选择最多 6 层、192 项的项目目录。")
                 }
                 ProjectRules.checkName(entry.name)
                 val key = prefix + entry.name
@@ -88,8 +88,8 @@ internal class AndroidProjectTree(
                     files[key] = null
                     visit(entry.uri, "$key/", level + 1)
                 } else {
-                    if (remaining == 0 && entry.length != 0L) throw PhoneDocuments.TooLarge()
                     val bytes = read(entry, minOf(remaining.coerceAtLeast(1), ProjectRules.EACH))
+                    if (bytes.size > remaining) throw PhoneDocuments.TooLarge()
                     remaining -= bytes.size
                     files[key] = bytes
                 }
