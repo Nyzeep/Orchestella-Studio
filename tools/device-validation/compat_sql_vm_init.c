@@ -122,6 +122,35 @@ static int run(enum scenario test, const char *sql, int exit_code, const char *e
     return check_tool(test, "sql", USE_SQLITE, sql, sql ? strlen(sql) : 0, exit_code, expected, strlen(expected));
 }
 
+// Exercise concatenated streams, trailer verification and the input/output
+// budgets, then run valid data again. No error may publish a partial result.
+static int check_limits(void) {
+    unsigned char joined[3 * 1024];
+    static unsigned char binary[65537];
+    FILE *member = fopen("/member.gz", "rb");
+    if (!member) return 0;
+    size_t n = fread(joined, 1, sizeof joined / 3, member);
+    int complete = feof(member);
+    fclose(member);
+    if (n < 18 || !complete) return 0;
+    memcpy(joined + n, joined, n);
+    memcpy(joined + 2 * n, joined, n);
+    for (size_t i = 0; i < sizeof binary; ++i) binary[i] = (unsigned char)i;
+    const char bad_crc[] = "gunzip: invalid gzip stream\n";
+    const char too_large[] = "gunzip: output exceeds 64 KiB\n";
+    const char json_limit[] = "json: input exceeds 64 KiB\n";
+    joined[2 * n - 8] ^= 1;
+    if (!check_tool(NORMAL, "gunzip", COMPRESSION, joined, 2 * n, 1, bad_crc, sizeof bad_crc - 1))
+        return 0;
+    joined[2 * n - 8] ^= 1;
+    return check_tool(NORMAL, "gunzip", COMPRESSION, joined, 2 * n, 0, binary, 65536) &&
+           check_tool(NORMAL, "gunzip", COMPRESSION, joined, 3 * n, 1, too_large, sizeof too_large - 1) &&
+           check_tool(NORMAL, "json", USE_SQLITE | COMPRESSION, joined, 3 * n, 1, json_limit, sizeof json_limit - 1) &&
+           check_tool(NORMAL, "crc32", USE_ZLIB, binary, sizeof binary, 2, "", 0) &&
+           check_tool(NORMAL, "crc32", USE_ZLIB, "", 0, 0, "00000000\n", 9) &&
+           check_tool(NORMAL, "gunzip", COMPRESSION, joined, n, 0, binary, 32768);
+}
+
 // Use the actual restricted broker with a private, non-root workspace.
 // A file containing NULs or a command must round-trip without evaluation.
 static int check_files(void) {
@@ -176,6 +205,7 @@ static int check(void) {
         return 0;
     }
     if (!check_files()) { puts("broker file exchange failed"); return 0; }
+    if (!check_limits()) { puts("stream limits failed"); return 0; }
     if (!check_tool(NORMAL, "crc32", USE_ZLIB, "123456789", 9, 0, "cbf43926\n", 9)) return 0;
     // Python zlib.compress(b'{"x":1}', level=6, wbits=31) on Linux.
     const char gzip[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xab\x56\xaa\x50"
@@ -205,12 +235,16 @@ static int check(void) {
         !run(NORMAL, "select load_extension('x')", 1, "sql: no such function: load_extension\n") ||
         !run(NORMAL, "select hex(zeroblob(65536))", 1, "sql: output exceeds 64 KiB\n")) return 0;
     if (!run(WRONG_ARG, NULL, 122, "") || !run(INJECT_ENV, NULL, 122, "") ||
-        !run(DENY_FILTER, NULL, 122, "")) return 0;
+        !run(DENY_FILTER, NULL, 122, "") ||
+        !check_tool(MISSING_IMAGE, "zlib", 0, NULL, 0, 122, "", 0) ||
+        !check_tool(MISSING_IMAGE, APP, 0, NULL, 0, 122, "", 0)) return 0;
     // Only modify the disposable initramfs. A missing DSO must be fatal
     // even when another copy is available in the working directory.
     return !chdir("/") && !rename(ZLIB, "/liborchestella_zlib.so") &&
            check_tool(MISSING_IMAGE, "json", 0, NULL, 0, 127, "", 0) &&
            run(NORMAL, "select 42", 0, "42\n") &&
+           !rename("/liborchestella_zlib.so", ZLIB) &&
+           check_tool(NORMAL, "json", COMPRESSION | USE_SQLITE, gzip, sizeof gzip - 1, 0, pretty, sizeof pretty - 1) &&
            !rename(SQLITE, "/liborchestella_sqlite.so") &&
            run(MISSING_IMAGE, NULL, 127, "") && !rename(APP, "/liborchestella_sql.so") &&
            run(MISSING_IMAGE, NULL, 1, "");

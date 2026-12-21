@@ -8,6 +8,7 @@ cross GCC with static libc, and AArch64 binutils. No Android device, root,
 host mounts, persistent guest disk, network or qemu-user emulation involved.
 """
 
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -34,7 +35,10 @@ class CompatSqlVmTest(unittest.TestCase):
             (root / "lib").mkdir()
             subprocess.run(["aarch64-linux-gnu-gcc", "-O2", "-static", "-Wall", "-Wextra", "-Werror",
                             here / "compat_sql_vm_init.c", "-o", root / "init"], check=True)
-            files = ["init", "lib"]
+            # Each member expands to 32 KiB, including NULs and all byte values.
+            # The guest joins members to exercise the exact limit and overflow.
+            (root / "member.gz").write_bytes(gzip.compress(bytes(range(256)) * 128, mtime=0))
+            files = ["init", "lib", "member.gz"]
             for tool in ("musl", "sql", "sqlite", "zlib", "crc32", "gzip", "gunzip", "gzstream", "json",
                          "compat", "wc", "lua"):
                 name = f"liborchestella_{tool}.so"

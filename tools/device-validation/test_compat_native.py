@@ -5,6 +5,10 @@ ORCHESTELLA_COMPAT_BIN_DIR at their
 trusted CMake output directory. Use a native kernel or a full arm64 VM with
 seccomp filters enabled. qemu-user cannot install the guest's BPF filters.
 Timings on an emulator are not device evidence.
+
+To compare two offline CMake outputs, also set ORCHESTELLA_COMPAT_REBUILD_DIR
+to a separate build directory using the same NDK, ABI, build type and strip
+settings. The ELF and reproducibility checks run without executing binaries.
 """
 
 import hashlib
@@ -20,6 +24,7 @@ import zipfile
 
 
 BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
+REBUILD_DIR = os.environ.get("ORCHESTELLA_COMPAT_REBUILD_DIR")
 
 
 def request(data):
@@ -80,6 +85,20 @@ class CompatSourceTest(unittest.TestCase):
 
 @unittest.skipUnless(BIN_DIR, "needs local arm64 ELF targets")
 class CompatDynamicElfTest(unittest.TestCase):
+    @unittest.skipUnless(REBUILD_DIR, "needs a second independent build")
+    def test_same_toolchain_produces_identical_linux_images(self):
+        first, second = Path(BIN_DIR), Path(REBUILD_DIR)
+        self.assertFalse(first.samefile(second))
+        for tool in ("compat", "wc", "lua", "wlshm", "musl", "sql", "sqlite", "json",
+                     "gzip", "gunzip", "gzstream", "zlib", "crc32"):
+            name = f"liborchestella_{tool}.so"
+            with self.subTest(tool=tool):
+                self.assertFalse((first / name).samefile(second / name))
+                data = (first / name).read_bytes()
+                self.assertTrue(data.startswith(b"\x7fELF"))
+                self.assertEqual(hashlib.sha256(data).digest(),
+                                 hashlib.sha256((second / name).read_bytes()).digest())
+
     def test_exact_dynamic_dependencies_and_installed_notices(self):
         for name, soname, needed in (
                 ("musl", "libc.so", []),

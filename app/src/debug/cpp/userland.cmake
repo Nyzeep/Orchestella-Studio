@@ -150,3 +150,21 @@ endforeach()
 # The signed dynamic applications run independently of the static broker.
 include("${CMAKE_CURRENT_LIST_DIR}/sql.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/wayland/wayland.cmake")
+
+# LLD hashes the DWARF sections into the ELF build ID before stripping.
+# Normalise both the generated source tree and the checkout so that a
+# clean rebuild in a different directory produces the same package bytes.
+foreach(target IN ITEMS ${linux_targets} compat_seccomp compat_musl
+                        orchestella_compat orchestella_wc orchestella_lua orchestella_wlshm)
+    target_compile_options(${target} PRIVATE
+        "-ffile-prefix-map=${CMAKE_CURRENT_BINARY_DIR}=."
+        "-ffile-prefix-map=${CMAKE_CURRENT_LIST_DIR}=compat"
+        -fdebug-compilation-dir=.)
+endforeach()
+foreach(target IN ITEMS compat_seccomp orchestella_compat orchestella_wc orchestella_wlshm)
+    target_compile_options(${target} PRIVATE "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=ndk")
+endforeach()
+# The assembler preprocessor escapes non-ASCII filenames before applying
+# the prefix map. Omit line tables for these two upstream assembly files.
+set_property(SOURCE "${musl}/src/string/aarch64/memcpy.S" "${musl}/src/string/aarch64/memset.S"
+    APPEND PROPERTY COMPILE_OPTIONS -g0)
