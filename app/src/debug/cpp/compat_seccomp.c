@@ -101,3 +101,14 @@ int restrict_tool(int lua) {
     };
     return (lua ? INSTALL(lua_filter) : INSTALL(wc_filter)) ? -EPERM : check_worker();
 }
+
+// Dynamically linked tools only need stdin. Even the optional Lua data
+// descriptor is denied. All library mapping must finish before this point.
+int restrict_app(void) {
+    static const struct sock_filter filter[] = {
+        BEGIN, ONLY(read, 0), ONLY(write, 1), ONLY(writev, 1), ACCEPT(exit), ACCEPT(exit_group),
+        ACCEPT(clock_gettime), ACCEPT(setitimer), HEAP, DENY,
+    };
+    if (INSTALL(filter) || sys(read, 3, 0, 0, 0) != -EPERM) return -EPERM;
+    return check_worker();
+}

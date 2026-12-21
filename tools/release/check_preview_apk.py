@@ -10,6 +10,7 @@ import re
 import struct
 import zipfile
 
+from check_compat_release import INTERNAL_LIBS
 from verify_three_apk_isolation import ANDROID_NS, QA_DEX_PROBE_RE, parse_axml_manifest, parse_dex_defined_classes
 
 BASE = "io.github.nyzeep.orchestella"
@@ -27,9 +28,7 @@ GUARDED = {
     ("receiver", "androidx.profileinstaller.ProfileInstallReceiver"): "android.permission.DUMP",
 }
 ABI = "lib/arm64-v8a/"
-TOOLS = {f"liborchestella_{name}.so" for name in (
-    "compat", "wc", "lua", "vkplot", "musl", "sqlite", "sql", "wlshm",
-)}
+TOOLS = INTERNAL_LIBS
 REQUIRED = TOOLS | {"libapp.so", "libflutter.so", "libdroidlayer_qemu.so", "libuml_kernel.so"}
 INTERNAL = {"libuml_kernel_full.so", "libuml_stub_full.so", "libuml_vk_host.so", "libvulkan_orchestella.so"}
 BLOCKED = {"MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "REQUEST_INSTALL_PACKAGES",
@@ -114,7 +113,15 @@ def check(archive):
     require(all(marker in sql for marker in (
         b"restricted-v1\n", b"liborchestella_sqlite.so", b"Public domain",
         b"www.sqlite.org/copyright.html", b"Rich Felker",
+        b"zlib 1.3.1", b"Jean-loup Gailly and Mark Adler", b"Altered source versions",
     )), "SQL_PAYLOAD")
+    for name, imports in (
+        ("gzip", ("gzstream",)), ("gunzip", ("gzstream",)), ("crc32", ("zlib",)),
+        ("json", ("sqlite", "gzstream")), ("gzstream", ("zlib",)),
+    ):
+        image = archive.read(ABI + f"liborchestella_{name}.so")
+        require(name == "gzstream" or b"restricted-v1\n" in image, "LINUX_PAYLOAD")
+        require(all(f"liborchestella_{lib}.so".encode() in image for lib in imports), "LINUX_PAYLOAD")
 
 
 def main():

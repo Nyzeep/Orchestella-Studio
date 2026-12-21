@@ -27,7 +27,12 @@ class PreviewTest(unittest.TestCase):
         entries[gate.ABI + "liborchestella_compat.so"] = b"seccomp-v1 broker interpreter lua wc"
         entries[gate.ABI + "liborchestella_sql.so"] = (
             b"restricted-v1\nliborchestella_sqlite.so\0Public domain\0www.sqlite.org/copyright.html\0Rich Felker"
+            b"\0zlib 1.3.1\0Jean-loup Gailly and Mark Adler\0Altered source versions"
         )
+        for name in ("gzip", "gunzip", "json", "crc32"):
+            entries[gate.ABI + f"liborchestella_{name}.so"] = (
+                b"restricted-v1\nliborchestella_zlib.so\0liborchestella_gzstream.so\0liborchestella_sqlite.so")
+        entries[gate.ABI + "liborchestella_gzstream.so"] = b"liborchestella_zlib.so"
         entries["AndroidManifest.xml"] = b"test"
         entries["classes.dex"] = _build_dex(["L" + c.replace(".", "/") + ";" for c in gate.PRIVATE | {gate.LAUNCHER}])
         entries.update(extra or {})
@@ -43,7 +48,7 @@ class PreviewTest(unittest.TestCase):
         self.check()
 
     def test_missing_dynamic_program_or_display_fails_closed(self):
-        for tool in ("musl", "sqlite", "sql", "wlshm"):
+        for tool in ("musl", "sqlite", "sql", "wlshm", "zlib", "gzstream", "gzip", "gunzip", "crc32", "json"):
             with self.subTest(tool=tool), self.assertRaisesRegex(gate.InvalidPreview, "MISSING_LIBRARY"):
                 self.check(extra={gate.ABI + f"liborchestella_{tool}.so": b""})
 
@@ -51,6 +56,11 @@ class PreviewTest(unittest.TestCase):
         for partial in (b"restricted-v1\nliborchestella_sqlite.so", b"Public domain\0Rich Felker"):
             with self.assertRaisesRegex(gate.InvalidPreview, "SQL_PAYLOAD"):
                 self.check(extra={gate.ABI + "liborchestella_sql.so": partial})
+
+    def test_rejects_unrestricted_tools_and_broken_transitive_library_links(self):
+        for name in ("gzip", "gunzip", "crc32", "json", "gzstream"):
+            with self.subTest(name=name), self.assertRaisesRegex(gate.InvalidPreview, "LINUX_PAYLOAD"):
+                self.check(extra={gate.ABI + f"liborchestella_{name}.so": b"wrong program"})
 
     def test_debug_flags_stable_package_and_dirty_sources_are_rejected(self):
         for key, value in (("debuggable", "true"), ("testOnly", "true"), ("allowBackup", "true")):

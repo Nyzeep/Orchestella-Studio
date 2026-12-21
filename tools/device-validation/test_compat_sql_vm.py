@@ -1,4 +1,4 @@
-"""Offline ARM64 SQL and seccomp smoke test for a Linux host, including x86-64.
+"""Offline ARM64 dynamic applications and seccomp test, also on x86-64.
 
 Run with ORCHESTELLA_COMPAT_BIN_DIR pointing at trusted NDK CMake outputs:
     python3 -B tools/device-validation/test_compat_sql_vm.py -v
@@ -22,7 +22,7 @@ BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
 
 @unittest.skipUnless(BIN_DIR and sys.platform == "linux", "needs the opt-in Linux ARM64 VM fixture")
 class CompatSqlVmTest(unittest.TestCase):
-    def test_restricted_worker_maps_both_sibling_images_before_reading(self):
+    def test_restricted_workers_map_only_their_own_dependencies_before_reading(self):
         here = Path(__file__).resolve().parent
         assets = here.parents[1] / "app/src/main/assets"
         kernel = assets / "Image"
@@ -35,7 +35,8 @@ class CompatSqlVmTest(unittest.TestCase):
             subprocess.run(["aarch64-linux-gnu-gcc", "-O2", "-static", "-Wall", "-Wextra", "-Werror",
                             here / "compat_sql_vm_init.c", "-o", root / "init"], check=True)
             files = ["init", "lib"]
-            for tool in ("musl", "sql", "sqlite"):
+            for tool in ("musl", "sql", "sqlite", "zlib", "crc32", "gzip", "gunzip", "gzstream", "json",
+                         "compat", "wc", "lua"):
                 name = f"liborchestella_{tool}.so"
                 target = root / "lib" / name
                 subprocess.run(["aarch64-linux-gnu-strip", "-s", "-o", target, Path(BIN_DIR) / name], check=True)

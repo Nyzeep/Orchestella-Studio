@@ -16,6 +16,9 @@ endfunction()
 # Original releases from https://www.lua.org/ftp/ and https://musl.libc.org/releases/
 compat_unpack(lua-5.4.9 2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6)
 compat_unpack(musl-1.2.6 d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a)
+# Original source from https://distfiles.alpinelinux.org/distfiles/v3.22/zlib-1.3.1.tar.gz
+compat_unpack(zlib-1.3.1 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23)
+set(zlib "${unpacked}/zlib-1.3.1")
 set(lua "${unpacked}/lua-5.4.9/src")
 set(musl "${unpacked}/musl-1.2.6")
 set(arch "${musl}/arch/aarch64")
@@ -40,6 +43,7 @@ string(FIND "${lua_header}" "* Copyright (C) 1994-2026 Lua.org, PUC-Rio." start)
 string(SUBSTRING "${lua_header}" ${start} -1 lua_license)
 string(REGEX REPLACE "\n\\*+/.*" "" lua_license "${lua_license}")
 file(READ "${musl}/COPYRIGHT" musl_license)
+file(READ "${zlib}/LICENSE" zlib_license)
 set(notices "${lua_license}\n\n${musl_license}
 Copyright (c) 2012-2020, Arm Limited.
 Copyright (c) 2018, Arm Limited.
@@ -50,7 +54,10 @@ Developed at SunSoft, a Sun Microsystems, Inc. business.
 Copyright 2004 Sun Microsystems, Inc.  All Rights Reserved.
 Permission to use, copy, modify, and distribute this
 software is freely granted, provided that this notice
-is preserved.")
+is preserved.
+
+zlib 1.3.1
+${zlib_license}")
 string(REPLACE "\"" "\\\"" notices "${notices}")
 string(REPLACE "\n" "\\n\"\n\"" notices "${notices}")
 file(CONFIGURE OUTPUT "${unpacked}/compat_notices.h"
@@ -140,7 +147,6 @@ foreach(program IN ITEMS compat wc lua)
     target_link_options(orchestella_${program} PRIVATE -Wl,--gc-sections)
 endforeach()
 
-# Independent of the three static programs above. Only the SQL app uses
-# dynamic Linux linking. The private Wayland window lives in the Android host.
+# The signed dynamic applications run independently of the static broker.
 include("${CMAKE_CURRENT_LIST_DIR}/sql.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/wayland/wayland.cmake")

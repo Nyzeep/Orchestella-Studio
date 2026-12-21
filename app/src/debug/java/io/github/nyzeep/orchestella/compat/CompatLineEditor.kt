@@ -167,6 +167,7 @@ internal class CompatLineEditor {
         const val PASTE_END = "\u001b[201~"
         val COMMANDS = listOf("help", "pwd", "cd", "ls", "mkdir", "cat", "echo", "wc", "id", "uname",
             "bench", "lua", "edit", "exit", "clear", "vkview", "grep", "cut", "sort", "uniq", "head", "tail",
-            "touch", "cp", "mv", "rm", "rmdir", "sh", "printf", "files", "projects", "sql", "wlview")
+            "touch", "cp", "mv", "rm", "rmdir", "sh", "printf", "files", "projects", "apps", "wlview") +
+            LinuxApp.entries.map { it.command }
     }
 }

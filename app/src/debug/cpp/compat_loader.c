@@ -12,7 +12,7 @@ void __dls3(size_t *sp, size_t *auxv)
     static char path[PATH_MAX], directory[PATH_MAX];
     char **args = (char **)(sp + 1);
     size_t phdr;
-    if (*sp != 2 || args[3] || strcmp(args[1], "sql") ||
+    if (*sp != 2 || args[3] ||
         !search_vec(auxv, &phdr, AT_PHDR) || phdr != (size_t)ldso.phdr ||
         prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL))
         _exit(ISOLATION_FAILURE);
@@ -26,7 +26,12 @@ void __dls3(size_t *sp, size_t *auxv)
     char *leaf = strrchr(directory, '/');
     if (!leaf || leaf == directory || strcmp(leaf, "/liborchestella_musl.so")) _exit(ISOLATION_FAILURE);
     *leaf = 0;
-    int length = snprintf(path, sizeof path, "%s/liborchestella_sql.so", directory);
+    const char *image = NULL;
+#define APP(name) if (!strcmp(args[1], #name)) image = "liborchestella_" #name ".so";
+#include "compat_apps.h"
+#undef APP
+    if (!image) _exit(ISOLATION_FAILURE);
+    int length = snprintf(path, sizeof path, "%s/%s", directory, image);
     if (length <= 0 || (size_t)length >= sizeof path)
         _exit(ISOLATION_FAILURE);
     sys_path = directory;
