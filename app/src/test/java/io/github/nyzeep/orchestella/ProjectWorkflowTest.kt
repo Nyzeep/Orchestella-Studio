@@ -17,14 +17,17 @@ class ProjectWorkflowTest {
     }
 
     @Test fun directoryMustBeCompleteUnambiguousAndBounded() {
-        val full = ByteArray(65536)
-        ProjectRules.check(mapOf("a" to full, "b" to full, "c" to full, "empty" to byteArrayOf()))
+        val full = ByteArray(4 * 1024 * 1024)
+        ProjectRules.check(mapOf("a" to full, "b" to full, "c" to null, "empty" to byteArrayOf()))
         ProjectRules.check(mapOf(".editorconfig" to full, ".gitignore" to byteArrayOf()))
+        ProjectRules.check((0 until 192).associate { it.toString() to null })
+        val multi = (0 until 8).associate { "part$it" to ByteArray(1024 * 1024) }
+        assertNotEquals(ProjectRules.digest(multi), ProjectRules.digest(multi - "part7"))
         for (bad in listOf<ProjectFiles>(
             mapOf("orphan/file" to full), mapOf("a" to full, "a/b" to null),
-            mapOf("a" to full, "A" to null), mapOf("a" to ByteArray(65537)),
-            mapOf("a" to full, "b" to full, "c" to full, "d" to byteArrayOf(1)),
-            (0..64).associate { it.toString() to null },
+            mapOf("a" to full, "A" to null), mapOf("a" to ByteArray(ProjectRules.EACH + 1)),
+            mapOf("a" to full, "b" to full, "c" to null, "d" to byteArrayOf(1)),
+            (0..192).associate { it.toString() to null },
             (1..7).associate { List(it) { "x" }.joinToString("/") to null },
         )) assertThrows(ProjectProblem::class.java) { ProjectRules.check(bad) }
         for (bad in listOf("", ".git", ".ssh", ".env", "..", "x/..", "a\\b", "-x", "a.", "bad\n.txt", "a".repeat(61))) {
