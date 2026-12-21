@@ -29,6 +29,7 @@ import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Button
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3Chip
+import io.github.nyzeep.orchestella.ui.oe3.components.Oe3GlassTabs
 import io.github.nyzeep.orchestella.ui.oe3.glass.GlassDeviceCap
 import io.github.nyzeep.orchestella.ui.oe3.glass.GlassTier
 import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3GlassBlurSafety
@@ -38,11 +39,6 @@ import io.github.nyzeep.orchestella.ui.oe3.glass.Oe3LiquidGlass
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3GlassLevel
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Shapes
-import io.github.nyzeep.orchestella.ui.screens.theme.GlassOption
-import io.github.nyzeep.orchestella.ui.screens.theme.HomePreview
-import io.github.nyzeep.orchestella.ui.screens.theme.NavStyleOption
-import io.github.nyzeep.orchestella.ui.shell.Oe3Tab
-import io.github.nyzeep.orchestella.ui.shell.nav.Oe3NavBar
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
@@ -58,10 +54,9 @@ import org.robolectric.annotation.GraphicsMode
 /**
  * Tier-5 adversarial hardening tests targeting unchallenged areas from M4 handoff:
  * - OeDialogHost under system animator scale = 0f (ReduceMotion 0ms instant frame-1 size)
- * - Ultra-narrow Oe3NavBar layout (`cellWidthPx <= 0f`) crash guard
+ * - Cancelled scrub in an ultra-narrow glass control
  * - FrameMetrics gate boundary & idempotency, plus blur non-IAE stop & L2 reducedMotion drop
  * - Oe3Button & Oe3Chip instant 0ms state stability under reduced motion
- * - HomePreview mid-tween reduceMotion flip convergence
  * - Oe3LiquidGlass invalid geometry bounds safety (Zero / NaN)
  */
 @RunWith(AndroidJUnit4::class)
@@ -146,28 +141,26 @@ class Tier5HardeningTest {
     }
 
     @Test
-    fun oe3NavBarZeroWidthDragGuardDoesNotCrash() {
-        var selected by mutableStateOf(Oe3Tab.Workstation)
+    fun narrowGlassControlCanCancelADragWithoutChangingSelection() {
+        val writes = mutableListOf<Int>()
         compose.setContent {
             Oe3Theme(theme = ThemeCatalog.constructivistWorkstation) {
-                // Width smaller than horizontal navPadding * 2 (20dp * 2 = 40dp) forces cellWidthPx <= 0f
                 Box(Modifier.width(12.dp)) {
-                    Oe3NavBar(
-                        selected = selected,
-                        onSelect = { selected = it },
+                    Oe3GlassTabs(
+                        labels = listOf("One", "Two"),
+                        selectedIndex = 0,
+                        onSelect = { writes.add(it) },
+                        modifier = Modifier.testTag("t5:choices"),
                     )
                 }
             }
         }
-        compose.waitForIdle()
-        val dock = compose.onNodeWithTag("shell:nav-bar")
-        dock.performTouchInput {
+        compose.onNodeWithTag("t5:choices").assertIsDisplayed().performTouchInput {
             down(center)
             moveBy(androidx.compose.ui.geometry.Offset(20f, 0f))
-            up()
+            cancel()
         }
-        compose.waitForIdle()
-        assertEquals(Oe3Tab.Workstation, selected)
+        compose.runOnIdle { assertTrue(writes.isEmpty()) }
     }
 
     @Test
@@ -218,31 +211,24 @@ class Tier5HardeningTest {
     }
 
     @Test
-    fun homePreviewMidTweenReduceMotionToggleAndControlsReducedMotionStayClean() {
+    fun themeChangeAndReduceMotionKeepControlsInteractive() {
         var theme by mutableStateOf(ThemeCatalog.mascotLight)
-        var glass by mutableStateOf(GlassOption.None)
+        var buttonClicks = 0
+        var chipClicks = 0
         var reduceMotion by mutableStateOf(false)
         compose.mainClock.autoAdvance = false
         try {
             compose.setContent {
                 Oe3Theme(theme = theme, reduceMotion = reduceMotion) {
                     Column(Modifier.fillMaxWidth()) {
-                        HomePreview(
-                            theme = theme,
-                            pureBlack = false,
-                            cornerDp = 16,
-                            glass = glass,
-                            navStyle = NavStyleOption.Floating,
-                            reduceMotion = reduceMotion,
-                        )
                         Oe3Button(
                             text = "确定",
-                            onClick = {},
+                            onClick = { buttonClicks++ },
                             modifier = Modifier.testTag("t5:btn"),
                         )
                         Oe3Chip(
                             label = "标签",
-                            onClick = {},
+                            onClick = { chipClicks++ },
                             modifier = Modifier.testTag("t5:chip"),
                         )
                     }
@@ -251,15 +237,17 @@ class Tier5HardeningTest {
             compose.mainClock.advanceTimeByFrame()
             compose.runOnUiThread {
                 theme = ThemeCatalog.catppuccin
-                glass = GlassOption.Standard
             }
             compose.mainClock.advanceTimeBy(90)
-            // Flip reduceMotion mid-tween -> must snap cleanly without getting stuck
             compose.runOnUiThread { reduceMotion = true }
             compose.mainClock.advanceTimeByFrame()
-            compose.onNodeWithTag("theme-preview:home").assertIsDisplayed()
-            compose.onNodeWithTag("t5:btn").performTouchInput { down(center); up() }
-            compose.onNodeWithTag("t5:chip").performTouchInput { down(center); up() }
+            compose.onNodeWithTag("t5:btn").assertIsDisplayed().performTouchInput { down(center); up() }
+            compose.onNodeWithTag("t5:chip").assertIsDisplayed().performTouchInput { down(center); up() }
+            compose.mainClock.advanceTimeByFrame()
+            compose.runOnIdle {
+                assertEquals(1, buttonClicks)
+                assertEquals(1, chipClicks)
+            }
         } finally {
             compose.mainClock.autoAdvance = true
         }

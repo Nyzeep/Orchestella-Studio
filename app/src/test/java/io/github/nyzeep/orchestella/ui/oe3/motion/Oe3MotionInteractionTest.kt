@@ -13,7 +13,6 @@ import androidx.compose.foundation.clickable
 import android.view.ViewGroup
 import android.widget.Button
 import androidx.activity.ComponentActivity
-import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.test.*
@@ -22,8 +21,6 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.ui.design.components.*
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3GlassTabs
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
-import io.github.nyzeep.orchestella.ui.shell.Oe3Tab
-import io.github.nyzeep.orchestella.ui.shell.nav.Oe3NavBar
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import org.junit.Assert.*
 import org.junit.Rule
@@ -226,56 +223,65 @@ class Oe3MotionInteractionTest {
 
     @Test fun externalSelectionAndZeroScaleDuringScrubWinWithoutSyntheticSelection() {
         val changes = mutableListOf<Int>()
-        val selected = mutableStateOf(Oe3Tab.Workstation)
+        val selected = mutableIntStateOf(0)
         val reduced = mutableStateOf(false)
         compose.setContent {
             Oe3Theme(ThemeCatalog.mascotLight, reduceMotion = reduced.value) {
-                Oe3NavBar(selected.value, { changes.add(it.ordinal); selected.value = it })
+                Oe3GlassTabs(
+                    labels = listOf("One", "Two", "Three"),
+                    selectedIndex = selected.intValue,
+                    onSelect = { changes.add(it); selected.intValue = it },
+                    modifier = Modifier.testTag("motion:choices"),
+                )
             }
         }
-        val bar = compose.onNodeWithTag("shell:nav-bar")
+        val bar = compose.onNodeWithTag("motion:choices")
         compose.mainClock.autoAdvance = false
-        bar.performTouchInput {
-            down(centerLeft + androidx.compose.ui.geometry.Offset(30f, 0f))
-            moveBy(androidx.compose.ui.geometry.Offset(100f, 0f))
+        try {
+            bar.performTouchInput {
+                down(centerLeft + androidx.compose.ui.geometry.Offset(30f, 0f))
+                moveBy(androidx.compose.ui.geometry.Offset(100f, 0f))
+            }
+            compose.runOnIdle { selected.intValue = 2; reduced.value = true }
+            compose.mainClock.advanceTimeBy(64)
+            bar.performTouchInput { up() }
+        } finally {
+            compose.mainClock.autoAdvance = true
         }
-        compose.runOnIdle { selected.value = Oe3Tab.Config; reduced.value = true }
-        compose.mainClock.advanceTimeBy(64)
-        bar.performTouchInput { up() }
-        compose.mainClock.autoAdvance = true
-        compose.onNodeWithText(Oe3Tab.Config.label).assertIsSelected()
+        compose.onNodeWithText("Three").assertIsSelected()
         assertTrue("cancellation is not a new selection", changes.isEmpty())
-        val pill = compose.onNodeWithTag("shell:nav-pill", useUnmergedTree = true).getUnclippedBoundsInRoot()
-        val cell = compose.onNodeWithText(Oe3Tab.Config.label).getUnclippedBoundsInRoot()
-        assertEquals((cell.left.value + cell.right.value) / 2f, (pill.left.value + pill.right.value) / 2f, 2f)
+        assertLensCenteredOn("Three")
     }
 
-    @Test fun fiveRapidTabsAndDestinationsDeliverEveryTapButOnlyTrueReselects() {
+    @Test fun fiveRapidSelectionsDeliverEveryTapAndSettleAtTheFinalChoice() {
+        val labels = listOf("One", "Two", "Three")
+        val steps = listOf(2, 1, 2, 2, 0)
+        val tabs = mutableListOf<Int>()
         compose.mainClock.autoAdvance = false
-        val tabs = mutableListOf<Int>(); val nav = mutableListOf<Int>(); val again = mutableListOf<Int>()
-        compose.setContent {
-            var index by remember { mutableIntStateOf(0) }
-            var destination by remember { mutableStateOf(Oe3Tab.entries[0]) }
-            Oe3Theme(ThemeCatalog.mascotLight, reduceMotion = false) {
-                Column {
-                    Oe3GlassTabs(listOf("One","Two","Three"), index, { tabs.add(it); index = it })
-                    Oe3NavBar(destination, { nav.add(it.ordinal); destination = it }, onTabReselected = { again.add(it.ordinal) })
+        try {
+            compose.setContent {
+                var index by remember { mutableIntStateOf(0) }
+                Oe3Theme(ThemeCatalog.mascotLight, reduceMotion = false) {
+                    Oe3GlassTabs(labels, index, { tabs.add(it); index = it })
                 }
             }
+            steps.forEach { next ->
+                compose.onNodeWithText(labels[next]).performClick()
+                compose.mainClock.advanceTimeBy(32)
+            }
+            assertEquals(steps, tabs)
+            compose.mainClock.advanceTimeBy(1000)
+            compose.onNodeWithText("One").assertIsSelected()
+            assertLensCenteredOn("One")
+        } finally {
+            compose.mainClock.autoAdvance = true
         }
-        val steps = listOf(2,1,2,2,0)
-        steps.forEach { next ->
-            compose.onNodeWithText(listOf("One","Two","Three")[next]).performClick()
-            compose.onNodeWithText(Oe3Tab.entries[next].label).performClick()
-            compose.mainClock.advanceTimeBy(32)
-        }
-        assertEquals(steps, tabs); assertEquals(steps, nav); assertEquals(listOf(2), again)
-        compose.mainClock.advanceTimeBy(1000)
-        compose.onNodeWithText("One").assertIsSelected()
-        compose.onNodeWithText(Oe3Tab.entries[0].label).assertIsSelected()
-        val a = compose.onNodeWithText("One").getUnclippedBoundsInRoot()
-        val b = compose.onNodeWithTag("oe3:tabs-lens").getUnclippedBoundsInRoot()
-        assertEquals((a.left.value+a.right.value)/2f, (b.left.value+b.right.value)/2f, 1f)
+    }
+
+    private fun assertLensCenteredOn(label: String) {
+        val cell = compose.onNodeWithText(label).getUnclippedBoundsInRoot()
+        val lens = compose.onNodeWithTag("oe3:tabs-lens").getUnclippedBoundsInRoot()
+        assertEquals((cell.left.value + cell.right.value) / 2f, (lens.left.value + lens.right.value) / 2f, 1f)
     }
 
     @Test fun stopDuringExitAndActivityRecreationKeepNoStaleLayerOrSecondCallback() {
