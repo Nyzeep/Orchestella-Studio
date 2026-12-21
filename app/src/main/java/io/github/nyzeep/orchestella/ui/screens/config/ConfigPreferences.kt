@@ -4,16 +4,6 @@ import android.content.Context
 import android.content.SharedPreferences
 import io.github.nyzeep.orchestella.SettingsManager
 
-/** Section keys shared with the settings host. */
-object ConfigSections {
-    const val MIRROR = "mirror"
-    const val ABOUT = "about"
-    const val ADVANCED = "advanced"
-
-    /** Engine/authorization page: AVF preflight, QEMU fallback, UML gate. */
-    const val SYSTEM = "system"
-}
-
 /**
  * The tiny storage seam behind [ConfigPreferences].
  *
@@ -47,7 +37,7 @@ class SharedPreferencesConfigStore(context: Context) : ConfigStore {
     }
 }
 
-/** The user-picked entry motion for settings sub-pages and the config groups. */
+/** Stored section motion setting shared with Prism. */
 enum class SectionMotion(val key: String) {
     Standard("standard"),
     Reduced("reduced"),
@@ -78,7 +68,7 @@ enum class DefaultMirror(val key: String) {
     }
 }
 
-/** Immutable snapshot of the four playability options shown on the config page. */
+/** Snapshot of the shared configuration keys. */
 data class ConfigOptions(
     val sectionMotion: SectionMotion = SectionMotion.Standard,
     val defaultMirror: DefaultMirror = DefaultMirror.MultiTier,
