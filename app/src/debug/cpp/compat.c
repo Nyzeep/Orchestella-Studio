@@ -10,6 +10,7 @@
 #define MAX_ARGS 64
 #define FRAME_MAGIC 0x4f435331u  // OCS1
 #define FILE_REQUEST 0x4f434631u // OCF1
+#define BINARY_REQUEST 0x4f434231u // OCB1
 #define TRANSFER_REQUEST 0x4f435831u // OCX1
 #define PROJECT_REQUEST 0x4f435031u // OCP1
 #define READ_REQUEST 0xffffffffu
@@ -691,10 +692,12 @@ static int transfer_file(const char *name, unsigned size) {
     return size == READ_REQUEST ? read_named(path) : publish_file(path, output, size, CREATE_ONLY);
 }
 
-// OCF1 is for editor text, OCX1 for binary transfers. Neither uses the parser.
+// OCF1 edits text, OCX1 transfers phone files, OCB1 exchanges tool bytes.
+// Only the trusted parent can send these frames. No data goes to the parser.
 // An invalid frame size is fatal; a rejected path or payload consumes exactly
 // one frame and leaves the next command synchronized.
-static int file_request(int *status, int transfer) {
+static int file_request(int *status, unsigned operation) {
+    int transfer = operation == TRANSFER_REQUEST;
     uint32_t fields[2];
     char name[PATH_CAP], path[PATH_CAP];
     if (!read_all((char *)fields, sizeof(fields))) return 0;
@@ -716,6 +719,12 @@ static int file_request(int *status, int transfer) {
     if (name[0] != '/') return 1;
     int rc = normalize(name, path);
     if (rc || !writable(path) || !equal(name, path)) return 1;
+    if (operation == BINARY_REQUEST) {
+        // A second session may have published a file while the tool ran.
+        // Never truncate, replace or append to a pre-existing destination.
+        *status = size == READ_REQUEST ? read_named(path) : publish_file(path, output, size, CREATE_ONLY);
+        return 1;
+    }
     if (size != READ_REQUEST) {
         for (unsigned i = 0; i < size; ++i) if (!output[i]) return 1;
         *status = publish_file(name, output, size, REPLACE_FILE);
@@ -764,8 +773,8 @@ static int run(int argc, char **argv) {
             rc = project_request();
             if (rc) return rc;
             continue;
-        } else if (n == FILE_REQUEST || n == TRANSFER_REQUEST) {
-            if (!file_request(&rc, n == TRANSFER_REQUEST)) return 2;
+        } else if (n == FILE_REQUEST || n == TRANSFER_REQUEST || n == BINARY_REQUEST) {
+            if (!file_request(&rc, n)) return 2;
         } else {
             if (!n || n > COMMAND_CAP || !read_all(line, n)) return 2;
             line[n] = 0;

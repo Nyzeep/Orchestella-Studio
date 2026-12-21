@@ -41,6 +41,7 @@ print(sum)"""
             path.endsWith(".lua") -> "lua '$path'"
             path.endsWith(".sh") -> "sh '$path'"
             path.endsWith(".sql") -> "sql < '$path'"
+            path.endsWith(".json") -> "json < '$path'"
             else -> null
         }
     }

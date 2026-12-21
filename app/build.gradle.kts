@@ -641,6 +641,7 @@ android {
                 include("io/github/nyzeep/orchestella/CompatTerminalPane.kt")
                 val entries = listOf(
                     "CompatConsoleActivity", "CompatFileDialog", "CompatFiles", "CompatLineEditor",
+                    "CompatLinuxApps", "CompatLinuxImages",
                     "CompatProjectTarget", "CompatScript", "CompatSession", "CompatTerminalBuffer",
                     "CompatVulkanActivity", "VulkanPlot", "VulkanSeries", "CompatWayland",
                 )
