@@ -48,6 +48,19 @@ class NestedDesktopTest(unittest.TestCase):
             self.assertIn(str(path / "share") + "/dux-qt-runtime/qml", env["QML_IMPORT_PATH"])
             self.assertNotIn("PIPEWIRE_CONFIG_DIR", env)
 
+    def test_dms_validates_the_same_private_config_without_cli_arguments(self):
+        with tempfile.TemporaryDirectory() as temp:
+            old = Path(temp) / "personal.kdl"
+            old.write_text("untouched", encoding="utf-8")
+            env = {"NIRI_CONFIG": str(old)}
+            cfg = session.prepare_profile(Path(temp), env)
+            self.assertEqual(cfg, Path(env["XDG_CONFIG_HOME"]) / "niri" / "config.kdl")
+            self.assertEqual(cfg.read_text(encoding="utf-8"), session.CONFIG)
+            self.assertNotIn("NIRI_CONFIG", env)
+            with self.assertRaises(FileExistsError):
+                session.prepare_profile(Path(temp), env)
+            self.assertEqual(old.read_text(encoding="utf-8"), "untouched")
+
     @patch.object(session.sp, "check_output")
     def test_never_resize_an_ambiguous_window(self, listing):
         listing.return_value = "niri: one\nniri: two\nfoot: niri\n"
