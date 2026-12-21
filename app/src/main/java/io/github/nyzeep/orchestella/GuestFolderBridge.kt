@@ -22,6 +22,14 @@ internal class GuestFolderBridge(
 ) {
     private val input = DataInputStream(BufferedInputStream(source))
     private val out = DataOutputStream(sink)
+    @Volatile private var progress = 0L
+
+    /** Idle shares may wait for commands. An incomplete request, provider access
+     * or per-row acknowledgement must still make progress. */
+    fun stalled(now: Long = System.nanoTime()): Boolean {
+        val last = progress
+        return last != 0L && now - last > 30_000_000_000L
+    }
 
     var mountPoint: String? = null
         private set
@@ -71,7 +79,10 @@ internal class GuestFolderBridge(
             when (val b = input.read()) {
                 -1 -> throw IOException()
                 10 -> return text.toString().removeSuffix("\r")
-                else -> text.append(b.toChar())
+                else -> {
+                    if (text.isEmpty()) progress = System.nanoTime()
+                    text.append(b.toChar())
+                }
             }
         }
         throw IOException()
@@ -79,6 +90,7 @@ internal class GuestFolderBridge(
 
     private fun reply(code: Int) {
         check()
+        progress = System.nanoTime()
         out.writeInt(code)
         out.flush()
     }
@@ -116,6 +128,7 @@ internal class GuestFolderBridge(
         var remaining = MAX_TOTAL
         while (true) {
             check()
+            progress = 0L
             val request = line(FRAME).split(' ', limit = 5)
             if (request.size < 3 || request[0] != "OEF6") throw IOException()
             val op = request[1]
@@ -125,7 +138,11 @@ internal class GuestFolderBridge(
                 else -> throw IOException()
             }
             if (request.size != fields) throw IOException()
-            val raw = Base64.getDecoder().decode(request[2])
+            val raw = try {
+                Base64.getDecoder().decode(request[2])
+            } catch (_: IllegalArgumentException) {
+                throw IOException()
+            }
             val path = raw.decodeToString(throwOnInvalidSequence = true)
             try {
                 PhoneFolder.components(path)
@@ -181,15 +198,20 @@ internal class GuestFolderBridge(
                 reply(if (op == "stat" || op == "read") UNVERIFIED else -1)
                 continue
             }
-            source.use {
+            val status = source.use {
                 while (true) {
                     check()
-                    val n = it.read(buf, HEADER, BODY)
+                    val n = try {
+                        it.read(buf, HEADER, BODY)
+                    } catch (_: IOException) {
+                        return@use -1
+                    }
                     check()
                     if (n < 0) break
                     if (n == 0) throw IOException()
                     header.putInt(0, n)
                     header.putInt(4, CRC32().apply { update(buf, HEADER, n) }.value.toInt())
+                    progress = System.nanoTime()
                     out.write(buf, 0, HEADER + n)
                     out.flush()
                     when (line(16)) {
@@ -198,8 +220,9 @@ internal class GuestFolderBridge(
                         else -> throw IOException()
                     }
                 }
+                0
             }
-            reply(0)
+            reply(status)
         }
     }
 
@@ -218,17 +241,26 @@ internal class GuestFolderBridge(
         private val AGENT = """
             import base64,errno,os,select,signal,socket,struct,tempfile,zlib
             client = r'''#!/usr/bin/python3 -I
-            import os,signal,socket,sys,struct
+            import os,signal,socket,sys,struct,time
             signal.signal(signal.SIGPIPE,signal.SIG_DFL)
             args=sys.argv[1:]
-            if not (args and args[0] in ("ls","cat","put") and (len(args)==2 or args==["ls"])):
-                sys.exit("usage: phone ls [dir] | phone cat file | phone put NEW_FILE < local_file")
-            path=args[1].encode("utf-8") if len(args)==2 else b""
+            if not (args and args[0] in ("ls","cat","put","version") and (len(args)==2 or args==["ls"])):
+                sys.exit("phone ls [dir] | phone cat file | phone put NEW_FILE < local_file\n"
+                         "       phone version FILE < local_file  (create and print a new sibling path)")
+            name=args[1] if len(args)==2 else ""
+            version=args[0]=="version"
+            if version:
+                leaf=os.path.basename(name)
+                if not leaf or leaf.startswith(".") or leaf!=leaf.strip(): sys.exit("invalid name")
+                stem,suffix=os.path.splitext(name)
+                name=stem+time.strftime(".v%Y%m%d-%H%M%S-")+os.urandom(4).hex()+suffix
+                args[0]="put"
+            path=name.encode("utf-8")
             if len(path)>1440: sys.exit("path too long")
             data=sys.stdin.buffer.read($MAX_FILE+1) if args[0]=="put" else b""
             if len(data)>$MAX_FILE: sys.exit("maximum upload is 4 MiB")
             errors={$READ_ONLY:"read-only share",$EXISTS:"name already exists",
-                $UNVERIFIED:"create unverified; check the destination before retrying",
+                $UNVERIFIED:"could not verify the new file. Check the destination before retrying",
                 $LIMIT:"share limit reached", -1:"unavailable file or directory"}
             with socket.socket(socket.AF_UNIX) as conn:
                 try:
@@ -244,17 +276,23 @@ internal class GuestFolderBridge(
                             payload=f.read(size)
                             if len(payload)!=size: raise ValueError()
                             sys.stdout.buffer.write(payload)
-                except (OSError,ValueError,struct.error): sys.exit("share interrupted; check the destination")
+                except (OSError,ValueError,struct.error): sys.exit("share interrupted. Check the destination")
+            if version: print(name)
             '''
             def upload(conn,arg,data):
-                digest=hashlib.sha256(arg+b"\0"+data).digest()
-                print("OEF6 put",base64.b64encode(arg).decode(),len(data),base64.b64encode(digest).decode())
+                digest=hashlib.sha256(arg+b"\0")
+                digest.update(data)
+                print("OEF6 put",base64.b64encode(arg).decode(),len(data),base64.b64encode(digest.digest()).decode())
                 ack=1
                 for offset in range(0,len(data),$FRAME):
                     status=struct.unpack("!i",exact(4))[0]
                     if status<0: return status
                     if status!=ack: raise ValueError()
-                    sys.stdout.buffer.write(data[offset:offset+$FRAME])
+                    row=memoryview(data)[offset:offset+$FRAME]
+                    while row:
+                        sent=os.write(1,row)
+                        if sent<=0: raise EOFError()
+                        row=row[sent:]
                     ack+=1
                 status=struct.unpack("!i",exact(4))[0]
                 if status<0: return status

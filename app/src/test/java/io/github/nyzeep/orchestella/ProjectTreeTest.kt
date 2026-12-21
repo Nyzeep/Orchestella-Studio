@@ -34,6 +34,8 @@ class ProjectTreeTest {
     private var addedName: String? = null
     private var onCreate: (String) -> String = { "new" }
     private var beforeOpen: () -> Unit = {}
+    private var beforeRead: () -> Unit = {}
+    private var listedName: String = "notes.txt"
     private var writes = 0
     private var reported: Long? = null
     private var repeated = false
@@ -57,11 +59,13 @@ class ProjectTreeTest {
                 if (id == "root" && list || id == "src" && !list) {
                     result.addRow(arrayOf("src", "src", Document.MIME_TYPE_DIR, null))
                 } else if (id == "src" && list || id == "file" && !list) {
-                    result.addRow(arrayOf<Any?>("file", "notes.txt", "text/plain", reported))
+                    result.addRow(arrayOf<Any?>("file", if (list) listedName else "notes.txt", "text/plain", reported))
                     if (list && addedName != null) {
                         result.addRow(arrayOf<Any?>("new", addedName, "application/octet-stream", added.length()))
                     }
                     if (repeated) result.addRow(arrayOf("root", "loop", Document.MIME_TYPE_DIR, null))
+                } else if (id == "new" && !list) {
+                    result.addRow(arrayOf<Any?>("new", addedName, "application/octet-stream", added.length()))
                 } else {
                     result.addRow(arrayOf("root", rootName, Document.MIME_TYPE_DIR, null))
                 }
@@ -84,7 +88,7 @@ class ProjectTreeTest {
                         check(mode == "wa")
                         writes++
                         beforeOpen()
-                    }
+                    } else beforeRead()
                     return ParcelFileDescriptor.open(added, ParcelFileDescriptor.parseMode(mode))
                 }
                 check(DocumentsContract.getDocumentId(uri) == "file")
@@ -106,9 +110,17 @@ class ProjectTreeTest {
         assertEquals("one", folder.open("src/notes.txt", file).bufferedReader().use { it.readText() })
         source.writeText("changed")
         assertEquals("changed", folder.open("src/notes.txt").bufferedReader().use { it.readText() })
+        listedName = "alias"
+        assertThrows(IOException::class.java) { folder.open("src/alias") }
+        listedName = "notes.txt"
+        reported = 100
+        assertThrows(PhoneDocuments.Incomplete::class.java) { folder.open("src/notes.txt").use { it.readBytes() } }
+        reported = null
         assertThrows(IOException::class.java) { folder.open("src/../notes.txt") }
         assertThrows(IOException::class.java) { folder.list("src/notes.txt") }
         rootName = ".ssh"
+        assertThrows(IOException::class.java) { folder.open("src/notes.txt") }
+        rootName = "different"
         assertThrows(IOException::class.java) { folder.open("src/notes.txt") }
         rootName = "demo"
         repeated = true
@@ -157,6 +169,13 @@ class ProjectTreeTest {
         beforeOpen = { added.writeText("concurrent") }
         assertThrows(IOException::class.java) { writable().create("src/new", byteArrayOf(1)) }
         assertEquals("concurrent", added.readText())
+    }
+
+    @Test fun readbackDetectsSameSizeCorruptionAndNeverTouchesTheOriginal() {
+        beforeRead = { added.writeBytes(byteArrayOf(1, 2, 4)) }
+        assertThrows(IOException::class.java) { writable().create("src/new.bin", byteArrayOf(1, 2, 3)) }
+        assertEquals(1, writes)
+        assertEquals("one", source.readText())
     }
 
     @Test fun nestedDocumentRoundTripChecksBothRevisions() {
