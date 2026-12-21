@@ -725,18 +725,11 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
         if (_data['diskError'] != null && !_yes('checkingDisk'))
           _button('checkDisk', '重新检查存储预算'),
       ]),
-      _section(Icons.folder_outlined, '共享目录', [
-        _switch(
-          'shared',
-          '挂载到 /mnt/shared',
-          detail: '此通道尚未接通。可通过 SSH 或 SFTP 传输文件。',
-          enabled: false,
+      _section(Icons.folder_outlined, '项目与文件传输', [
+        _note(
+          '实例启动后，可在「终端 → 文件 → 项目目录与开发模板」关联手机项目目录。'
+          '如果当前版本没有此入口，也可通过 SFTP 传输文件。',
         ),
-        if (_data['folder'] != null) _note(_text('folder')),
-        if (_data['folderNotice'] != null)
-          _note(_text('folderNotice'), alert: true),
-        if (_data['folder'] != null || _data['folderNotice'] != null)
-          _button('folder', '重新选择目录'),
       ]),
       _section(Icons.wifi_rounded, '网络连接', [
         _note(_text('network')),
@@ -787,7 +780,6 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       if (_data['engine'] != null) _text('engine'),
       "${_text('cpu')} vCPU · ${_text('ram')} MiB RAM",
       "稀疏磁盘 ${_text('diskGb')} GiB",
-      _yes('shared') ? '共享目录已选择，通道尚未接通' : '未挂载共享目录',
       if (_int('mirror') < mirrors.length && _int('mirror') >= 0)
         "软件源  ${mirrors[_int('mirror')]}",
       "用户  ${_text('user')} · ${_yes('sudo') ? '允许 sudo' : '关闭 sudo'}",

@@ -24,13 +24,6 @@ class NativeInstallActivity : FlutterFragmentActivity() {
     private lateinit var session: Session
     private var engine: FlutterEngine? = null
     private var bridge: InstallWizardChannel? = null
-    private val folder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (::session.isInitialized && session.picker == "folder") {
-            session.picker = null
-            session.controller.onSharedDirPicked(uri)
-            bridge?.refresh()
-        }
-    }
     private val archive = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (::session.isInitialized && session.picker == "archive") {
             session.picker = null
@@ -77,10 +70,10 @@ class NativeInstallActivity : FlutterFragmentActivity() {
     private fun attachBridge() {
         val messenger = engine?.dartExecutor?.binaryMessenger ?: return
         if (!::session.isInitialized || bridge != null || isFinishing) return
-        bridge = InstallWizardChannel(this, messenger, session, pick = { kind ->
-            session.picker = kind
+        bridge = InstallWizardChannel(this, messenger, session, pickArchive = {
+            session.picker = "archive"
             try {
-                if (kind == "folder") folder.launch(null) else archive.launch(arrayOf("*/*"))
+                archive.launch(arrayOf("*/*"))
             } catch (failure: RuntimeException) {
                 session.picker = null
                 throw failure
@@ -134,7 +127,7 @@ class NativeInstallActivity : FlutterFragmentActivity() {
 
         fun open(distro: String, saved: Bundle?) {
             if (::controller.isInitialized) return
-            picker = saved?.getString("picker")
+            picker = saved?.getString("picker")?.takeIf { it == "archive" }
             editor = saved?.getString("editor")
             val draft = saved?.getBundle(DRAFT)?.let { b ->
                 b.keySet().mapNotNull { k -> b.getString(k)?.let { k to it } }.toMap()
