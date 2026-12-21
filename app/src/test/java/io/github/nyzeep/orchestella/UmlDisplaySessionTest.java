@@ -18,6 +18,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.net.InetAddress;
@@ -26,6 +27,8 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.Channels;
+import java.nio.channels.Pipe;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -1009,12 +1012,16 @@ public final class UmlDisplaySessionTest {
         writeCommittedFrame(ring, 0, 2L, 1L, GENERATION, 2, 2, 0, 0, 2, 2);
         AtomicInteger opens = new AtomicInteger();
         BlockingQueue<Long> layers = new LinkedBlockingQueue<>();
+        // READY and the first frame may be buffered by the handshake thread.
+        // PipedInputStream treats that thread's exit as a dead reader even
+        // after the layer reader has consumed the buffered frame.
+        Pipe resumed = Pipe.open();
         try (PipedInputStream input = new PipedInputStream();
              PipedOutputStream relay = new PipedOutputStream(input);
              PipedInputStream first = new PipedInputStream();
              PipedOutputStream sender = new PipedOutputStream(first);
-             PipedInputStream next = new PipedInputStream();
-             PipedOutputStream replacement = new PipedOutputStream(next);
+             InputStream next = Channels.newInputStream(resumed.source());
+             OutputStream replacement = Channels.newOutputStream(resumed.sink());
              HostCompositorBridge bridge = new HostCompositorBridge(recordingLayersAdapter(layers))) {
             relay.write("ORCHESTELLA/DISPLAY-SHM READY 1\n".getBytes(StandardCharsets.US_ASCII));
             sendShmNotify(new DataOutputStream(relay), 0, 1L);
