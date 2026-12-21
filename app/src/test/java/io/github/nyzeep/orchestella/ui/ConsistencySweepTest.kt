@@ -96,7 +96,10 @@ class ConsistencySweepTest {
 
     @Test
     fun noZeroCornerRadiusInLayouts() {
-        val hits = offenders(files("res/layout", ".xml")) {
+        val layouts = files("res", ".xml").filter {
+            it.parentFile.name == "layout" || it.parentFile.name.startsWith("layout-")
+        }
+        val hits = offenders(layouts) {
             it.contains("cornerRadius=\"0dp\"") || it.contains("cardCornerRadius=\"0dp\"")
         }
         assertTrue("0dp corners must be gone (hairline dividers excepted): $hits", hits.isEmpty())
