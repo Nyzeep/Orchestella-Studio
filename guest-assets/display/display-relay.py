@@ -54,6 +54,8 @@ LAYERS_READY = b"ORCHESTELLA/LAYERS READY 1\n"
 LAYERS_END = b"ORCHESTELLA/LAYERS END 1\n"
 LAYERS_FRAME_PREFIX = b"ORCHESTELLA/LAYERS FRAME "
 LAYERS_SOCKET_NAME = "orchestella-layers.sock"
+BLEND_PREAMBLE = b"ORCHESTELLA/BLEND 1 "
+BLEND_READY = b"ORCHESTELLA/BLEND READY 1\n"
 MAX_SCENE_LAYERS = 32
 MAX_LAYER_EDGE = 4096
 MAX_LAYER_COORD = 32768
@@ -697,7 +699,7 @@ def read_auth_line(fd, timeout=AUTH_TIMEOUT):
 
 
 def authorize_mode(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS,
-                   allow_shm=False, allow_layers=False):
+                   allow_shm=False, allow_layers=False, allow_blend=False):
     if not re.fullmatch(b"[0-9a-f]{64}", token):
         raise Rejected("token-format")
     preambles = [(PREAMBLE, "rfb")]
@@ -705,6 +707,8 @@ def authorize_mode(read_fd, write_fd, token, timeout=AUTH_TIMEOUT, max_attempts=
         preambles.append((SHM_PREAMBLE, "shm"))
     if allow_layers:
         preambles.append((LAYERS_PREAMBLE, "layers"))
+    if allow_blend:
+        preambles.append((BLEND_PREAMBLE, "blend"))
     preambles = tuple(preambles)
     for _ in range(max_attempts):
         try:
@@ -852,7 +856,7 @@ def relay_bytes(host_read_fd, host_write_fd, backend, stall_timeout=WRITE_TIMEOU
                     maximum = max(maximum, len(buffers[index]))
 
 
-def serve_session(read_fd, write_fd, connect_backend, unicode_injector=None):
+def serve_session(read_fd, write_fd, connect_backend, unicode_injector=None, ready=READY):
     """Authorized session seam. Return False only if connect failed before READY."""
     try:
         backend = connect_backend()
@@ -860,7 +864,7 @@ def serve_session(read_fd, write_fd, connect_backend, unicode_injector=None):
         write_error(write_fd, "unavailable")
         return False
     try:
-        write_all(write_fd, READY)
+        write_all(write_fd, ready)
         relay_bytes(read_fd, write_fd, backend, unicode_injector=unicode_injector)
         return True
     finally:
@@ -1073,7 +1077,7 @@ def serve_layers_session(read_fd, write_fd, connect_layers_backend, stall_timeou
 
 def serve_host(read_fd, write_fd, token, start_session,
                auth_timeout=AUTH_TIMEOUT, max_attempts=MAX_AUTH_ATTEMPTS,
-               start_shm_session=None, start_layers_session=None):
+               start_shm_session=None, start_layers_session=None, start_blend_session=None):
     """Root preamble loop. Callbacks perform isolated privilege drop/exec or a local test peer."""
     allow_shm = start_shm_session is not None
     allow_layers = start_layers_session is not None
@@ -1086,6 +1090,7 @@ def serve_host(read_fd, write_fd, token, start_session,
             max_attempts=max_attempts,
             allow_shm=allow_shm,
             allow_layers=allow_layers,
+            allow_blend=start_blend_session is not None,
         )
         if mode is None:
             return False
@@ -1093,6 +1098,8 @@ def serve_host(read_fd, write_fd, token, start_session,
             starter = start_shm_session
         elif mode == "layers":
             starter = start_layers_session
+        elif mode == "blend":
+            starter = start_blend_session
         else:
             starter = start_session
         if starter():
@@ -1208,6 +1215,20 @@ def connect_private_backend(user):
 
 def connect_private_layers_backend(user):
     return _connect_private_unix_socket(user, LAYERS_SOCKET_NAME)
+
+
+def connect_desktop_blend(user):
+    # The control token stays in the supervisor. Only relay compositor pixels
+    # to a verified labwc peer, never another app owned by the same user.
+    backend = _connect_private_unix_socket(user, "desktop-blend.sock")
+    try:
+        pid, uid, _ = struct.unpack("3i", backend.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != user.pw_uid or pid < 1 or os.readlink("/proc/%d/exe" % pid) != "/usr/bin/labwc":
+            raise Rejected("blend-peer")
+        return backend
+    except BaseException:
+        backend.close()
+        raise
 
 
 def open_display_device():
@@ -1507,6 +1528,13 @@ def create_supervisor(transport, user, token):
                 write_error(write_fd, "layers-unavailable")
                 return False
             return result[0] != 2
+        def start_blend():
+            try:
+                result[0] = _launch_unprivileged_worker("--blend-session", user, read_fd, write_fd)
+            except (OSError, Rejected):
+                write_error(write_fd, "blend-unavailable")
+                return False
+            return result[0] != 2
         auth_timeout = UML_LOOPBACK_AUTH_TIMEOUT if transport == "uml-loopback" else AUTH_TIMEOUT
         max_attempts = UML_LOOPBACK_MAX_AUTH_ATTEMPTS if transport == "uml-loopback" else MAX_AUTH_ATTEMPTS
         serve_host(
@@ -1518,6 +1546,7 @@ def create_supervisor(transport, user, token):
             max_attempts=max_attempts,
             start_shm_session=start_shm,
             start_layers_session=start_layers,
+            start_blend_session=start_blend if transport == "uml-loopback" else None,
         )
         return result[0]
     return supervisor
@@ -1529,7 +1558,16 @@ def main(argv=None):
     parser.add_argument("--transport", choices=("virtio", "vsock", "uml-loopback"), default="virtio")
     parser.add_argument("--session", nargs=3, help=argparse.SUPPRESS)
     parser.add_argument("--layers-session", nargs=3, help=argparse.SUPPRESS)
+    parser.add_argument("--blend-session", nargs=3, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.blend_session is not None:
+        read_fd, write_fd = int(args.blend_session[0]), int(args.blend_session[1])
+        if read_fd < 3 or write_fd < 3:
+            raise Rejected("worker-descriptors")
+        user = normal_user(args.blend_session[2])
+        return 0 if serve_session(
+            read_fd, write_fd, lambda: connect_desktop_blend(user), ready=BLEND_READY,
+        ) else 2
     if args.layers_session is not None:
         read_fd, write_fd = int(args.layers_session[0]), int(args.layers_session[1])
         if read_fd < 3 or write_fd < 3:

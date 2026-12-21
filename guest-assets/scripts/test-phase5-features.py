@@ -2940,6 +2940,30 @@ class ProfileContracts(unittest.TestCase):
         self.assertIs(False, ready["hardware_accelerated"])
         self.assertEqual("compositor-init-failed", ready["fallback_reason"])
 
+    def test_uml_blend_preloads_only_the_system_driver_on_labwc_not_user_apps(self):
+        self._configure_uml_baseline("debian", "13")
+        self._plant_vulkan_icd()
+        self._plant_gpu_probe({"available": True, "tier": "basic-3d",
+                               "deviceType": "INTEGRATED_GPU", "deviceApiVersion": "1.1.128",
+                               "hardware_accelerated": True})
+        token = self.root / "run/orchestella/gpu.token"
+        token.write_text("a" * 64, encoding="ascii")
+        driver = self.root / "usr/local/lib/orchestella/libvulkan_orchestella.so"
+        driver.parent.mkdir(parents=True, exist_ok=True)
+        driver.write_bytes(b"ORCHESTELLA_DESKTOP_BLEND\x00")
+        driver.chmod(0o755)
+        self.ctl("install", "desktop-labwc")
+        self.wait("desktop-labwc", {"installed"}, require_inactive=True)
+        self.ctl("start", "desktop-labwc")
+        state = self.wait("desktop-labwc", {"awaiting-frame"}, require_inactive=True)
+        self.assertEqual("pixman", state["compositor_renderer"])
+        unit = (self.root / "home/orchestella/.config/systemd/user/orchestella-desktop-compositor.service")
+        body = unit.read_text(encoding="utf-8")
+        self.assertIn("LD_PRELOAD=/usr/local/lib/orchestella/libvulkan_orchestella.so /usr/bin/labwc", body)
+        self.assertNotIn("Environment=LD_PRELOAD", body)
+        self.assertIn("Environment=WLR_XWAYLAND=/bin/false", body)
+        self.assertIn("Environment=WLR_RENDERER=pixman", body)
+
     def test_desktop_headless_pixman_compositor_preserves_client_vulkan_remoting(self):
         # Tier 2 basic-3d UML (no /dev/dri/renderD128) with live Orchestella Vulkan remoting
         # token + probe: labwc headless gles2 fails -> retries once with WLR_RENDERER=pixman

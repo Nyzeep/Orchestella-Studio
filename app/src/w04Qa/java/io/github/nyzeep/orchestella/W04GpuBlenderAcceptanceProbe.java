@@ -105,7 +105,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     private static final Set<String> VALID_PHASES = Set.of(
             "all", "driver_truth", "paired_bench", "blender", "stress_fault",
             "host_present", "host_composite_ab", "host_composite_soak", "host_composite_scene",
-            "host_composite_window", "host_composite_recovery", "host_composite_app");
+            "host_composite_window", "host_composite_recovery", "host_composite_app",
+            "host_composite_desktop");
 
     private static final String[] UML_PROC_MARKERS = {
         "libuml_kernel", "libuml_stub", "libuml_net", "libuml_passt"
@@ -268,6 +269,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
                 results.put(phase, runHostCompositeWindow("host_composite_recovery".equals(phase)));
             } else if ("host_composite_app".equals(phase)) {
                 results.put(phase, runWaylandApp());
+            } else if ("host_composite_desktop".equals(phase)) {
+                results.put(phase, runDesktopBlend());
             } else if ("host_composite_ab".equals(phase)) {
                 runHostCompositeAb(results, payload);
             } else if ("host_composite_soak".equals(phase)) {
@@ -330,7 +333,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     // ------------------------------------------------------------------ 2. Instance Prep & Boot
 
     private boolean usesPreparedWaylandInstance() {
-        return "host_composite_app".equals(phase) || "host_composite_recovery".equals(phase);
+        return "host_composite_app".equals(phase) || "host_composite_recovery".equals(phase)
+                || "host_composite_desktop".equals(phase);
     }
 
     private JSONObject ensureDesktopReady(boolean requireGpuEnabled) throws Exception {
@@ -434,6 +438,10 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
 
         int syncedGuestScripts = 0;
         boolean syncedGraphicsScript = false;
+        if ("host_composite_desktop".equals(phase)) {
+            stage = "desktop_blend_sync";
+            syncedGuestScripts = syncDesktopBlendScripts();
+        }
         if (!preparedOnly) {
             configureOfficialSignedDebianMirror();
             // Clear stale interrupted bootstrap state if no bootstrap worker is alive.
@@ -501,7 +509,8 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
         stage = "desktop_feature_start";
         long startBegin = SystemClock.elapsedRealtime();
         String currentState = statusJson.optString("state");
-        if ("host_composite_scene".equals(phase) && syncedGuestScripts > 0 && !reusedRunningSession
+        if (("host_composite_scene".equals(phase) || "host_composite_desktop".equals(phase))
+                && syncedGuestScripts > 0 && !reusedRunningSession
                 && ("awaiting-frame".equals(currentState) || "ready".equals(currentState))) {
             // A warm QA image may already be running the old single-stream relay.
             require(bridge.feature("STOP", "desktop-labwc").accepted(), "scene_relay_restart");
@@ -820,6 +829,88 @@ public final class W04GpuBlenderAcceptanceProbe extends Instrumentation {
     }
 
     /** Guest-owned LAYERS stream, two Wayland swapchains and sampled output. No screenshot files. */
+    /** Only these packaged scripts need refreshing on a pre-existing W04 image. No apt or network. */
+    private int syncDesktopBlendScripts() throws Exception {
+        GuestFeatureBundleExtractor.Bundle bundle;
+        try (InputStream in = openPackagedGuestInit()) {
+            bundle = GuestFeatureBundleExtractor.extract(in);
+        }
+        String root = "/usr/local/lib/orchestella/";
+        int updated = 0;
+        for (var file : bundle.files()) {
+            if (!Set.of("profilectl.py", "display-relay.py").contains(file.fileName())) continue;
+            String destination = root + file.fileName();
+            var existing = guestShell.run("test ! -L " + destination + " && test -f " + destination
+                    + " && sha256sum " + destination + " | cut -d' ' -f1", 5000L);
+            require(existing.completed() && existing.exitCode() == 0, "desktop_blend_requires_installed");
+            if (file.sha256().equals(existing.output().trim())) continue;
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (var gzip = new java.util.zip.GZIPOutputStream(bytes)) { gzip.write(file.content()); }
+            String temp = root + ".desktop-" + runToken;
+            byte[] packed = bytes.toByteArray();
+            try {
+                stageGuestBinaryFile(temp + ".gz", packed, "0600", W04ProcSampler.sha256Hex(packed), temp + ".b64");
+                var install = guestShell.run("umask 077; gzip -dc " + temp + ".gz > " + temp
+                        + " && test \"$(sha256sum " + temp + " | cut -d' ' -f1)\" = " + file.sha256()
+                        + " && chmod 0755 " + temp + " && mv -f " + temp + " " + destination, 10000L);
+                require(install.completed() && install.exitCode() == 0, "desktop_blend_script_digest");
+                updated++;
+            } finally {
+                guestShell.run("rm -f " + temp + " " + temp + ".gz " + temp + ".gz.next " + temp + ".b64", 5000L);
+            }
+        }
+        return updated;
+    }
+
+    private JSONObject runDesktopBlend() throws Exception {
+        stage = "desktop_blend_preflight";
+        JSONObject status = waitForDesktopReadyState();
+        requireWaylandOnly();
+        require("pixman".equals(status.optString("compositor_renderer")), "desktop_blend_base");
+        require(session.displayChannel() instanceof UmlDisplaySession, "desktop_blend_display");
+        UmlDisplaySession display = (UmlDisplaySession) session.displayChannel();
+        require(display.isShmActive() && session.getGpuDaemonPid() > 0, "desktop_blend_requires_gpu_shm");
+        var check = guestShell.run(W04GuestShell.asDesktopUser(
+                "test ! -d /dev/dri && test -S \"$XDG_RUNTIME_DIR/orchestella/desktop-blend.sock\""
+                + " && command -v foot >/dev/null && command -v timeout >/dev/null"), 5000L);
+        require(check.completed() && check.exitCode() == 0, "desktop_blend_no_drm_socket");
+        DesktopLayerBlend blend = display.desktopBlend();
+        require(blend != null, "desktop_blend_worker_missing");
+        await(() -> "ready".equals(blend.stage()) || !blend.live(), 8000, "desktop_blend_handshake");
+        require(blend.live(), "desktop_blend_" + blend.stage());
+        var renderer = activities.desktop.surfaceControllerForQa().view().getController().getRenderer();
+        int beforeFrames = renderer.getRenderedFrameCount();
+        long before = blend.applied(), pixels = blend.pixels();
+        // An ordinary wl_shm client with real translucent content. No AHB, cube,
+        // synthetic layer metadata, screenshots or application Vulkan required.
+        String terminal = "timeout 12 foot --app-id=orchestella-blend --override=colors.alpha=0.72 "
+                + "--window-size-chars=22x6 /bin/sh -c 'i=0; while [ \"$i\" -lt 14 ]; do "
+                + "printf \"\\033[2J\\033[HWayland %s\\n\" \"$i\"; i=$((i+1)); sleep .15; done' >/dev/null 2>&1";
+        stage = "desktop_blend_foot";
+        var run = guestShell.run(W04GuestShell.asDesktopUser(terminal), 16000L);
+        require(run.completed() && run.exitCode() == 0, "desktop_blend_terminal");
+        require(blend.live() && display.desktopBlend() == blend, "desktop_blend_lost_" + blend.stage());
+        long applied = blend.applied() - before;
+        long area = blend.pixels() - pixels;
+        require(applied > 0 && area > 0 && display.desktopVulkanBlends() > 0, "desktop_blend_no_ack");
+        await(() -> renderer.getRenderedFrameCount() > beforeFrames, 3000L, "desktop_blend_no_frame");
+        int gpuFrames = renderer.getRenderedFrameCount() - beforeFrames;
+        stage = "desktop_blend_fallback";
+        blend.close();
+        int baseFrames = renderer.getRenderedFrameCount();
+        var fallback = guestShell.run(W04GuestShell.asDesktopUser(terminal), 16000L);
+        require(fallback.completed() && fallback.exitCode() == 0, "desktop_blend_fallback_terminal");
+        await(() -> renderer.getRenderedFrameCount() > baseFrames, 3000L, "desktop_blend_fallback_frame");
+        require(display.isShmActive() && display.desktopVulkanBlends() == 0 && blend.applied() == before + applied
+                && session.getGpuDaemonPid() > 0, "desktop_blend_fallback");
+        requireWaylandOnly();
+        return new JSONObject().put("base_renderer", "pixman").put("host_blend", "vulkan_compute")
+                .put("client", "foot").put("drm", false).put("applied_blends", applied)
+                .put("processed_pixels", area).put("desktop_frames", gpuFrames)
+                .put("fallback_frames", renderer.getRenderedFrameCount() - baseFrames)
+                .put("fallback_gpu_blends", display.desktopVulkanBlends());
+    }
+
     private JSONObject runHostCompositeScene() throws Exception {
         stage = "scene_preflight";
         long daemon = session.getGpuDaemonPid();

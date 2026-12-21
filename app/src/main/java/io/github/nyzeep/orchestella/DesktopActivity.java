@@ -745,7 +745,8 @@ public class DesktopActivity extends ComponentActivity
                 sessionCoordinator.needsNewDisplayBinding() ? "DISPLAY_CHANNEL_REPLACED"
                         : channel == null ? "NO_DISPLAY_CHANNEL" : channel.state() == DisplayChannel.ConnectionState.ERROR
                         ? (uml != null ? uml.message() : "DISPLAY_CHANNEL_ERROR") : "DISPLAY_CHANNEL_CLOSED",
-                compositeNs, shm, sessionCoordinator.hasDisplayedPendingResize());
+                compositeNs, shm, sessionCoordinator.hasDisplayedPendingResize(),
+                shm ? uml.desktopVulkanBlends() : 0);
         if (waylandMenu != null) {
             String current = signals.windowStatus(desktopForeground && hasWindowFocus(), displayConnected());
             String description = "全屏 Vulkan，展开应用控制。当前：" + current;
