@@ -22,10 +22,15 @@ internal class AboutChannel(private val activity: Activity, messenger: BinaryMes
     private val center = UpdateCoordinator.center(activity)
     private val settings = SettingsManager(activity.applicationContext)
     private val version = BuildConfig.VERSION_NAME
+    private val trial = BuildConfig.BUILD_TYPE == "preview"
     private var attached = true
 
     init {
         channel.setMethodCallHandler { call, reply ->
+            if (trial && call.method in setOf("check", "refresh", "releases", "download")) {
+                reply.error("PREVIEW_CHANNEL", "体验版请从原安装来源获取更新", null)
+                return@setMethodCallHandler
+            }
             when (call.method) {
                 "read" -> reply.success(snapshot("CACHED"))
                 "refresh" -> {
@@ -62,7 +67,7 @@ internal class AboutChannel(private val activity: Activity, messenger: BinaryMes
     }
 
     private fun snapshot(status: String): Map<String, Any?> {
-        val pending = center.pending(version)
+        val pending = if (trial) null else center.pending(version)
         return mapOf(
             "author" to activity.getString(R.string.about_author_name),
             "authorUrl" to AboutLinks.AUTHOR_GITHUB_URL,
@@ -71,8 +76,8 @@ internal class AboutChannel(private val activity: Activity, messenger: BinaryMes
             "status" to status,
             "version" to pending?.version(),
             "summary" to pending?.summary(),
-            "automatic" to settings.isUpdateCheckEnabled,
-            "due" to (settings.isUpdateCheckEnabled && center.shouldCheck(System.currentTimeMillis())),
+            "automatic" to (!trial && settings.isUpdateCheckEnabled),
+            "due" to (!trial && settings.isUpdateCheckEnabled && center.shouldCheck(System.currentTimeMillis())),
         )
     }
 

@@ -485,7 +485,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         entryChannel = WorkstationRoute.attach(messenger, this)
         aboutChannel = AboutChannel(this, messenger)
-        if (io.github.nyzeep.orchestella.BuildConfig.DEBUG && CompatLaunchPolicy.availableIn(this)) {
+        if (CompatLaunchPolicy.availableIn(this)) {
             val context = applicationContext
             compatChannel = MethodChannel(
                 messenger, "orchestella/compat/v1", StandardMethodCodec.INSTANCE,

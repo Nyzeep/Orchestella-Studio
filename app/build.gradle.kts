@@ -274,6 +274,18 @@ plugins {
     alias(libs.plugins.roborazzi)
 }
 
+// A separate, non-debuggable end-user trial. It must never inherit release signing,
+// QA-only assets, debug manifests, test instrumentation or a developer identity.
+val enablePreview = providers.gradleProperty("orchestella.preview")
+    .map { it.toBooleanStrict() }.getOrElse(false)
+if (enablePreview) {
+    require(buildChannel == "release" && gitShortSha != null &&
+        umlGpuBackendDir == null && umlFullProfileDir == null &&
+        fastlanePayloadLibDir == null && !providers.gradleProperty("orchestella.assets.allowMissingPayload").isPresent) {
+        "Preview requires a Git checkout and the standard runtime without QA or repack inputs"
+    }
+}
+
 android {
     namespace = "io.github.nyzeep.orchestella"
     compileSdk = 36
@@ -597,10 +609,48 @@ android {
             )
             signingConfigs.findByName("release")?.let { signingConfig = it }
         }
+        if (enablePreview) {
+            create("preview") {
+                initWith(getByName("release"))
+                matchingFallbacks += "release"
+                signingConfig = null
+                applicationIdSuffix = ".preview"
+                versionNameSuffix = "-preview.g$gitShortSha" + if (gitTrackedDirty) ".dirty" else ""
+                isDebuggable = false
+                isJniDebuggable = false
+                isProfileable = false
+                buildConfigField("String", "BUILD_CHANNEL", "\"preview\"")
+                buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "true")
+                buildConfigField("boolean", "IS_ISOLATED_QA_BUILD", "false")
+                buildConfigField("boolean", "UML_BUNDLED_GPU_BACKEND", "false")
+                manifestPlaceholders["accelExtensionPackage"] = accelExtensionPackageFor(".preview")
+                externalNativeBuild.cmake.arguments += "-DORCHESTELLA_COMPAT_PREVIEW=ON"
+            }
+        }
         create("profile") {
             initWith(getByName("debug"))
             matchingFallbacks += listOf("release", "debug")
             isDebuggable = false
+        }
+    }
+
+    if (enablePreview) {
+        val trialSources = layout.buildDirectory.dir("generated/previewCompat/kotlin")
+        val preparePreviewCompat = tasks.register<Sync>("preparePreviewCompat") {
+            from("src/debug/java") {
+                include("io/github/nyzeep/orchestella/CompatTerminalPane.kt")
+                val entries = listOf(
+                    "CompatConsoleActivity", "CompatFileDialog", "CompatFiles", "CompatLineEditor",
+                    "CompatProjectTarget", "CompatScript", "CompatSession", "CompatTerminalBuffer",
+                    "CompatVulkanActivity", "VulkanPlot", "VulkanSeries",
+                )
+                for (entry in entries) include("io/github/nyzeep/orchestella/compat/$entry.kt")
+            }
+            into(trialSources)
+        }
+        sourceSets.getByName("preview").java.srcDir(trialSources)
+        tasks.matching { it.name == "prePreviewBuild" }.configureEach {
+            dependsOn(preparePreviewCompat)
         }
     }
 
@@ -1163,6 +1213,21 @@ tasks.matching {
     dependsOn(validateReleaseSigning)
 }
 
+if (enablePreview) {
+    // Deliberately unsigned: the offline preview signer must be independent of
+    // both the debug identity and the production signing pipeline.
+    tasks.register<Exec>("verifyPreviewBoundary") {
+        group = "verification"
+        description = "Check the non-debuggable ARM64 user preview before separate signing."
+        dependsOn("assemblePreview")
+        val apk = layout.buildDirectory.file("outputs/apk/preview/app-preview-unsigned.apk")
+        inputs.file(apk)
+        val gate = rootProject.file("tools/release/check_preview_apk.py")
+        inputs.file(gate)
+        commandLine(pythonExecutable, "-B", gate.absolutePath, "--apk", apk.get().asFile.absolutePath)
+    }
+}
+
 // Internal builds keep both the stable app-debug.apk path used by tooling and a
 // channel-identifying copy required by VERSIONING.md section 5.3. When the pVM
 // payload repack pipeline is enabled (both staging parameters present), the
@@ -1263,6 +1328,7 @@ dependencies {
     debugImplementation("io.github.nyzeep.orchestella.orchestella_flutter:flutter_debug:1.0")
     add("profileImplementation", "io.github.nyzeep.orchestella.orchestella_flutter:flutter_profile:1.0")
     releaseImplementation("io.github.nyzeep.orchestella.orchestella_flutter:flutter_release:1.0")
+    if (enablePreview) add("previewImplementation", "io.github.nyzeep.orchestella.orchestella_flutter:flutter_release:1.0")
     androidTestImplementation(project(":runtime:engine-fastlane"))
     // DV-PVM-02: the QA instrumentation bridges the payload's vsock port with
     // the production DistccTcpVsockBridge instead of a second byte pump.
