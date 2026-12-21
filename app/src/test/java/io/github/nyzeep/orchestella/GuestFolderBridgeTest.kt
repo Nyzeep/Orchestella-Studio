@@ -205,6 +205,7 @@ class GuestFolderBridgeTest {
                         }
                     }
                 } catch (_: IOException) { }
+                finally { if (child.isAlive) child.destroy() }
             }
             fun run(success: Boolean, vararg args: String): ByteArray {
                 val proc = ProcessBuilder("/usr/bin/python3", "-I", command, *args).start()
