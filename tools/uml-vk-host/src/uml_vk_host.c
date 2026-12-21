@@ -67,6 +67,7 @@ typedef struct {
 
 static pthread_mutex_t   g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
 static ClientSlot        g_clients[UML_VK_MAX_TRACKED_CLIENTS];
+static uint32_t          g_active_sessions; /* guarded by g_clients_lock */
 
 static void *g_vk_lib = NULL;
 static PFN_vkGetInstanceProcAddr      g_vkGetInstanceProcAddr = NULL;
@@ -319,14 +320,11 @@ typedef struct HostUpdateTemplate {
 
 typedef struct HostSession {
     pthread_mutex_t  lock;
-    uint32_t         active_clients;
     VkInstance       inst;
     HostInstFns      ifn;
     UmlVkHandleTable ht;
     HostDevice      *devs;
 } HostSession;
-
-static HostSession g_session;
 
 /* -------------------------------------------------------------------------
  * Growable temporary allocation tracker (eliminates fixed-cap leaks)
@@ -1002,7 +1000,7 @@ static void destroy_host_device_locked(HostSession *s, HostDevice *hd) {
     free(hd);
 }
 
-static void reset_shared_session_locked(HostSession *s) {
+static void destroy_session_locked(HostSession *s) {
     while (s->devs) {
         destroy_host_device_locked(s, s->devs);
     }
@@ -1016,8 +1014,6 @@ static void reset_shared_session_locked(HostSession *s) {
         uml_vk_quota_release_handle(&g_quota);
     }
     uml_vk_ht_destroy(&s->ht);
-    (void)uml_vk_ht_init(&s->ht, g_quota_cfg.max_handles);
-    hostfs_cleanup_xfer_files(g_hostfs_dir);
 }
 
 /* -------------------------------------------------------------------------
@@ -4550,9 +4546,20 @@ static void *client_thread(void *arg) {
     struct timeval zero_tv = { .tv_sec = 0, .tv_usec = 0 };
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &zero_tv, sizeof(zero_tv));
 
-    pthread_mutex_lock(&g_session.lock);
-    g_session.active_clients++;
-    pthread_mutex_unlock(&g_session.lock);
+    /* Each guest VkInstance owns one authenticated stream. A compositor and
+     * its Qt clients must not share dispatch tables or numeric handles.
+     * Allocation and handle quotas stay global across all connections. */
+    HostSession session = {0};
+    if (!uml_vk_ht_init(&session.ht, g_quota_cfg.max_handles) ||
+        pthread_mutex_init(&session.lock, NULL) != 0) {
+        uml_vk_ht_destroy(&session.ht);
+        close(cfd);
+        mark_client_slot_exited(slot_idx);
+        return NULL;
+    }
+    pthread_mutex_lock(&g_clients_lock);
+    g_active_sessions++;
+    pthread_mutex_unlock(&g_clients_lock);
 
     RemBuf resp;
     rb_init(&resp, 65536u);
@@ -4574,10 +4581,10 @@ static void *client_thread(void *arg) {
         rb_reset(&resp);
         uint32_t rflags = 0u;
         uint32_t retired_mask = 0u;
-        pthread_mutex_lock(&g_session.lock);
-        VkResult vr = handle_rpc_ex(&g_session, hdr.opcode, hdr.flags, req_buf, hdr.payload_len,
+        pthread_mutex_lock(&session.lock);
+        VkResult vr = handle_rpc_ex(&session, hdr.opcode, hdr.flags, req_buf, hdr.payload_len,
                                     &resp, &rflags, &retired_mask);
-        pthread_mutex_unlock(&g_session.lock);
+        pthread_mutex_unlock(&session.lock);
 
         if (resp.oom) {
             rb_reset(&resp);
@@ -4595,16 +4602,15 @@ static void *client_thread(void *arg) {
 
     free(req_buf);
     rb_free(&resp);
-    close(cfd);
-
-    pthread_mutex_lock(&g_session.lock);
-    if (g_session.active_clients > 0u) g_session.active_clients--;
-    if (g_session.active_clients == 0u) {
-        reset_shared_session_locked(&g_session);
-    }
-    pthread_mutex_unlock(&g_session.lock);
-
+    pthread_mutex_lock(&session.lock);
+    destroy_session_locked(&session);
+    pthread_mutex_unlock(&session.lock);
+    pthread_mutex_destroy(&session.lock);
+    pthread_mutex_lock(&g_clients_lock);
+    if (--g_active_sessions == 0u) hostfs_cleanup_xfer_files(g_hostfs_dir);
+    pthread_mutex_unlock(&g_clients_lock);
     mark_client_slot_exited(slot_idx);
+    close(cfd);
     return NULL;
 }
 
@@ -4725,14 +4731,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    memset(&g_session, 0, sizeof(g_session));
-    pthread_mutex_init(&g_session.lock, NULL);
-    if (!uml_vk_ht_init(&g_session.ht, g_quota_cfg.max_handles)) {
-        fprintf(stderr, "uml_vk_host: handle table init failed\n");
-        uml_vk_quota_destroy(&g_quota);
-        return 3;
-    }
-
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) return 4;
     int one = 1;
@@ -4831,10 +4829,6 @@ int main(int argc, char **argv) {
         _exit(0);
     }
 
-    pthread_mutex_lock(&g_session.lock);
-    reset_shared_session_locked(&g_session);
-    uml_vk_ht_destroy(&g_session.ht);
-    pthread_mutex_unlock(&g_session.lock);
     pthread_mutex_lock(&g_comp_table.lock);
     comp_disconnect_locked(&g_comp_table);
     if (g_comp_table.libandroid) {
@@ -4842,7 +4836,6 @@ int main(int argc, char **argv) {
         g_comp_table.libandroid = NULL;
     }
     pthread_mutex_unlock(&g_comp_table.lock);
-    pthread_mutex_destroy(&g_session.lock);
     uml_vk_quota_destroy(&g_quota);
     if (g_vk_lib) dlclose(g_vk_lib);
     return 0;
