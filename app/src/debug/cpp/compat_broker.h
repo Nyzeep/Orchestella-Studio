@@ -2,7 +2,7 @@
 
 // One private pair of byte pipes per session. No shared memory, sockets,
 // inherited workspace handles, Android IPC or caller-supplied descriptors.
-// The trusted broker keeps the outer OCS1/OCF1/OCX1/OCP1 channels. It sends
+// The trusted broker keeps the outer OCS1/OCF1/OCX1/OCB1/OCP1 channels. It sends
 // the worker only a command line or a reply to a bounded workspace request.
 enum Operation {
     OP_COMPLETE, OP_BUILTIN, OP_INPUT, OP_PIPE, OP_READ, OP_REPLACE, OP_APPEND,

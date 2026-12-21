@@ -32,6 +32,9 @@ internal object CompatFiles {
 
     fun instructions(path: String, size: Int): String {
         val hint = when {
+            path.endsWith(".json") || path.endsWith(".json.gz") -> "可输入 json < $path 校验并排版。"
+            path.endsWith(".gz") -> "可输入 gunzip < $path > out.bin。请使用新的输出文件名。"
+            path.endsWith(".sql") -> "可输入 edit $path 查看。仅运行可信脚本。"
             path == VulkanSeries.PATH -> "如果文件中有 2 至 2,048 个用空格或换行分隔的数，可输入 vkview 绘图。"
             path.endsWith(".lua") || path.endsWith(".sh") -> "可用 edit $path 查看。仅运行可信脚本。"
             else -> "处理结果保存在 /home 后，可点「文件」导出。"

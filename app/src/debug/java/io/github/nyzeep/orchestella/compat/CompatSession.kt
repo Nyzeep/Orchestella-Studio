@@ -7,6 +7,7 @@ import io.github.nyzeep.orchestella.flutterbridge.CompatLaunchPolicy
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -29,7 +30,7 @@ data class CompatResult(
 class CompatSession(context: Context) : Closeable {
     private val app = context.applicationContext
     private val process = AtomicReference<Process?>()
-    private val sqlProcess = AtomicReference<Process?>()
+    private val toolProcess = AtomicReference<Process?>()
     private val closed = AtomicBoolean()
     private var cwd = "/home"
 
@@ -115,43 +116,97 @@ class CompatSession(context: Context) : Closeable {
         val bytes = CompatProtocol.encode(command)
             ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
         val line = command.trim()
-        if (line == "sql" || line.startsWith("sql ") || line.startsWith("sql\t")) {
+        val token = LinuxRequest.command(line)
+        if (token == "apps" || LinuxApp.named(token) != null) {
             if (closed.get() || !child.isAlive) throw IOException("No active session")
-            val argument = line.drop(3).trimStart()
-            val source = when {
-                argument.isEmpty() -> "select 'SQLite ' || sqlite_version(), 6*7"
-                argument.startsWith('<') -> {
-                    val path = CompatScript.resolvePath(argument.drop(1), cwd)
-                        ?: return CompatResult(2, "请输入 /home 或 /tmp 下的 SQL 文件名。", 0, cwd)
-                    val file = editFile(path)
-                    if (file.exitCode != 0) return file.copy(output = "无法读取 SQL 文件，请检查文件名和内容。")
-                    file.output
-                }
-                else -> argument
-            }
-            return runSql(source, startNs)
+            return executeApp(child, line, startNs)
         }
         return exchange(child, bytes, startNs).text()
     }
 
-    // The broker's inherited filter prohibits loading DSOs. This separate,
-    // fixed APK entry has no path or argument supplied by the interpreter.
-    // It gets a single bounded batch only after the live restriction probes.
-    private fun runSql(source: String, started: Long): CompatResult {
+    private fun executeApp(broker: Process, line: String, started: Long): CompatResult {
         fun result(code: Int, text: String) = CompatResult(code, text, (System.nanoTime() - started) / 1000, cwd)
-        val data = CompatScript.sourceBytes(source)?.takeIf { it.isNotEmpty() }
-            ?: return result(2, "请输入最多 64 KiB 的 SQL。")
-        val unavailable = "无法确认动态库或运行限制，本次 SQL 未执行。"
-        val loader = CompatLaunchPolicy.sqlLoader(app) ?: return result(122, unavailable)
+        fun file(path: String, data: ByteArray? = null) =
+            exchange(broker, requireNotNull(LinuxRequest.frame(path, data)), started, framed = true)
+        if (line == "apps" || line == "apps --help") return result(0, LinuxApp.help)
+        val directory = CompatLaunchPolicy.shell(app)?.parentFile
+            ?: return result(122, "无法确认随包应用的安装目录。")
+        if (line == "apps --check") {
+            var failed = false
+            val checks = LinuxApp.entries.map { tool ->
+                if (closed.get()) throw IOException("Session closed")
+                val install = try {
+                    CompatLinuxImages.inspect(directory, tool)
+                } catch (error: IOException) {
+                    failed = true
+                    return@map "${tool.command} · ${error.message}"
+                }
+                val (sample, expected) = tool.probe()
+                val response = runTool(install.loader, tool, sample)
+                val matched = response.exitCode == 0 && response.data.contentEquals(expected)
+                val status = when {
+                    response.exitCode != 0 -> response.text().output
+                    !matched -> "结果不符"
+                    else -> "通过"
+                }
+                if (!matched) failed = true
+                "${tool.command} · $status · ${install.dependencies.joinToString(" + ")}"
+            }
+            return result(if (failed) 1 else 0, "ARM64 Linux · 动态库、seccomp 与实际输出\n" + checks.joinToString("\n"))
+        }
+        val request = LinuxRequest.parse(if (line == "apps --license") "sql --license" else line, cwd)
+            ?: return result(2, LinuxApp.help)
+        val installs = try {
+            request.stages.map { CompatLinuxImages.inspect(directory, it) }
+        } catch (error: IOException) {
+            return result(122, "${error.message}。输入 apps --check 检查随包应用。")
+        }
+        var data = if (request.input != null) {
+            val read = file(request.input)
+            if (read.exitCode != 0) return result(read.exitCode, "读取失败 · ${read.text().output}")
+            read.data
+        } else {
+            CompatScript.sourceBytes(requireNotNull(request.text)) ?: return result(2, "请输入有效的 UTF-8 文本。")
+        }
+        for ((index, tool) in request.stages.withIndex()) {
+            if (closed.get() || !broker.isAlive) throw IOException("Session closed")
+            if (tool == LinuxApp.SQL && (data.isEmpty() || !textData(data))) {
+                return result(2, "SQL 需要非空的 UTF-8 文本。")
+            }
+            val reply = runTool(installs[index].loader, tool, data)
+            if (reply.exitCode != 0) return result(reply.exitCode, reply.text().output)
+            data = reply.data
+        }
+        if (request.output != null) {
+            if (closed.get()) throw IOException("Session closed")
+            val saved = file(request.output, data)
+            if (saved.exitCode != 0) return result(saved.exitCode, "未新建文件 · ${saved.text().output}")
+            return result(0, "已保存 ${request.output} · ${data.size} 字节")
+        }
+        if (!textData(data)) return result(1, "结果包含二进制数据。请用 > 新文件名 保存。")
+        return result(0, data.toString(Charsets.UTF_8).removeSuffix("\n"))
+    }
+
+    private fun textData(bytes: ByteArray): Boolean =
+        !bytes.contains(0) && bytes.toString(Charsets.UTF_8).toByteArray().contentEquals(bytes)
+
+    // The broker cannot load DSOs. This separate process receives no
+    // workspace handle, user path, environment or arbitrary argv.
+    private fun runTool(loader: File, tool: LinuxApp, data: ByteArray): CompatProtocol.Reply {
+        val started = System.nanoTime()
+        fun result(code: Int, bytes: ByteArray) =
+            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd)
+        fun error(code: Int, text: String) = result(code, "${tool.command} · $text".toByteArray())
+        val unavailable = "加载失败或无法确认运行限制，未发送数据。"
         val child = try {
-            ProcessBuilder(loader.absolutePath, "sql").directory(loader.parentFile)
+            ProcessBuilder(loader.absolutePath, tool.command).directory(loader.parentFile)
                 .apply { environment().clear() }.start()
         } catch (_: IOException) {
-            return result(122, unavailable)
+            return error(122, "无法启动随包加载器。")
         } catch (_: SecurityException) {
-            return result(122, unavailable)
+            return error(122, "系统拒绝启动加载器。")
         }
-        sqlProcess.set(child)
+        toolProcess.set(child)
         val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
         var restricted = false
         try {
@@ -160,7 +215,7 @@ class CompatSession(context: Context) : Closeable {
             val marker = "restricted-v1\n".toByteArray()
             val header = ByteArray(marker.size)
             input.readFully(header)
-            if (!marker.contentEquals(header)) return result(122, unavailable)
+            if (!marker.contentEquals(header)) return error(122, unavailable)
             restricted = true
             child.outputStream.use { it.write(data) }
             val bytes = ByteArray(CompatScript.MAX_BYTES + 1)
@@ -170,18 +225,19 @@ class CompatSession(context: Context) : Closeable {
                 if (n < 0) break
                 size += n
             }
-            if (size == bytes.size) return result(1, "SQL 输出超过 64 KiB。")
+            if (size == bytes.size) return error(1, "输出超过 64 KiB。")
             val code = child.waitFor()
-            if (code !in 0..2) return result(124, "SQL 执行中断或超时。")
-            return result(code, String(bytes, 0, size, Charsets.UTF_8).removeSuffix("\n"))
+            if (code !in 0..2) return error(124, "执行中断或超时。")
+            if (code != 0 && size == 0) return error(code, "输入无效或执行失败。")
+            return result(code, bytes.copyOf(size))
         } catch (_: IOException) {
-            return if (restricted) result(1, "SQL 执行中断。") else result(122, unavailable)
+            return if (restricted) error(1, "执行中断。") else error(122, unavailable)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            return result(124, "SQL 执行中断。")
+            return error(124, "执行中断。")
         } finally {
             timeout.cancel(false)
-            sqlProcess.compareAndSet(child, null)
+            toolProcess.compareAndSet(child, null)
             child.destroyForcibly()
             // A broken pipe here must not disconnect the independent workspace.
             for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
@@ -229,7 +285,7 @@ class CompatSession(context: Context) : Closeable {
 
     override fun close() {
         closed.set(true)
-        sqlProcess.getAndSet(null)?.destroyForcibly()
+        toolProcess.getAndSet(null)?.destroyForcibly()
         process.getAndSet(null)?.destroyForcibly()
     }
 

@@ -1,9 +1,10 @@
 #pragma once
 
-// All three installed executables require these checks. No permissive mode.
+// Installed executables require these checks. No permissive mode.
 int restrict_broker(void);
 int restrict_interpreter(void);
 int restrict_tool(int lua);
+int restrict_app(void);
 int check_broker(void);
 int check_worker(void);
 #define ISOLATION_FAILURE 122

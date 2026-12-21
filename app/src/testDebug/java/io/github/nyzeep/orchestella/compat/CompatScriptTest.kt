@@ -38,6 +38,7 @@ class CompatScriptTest {
         assertEquals("lua '$path'", CompatScript.runCommand(path))
         assertEquals("sh '/tmp/report.sh'", CompatScript.runCommand("/tmp/report.sh"))
         assertEquals("sql < '/tmp/my data.sql'", CompatScript.runCommand("/tmp/my data.sql"))
+        assertEquals("json < '/tmp/data.json'", CompatScript.runCommand("/tmp/data.json"))
         assertNull(CompatScript.runCommand("/etc/unsafe.sql"))
         assertEquals("/tmp/work/文本", CompatScript.resolvePath("文本", cwd))
         assertNull(CompatScript.runCommand("/tmp/readme.txt"))

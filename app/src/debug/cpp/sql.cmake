@@ -10,7 +10,7 @@ endif()
 file(ARCHIVE_EXTRACT INPUT "${sqlite_archive}" DESTINATION "${unpacked}")
 set(sqlite "${unpacked}/${sqlite_name}")
 
-# Build just the pinned musl objects for the loader and this application's
+# Build just the pinned musl objects for the loader and these applications'
 # imports, in addition to the existing static tool's Linux libc sources.
 # Recompile with exported symbols. Never glob a previous build's leftovers.
 file(CONFIGURE OUTPUT "${unpacked}/version.h" CONTENT "#define VERSION \"1.2.6\"\n" @ONLY)
@@ -60,18 +60,53 @@ target_compile_definitions(orchestella_sqlite PRIVATE SQLITE_THREADSAFE=0 SQLITE
     SQLITE_MAX_EXPR_DEPTH=100 SQLITE_MAX_COLUMN=128 SQLITE_MAX_VARIABLE_NUMBER=128)
 target_link_libraries(orchestella_sqlite PRIVATE orchestella_musl)
 
-set(sql_start "${musl}/crt/crt1.c")
-set_source_files_properties("${sql_start}" PROPERTIES COMPILE_OPTIONS "-DCRT;-fno-stack-protector"
-    INCLUDE_DIRECTORIES "${musl}/src/include;${musl}/src/internal")
-add_library(orchestella_sql SHARED "${CMAKE_CURRENT_LIST_DIR}/compat_sql.c" "${sql_start}"
-    $<TARGET_OBJECTS:compat_seccomp>)
-target_include_directories(orchestella_sql PRIVATE "${sqlite}")
-target_link_libraries(orchestella_sql PRIVATE orchestella_sqlite orchestella_musl)
-target_link_options(orchestella_sql PRIVATE -Wl,-e,_start)
+# Only the buffer APIs. No gzFile, filesystem or external compressor.
+set(zlib_sources adler32.c crc32.c deflate.c inffast.c inflate.c inftrees.c trees.c zutil.c)
+list(TRANSFORM zlib_sources PREPEND "${zlib}/")
+add_library(orchestella_zlib SHARED ${zlib_sources})
+target_link_libraries(orchestella_zlib PRIVATE orchestella_musl)
 
-foreach(target IN ITEMS orchestella_musl orchestella_sqlite orchestella_sql)
+set(app_start "${musl}/crt/crt1.c")
+set_source_files_properties("${app_start}" PROPERTIES COMPILE_OPTIONS "-DCRT;-fno-stack-protector"
+    INCLUDE_DIRECTORIES "${musl}/src/include;${musl}/src/internal")
+add_library(orchestella_gzstream SHARED "${CMAKE_CURRENT_LIST_DIR}/compat_gzstream.c")
+target_include_directories(orchestella_gzstream PRIVATE "${zlib}")
+target_link_libraries(orchestella_gzstream PRIVATE orchestella_zlib orchestella_musl)
+target_compile_options(orchestella_gzstream PRIVATE -Wall -Wextra -Werror)
+set(linux_targets orchestella_musl orchestella_sqlite orchestella_zlib orchestella_gzstream)
+set(app_entries "")
+
+# Register an entry point once. The loader receives only literal names
+# generated here, never a module path, linker flag or a user-supplied argv.
+function(compat_linux_app name source)
+    if(NOT name MATCHES "^[a-z][a-z0-9]*$")
+        message(FATAL_ERROR "Invalid Linux application name")
+    endif()
+    set(target "orchestella_${name}")
+    add_library(${target} SHARED "${CMAKE_CURRENT_LIST_DIR}/${source}"
+        "${CMAKE_CURRENT_LIST_DIR}/compat_app.c" "${app_start}" $<TARGET_OBJECTS:compat_seccomp>)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(${target} PRIVATE ${ARGN} orchestella_musl)
+    target_link_options(${target} PRIVATE -Wl,-e,_start)
+    set(linux_targets ${linux_targets} ${target} PARENT_SCOPE)
+    set(app_entries "${app_entries}APP(${name})\n" PARENT_SCOPE)
+endfunction()
+
+compat_linux_app(sql compat_sql.c orchestella_sqlite)
+target_include_directories(orchestella_sql PRIVATE "${sqlite}")
+compat_linux_app(crc32 compat_crc32.c orchestella_zlib)
+target_include_directories(orchestella_crc32 PRIVATE "${zlib}")
+compat_linux_app(gzip compat_gzip.c orchestella_gzstream)
+compat_linux_app(gunzip compat_gzip.c orchestella_gzstream)
+target_compile_definitions(orchestella_gunzip PRIVATE COMPAT_DECOMPRESS=1)
+compat_linux_app(json compat_json.c orchestella_sqlite orchestella_gzstream)
+target_include_directories(orchestella_json PRIVATE "${sqlite}")
+file(CONFIGURE OUTPUT "${unpacked}/compat_apps.h" CONTENT "${app_entries}" @ONLY)
+
+foreach(target IN LISTS linux_targets)
     set_target_properties(${target} PROPERTIES SKIP_BUILD_RPATH TRUE)
-    target_include_directories(${target} PRIVATE "${arch}" "${musl}/arch/generic" "${unpacked}" "${musl}/include")
+    target_include_directories(${target} PRIVATE "${arch}" "${musl}/arch/generic" "${unpacked}")
+    target_include_directories(${target} SYSTEM PRIVATE "${musl}/include")
     target_compile_options(${target} PRIVATE -Os -nostdinc -fstack-protector-strong
         -mstack-protector-guard=global -mbranch-protection=standard -mno-outline-atomics
         -fno-emulated-tls -ffunction-sections -fdata-sections)

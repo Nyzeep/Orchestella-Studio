@@ -1,6 +1,6 @@
 """Exercise the debug ELF targets as a regular user on Linux arm64.
 
-After building the compat, wc, lua, musl, sqlite and sql targets, point
+After building the compat, wc, lua and dynamic Linux targets, point
 ORCHESTELLA_COMPAT_BIN_DIR at their
 trusted CMake output directory. Use a native kernel or a full arm64 VM with
 seccomp filters enabled. qemu-user cannot install the guest's BPF filters.
@@ -35,7 +35,8 @@ def editor_request(name, source=None):
 class CompatSourceTest(unittest.TestCase):
     def test_new_native_sources_carry_the_project_license(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
-        for name in ("compat_loader.c", "compat_sql.c", "wayland/wlshm.cpp"):
+        for name in ("compat_loader.c", "compat_sql.c", "compat_app.c", "compat_app.h", "compat_crc32.c",
+                     "compat_gzip.c", "compat_gzstream.c", "compat_gzstream.h", "compat_json.c", "wayland/wlshm.cpp"):
             with self.subTest(name=name):
                 self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later",
                               (cpp / name).read_text(encoding="utf-8").splitlines()[0])
@@ -58,6 +59,7 @@ class CompatSourceTest(unittest.TestCase):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
         cmake = (cpp / "userland.cmake").read_text(encoding="utf-8")
         archives = {
+            "zlib-1.3.1": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
             "lua-5.4.9": "2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6",
             "musl-1.2.6": "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a",
         }
@@ -81,13 +83,20 @@ class CompatDynamicElfTest(unittest.TestCase):
     def test_exact_dynamic_dependencies_and_installed_notices(self):
         for name, soname, needed in (
                 ("musl", "libc.so", []),
+                ("zlib", "liborchestella_zlib.so", ["libc.so"]),
+                ("crc32", "liborchestella_crc32.so", ["liborchestella_zlib.so", "libc.so"]),
+                ("gzstream", "liborchestella_gzstream.so", ["liborchestella_zlib.so", "libc.so"]),
+                ("gzip", "liborchestella_gzip.so", ["liborchestella_gzstream.so", "libc.so"]),
+                ("gunzip", "liborchestella_gunzip.so", ["liborchestella_gzstream.so", "libc.so"]),
+                ("json", "liborchestella_json.so", [
+                    "liborchestella_sqlite.so", "liborchestella_gzstream.so", "libc.so"]),
                 ("sqlite", "liborchestella_sqlite.so", ["libc.so"]),
                 ("sql", "liborchestella_sql.so", ["liborchestella_sqlite.so", "libc.so"])):
             elf = (Path(BIN_DIR) / f"liborchestella_{name}.so").read_bytes()
             self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
             self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))
             entry, offset = struct.unpack_from("<QQ", elf, 24)
-            self.assertEqual(entry != 0, name != "sqlite")
+            self.assertEqual(entry != 0, name not in {"sqlite", "zlib", "gzstream"})
             stride, count = struct.unpack_from("<HH", elf, 54)
             segments = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * stride) for i in range(count)]
             for segment in segments:
@@ -107,9 +116,12 @@ class CompatDynamicElfTest(unittest.TestCase):
 
             self.assertEqual(string(tags[14]), soname)
             self.assertCountEqual([string(value) for tag, value in records if tag == 1], needed)
+            if entry and name != "musl":
+                self.assertIn(b"restricted-v1\n", elf)
             if name == "sql":
                 for notice in (b"www.sqlite.org/copyright.html", b"Public domain", b"Rich Felker",
-                               b"Arm Limited", b"Sun Microsystems", b"Permission is hereby granted"):
+                               b"Arm Limited", b"Sun Microsystems", b"Permission is hereby granted",
+                               b"zlib 1.3.1", b"Jean-loup Gailly and Mark Adler", b"Altered source versions"):
                     self.assertIn(notice, elf)
 
 

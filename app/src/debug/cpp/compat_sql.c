@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A single in-memory SQL batch. No shell commands, file arguments, startup
 // scripts, extension loading or persistent state between requests.
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/time.h>
-#include <unistd.h>
 #include <sqlite3.h>
+#include "compat_app.h"
 #include "compat_notices.h"
-#include "compat_seccomp.h"
 
-static char input[65537], output[65536];
+static char output[APP_LIMIT];
 static size_t used;
 
 static int authorize(void *ctx, int action, const char *a, const char *b,
@@ -33,22 +30,9 @@ static int row(void *ctx, int count, char **values, char **names) {
     return 0;
 }
 
-int main(void) {
-    // The same active kernel probes as Lua must pass before the host sends
-    // even one byte of input. All dependency relocations are complete here.
-    if (restrict_tool(1)) return ISOLATION_FAILURE;
-    const struct itimerval timer = {.it_value.tv_sec = 2};
-    if (setitimer(ITIMER_REAL, &timer, NULL) < 0 ||
-        write(1, TOOL_READY, sizeof TOOL_READY - 1) != sizeof TOOL_READY - 1) return ISOLATION_FAILURE;
-    size_t n = 0;
-    while (n < sizeof input) {
-        ssize_t part = read(0, input + n, sizeof input - n);
-        if (part < 0 && errno == EINTR) continue;
-        if (part < 0) return 1;
-        if (!part) break;
-        n += part;
-    }
-    if (!n || n >= sizeof input || memchr(input, 0, n)) return 2;
+int compat_run(const unsigned char *data, size_t n) {
+    const char *input = (const char *)data;
+    if (!n || memchr(input, 0, n)) return 2;
     if (!strcmp(input, "--license")) {
         printf("SQLite %s · Public domain · https://www.sqlite.org/copyright.html\n"
                "musl 1.2.6 · Linux AArch64\n%s\n", sqlite3_libversion(), compat_notices);
