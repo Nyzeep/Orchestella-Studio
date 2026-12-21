@@ -11,57 +11,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.ComposeTestRule
-import org.robolectric.Shadows
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
-import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
 import io.github.nyzeep.orchestella.HostHardwareProfile
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel
-import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
-import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
-import io.github.nyzeep.orchestella.ui.screens.common.StorageFacts
-import io.github.nyzeep.orchestella.ui.screens.config.ConfigOptions
-import io.github.nyzeep.orchestella.ui.screens.config.ConfigScreen
-import io.github.nyzeep.orchestella.ui.screens.config.ConfigScreenState
 import io.github.nyzeep.orchestella.ui.screens.config.ConfigStore
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardActions
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardCpuUi
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditState
 import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardEditStore
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardInstanceUi
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardRamUi
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardRecentUi
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardScreen
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardStatus
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardStorageUi
-import io.github.nyzeep.orchestella.ui.screens.dashboard.DashboardUiState
-import io.github.nyzeep.orchestella.ui.screens.distros.DistrosActions
-import io.github.nyzeep.orchestella.ui.screens.distros.DistrosScreen
-import io.github.nyzeep.orchestella.ui.screens.distros.DistrosUiState
-import io.github.nyzeep.orchestella.ui.screens.hardware.HardwareActions
-import io.github.nyzeep.orchestella.ui.screens.hardware.HardwareBatteryFacts
-import io.github.nyzeep.orchestella.ui.screens.hardware.HardwareDeviceFacts
-import io.github.nyzeep.orchestella.ui.screens.hardware.HardwareEngineFacts
-import io.github.nyzeep.orchestella.ui.screens.hardware.HardwareScreen
-import io.github.nyzeep.orchestella.ui.screens.hardware.HardwareUiState
-import io.github.nyzeep.orchestella.ui.screens.instances.InstanceGroup
-import io.github.nyzeep.orchestella.ui.screens.instances.InstanceGroupUi
-import io.github.nyzeep.orchestella.ui.screens.instances.InstanceRowUi
-import io.github.nyzeep.orchestella.ui.screens.instances.InstanceStatus
-import io.github.nyzeep.orchestella.ui.screens.instances.InstancesActions
-import io.github.nyzeep.orchestella.ui.screens.instances.InstancesScreen
-import io.github.nyzeep.orchestella.ui.screens.instances.InstancesUiState
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardFacts
-import io.github.nyzeep.orchestella.ui.shell.Oe3Pages
-import org.junit.Assert.assertTrue
-import org.junit.Assume.assumeTrue
 import java.io.File
-import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArraySet
-import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.sqrt
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.robolectric.Shadows
 
 /**
  * Self-contained support utilities for the R1–R5 E2E / Acceptance suite.
@@ -468,17 +432,6 @@ object AcceptanceTestSupport {
         return sqrt(dr * dr + dg * dg + db * db)
     }
 
-    fun luminanceDelta(a: Color, b: Color): Double =
-        abs(wcagLuminance(a.toArgbCompat()) - wcagLuminance(b.toArgbCompat()))
-
-    private fun Color.toArgbCompat(): Int {
-        val a = (alpha * 255f + 0.5f).toInt().coerceIn(0, 255)
-        val r = (red * 255f + 0.5f).toInt().coerceIn(0, 255)
-        val g = (green * 255f + 0.5f).toInt().coerceIn(0, 255)
-        val b = (blue * 255f + 0.5f).toInt().coerceIn(0, 255)
-        return (a shl 24) or (r shl 16) or (g shl 8) or b
-    }
-
     // -------------------------------------------------------------------------
     // Geometry, Clock & Touch-Target Assertions
     // -------------------------------------------------------------------------
@@ -506,226 +459,9 @@ object AcceptanceTestSupport {
         )
     }
 
-    fun assertControlLayoutAtLeast48Dp(
-        node: SemanticsNodeInteraction,
-        density: Density,
-        label: String,
-    ) {
-        val floor = with(density) { 48.dp.toPx() } - 0.5f
-        val bounds = node.fetchSemanticsNode().boundsInRoot
-        assertTrue(
-            "$label must occupy at least 48dp × 48dp in layout, measured ${bounds.width}px × ${bounds.height}px",
-            bounds.width >= floor && bounds.height >= floor,
-        )
-    }
-
     // -------------------------------------------------------------------------
-    // Screen & Model Fixture Builders (src/main public APIs only)
+    // Wizard model fixtures
     // -------------------------------------------------------------------------
-
-    fun sampleDashboardState(): DashboardUiState = DashboardUiState(
-        instanceCount = 2,
-        runningCount = 1,
-        primary = DashboardInstanceUi(
-            id = "inst-ubuntu-01",
-            distroId = "ubuntu",
-            name = "Ubuntu 24.04",
-            status = DashboardStatus.Running,
-            runtimeIdentity = ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.HARDWARE_VIRTUALIZATION),
-            cpuCores = 4,
-            ramMb = 4096,
-            diskGb = 16,
-            canOpenTerminal = true,
-        ),
-        storage = DashboardStorageUi(
-            totalBytes = 128L * GIB,
-            usedBytes = 48L * GIB,
-            fraction = 48f / 128f,
-            percent = 38,
-        ),
-        cpu = DashboardCpuUi(
-            hostCores = 8,
-            instanceCores = 4,
-            fraction = 0.5f,
-            enabled = true,
-        ),
-        ram = DashboardRamUi(
-            usedBytes = 4L * GIB,
-            totalBytes = 8L * GIB,
-            fraction = 0.5f,
-            enabled = true,
-        ),
-        recent = listOf(
-            DashboardRecentUi(
-                id = "inst-debian-02",
-                distroId = "debian",
-                name = "Debian 13",
-                status = DashboardStatus.Stopped,
-            ),
-        ),
-    )
-
-    fun sampleInstancesState(
-        engineLabel: String? = null,
-    ): InstancesUiState {
-        val engine = if (engineLabel == null) {
-            ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.HARDWARE_VIRTUALIZATION)
-        } else {
-            ExecutionStrategyPresentation.forStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
-                .copy(label = engineLabel)
-        }
-        val running = InstanceRowUi(
-            id = "inst-ubuntu-01",
-            shortId = "u2404a1b",
-            distroId = "ubuntu",
-            name = "Ubuntu 24.04",
-            status = InstanceStatus.Running,
-            runtimeIdentity = engine,
-            specsText = "4 vCPU · 4 GB · 16 GB",
-            ipAddress = "10.0.2.15",
-            canOpenTerminal = true,
-            canLaunch = false,
-            canLaunchDesktop = true,
-            canPowerOff = true,
-            canShowLogs = true,
-            canExport = false,
-            canDelete = true,
-        )
-        val stopped = InstanceRowUi(
-            id = "inst-debian-02",
-            shortId = "deb13c2d",
-            distroId = "debian",
-            name = "Debian 13",
-            status = InstanceStatus.Stopped,
-            runtimeIdentity = engine,
-            specsText = "2 vCPU · 2 GB · 8 GB",
-            ipAddress = null,
-            canOpenTerminal = false,
-            canLaunch = true,
-            canLaunchDesktop = false,
-            canPowerOff = false,
-            canShowLogs = true,
-            canExport = true,
-            canDelete = true,
-        )
-        val crashed = InstanceRowUi(
-            id = "inst-fedora-03",
-            shortId = "fed43e4f",
-            distroId = "fedora",
-            name = "Fedora 43",
-            status = InstanceStatus.Crashed,
-            runtimeIdentity = engine,
-            specsText = "2 vCPU · 2 GB · 8 GB",
-            ipAddress = null,
-            canOpenTerminal = false,
-            canLaunch = true,
-            canLaunchDesktop = false,
-            canPowerOff = true,
-            canShowLogs = true,
-            canExport = true,
-            canDelete = true,
-        )
-        return InstancesUiState(
-            groups = listOf(
-                InstanceGroupUi(InstanceGroup.Running, listOf(running)),
-                InstanceGroupUi(InstanceGroup.Stopped, listOf(stopped)),
-                InstanceGroupUi(InstanceGroup.Error, listOf(crashed)),
-            ),
-            totalCount = 3,
-            runningCount = 1,
-        )
-    }
-
-    fun sampleHardwareState(): HardwareUiState.Ready = HardwareUiState.from(
-        device = HardwareDeviceFacts(
-            alias = "Pixel Test",
-            model = "Pixel 9 Pro",
-            androidRelease = "15",
-            sdkInt = 35,
-            abis = listOf("arm64-v8a"),
-            socModel = "Tensor G4",
-            kernelVersion = "6.6.30-android15",
-            screenSpec = "1080×2400",
-            gpuRenderer = "Mali-G715",
-            selinuxStatus = "Enforcing",
-        ),
-        hardware = HostHardwareProfile(8, 12L * GIB, 6L * GIB, 512L * MIB, false),
-        storage = StorageFacts(totalBytes = 128L * GIB, freeBytes = 80L * GIB),
-        engines = HardwareEngineFacts(
-            avfStatus = AvfCapabilityEvaluator.AvfStatus.READY,
-            avfReasons = listOf("AVF 预检通过"),
-            avfModeSummary = "Protected / Non-Protected VM",
-            qemuAvailable = true,
-            umlRunningWidth = 1,
-            umlChannelWired = true,
-        ),
-        battery = HardwareBatteryFacts(percent = 85, temperatureCelsius = 31.5f),
-    )
-
-    fun missingSensorsHardwareState(): HardwareUiState.Ready = HardwareUiState.from(
-        device = HardwareDeviceFacts(
-            alias = null,
-            model = "Generic Device",
-            androidRelease = "",
-            sdkInt = 0,
-            abis = emptyList(),
-            socModel = null,
-            kernelVersion = null,
-            screenSpec = null,
-            gpuRenderer = null,
-            selinuxStatus = null,
-        ),
-        hardware = HostHardwareProfile(4, 0L, 0L, 0L, false),
-        storage = StorageFacts.None,
-        engines = HardwareEngineFacts(
-            avfStatus = AvfCapabilityEvaluator.AvfStatus.MODE_UNKNOWN,
-            qemuAvailable = false,
-        ),
-        battery = HardwareBatteryFacts(percent = null, temperatureCelsius = null),
-    )
-
-    fun sampleDistrosState(): DistrosUiState =
-        DistrosUiState.from(catalog = DistroCatalogRegistry.getInstance())
-
-    fun sampleConfigState(options: ConfigOptions = ConfigOptions()): ConfigScreenState =
-        ConfigScreenState(
-            versionName = "0.6.3",
-            engineSummary = "AVF 已就绪 · QEMU 可用",
-            options = options,
-        )
-
-    fun samplePages(
-        dashboardState: DashboardUiState = sampleDashboardState(),
-        dashboardActions: DashboardActions = DashboardActions(),
-        dashboardEdit: DashboardEditState = DashboardEditState(store = null),
-        instancesState: InstancesUiState = sampleInstancesState(),
-        instancesActions: InstancesActions = InstancesActions(),
-        hardwareState: HardwareUiState = sampleHardwareState(),
-        hardwareActions: HardwareActions = HardwareActions(),
-        distrosState: DistrosUiState = sampleDistrosState(),
-        distrosActions: DistrosActions = DistrosActions(),
-        configState: ConfigScreenState = sampleConfigState(),
-        onConfigRoute: (io.github.nyzeep.orchestella.ui.screens.config.ConfigRoute) -> Unit = {},
-        onConfigOptionsChange: (ConfigOptions) -> Unit = {},
-    ): Oe3Pages = Oe3Pages(
-        workstation = {
-            DashboardScreen(
-                state = dashboardState,
-                actions = dashboardActions,
-                edit = dashboardEdit,
-            )
-        },
-        instances = { InstancesScreen(state = instancesState, actions = instancesActions) },
-        hardware = { HardwareScreen(state = hardwareState, actions = hardwareActions) },
-        distros = { DistrosScreen(state = distrosState, actions = distrosActions) },
-        config = {
-            ConfigScreen(
-                state = configState,
-                onRoute = onConfigRoute,
-                onOptionsChange = onConfigOptionsChange,
-            )
-        },
-    )
 
     fun sampleWizardModel(
         distroId: String = "ubuntu",
