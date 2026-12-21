@@ -30,11 +30,22 @@ internal class ProjectLinks(context: Context) {
         prefs.edit().putString("last." + target.bindingKey, name).apply()
     }
 
+    // A suggestion, never launch authority. Keep it separate from ordinary file exchanges.
+    fun lastNotes(target: TerminalProjectTarget): String? =
+        prefs.getString("notes." + target.bindingKey, null)?.takeIf(DebianSetup::isNotesProject)
+
+    fun rememberNotes(target: TerminalProjectTarget, name: String) {
+        if (target.current() && DebianSetup.isNotesProject(name)) {
+            prefs.edit().putString("notes." + target.bindingKey, name).apply()
+        }
+    }
+
     fun writable(uri: Uri) = resolver.persistedUriPermissions.any { it.uri == uri && it.isWritePermission }
 
     fun deleted(instanceId: String) = synchronized(lock) {
         val link = decode(prefs.getString("link." + instanceId, null))
-        prefs.edit().remove("link." + instanceId).remove("last." + instanceId).apply()
+        prefs.edit().remove("link." + instanceId).remove("last." + instanceId)
+            .remove("notes." + instanceId).apply()
         if (link != null) releaseUnused(link.uri)
     }
 

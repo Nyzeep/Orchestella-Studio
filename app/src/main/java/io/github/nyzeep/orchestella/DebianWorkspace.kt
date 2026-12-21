@@ -1,10 +1,17 @@
 package io.github.nyzeep.orchestella
 
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
@@ -29,26 +36,66 @@ import kotlinx.coroutines.withTimeout
 /** The demo owns one private PTY, scoped to this terminal activity and this launch. */
 internal class DebianWorkspace(
     private val activity: ComponentActivity,
-    private val lastProject: (TerminalProjectTarget) -> String?,
+    private val projects: () -> ProjectLinks,
     private val templates: (TerminalProjectTarget) -> Unit,
     private val newNotes: (TerminalProjectTarget) -> Unit,
 ) : DefaultLifecycleObserver {
-    private class Demo(val generation: String, val name: String, val port: ExecutionSession)
+    private class Demo(val generation: String, val name: String, val port: ExecutionSession, val run: String) {
+        val started = SystemClock.elapsedRealtime()
+    }
 
     private var dialog: OeDialogHost.Handle? = null
     private var running: Demo? = null
+    private var watcher: Job? = null
+    private var interruptedGeneration: String? = null
+    private var reportTarget: TerminalProjectTarget? = null
     private var job: Job? = null
 
     init { activity.lifecycle.addObserver(this) }
 
     override fun onDestroy(owner: LifecycleOwner) = release()
 
+    override fun onResume(owner: LifecycleOwner) {
+        // Do not silently probe a port after time away. A different service could own it now.
+        expireReport()
+    }
+
     fun release() {
         dialog?.dismiss()
         dialog = null
+        reportTarget = null
+        interruptedGeneration = null
         job?.cancel()
+        watcher?.cancel()
         running?.port?.close()
         running = null
+    }
+
+    private fun watch(demo: Demo) {
+        // The mux signals the private PTY closing, including an unexpected exit.
+        // No timer, periodic HTTP, network lease or extra wake lock.
+        watcher = activity.lifecycleScope.launch {
+            runInterruptible(Dispatchers.IO) { demo.port.waitFor() }
+            if (running !== demo) return@launch
+            running = null
+            interruptedGeneration = demo.generation
+            if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) expireReport()
+        }
+    }
+
+    private fun expireReport() {
+        val target = reportTarget ?: return
+        reportTarget = null
+        if (dialog?.isShowing() != true) return
+        if (!target.current()) {
+            dialog?.dismiss()
+            return
+        }
+        val reason = if (interruptedGeneration == target.bound.generation) "便签服务的终端已断开。"
+            else "离开期间，服务和网络可能已变化。"
+        confirm("重新检查本机服务器？", reason + "复查实例内端口和服务状态，不会自动启动。", "重新检测") {
+            check(target, Profile.SERVER)
+        }
     }
 
     fun show(target: TerminalProjectTarget) {
@@ -58,7 +105,12 @@ internal class DebianWorkspace(
         options.add("开发环境 · Git、Python 与编辑器" to { confirmCheck(target, Profile.DEVELOPMENT) })
         options.add("本机服务器 · 便签 API 与服务状态" to { confirmCheck(target, Profile.SERVER) })
         running?.let { options.add("停止便签 API · ${it.name}" to { stop(target, it) }) }
-        menu("Debian 13 开发与服务器", "先检查实例已有的工具。缺少软件时会列出安装清单，确认后才访问软件源。", options)
+        val detail = when {
+            interruptedGeneration == target.bound.generation -> "便签服务的终端已断开。请先检测本机服务器，再选择是否续用。"
+            running != null -> "便签服务使用独立终端。离开后可在本机服务器中复查状态。"
+            else -> "先检查实例已有的工具。缺少软件时会列出安装清单，确认后才访问软件源。"
+        }
+        menu("Debian 13 开发与服务器", detail, options)
     }
 
     private fun confirmCheck(target: TerminalProjectTarget, profile: Profile) {
@@ -84,48 +136,96 @@ internal class DebianWorkspace(
     }
 
     private fun report(target: TerminalProjectTarget, state: Report) {
-        val server = state.profile == Profile.SERVER
-        val detail = buildString {
-            val labels = if (server) listOf("Python 3 与 SQLite", "curl", "ss")
-                else listOf("Git", "Python 3", "venv 与 ensurepip", "nano 或 Vim")
-            val ready = labels.filterIndexed { i, _ -> state.profile.packages[i] !in state.missing }
-            if (ready.isNotEmpty()) append("可用工具  " + ready.joinToString("、"))
-            if (state.missing.isNotEmpty()) append("\n待安装  " + state.missing.joinToString("、"))
-            if (server) {
-                val api = when (state.api) {
-                    DebianSetup.Api.UP -> "HTTP 200，健康响应正常"
-                    DebianSetup.Api.CLOSED -> "未监听"
-                    DebianSetup.Api.OTHER -> "未收到预期响应，请检查端口占用"
-                    else -> "无法检测，请先检查 Python"
-                }
-                append("\n\n127.0.0.1:8001  $api")
-                append("\nDocker " + unit(state.dockerActive) + " · ssh.service " + unit(state.sshActive))
-                append("\n局域网接入状态以实例详情为准。")
-            } else if (state.missing.isEmpty()) {
-                append("\n\n临时 Git 仓库和虚拟环境已验证。可在交换目录外运行 python3 -m venv ~/myenv，方便单独同步项目源码。")
-            }
-        }.trim()
+        if (state.profile == Profile.SERVER) return serverReport(target, state)
+        val detail = tools(state) + if (state.missing.isEmpty())
+            "\n\n临时 Git 仓库和虚拟环境已验证。可在交换目录外运行 python3 -m venv ~/myenv，方便单独同步项目源码。" else ""
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (state.missing.isNotEmpty()) actions.add("查看安装清单" to { confirmInstall(target, state) })
-        if (server) {
-            val demo = running
-            if (demo != null) actions.add("停止便签 API · ${demo.name}" to { stop(target, demo) })
-            else if ("python3" !in state.missing) {
-                actions.add("新建便签 API 项目" to { newNotes(target) })
-                actions.add("启动已有便签项目" to { selectNotes(target) })
-            }
-            val docker = DockerEngineControl.supported(ExecutionStrategy.USER_MODE_KERNEL,
-                "debian", "13", target.bound.umlProfile)
-            actions.add((if (docker) "管理 Docker 与局域网 SSH" else "管理局域网 SSH") to {
-                if (current(target)) activity.startActivity(WorkstationRoute.instanceDetail(activity, target.bindingKey))
-            })
-        } else actions.add("从开发模板新建" to { templates(target) })
-        val last = running?.name ?: lastProject(target)
+        actions.add("从开发模板新建" to { templates(target) })
+        val last = running?.name ?: projects().last(target)
         if (last != null && runCatching { ProjectRules.checkRoot(last) }.isSuccess) {
             actions.add("复制进入命令 · $last" to { copy(target, last) })
         }
         actions.add("重新检测" to { check(target, state.profile) })
         menu(title(state.profile) + if (state.missing.isEmpty()) " · 工具已就绪" else " · 检测结果", detail, actions)
+    }
+
+    private fun tools(state: Report) = buildString {
+        val labels = if (state.profile == Profile.SERVER) listOf("Python 3 与 SQLite", "curl", "ss")
+            else listOf("Git", "Python 3", "venv 与 ensurepip", "nano 或 Vim")
+        val ready = labels.filterIndexed { i, _ -> state.profile.packages[i] !in state.missing }
+        if (ready.isNotEmpty()) append("可用工具  " + ready.joinToString("、"))
+        if (state.missing.isNotEmpty()) append("\n待安装  " + state.missing.joinToString("、"))
+    }.trim()
+
+    private fun serverReport(target: TerminalProjectTarget, state: Report) {
+        val demo = running
+        val last = projects().lastNotes(target)
+        val detail = buildString {
+            append("实例内 127.0.0.1:8001\n")
+            if (demo != null) {
+                val minutes = (SystemClock.elapsedRealtime() - demo.started) / 60_000
+                append(demo.name + if (minutes == 0L) " · 刚启动\n" else " · 已启动 $minutes 分钟\n")
+            } else if (interruptedGeneration == target.bound.generation) append("上次便签终端已断开。")
+            append(when {
+                state.serving(demo?.run) -> "HTTP 200，便签数据库读取正常。"
+                state.api == DebianSetup.Api.UP -> "健康响应正常，未确认属于本页启动的服务。请在原终端管理。"
+                state.api == DebianSetup.Api.CLOSED && demo != null -> "未监听。请先关闭本页的便签终端，再复查端口。"
+                state.api == DebianSetup.Api.CLOSED -> "未监听。"
+                state.api == DebianSetup.Api.OTHER -> "未收到预期响应。请检查端口占用或数据库后重试。"
+                else -> "无法检测，请先检查 Python。"
+            })
+            append("\nDocker " + unit(state.dockerActive) + " · ssh.service " + unit(state.sshActive))
+        }
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (demo != null) {
+            actions.add("停止本页便签服务" to { stop(target, demo) })
+        } else if (state.canStartNotes()) {
+            if (last != null) {
+                actions.add("续用 · $last" to { confirmStart(target, last) })
+                actions.add("新建或选择其他项目" to { selectNotes(target) })
+            } else {
+                actions.add("新建便签 API 项目" to { newNotes(target) })
+                actions.add("启动已有便签项目" to { selectNotes(target) })
+            }
+        }
+        actions.add("重新检测" to { check(target, Profile.SERVER) })
+        actions.add((if (state.missing.isEmpty()) "工具、后台与网络" else "补齐工具与查看后台状态") to {
+            if (current(target)) serverDetails(target, state)
+        })
+        menu("本机服务器 · 检测结果", detail, actions)
+        reportTarget = target
+    }
+
+    private fun serverDetails(target: TerminalProjectTarget, state: Report) {
+        val snapshot = OrchestellaForegroundService.leaseSnapshot()
+        val bound = snapshot.serviceRunning() && snapshot.generationByInstance()[target.bindingKey] == target.bound.generation
+        val detail = buildString {
+            append(tools(state) + "。实例剩余 ${state.freeMiB} MiB。\n\n")
+            append(if (bound) "本次实例已关联前台服务。" else "未确认本次实例的前台服务。")
+            if (Build.VERSION.SDK_INT >= 28 && activity.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted == true)
+                append("系统已限制应用后台运行。")
+            if (activity.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true)
+                append("手机正在省电模式下运行。")
+            append("后台仍可能暂停，返回时请复查。\n")
+            val online = try {
+                val manager = activity.getSystemService(ConnectivityManager::class.java)
+                manager?.getNetworkCapabilities(manager.activeNetwork)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } catch (_: SecurityException) { null }
+            append(if (online == true) "手机网络已通过系统验证。" else "未检测到已验证的手机网络。")
+            append("实例回环可离线使用。局域网访问请在实例详情中单独确认。")
+        }
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (state.missing.isNotEmpty()) actions.add("查看安装清单" to { confirmInstall(target, state) })
+        val name = running?.name ?: projects().lastNotes(target)
+        if (name != null) actions.add("复制进入命令 · $name" to { copy(target, name) })
+        val docker = DockerEngineControl.supported(ExecutionStrategy.USER_MODE_KERNEL, "debian", "13", target.bound.umlProfile)
+        actions.add((if (docker) "管理 Docker 与局域网 SSH" else "管理局域网 SSH") to {
+            if (current(target)) activity.startActivity(WorkstationRoute.instanceDetail(activity, target.bindingKey))
+        })
+        actions.add("重新检测本机服务器" to { check(target, Profile.SERVER) })
+        menu("工具、后台与网络", detail, actions)
+        reportTarget = target
     }
 
     private fun unit(active: Boolean) = if (active) "运行中" else "未确认运行"
@@ -140,28 +240,34 @@ internal class DebianWorkspace(
 
     private fun selectNotes(target: TerminalProjectTarget) {
         display(OeDialogSpec("选择便签项目", "输入 ${target.basePath} 下由便签模板生成的目录名。",
-            input = OeDialogInput("项目目录名", lastProject(target)?.takeIf { it.startsWith("notes-api-") }.orEmpty()),
+            input = OeDialogInput("项目目录名", projects().last(target)?.takeIf(DebianSetup::isNotesProject).orEmpty()),
             positive = OeDialogAction("下一步") { confirmStart(target, it) },
+            neutral = OeDialogAction("新建项目") { if (current(target)) newNotes(target) },
             negative = OeDialogAction("取消"), modal = true))
     }
 
     private fun confirmStart(target: TerminalProjectTarget, name: String) {
-        if (!name.matches(Regex("notes-api-[0-9a-f]{6}"))) return toast("请填写便签模板的原始目录名。")
+        if (!DebianSetup.isNotesProject(name)) return toast("请填写便签模板的原始目录名。")
         if (running != null) return toast("请先停止当前便签服务。")
-        confirm("启动并验证便签 API？", "${target.basePath}/$name\n\n只运行与内置模板一致的源码，在项目中保存数据库。" +
-            "仅监听实例内 127.0.0.1:8001，无账号认证，请勿存放私密内容。关闭终端页面或切换实例后停止。",
-            "启动并验证") { check(target, Profile.SERVER, start = name) }
+        val resume = name == projects().lastNotes(target)
+        val data = if (resume) "将复用原数据库，读取失败时停止。" else "在项目中保存数据库。"
+        confirm(if (resume) "续用便签 API？" else "启动并验证便签 API？",
+            "${target.basePath}/$name\n\n只运行与内置模板一致的源码。$data" +
+            "仅监听实例内 127.0.0.1:8001，无账号认证，请勿存放私密内容。关闭终端页面或切换实例后停止。" +
+            "验证成功后记住项目目录名，续用时需再次确认。",
+            "启动并验证") { check(target, Profile.SERVER, start = name, resume = resume) }
     }
 
     private fun stop(target: TerminalProjectTarget, demo: Demo) {
+        if (running !== demo) return confirmCheck(target, Profile.SERVER)
         confirm("停止便签 API？", "只关闭本页启动的 ${demo.name}，数据库保留在项目目录。", "停止服务") {
-            if (running === demo) check(target, Profile.SERVER, stop = demo)
+            if (running === demo) check(target, Profile.SERVER, stop = demo) else confirmCheck(target, Profile.SERVER)
         }
     }
 
     private fun check(
         target: TerminalProjectTarget, profile: Profile,
-        approved: Report? = null, start: String? = null, stop: Demo? = null,
+        approved: Report? = null, start: String? = null, stop: Demo? = null, resume: Boolean = false,
     ) {
         if (!current(target) || job?.isActive == true) return
         val title = when {
@@ -175,6 +281,10 @@ internal class DebianWorkspace(
         val progress = OeDialogSpec(title, hint,
             positive = OeDialogAction("停止等待") { job?.cancel() }, cancelable = false, modal = true)
         val waiting = display(progress)
+        if (stop != null) {
+            watcher?.cancel()
+            running = null
+        }
         job = activity.lifecycleScope.launch {
             var pending: Demo? = null
             try {
@@ -184,9 +294,14 @@ internal class DebianWorkspace(
                             try { wire(stop.port, target).stopNotes() } finally { stop.port.close() }
                         }
                         if (start != null) {
-                            val demo = Demo(target.bound.generation, start, target.openGuestPort())
-                            pending = demo
-                            wire(demo.port, target).startNotes(start, requireNotNull(ProjectTemplates.notes.files["server.py"]))
+                            val child = target.openGuestPort()
+                            try {
+                                val source = requireNotNull(ProjectTemplates.notes.files["server.py"])
+                                val run = wire(child, target).startNotes(start, source, resume)
+                                pending = Demo(target.bound.generation, start, child, run)
+                            } finally {
+                                if (pending == null) child.close()
+                            }
                         }
                         val port = target.openGuestPort()
                         try {
@@ -195,14 +310,23 @@ internal class DebianWorkspace(
                         } finally { port.close() }
                     }
                 }
-                if (start != null && state.api != DebianSetup.Api.UP) {
+                if (start != null && !state.serving(pending?.run)) {
                     throw DebianSetup.Problem("健康检查未通过，已关闭本次启动通道。请检查端口和数据库。")
                 }
+                val inspected = SystemClock.elapsedRealtime()
                 activity.lifecycle.withResumed {
                     if (!waiting.isShowing() || !current(target)) return@withResumed waiting.dismiss()
-                    if (stop != null || start != null) running = pending
-                    pending = null
-                    report(target, state)
+                    pending?.let {
+                        projects().rememberNotes(target, it.name)
+                        interruptedGeneration = null
+                        running = it
+                        pending = null
+                        watch(it)
+                    }
+                    if (profile == Profile.SERVER && SystemClock.elapsedRealtime() - inspected > 30_000L) {
+                        reportTarget = target
+                        expireReport()
+                    } else report(target, state)
                 }
             } catch (e: Exception) {
                 val detail = when (e) {
@@ -218,10 +342,7 @@ internal class DebianWorkspace(
                 }
             } finally {
                 pending?.port?.close()
-                if (stop != null && running === stop) {
-                    stop.port.close()
-                    running = null
-                }
+                stop?.port?.close()
             }
         }
     }
@@ -255,6 +376,7 @@ internal class DebianWorkspace(
     }
 
     private fun display(spec: OeDialogSpec): OeDialogHost.Handle {
+        reportTarget = null
         val host = OeDialogHost.attach(activity)
         host.show(spec)
         return OeDialogHost.Handle(host, spec).also { dialog = it }

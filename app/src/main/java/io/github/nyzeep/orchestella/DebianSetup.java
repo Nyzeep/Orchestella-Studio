@@ -11,6 +11,7 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 /** One operation on a fresh, launch-bound private PTY. No guest text is displayed or replayed. */
@@ -48,6 +49,7 @@ final class DebianSetup {
         final Api api;
         final boolean dockerActive;
         final boolean sshActive;
+        private final String notesRun;
 
         private Report(Profile profile, long freeMiB, List<String> missing, long downloadBytes, String services) {
             this.profile = profile;
@@ -58,6 +60,17 @@ final class DebianSetup {
             api = Api.valueOf(fields[1]);
             dockerActive = fields[2].charAt(0) == '1';
             sshActive = fields[2].charAt(1) == '1';
+            notesRun = fields.length == 4 ? fields[3] : null;
+        }
+
+        // Correlate the HTTP response with the current launch. This public marker
+        // never authorizes a stop. Only the original private PTY can do that.
+        boolean serving(String run) {
+            return api == Api.UP && run != null && run.equals(notesRun);
+        }
+
+        boolean canStartNotes() {
+            return profile == Profile.SERVER && api == Api.CLOSED && !missing.contains("python3");
         }
     }
 
@@ -99,9 +112,10 @@ final class DebianSetup {
     // No proxy, redirects, socket activation of Docker, LAN leases, or user notebook content.
     private static final String SERVICES = """
             api=UNKNOWN
+            marker=
             if [ -x /usr/bin/python3 ]; then
-                timeout 5 python3 -ISB -c '
-            import http.client, json, sys
+                result=$(timeout 5 python3 -ISB -c '
+            import http.client, json, re, sys
             conn = http.client.HTTPConnection("127.0.0.1", 8001, timeout=2)
             try:
                 conn.connect()
@@ -109,15 +123,19 @@ final class DebianSetup {
                 sys.exit(2)
             conn.request("GET", "/health")
             r = conn.getresponse()
-            if r.status != 200 or json.loads(r.read(129)) != {"status":"ok"}:
+            body = r.read(129)
+            if r.status != 200 or len(body) > 128 or json.loads(body) != {"status":"ok"}:
                 sys.exit(1)
-            ' </dev/null >/dev/null
-                case $? in 0) api=UP;; 2) api=CLOSED;; *) api=OTHER;; esac
+            tag = re.fullmatch("oe-notes/([a-f0-9]{32})", r.getheader("Server", ""))
+            if tag:
+                print(" " + tag[1])
+            ' </dev/null)
+                case $? in 0) api=UP; marker=$result;; 2) api=CLOSED;; *) api=OTHER;; esac
             fi
             bits=
             probe timeout 4 systemctl is-active --quiet docker.service
             probe timeout 4 systemctl is-active --quiet ssh.service
-            reply "SERVICES $api $bits"
+            reply "SERVICES $api $bits$marker"
             """;
     private static final String CHECK_APT = """
             [ "$(id -u)" = 0 ] && command -v apt-get >/dev/null || fail AUTH
@@ -169,7 +187,8 @@ final class DebianSetup {
     private Report report(Profile profile, long freeMiB, List<String> missing) throws IOException {
         if (profile == Profile.DEVELOPMENT && missing.isEmpty()) request(DEV_CHECK, "VERIFIED");
         String services = profile == Profile.SERVER
-                ? request(SERVICES, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [01]{2}") : "SERVICES UNKNOWN 00";
+                ? request(SERVICES, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [01]{2}( [a-f0-9]{32})?")
+                : "SERVICES UNKNOWN 00";
         long bytes = missing.isEmpty() ? 0 : estimate(missing);
         return new Report(profile, freeMiB, missing, bytes, services);
     }
@@ -231,8 +250,16 @@ final class DebianSetup {
                 if not ok:
                     print("OE_ENV:UNSAFE")
                     sys.exit(1)
+            def opened(path, flags):
+                try:
+                    return os.open(path, flags | os.O_NOFOLLOW)
+                except FileNotFoundError:
+                    print("OE_ENV:MISSING")
+                    sys.exit(1)
+                except OSError:
+                    require(False)
             for part in ("/mnt", "exchange", sys.argv[1]):
-                fd = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW)
+                fd = opened(part, os.O_DIRECTORY)
                 require(safe(os.fstat(fd)))
                 os.fchdir(fd)
                 os.close(fd)
@@ -240,11 +267,21 @@ final class DebianSetup {
                 path = "notes.sqlite3" + suffix
                 if os.path.lexists(path):
                     require(regular(os.lstat(path)))
-            fd = os.open("server.py", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = opened("server.py", os.O_RDONLY | os.O_NONBLOCK)
             require(regular(os.fstat(fd)))
             with os.fdopen(fd, "rb") as f:
                 source = f.read(65537)
             require(base64.b64encode(hashlib.sha256(source).digest()).decode() == sys.argv[2])
+            if sys.argv[4] == "resume":
+                import sqlite3
+                try:
+                    saved = sqlite3.connect("file:notes.sqlite3?mode=rw", uri=True)
+                    saved.execute("SELECT id, body FROM notes LIMIT 1")
+                except sqlite3.Error:
+                    print("OE_ENV:DATABASE")
+                    sys.exit(1)
+                sqlite3.connect = lambda path: saved
+            http.server.BaseHTTPRequestHandler.version_string = lambda self, tag=sys.argv[3]: "oe-notes/" + tag
             sys.argv = ["server.py"]
             http.server.BaseHTTPRequestHandler.log_message = lambda *args: None
             signal.signal(signal.SIGHUP, signal.default_int_handler)
@@ -252,12 +289,23 @@ final class DebianSetup {
             print("OE_ENV:STOPPED")
             ' \s""";
 
-    void startNotes(String name, byte[] original) throws IOException {
-        if (!name.matches("notes-api-[0-9a-f]{6}")) throw new Problem("请重新选择便签模板目录。");
+    static boolean isNotesProject(String name) {
+        return name != null && name.matches("notes-api-[0-9a-f]{6}");
+    }
+
+    String startNotes(String name, byte[] original) throws IOException {
+        return startNotes(name, original, false);
+    }
+
+    // A resume hands the verified template the same open SQLite connection it checked.
+    // mode=rw prohibits creating a fresh database when a moved project is selected.
+    String startNotes(String name, byte[] original, boolean resume) throws IOException {
+        if (!isNotesProject(name)) throw new Problem("请重新选择便签模板目录。");
         begin();
+        String run = UUID.randomUUID().toString().replace("-", "");
         try {
             String digest = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(original));
-            send(NOTES + name + " " + digest + "\n");
+            send(NOTES + name + " " + digest + " " + run + (resume ? " resume\n" : " start\n"));
         } catch (NoSuchAlgorithmException impossible) {
             throw new AssertionError(impossible);
         }
@@ -268,10 +316,13 @@ final class DebianSetup {
             status = "";
         }
         checkCurrent();
+        if ("OE_ENV:MISSING".equals(status)) throw new Problem("找不到便签项目或 server.py。请核对原目录，或选择其他项目。");
+        if ("OE_ENV:DATABASE".equals(status)) throw new Problem("无法读取原便签数据库。请检查 notes.sqlite3 和备份，未新建数据库。");
         if ("OE_ENV:UNSAFE".equals(status)) throw new Problem("源码已修改或目录不安全。请检查项目后手动运行，或新建便签模板。");
         if (!"Ready on http://127.0.0.1:8001/health  (Ctrl+C to stop)".equals(status)) {
             throw new Problem("未能确认启动。请先检测本机服务器，检查 Python、项目目录和实例端口 8001。");
         }
+        return run;
     }
 
     void stopNotes() throws IOException {

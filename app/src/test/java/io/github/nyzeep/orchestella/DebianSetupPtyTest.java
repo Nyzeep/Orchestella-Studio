@@ -196,10 +196,14 @@ public class DebianSetupPtyTest {
                     .publish(name, notes.getFiles());
         } finally { transfer.close(); }
         assertFalse(new File(directory, "notes.sqlite3").exists());
+        String first;
         try (Guest guest = new Guest()) {
-            guest.setup.startNotes(name, original);
+            first = guest.setup.startNotes(name, original);
             try (Guest monitor = new Guest()) {
-                assertEquals(DebianSetup.Api.UP, monitor.setup.inspect(DebianSetup.Profile.SERVER).api);
+                var state = monitor.setup.inspect(DebianSetup.Profile.SERVER);
+                assertEquals(DebianSetup.Api.UP, state.api);
+                assertTrue(state.serving(first));
+                assertFalse(state.serving(null));
             }
             checkNotebook(directory, true);
             assertTrue(new File(directory, "notes.sqlite3").isFile());
@@ -207,13 +211,47 @@ public class DebianSetupPtyTest {
         }
         assertThrows(IOException.class, () -> new Socket("127.0.0.1", 8001).close());
         try (Guest guest = new Guest()) {
-            guest.setup.startNotes(name, original);
+            String next = guest.setup.startNotes(name, original, true);
+            try (Guest monitor = new Guest()) {
+                var state = monitor.setup.inspect(DebianSetup.Profile.SERVER);
+                assertFalse("a second listener must not revive the old run", state.serving(first));
+                assertTrue(state.serving(next));
+            }
             checkNotebook(directory, false);
             // Abrupt terminal teardown must release the child listener too.
         }
         try (Guest monitor = new Guest()) {
             assertEquals(DebianSetup.Api.CLOSED, monitor.setup.inspect(DebianSetup.Profile.SERVER).api);
         }
+        try (Guest guest = new Guest()) {
+            guest.setup.startNotes(name, original);
+            // The server can exit independently of the Android stop action.
+            guest.port.terminalInput().write(3);
+            guest.port.waitFor();
+            try (Guest monitor = new Guest()) {
+                assertTrue(monitor.setup.inspect(DebianSetup.Profile.SERVER).canStartNotes());
+            }
+        }
+        try (Guest guest = new Guest()) {
+            var missing = assertThrows(DebianSetup.Problem.class,
+                    () -> guest.setup.startNotes("notes-api-000000", original));
+            assertTrue(missing.getMessage().contains("找不到"));
+        }
+        assertFalse(mount.resolve("exchange/notes-api-000000").toFile().exists());
+        var db = directory.toPath().resolve("notes.sqlite3");
+        var saved = Files.move(db, directory.toPath().resolve("saved.sqlite3"));
+        try (Guest guest = new Guest()) {
+            var missing = assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original, true));
+            assertTrue(missing.getMessage().contains("数据库"));
+        }
+        assertFalse("resume must never create an empty replacement", Files.exists(db));
+        Files.createFile(db);
+        try (Guest guest = new Guest()) {
+            assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original, true));
+        }
+        assertEquals("resume must not initialize a different database", 0, Files.size(db));
+        Files.delete(db);
+        Files.move(saved, db);
         Path link = Files.createSymbolicLink(directory.toPath().resolve("notes.sqlite3-wal"), file("outside").toPath());
         try (Guest guest = new Guest()) {
             assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original));

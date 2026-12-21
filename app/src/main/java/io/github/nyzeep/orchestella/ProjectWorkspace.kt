@@ -33,7 +33,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val phoneFolder = PhoneFolderWorkspace(activity)
     private val peripherals by lazy { UsbWorkspace(activity) }
     private val setup = DebianWorkspace(activity,
-        lastProject = { store.last(it) },
+        projects = { store },
         templates = { templates(it, debian = true) },
         newNotes = { create(it, ProjectTemplates.notes, debian = true) })
     private class Request(val target: ProjectTarget, val export: String?, val destination: String?)
