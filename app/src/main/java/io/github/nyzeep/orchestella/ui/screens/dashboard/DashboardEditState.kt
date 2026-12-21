@@ -1,28 +1,10 @@
 package io.github.nyzeep.orchestella.ui.screens.dashboard
 
 import android.content.Context
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.annotation.StringRes
-import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.SettingsManager
 
-/**
- * 工作台卡片身份（UI-09）。顺序、隐藏与重排都以这个身份为单位；
- * 展示层按身份渲染对应卡片，不携带任何数据，因此隐藏一张卡
- * 只是把它从显示列表里遮住，实例、存储与指标读数都原样保留。
- *
- * [labelRes] 是编辑态「恢复显示」行里的卡名，与卡内标题共用同一批文案
- * （Storage/Metrics/Recent 复用原分区标题字符串）。
- */
-enum class DashboardCardId(@StringRes val labelRes: Int) {
-    Primary(R.string.ui3_dashboard_card_primary),
-    Storage(R.string.ui3_dashboard_section_storage),
-    Metrics(R.string.ui3_dashboard_section_metrics),
-    Recent(R.string.ui3_dashboard_section_recent),
-}
+/** Persisted names consumed by the Flutter workstation and settings backup. */
+enum class DashboardCardId { Primary, Storage, Metrics, Recent }
 
 /**
  * The tiny storage seam behind the dashboard edit state.
@@ -109,13 +91,11 @@ object DashboardEditSpec {
  */
 class DashboardEditState(store: DashboardEditStore? = null) {
 
-    private var editingFlag by mutableStateOf(false)
-
-    /** 编辑开关是会话态：只在内存，页面永远以浏览态开场。 */
+    private var editingFlag = false
     val isEditing: Boolean get() = editingFlag
 
-    private val persistedOrder = mutableStateListOf<DashboardCardId>()
-    private val persistedHidden = mutableStateListOf<DashboardCardId>()
+    private val persistedOrder = mutableListOf<DashboardCardId>()
+    private val persistedHidden = mutableListOf<DashboardCardId>()
 
     /** 全部卡片的显示顺序（含被隐藏的卡）。 */
     val order: List<DashboardCardId> get() = persistedOrder
