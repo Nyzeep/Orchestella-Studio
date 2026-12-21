@@ -1,7 +1,10 @@
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/ui/core/glass/prism_controls.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -62,6 +65,20 @@ class _Installer {
         data['step'] = (data['step'] as int) + 1;
       case 'back':
         data['step'] = (data['step'] as int) - 1;
+      case 'return':
+        data['step'] = args['value'];
+      case 'strategy':
+        data['strategy'] = args['value'];
+        data['pending'] = false;
+        data['engine'] = args['value'] == 'SOFTWARE_VIRTUALIZATION'
+            ? 'QEMU 软件模拟'
+            : 'UML 独立内核';
+      case 'preset':
+        data['diskGb'] = data['preset'] = args['value'];
+        data['disk'] = args['value'].toString();
+        data['diskError'] = null;
+      case 'mirror':
+        data['mirror'] = args['value'];
       case 'create':
         data.addAll({
           'phase': 'Fetching',
@@ -105,15 +122,28 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
-  Future<void> open(WidgetTester tester, {double scale = 1}) async {
-    await tester.binding.setSurfaceSize(const Size(320, 680));
+  Future<void> open(
+    WidgetTester tester, {
+    double scale = 1,
+    Size size = const Size(320, 680),
+    GlassTierValue tier = GlassTierValue.full,
+    bool reduceMotion = true,
+  }) async {
+    await tester.binding.setSurfaceSize(size);
     addTearDown(() => tester.binding.setSurfaceSize(null));
     tester.platformDispatcher.textScaleFactorTestValue = scale;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
-    final sample = buildSampleSnapshot(reduceMotion: true);
+    final sample = buildSampleSnapshot(reduceMotion: reduceMotion);
     await tester.pumpWidget(
       OrchestellaInstallApp(
-        tokens: sample.theme,
+        tokens: buildThemeTokens(
+          glassTier: tier,
+          glassMode: switch (tier) {
+            GlassTierValue.solid => GlassModeValue.off,
+            GlassTierValue.light => GlassModeValue.auto,
+            GlassTierValue.full => GlassModeValue.always,
+          },
+        ),
         capabilities: sample.capabilities,
       ),
     );
@@ -126,6 +156,89 @@ void main() {
     await tester.tap(target(key));
     await tester.pumpAndSettle();
   }
+
+  for (final (tier, scale) in [
+    (GlassTierValue.light, 1.0),
+    (GlassTierValue.solid, 1.0),
+    (GlassTierValue.light, 2.0),
+  ]) {
+    testWidgets('Debian viewport and step changes at 360dp, $tier, $scale×', (
+      tester,
+    ) async {
+      const cpuNotice = 'AVF 硬件虚拟化当前仅支持 1 vCPU，此配置将回退到软件模拟。';
+      const gpuNote = 'VirGL 驱动不可用，桌面与图形将使用 2D 渲染';
+      host.data.addAll({'cpuNotice': cpuNotice, 'gpuNote': gpuNote});
+      await open(
+        tester,
+        size: const Size(360, 800),
+        scale: scale,
+        tier: tier,
+        reduceMotion: false,
+      );
+      final distro = target('distro_debian');
+      expect(tester.widget<PreferenceChoice>(distro).selected, isTrue);
+      final context = tester.element(distro);
+      expect(MediaQuery.textScalerOf(context).scale(14), 14 * scale);
+      final body = tester.getRect(
+        find.byKey(const PageStorageKey('install_0')),
+      );
+      final button = tester.getRect(target('next'));
+      expect(body.width, 360);
+      expect(body.height, greaterThanOrEqualTo(3 * 48));
+      expect(body.bottom, lessThanOrEqualTo(button.top));
+      expect(button.height, greaterThanOrEqualTo(40));
+      expect(button.bottom, lessThanOrEqualTo(800));
+      expect(target('next').hitTestable(), findsOneWidget);
+
+      await tester.tap(target('next'));
+      for (var frame = 0; frame < 24; frame++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        // The Prism form switches atomically. Two steps must never overlap.
+        final count =
+            distro.evaluate().length + target('cpu').evaluate().length;
+        expect(count, 1, reason: 'frame $frame');
+      }
+      expect(target('cpu'), findsOneWidget);
+      expect(find.text(cpuNotice), findsOneWidget);
+      expect(find.text(gpuNote), findsOneWidget);
+      expect(target('back').hitTestable(), findsOneWidget);
+      await tester.tap(target('back'));
+      await tester.pumpAndSettle();
+      expect(distro, findsOneWidget);
+      expect(target('cpu'), findsNothing);
+      expect(host.calls, ['read', 'next', 'back']);
+    });
+  }
+
+  testWidgets('long text wraps at 320dp and 200% without hiding actions', (
+    tester,
+  ) async {
+    const description = '基于 SUSE Linux Enterprise 构建。使用 Zypper 包管理器，定位企业环境。';
+    final reason = '缺少本地种子，请先确认网络。' * 6;
+    host.data.addAll({
+      'description': description,
+      'reason': reason,
+      'test': 'Failed',
+    });
+    await open(tester, scale: 2);
+    for (final text in [description, reason]) {
+      final finder = find.text(text);
+      await tester.ensureVisible(finder);
+      final bounds = tester.getRect(finder);
+      expect(bounds.left, greaterThanOrEqualTo(0));
+      expect(bounds.right, lessThanOrEqualTo(320));
+      expect(bounds.height, greaterThan(48));
+      final paragraph = tester.renderObject<RenderParagraph>(finder);
+      expect(paragraph.didExceedMaxLines, isFalse);
+      expect(paragraph.text.toPlainText(), text);
+    }
+    expect(find.text('配置摘要'), findsNothing);
+    await tap(tester, 'next');
+    await tap(tester, 'next');
+    await tap(tester, 'network');
+    expect(host.calls.last, 'network');
+    expect(target('next').hitTestable(), findsOneWidget);
+  });
 
   testWidgets('four steps at double type, invalid input, IME and wide review', (
     tester,
@@ -157,6 +270,122 @@ void main() {
   });
 
   testWidgets(
+    'an explicit strategy unblocks pending preflight and survives going back',
+    (tester) async {
+      host.data.addAll({'step': 3, 'pending': true, 'engine': null});
+      await open(tester);
+      expect(find.text('正在预检本机能力…'), findsOneWidget);
+      expect(target('archive'), findsNothing);
+      await tap(tester, 'next');
+      expect(find.text('确认部署'), findsNothing);
+      await tap(tester, 'strategy_SOFTWARE_VIRTUALIZATION');
+      expect(host.calls.last, 'strategy');
+      expect(find.text('QEMU 软件模拟'), findsOneWidget);
+      expect(target('archive'), findsOneWidget);
+      await tap(tester, 'back');
+      await tap(tester, 'next');
+      expect(find.text('QEMU 软件模拟'), findsOneWidget);
+      expect(host.calls, isNot(contains('create')));
+    },
+  );
+
+  testWidgets('disk and mirror selectors carry actual values to review', (
+    tester,
+  ) async {
+    host.data.addAll({'step': 2, 'disk': '7', 'diskGb': 7, 'preset': null});
+    await open(tester);
+    await tap(tester, 'preset_32');
+    await tap(tester, 'manual_true');
+    expect(host.data['mirror'], 1);
+    final mirror = find.text('清华大学开源软件镜像站');
+    await tester.ensureVisible(mirror);
+    await tester.tap(mirror);
+    await tester.pumpAndSettle();
+    expect(host.data['mirror'], 2);
+    await tap(tester, 'next');
+    expect(find.textContaining('稀疏磁盘 32 GiB'), findsOneWidget);
+    expect(find.textContaining('清华大学开源软件镜像站'), findsOneWidget);
+    expect(find.textContaining('未挂载共享目录'), findsNothing);
+    await tap(tester, 'step_2');
+    await tap(tester, 'manual_false');
+    expect(host.data['mirror'], 0);
+    expect(mirror, findsNothing);
+    expect(host.calls.where((c) => c == 'mirror'), hasLength(3));
+  });
+
+  testWidgets('a rebuilt installer restores only the last identity editor', (
+    tester,
+  ) async {
+    host.data['step'] = 3;
+    await open(tester);
+    await tester.ensureVisible(target('host'));
+    await tester.enterText(target('host'), 'focus-host');
+    await tester.pumpAndSettle();
+    expect(host.data['focus'], 'host');
+    await tester.pumpWidget(const SizedBox.shrink());
+    await open(tester);
+    EditableText editor(String key) => tester.widget(
+      find.descendant(of: target(key), matching: find.byType(EditableText)),
+    );
+    expect(editor('host').controller.text, 'focus-host');
+    expect(editor('host').focusNode.hasFocus, isTrue);
+    expect(editor('user').focusNode.hasFocus, isFalse);
+  });
+
+  for (final phase in ['CheckingInput', 'Provisioning']) {
+    testWidgets('back requires confirmation before stopping $phase', (
+      tester,
+    ) async {
+      host.data.addAll({
+        'step': 3,
+        'creating': true,
+        'phase': phase,
+        'canCancel': true,
+      });
+      await open(tester);
+      expect(target('archive'), findsNothing);
+      expect(target('user'), findsNothing);
+      expect(find.text('停止部署').hitTestable(), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('confirm_dialog_cancel_btn')));
+      await tester.pumpAndSettle();
+      expect(host.calls, ['read']);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.byKey(const ValueKey('confirm_dialog_confirm_btn')),
+      );
+      await tester.pumpAndSettle();
+      expect(host.calls, ['read', 'stop']);
+      expect(target('user'), findsOneWidget);
+    });
+  }
+
+  for (final phase in ['Stopping', 'Finalizing']) {
+    testWidgets('cannot cancel or submit again while $phase', (tester) async {
+      host.data.addAll({
+        'step': 3,
+        'creating': true,
+        'phase': phase,
+        'canCancel': false,
+      });
+      await open(tester);
+      expect(find.text('请稍候'), findsOneWidget);
+      expect(target('archive'), findsNothing);
+      expect(target('strategy_SOFTWARE_VIRTUALIZATION'), findsNothing);
+      await tap(tester, 'next');
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('confirm_dialog_confirm_btn')),
+        findsNothing,
+      );
+      expect(host.calls, ['read']);
+    });
+  }
+
+  testWidgets(
     'double tap confirms once and only displays reported download progress',
     (tester) async {
       host.data['step'] = 3;
@@ -172,6 +401,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(host.calls.where((c) => c == 'create'), hasLength(1));
       expect(find.text('27%'), findsOneWidget);
+      expect(find.text('下载中').hitTestable(), findsOneWidget);
       expect(target('archive'), findsNothing);
       await tap(tester, 'next');
       await tester.tap(
@@ -214,17 +444,24 @@ void main() {
         'diskError': '还差 3 GiB。',
         'smaller': 4,
         'test': 'Failed',
-        'folderNotice': '目录授权未保存。',
+        'folderNotice': '旧目录授权提示',
+        'folder': '旧目录名',
         'mirror': 1,
       });
       await open(tester);
       expect(target('smaller'), findsOneWidget);
-      expect(target('folder'), findsOneWidget);
+      expect(target('folder'), findsNothing);
+      expect(target('shared'), findsNothing);
+      expect(find.textContaining('旧目录'), findsNothing);
+      expect(find.textContaining('/mnt/shared'), findsNothing);
+      expect(find.textContaining('终端 → 文件 → 项目目录与开发模板'), findsOneWidget);
+      expect(find.textContaining('SFTP'), findsOneWidget);
       expect(find.text('联网后重试'), findsOneWidget);
       await tap(tester, 'next');
       expect(host.calls, ['read']);
       await tap(tester, 'smaller');
       expect(host.calls.last, 'preset');
+      expect(host.data['preset'], 4);
     },
   );
 

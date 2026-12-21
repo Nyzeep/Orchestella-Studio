@@ -4,12 +4,7 @@ import android.net.Uri
 import androidx.compose.runtime.State
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 
-/**
- * 向导界面的宿主接缝（UI-12）：[WizardScreen] 只依赖本接口——真实引擎
- * [WizardController] 与预览/截图桩共用同一接缝，界面渲染不触碰探测链。
- *
- * 状态全部是 Compose 快照 [State]；命令即模型 mutator 的编排入口。
- */
+/** Flutter 安装向导使用的宿主状态与命令。准入、配置校验和部署由 [WizardController] 执行。 */
 interface WizardScreenModel {
 
     val state: State<WizardUiState>
@@ -23,13 +18,11 @@ interface WizardScreenModel {
     /** 自定义磁盘输入的原文（模型只收合法值；非法输入保留在输入框）。 */
     val diskInputText: String
 
-    // ---- 存储与挂载 ----
+    // ---- 发行版与存储 ----
 
     fun selectDistro(distroId: String)
     fun selectDiskPreset(gb: Int)
     fun onCustomDiskInput(raw: String)
-    fun onSharedDirToggled(checked: Boolean)
-    fun onSharedDirPicked(uri: Uri?)
     fun revalidateStorage()
 
     // ---- 网络与镜像源 ----

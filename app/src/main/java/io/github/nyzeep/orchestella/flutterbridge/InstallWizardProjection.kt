@@ -15,10 +15,16 @@ import io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.AuthDialo
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.IdentityError
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardDecisionFlow
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardScreenModel
+import io.github.nyzeep.orchestella.ui.screens.wizard.WizardUiState
 import java.util.Locale
 
 // Explicit projection only. Never serialize the draft, URI grants, password, or receipt.
-internal fun WizardScreenModel.installationSnapshot(context: Context): Map<String, Any?> = with(state.value) {
+internal fun WizardScreenModel.installationSnapshot(context: Context): Map<String, Any?> =
+    state.value.installationSnapshot(context, diskInputText, identityError.value, authDialog.value)
+
+internal fun WizardUiState.installationSnapshot(
+    context: Context, diskInputText: String, error: IdentityError?, auth: AuthDialog,
+): Map<String, Any?> {
     val hw = hardware
     val disk = storage
     val strategy = hw.executionStrategy
@@ -41,8 +47,6 @@ internal fun WizardScreenModel.installationSnapshot(context: Context): Map<Strin
         }
         else -> null
     }
-    val error = identityError.value
-    val auth = authDialog.value
     val selected = strategy?.selectedStrategy
     val choice = strategy?.takeIf { it.shouldShowCard }
     val assessment = gpu?.assessment
@@ -58,7 +62,7 @@ internal fun WizardScreenModel.installationSnapshot(context: Context): Map<Strin
             it.activeCapabilityMatrix, verdict, gpu?.takeIf { toggle -> toggle.enabled && toggle.checked }?.assessment,
         ).labelWithGraphics
     }
-    mapOf(
+    return mapOf(
         "step" to WizardDecisionFlow.steps.indexOf(step),
         "labels" to WizardDecisionFlow.labels,
         "canBack" to canGoBack,
@@ -131,9 +135,6 @@ internal fun WizardScreenModel.installationSnapshot(context: Context): Map<Strin
         "invalidDisk" to (gate == StorageGate.InvalidInput),
         "checkingDisk" to storageCheckPending,
         "smaller" to disk.recoveryDiskGb.takeIf { disk.budgetKnown },
-        "shared" to disk.mountSharedDir,
-        "folder" to disk.sharedDirPath,
-        "folderNotice" to sharedDirNotice,
         "network" to listOf(network.modeLine, network.ipLine, network.gatewayLine, network.dnsLine)
             .filter { it.isNotBlank() }.joinToString("\n"),
         "test" to network.testResult.name,
@@ -186,9 +187,11 @@ private fun qemuGpuNote(context: Context): String {
     val assessment = GpuCapabilityEvaluator.evaluate(
         VirglJniBridge.isAvailable(), GpuDeviceModelProbeOwner.supportedOrConservativeFalse(),
     )
-    return context.getString(when {
-        assessment.available() -> R.string.wizard_gpu_note_available
-        !assessment.virglNativeAvailable() -> R.string.wizard_gpu_note_unavailable
-        else -> R.string.wizard_gpu_note_device_model_unsupported
-    })
+    return context.getString(wizardGpuNoteRes(assessment))
+}
+
+internal fun wizardGpuNoteRes(assessment: GpuCapabilityEvaluator.Assessment): Int = when {
+    assessment.available() -> R.string.wizard_gpu_note_available
+    !assessment.virglNativeAvailable() -> R.string.wizard_gpu_note_unavailable
+    else -> R.string.wizard_gpu_note_device_model_unsupported
 }

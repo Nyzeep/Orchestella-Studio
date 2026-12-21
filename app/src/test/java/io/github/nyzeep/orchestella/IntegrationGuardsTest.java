@@ -41,8 +41,8 @@ public final class IntegrationGuardsTest {
                 "AvfAudioVsockProtocol.java",
                 "AvfVsockPortForwarder.java",
                 "QemuWaylandChannel.java",
-                // UI-12（2026-11-18）：旧 XML 向导已重写为 Compose 壳内二级页，
-                // 旧 Activity 必须保持删除状态，不得经便利 import 复活。
+                "ui/screens/wizard/WizardScreen.kt",
+                "ui/screens/wizard/WizardStepContents.kt",
                 "SetupWizardActivity.java",
                 "SetupWizardActivity.kt")) {
             assertFalse(missing + " is a dead path and must not return",
@@ -53,9 +53,6 @@ public final class IntegrationGuardsTest {
 
     @Test
     public void avfSingleVcpuConstraintIsVisibleBeforeLaunch() throws IOException {
-        // UI-12 迁移：守卫从旧 SetupWizardActivity.kt 改指 Compose 向导的投影与
-        // 步骤内容，三条不变量原样保留（问 admission 层 / 分支单 vCPU 拒绝 /
-        // 渲染专用提示）。
         String projection = read(
                 "app/src/main/java/io/github/nyzeep/orchestella/ui/screens/wizard/WizardUiState.kt");
         assertTrue("the wizard must ask the admission layer",
@@ -63,10 +60,14 @@ public final class IntegrationGuardsTest {
         assertTrue("the wizard must branch on the single-vCPU refusal",
                 projection.contains("NEEDS_SINGLE_VCPU"));
 
-        String stepContents = read(
-                "app/src/main/java/io/github/nyzeep/orchestella/ui/screens/wizard/WizardStepContents.kt");
-        assertTrue("the wizard must render the dedicated notice",
-                stepContents.contains("wizard_config_vcpu_avf_notice"));
+        String bridge = read(
+                "app/src/main/java/io/github/nyzeep/orchestella/flutterbridge/InstallWizardProjection.kt");
+        assertTrue("the installer must project the dedicated AVF notice",
+                bridge.contains("\"cpuNotice\" to when")
+                        && bridge.contains("hw.cpuAvfNotice -> context.getString(R.string.wizard_config_vcpu_avf_notice)"));
+        String installer = read("orchestella_flutter/lib/ui/features/distros/install_wizard_screen.dart");
+        assertTrue("the Flutter wizard must render the CPU notice",
+                installer.contains("_note(_text('cpuNotice'))"));
 
         String strings = read("app/src/main/res/values/strings.xml");
         assertTrue("the notice must state the 1 vCPU constraint in user terms",

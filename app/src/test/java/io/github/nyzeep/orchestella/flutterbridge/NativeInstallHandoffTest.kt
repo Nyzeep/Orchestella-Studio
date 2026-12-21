@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.flutterbridge
 import android.app.Activity
 import android.app.Application
 import android.content.Intent
+import android.os.Bundle
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.*
@@ -13,6 +14,21 @@ import org.robolectric.annotation.Config
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "zh-rCN-w412dp-h892dp")
 class NativeInstallHandoffTest {
+    @Test fun retiredFolderPickerCannotBlockARestoredInstaller() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        for (kind in listOf("folder", "archive")) {
+            val session = NativeInstallActivity.Session(app)
+            session.open("debian", Bundle().apply { putString("picker", kind) })
+            try {
+                assertEquals(if (kind == "archive") kind else null, session.picker)
+                val snapshot = session.controller.installationSnapshot(app)
+                assertFalse(snapshot.keys.any { it in setOf("folder", "folderNotice", "shared") })
+            } finally {
+                session.controller.dispose()
+            }
+        }
+    }
+
     @Test fun noCacheProjectsRequestedDistroAndRetainsOneControllerForReattachment() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val session = NativeInstallActivity.Session(app)
