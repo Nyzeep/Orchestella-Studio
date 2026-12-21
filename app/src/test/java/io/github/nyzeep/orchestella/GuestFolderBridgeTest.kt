@@ -178,7 +178,7 @@ class GuestFolderBridgeTest {
             val mode = System.getenv("ORCHESTELLA_TEST_PHONE_MOUNT")
             val adapter = if (mode == "1" || mode == "fallback") listOf("app/src/main/assets", "src/main/assets")
                 .map { File(it, "phone_mount.py") }.first { it.isFile }.readText() else ""
-            val command = bridge.start(adapter, writing = true)
+            val command = bridge.start(adapter, writing = true, checkout = true)
             assertEquals(mode == "1", bridge.mountPoint != null)
             val bytes = ByteArray(9 * 1024 * 1024 + 7) { it.toByte() }
             val reads = AtomicInteger()
@@ -198,6 +198,13 @@ class GuestFolderBridgeTest {
                         when {
                             path in created.keys -> created.getValue(path).inputStream()
                             list && path == "" -> "bin.dat\n".byteInputStream()
+                            list && path == "src" -> "子 目录/\nempty\n".byteInputStream()
+                            list && path == "src/子 目录" -> "large.bin\n".byteInputStream()
+                            path == "src/子 目录/large.bin" -> bytes.inputStream()
+                            path == "src/empty" -> byteArrayOf().inputStream()
+                            list && path == "hostile" -> "../outside\n".byteInputStream()
+                            list && path == "broken" -> "missing\n".byteInputStream()
+                            list && path == "over" -> "x\n".repeat(1025).byteInputStream()
                             path == "large" -> bytes.inputStream()
                             path != "bin.dat" -> throw IOException()
                             reads.incrementAndGet() == 1 -> ByteArrayInputStream(bytes)
@@ -227,6 +234,32 @@ class GuestFolderBridgeTest {
                 proc.outputStream.use { it.write(input) }
                 assertEquals(proc.errorStream.bufferedReader().readText(), success, proc.waitFor() == 0)
                 return proc.inputStream.bufferedReader().readText().trimEnd()
+            }
+            // A disconnected phone must leave a real, editable Linux tree. Only a
+            // complete import is called "project". Do not reuse a past destination.
+            val sandbox = java.nio.file.Files.createTempDirectory("phone-checkout-").toFile()
+            try {
+                fun checkout(folder: String, success: Boolean): String {
+                    val proc = ProcessBuilder("/usr/bin/python3", "-I", command, "checkout", folder)
+                        .directory(sandbox).start()
+                    val output = proc.inputStream.bufferedReader().readText().trim()
+                    assertEquals(proc.errorStream.bufferedReader().readText(), success, proc.waitFor() == 0)
+                    if (!success) assertTrue(output.isEmpty())
+                    return output
+                }
+                val copy = checkout("src", true)
+                assertTrue(copy.matches(Regex("phone-[a-z0-9_]{8}/project")))
+                val root = File(sandbox, copy)
+                assertArrayEquals(bytes, File(root, "子 目录/large.bin").readBytes())
+                assertTrue(File(root, "empty").isFile)
+                File(root, "empty").writeText("local edit")
+                assertNotEquals(copy, checkout("src", true))
+                assertEquals("local edit", File(root, "empty").readText())
+                for (bad in listOf("broken", "hostile", "over", "../outside", ".secret")) checkout(bad, false)
+                assertEquals(2, sandbox.listFiles()!!.count { File(it, "project").isDirectory })
+                assertFalse(File(sandbox, "outside").exists())
+            } finally {
+                sandbox.deleteRecursively()
             }
             val name = "目录/binary data.bin"
             val data = bytes.copyOf(GuestFolderBridge.MAX_FILE)

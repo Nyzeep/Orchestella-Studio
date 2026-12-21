@@ -34,9 +34,10 @@ internal class GuestFolderBridge(
     var mountPoint: String? = null
         private set
 
-    fun start(mountSource: String = "", writing: Boolean = false): String {
+    fun start(mountSource: String = "", writing: Boolean = false, checkout: Boolean = false): String {
         val capability = if (writing) "True" else "False"
-        val bytes = "$mountSource\ncan_create=$capability\n$AGENT".toByteArray(Charsets.UTF_8)
+        val agent = guestAgent(checkout)
+        val bytes = "$mountSource\ncan_create=$capability\n$agent".toByteArray(Charsets.UTF_8)
         val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         // No file name or document data gets interpreted by the login shell.
         val cmd = "exec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -ISu -c '" +
@@ -238,15 +239,18 @@ internal class GuestFolderBridge(
         private const val EXISTS = -3
         private const val UNVERIFIED = -4
         private const val LIMIT = -5
-        private val AGENT = """
+        private fun guestAgent(checkout: Boolean) = """
             import base64,errno,os,select,signal,socket,struct,tempfile,zlib
             client = r'''#!/usr/bin/python3 -I
             import os,signal,socket,sys,struct,time
             signal.signal(signal.SIGPIPE,signal.SIG_DFL)
             args=sys.argv[1:]
-            if not (args and args[0] in ("ls","cat","put","version") and (len(args)==2 or args==["ls"])):
+            can_checkout=${if (checkout) "True" else "False"}
+            if not (args and (args[0] in ("ls","cat","put","version") or can_checkout and args[0]=="checkout")
+                    and (len(args)==2 or args in (["ls"],["checkout"]))):
                 sys.exit("phone ls [dir] | phone cat file | phone put NEW_FILE < local_file\n"
-                         "       phone version FILE < local_file  (create and print a new sibling path)")
+                         "       phone version FILE < local_file  (create and print a new sibling path)"
+                         + ("\n       phone checkout [dir]  (editable local copy, up to 128 MiB / 1024 entries)" if can_checkout else ""))
             name=args[1] if len(args)==2 else ""
             version=args[0]=="version"
             if version:
@@ -255,28 +259,86 @@ internal class GuestFolderBridge(
                 stem,suffix=os.path.splitext(name)
                 name=stem+time.strftime(".v%Y%m%d-%H%M%S-")+os.urandom(4).hex()+suffix
                 args[0]="put"
-            path=name.encode("utf-8")
-            if len(path)>1440: sys.exit("path too long")
             data=sys.stdin.buffer.read($MAX_FILE+1) if args[0]=="put" else b""
             if len(data)>$MAX_FILE: sys.exit("maximum upload is 4 MiB")
             errors={$READ_ONLY:"read-only share",$EXISTS:"name already exists",
                 $UNVERIFIED:"could not verify the new file. Check the destination before retrying",
                 $LIMIT:"share limit reached", -1:"unavailable file or directory"}
-            with socket.socket(socket.AF_UNIX) as conn:
-                try:
+            def stream(verb,remote,body=b""):
+                encoded=remote.encode("utf-8")
+                if len(encoded)>1440: sys.exit("path too long")
+                with socket.socket(socket.AF_UNIX) as conn:
                     conn.connect(os.path.join(os.path.dirname(os.path.abspath(__file__)),"pipe"))
-                    conn.sendall(struct.pack("!3sHI",args[0].encode(),len(path),len(data))+path)
-                    conn.sendall(data)
+                    conn.sendall(struct.pack("!3sHI",verb.encode(),len(encoded),len(body))+encoded)
+                    conn.sendall(body)
                     with conn.makefile("rb") as f:
                         while True:
                             size=struct.unpack("!i",f.read(4))[0]
-                            if size==0: break
+                            if size==0: return
                             if size in errors: sys.exit(errors[size])
-                            if not 0<size<=$BODY or args[0]=="put": raise ValueError()
+                            if not 0<size<=$BODY or verb=="put": raise ValueError()
                             payload=f.read(size)
                             if len(payload)!=size: raise ValueError()
-                            sys.stdout.buffer.write(payload)
-                except (OSError,ValueError,struct.error): sys.exit("share interrupted. Check the destination")
+                            yield payload
+            def checkout(source):
+                # Build an independent Linux directory. A phone grant may disappear at
+                # any time. Never publish a partial checkout as a finished project.
+                import tempfile
+                if source and any(not valid(p) for p in source.split("/")): raise ValueError()
+                mount_root=os.path.dirname(os.path.abspath(__file__))
+                if os.path.commonpath((os.getcwd(),mount_root))==mount_root:
+                    sys.exit("select a persistent Linux folder first")
+                remaining=128*1024*1024
+                entries=1024
+                def visit(prefix,parent,depth):
+                    nonlocal remaining,entries
+                    if depth>16: raise ValueError()
+                    listing=bytearray()
+                    for chunk in stream("ls",prefix):
+                        if len(listing)+len(chunk)>2*1024*1024: raise ValueError()
+                        listing.extend(chunk)
+                    if listing and not listing.endswith(b"\n"): raise ValueError()
+                    if listing.count(b"\n")>entries: sys.exit("checkout limit: 1024 entries")
+                    for row in listing.decode("utf-8").split("\n")[:-1]:
+                        folder=row.endswith("/")
+                        part=row[:-1] if folder else row
+                        if not valid(part): raise ValueError()
+                        if entries<=0: sys.exit("checkout limit: 1024 entries")
+                        entries-=1
+                        child=prefix+"/"+part if prefix else part
+                        if folder:
+                            os.mkdir(part,0o700,dir_fd=parent)
+                            sub=os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent)
+                            try: visit(child,sub,depth+1)
+                            finally: os.close(sub)
+                        else:
+                            fd=os.open(part,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=parent)
+                            with os.fdopen(fd,"wb") as output:
+                                for chunk in stream("cat",child):
+                                    if len(chunk)>remaining: sys.exit("checkout limit: 128 MiB")
+                                    remaining-=len(chunk)
+                                    output.write(chunk)
+                root=os.path.basename(tempfile.mkdtemp(prefix="phone-",dir="."))
+                parent=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+                try:
+                    os.mkdir("unfinished",0o700,dir_fd=parent)
+                    sub=os.open("unfinished",os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent)
+                    try: visit(source,sub,0)
+                    finally: os.close(sub)
+                    os.rename("unfinished","project",src_dir_fd=parent,dst_dir_fd=parent)
+                except BaseException:
+                    print("incomplete checkout in "+root,file=sys.stderr)
+                    raise
+                finally: os.close(parent)
+                print(root+"/project")
+            def valid(part):
+                return bool(part and not part.startswith(".") and part==part.strip()
+                            and "/" not in part and "\\" not in part and part.isprintable())
+            try:
+                if args[0]=="checkout": checkout(name)
+                else:
+                    for chunk in stream(args[0],name,data): sys.stdout.buffer.write(chunk)
+            except (OSError,ValueError,struct.error): sys.exit("share interrupted. Check the destination")
             if version: print(name)
             '''
             def upload(conn,arg,data):
