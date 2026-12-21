@@ -73,12 +73,13 @@ final class TerminalProjectShell {
             }
             slot() {
                 here
-                matches=$(find -P . -mindepth 1 -maxdepth 1 -iname "$name" -printf x) || fail IO
+                matches=$({ find -P . -mindepth 1 -maxdepth 1 -iname "$name" -printf x && printf /; } |
+                    head -c 3) || fail IO
                 if [ "$op" = PUT ]; then
-                    [ -z "$matches" ] || fail EXISTS
+                    [ "$matches" = / ] || fail EXISTS
                 else
                     [ -e "./$name" ] || fail MISSING
-                    [ "$matches" = x ] && safe "./$name" || fail UNSAFE
+                    [ "$matches" = x/ ] && safe "./$name" || fail UNSAFE
                 fi
             }
             clean() (
@@ -106,10 +107,28 @@ final class TerminalProjectShell {
                     "$((b >> 16 & 255))" "$((b >> 8 & 255))" "$((b & 255))") || fail IO
                 printf '%b%s' "$escapes" "$path" || fail IO
             }
+            # Each operation uses a pinned cwd and a single leaf. Check every component
+            # on the way down and the physical destination before touching file bytes.
+            enter_parent() {
+                leaf=${path##*/}
+                rest=$path
+                while [ "${rest#*/}" != "$rest" ]; do
+                    part=${rest%%/*}
+                    [ ! -L "$part" ] && cd -P "$part" || return 1
+                    rest=${rest#*/}
+                done
+                [ "$(pwd -P)/$leaf" = "$root/$path" ]
+            }
+            read_file() (
+                enter_parent && [ ! -L "$leaf" ] && [ -f "$leaf" ] &&
+                    [ "$(stat -c %d:%i:%h -- "$leaf")" = "$dev:$ino:1" ] || exit 1
+                exec dd if="$leaf" iflag=nofollow,nonblock,count_bytes bs=65536 count="$((size+1))" status=none
+            )
             snapshot() (
                 safe "$1" || fail UNSAFE
                 initial=$(stamp "$1") || fail IO
                 cd -P "$1" && [ "$(stamp .)" = "$initial" ] || fail VERIFY
+                root=$(pwd -P) || fail IO
                 list "$work/list$2"
                 sort -k1,1 "$work/list$2" >"$work/sorted$2" || fail IO
                 sort -fu -k1,1 "$work/list$2" >"$work/unique$2" || fail IO
@@ -133,8 +152,7 @@ final class TerminalProjectShell {
                             total=$((total + size))
                             [ "$size" -le 65536 ] && [ "$total" -le 196608 ] || fail SIZE
                             header "${#path}" "$size"
-                            [ ! -L "$path" ] && [ -f "$path" ] || fail UNSAFE
-                            dd if="$path" iflag=nofollow,nonblock,count_bytes bs=65536 count="$((size+1))" status=none || fail VERIFY
+                            read_file || fail VERIFY
                             length=$((length + size));;
                         *) fail UNSAFE;;
                     esac
@@ -171,8 +189,17 @@ final class TerminalProjectShell {
                 [ "$(stat -c %s "$work/packet")" = "$size" ] &&
                     [ "$(hash "$work/packet")" = "$expected" ] || fail VERIFY
             }
+            create_entry() (
+                enter_parent || exit 1
+                if [ "$1" = 4294967295 ]; then
+                    exec mkdir -- "$leaf"
+                fi
+                exec dd if="$work/packet" iflag=skip_bytes,count_bytes skip="$pos" count="$1" \\
+                    bs=65536 of="$leaf" oflag=nofollow conv=excl status=none
+            )
             unpack() (
-                cd -P "$work/tree" || fail IO
+                cd -P "$work/tree" && [ "$(identity .)" = "$tree" ] || fail VERIFY
+                root=$(pwd -P) || fail IO
                 pos=0 count=0 total=0
                 while [ "$pos" -lt "$size" ]; do
                     count=$((count + 1))
@@ -184,20 +211,12 @@ final class TerminalProjectShell {
                     path=$(dd if="$work/packet" iflag=skip_bytes,count_bytes skip="$pos" count="$1" status=none) || fail IO
                     [ "${#path}" = "$1" ] && path_ok "$path" || fail UNSAFE
                     pos=$((pos + $1))
-                    parent=$path
-                    while [ "${parent%/*}" != "$parent" ]; do
-                        parent=${parent%/*}
-                        [ ! -L "$parent" ] && [ -d "$parent" ] || fail UNSAFE
-                    done
-                    if [ "$2" = 4294967295 ]; then
-                        mkdir -- "$path" || fail IO
-                    else
+                    if [ "$2" != 4294967295 ]; then
                         total=$((total + $2))
                         [ "$2" -le 65536 ] && [ "$total" -le 196608 ] && [ "$((pos+$2))" -le "$size" ] || fail SIZE
-                        dd if="$work/packet" iflag=skip_bytes,count_bytes skip="$pos" count="$2" \\
-                            bs=65536 of="$path" oflag=nofollow conv=excl status=none || fail IO
-                        pos=$((pos + $2))
                     fi
+                    create_entry "$2" || fail IO
+                    if [ "$2" != 4294967295 ]; then pos=$((pos + $2)); fi
                 done
                 [ "$pos" = "$size" ] || fail VERIFY
             )
@@ -242,9 +261,9 @@ final class TerminalProjectShell {
             valid "$name" && [ -z "$extra" ] || fail UNSAFE
             sum=$(printf '%s %s' "$op" "$name" | sha256sum) || fail IO
             [ "${sum%% *}" = "$check" ] || fail VERIFY
-            safe "$1" && cd -P "$1" || fail BASE
-            mount=$PWD
-            mnt=$(identity .) || fail BASE
+            case "$1" in /*) mount=$1;; *) mount=$(pwd -P)/$1;; esac
+            safe "$mount" && mnt=$(identity "$mount") &&
+                cd -P "$mount" && [ "$(identity .)" = "$mnt" ] || fail BASE
             if [ ! -e exchange ] && [ ! -L exchange ]; then
                 [ "$op" = PUT ] || fail MISSING
                 mkdir exchange || fail BASE

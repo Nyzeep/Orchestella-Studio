@@ -183,6 +183,65 @@ public class TerminalProjectProtocolTest {
         }
     }
 
+    @Test(timeout = 20000) public void linuxUnusableInterpreterFallsBackBeforeAnyProjectRequest() throws Exception {
+        try (Guest guest = new Guest()) {
+            boolean[] booted = {false};
+            Edit broken = row -> {
+                if (row.startsWith("exec /bin/sh")) {
+                    // Exists and is executable, but cannot run the required standard library.
+                    return row.replace("/usr/bin/python3", "/bin/false").replace("/no-python-for-test", "/bin/false");
+                }
+                if (row.startsWith("load() {")) booted[0] = true;
+                if (row.startsWith("PUT ") || row.startsWith("GET ")) assertTrue(booted[0]);
+                return row;
+            };
+            Map<String, byte[]> sample = new LinkedHashMap<>();
+            sample.put("src", null);
+            sample.put("src/note.txt", "hi".getBytes(US_ASCII));
+            sample.put("empty", null);
+            sample.put("zero", new byte[0]);
+            guest.exchange("project", sample, broken, () -> true);
+            booted[0] = false;
+            Map<String, byte[]> files = guest.exchange("project", null, broken, () -> true);
+            assertEquals(sample.keySet(), files.keySet());
+            sample.forEach((key, bytes) -> assertArrayEquals(bytes, files.get(key)));
+        }
+    }
+
+    @Test(timeout = 20000) public void linuxOneOfTwoPrivatePtysWinsAndNestedLinkSwapCannotEscape() throws Exception {
+        try (Guest guest = new Guest()) {
+            byte[] winner = {3, 4};
+            Map<String, byte[]> other = new LinkedHashMap<>();
+            other.put("nested", null);
+            other.put("nested/file", new byte[]{1, 2});
+            assertThrows(IOException.class, () -> guest.exchange("work", other, row -> {
+                if (row.equals("PUBLISH\n")) {
+                    try {
+                        guest.put("work", Map.of("first", winner));
+                    } catch (Exception failure) {
+                        throw new AssertionError(failure);
+                    }
+                }
+                return row;
+            }, () -> true));
+            assertArrayEquals(winner, guest.get("work").get("first"));
+            Path outside = Files.createDirectory(guest.root.resolve("outside"));
+            Files.write(outside.resolve("file"), winner);
+            guest.put("sample", other);
+            Path nested = guest.base.resolve("sample/nested");
+            assertThrows(IOException.class, () -> guest.exchange("sample", null, row -> {
+                if (row.equals("CHECK\n")) {
+                    Files.move(nested, guest.root.resolve("original"));
+                    Files.createSymbolicLink(nested, outside);
+                }
+                return row;
+            }, () -> true));
+            assertTrue(Files.isSymbolicLink(nested));
+            assertThrows(IOException.class, () -> guest.get("sample"));
+            assertArrayEquals(winner, Files.readAllBytes(outside.resolve("file")));
+        }
+    }
+
     @Test(timeout = 30000) public void linuxRoundTripsFullBudgetAndEmptyDirectoriesAsDataOnly() throws Exception {
         try (Guest guest = new Guest()) {
             Map<String, byte[]> files = new LinkedHashMap<>();
