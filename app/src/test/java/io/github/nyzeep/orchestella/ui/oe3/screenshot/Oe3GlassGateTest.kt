@@ -7,15 +7,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Performance/ownership gate for the glass layer (ticket UI3-10).
- *
- * The ticket's discipline is source-level on purpose: only the floating
- * chrome may blur, so Haze imports must stay inside the `ui/oe3/glass` tree
- * (the draw-path owner) and the `ui/shell/nav` tree (the bar). Card and page
- * code must never reference Haze or `Modifier.blur`, the backdrop blur stays
- * a single layer (exactly one `haze` source marker and one `hazeChild`
- * consumer, and none of the 2.x-only entry points), and the blur surface may
- * only be composed by explicitly bounded chrome (the dock, one segmented lens, or an opted-in action).
+ * Haze sampling stays inside the Android glass implementation. Cards and pages
+ * cannot blur their own content or allocate a sampling surface per list item.
  */
 class Oe3GlassGateTest {
 
@@ -42,17 +35,16 @@ class Oe3GlassGateTest {
     }
 
     @Test
-    fun hazeImportsLiveOnlyInTheGlassAndNavZones() {
+    fun hazeImportsLiveOnlyInTheGlassImplementation() {
         val files = allUiFiles()
         assertTrue("expected Oe3 sources under ${uiRoot.absolutePath}", files.isNotEmpty())
         files.forEach { file ->
             val path = file.invariantSeparatorsPath
             val inGlassZone = "/ui/oe3/glass/" in path
-            val inNavZone = "/ui/shell/nav/" in path
             if (file.readText().contains("dev.chrisbanes.haze")) {
                 assertTrue(
-                    "$path imports Haze; only ui/oe3/glass/** and ui/shell/nav/** may",
-                    inGlassZone || inNavZone,
+                    "$path imports Haze outside ui/oe3/glass/**",
+                    inGlassZone,
                 )
             }
         }
@@ -101,9 +93,7 @@ class Oe3GlassGateTest {
         // Keep pages and scrolling content out of the sampling path.
         val allowed = setOf(
             "oe3/glass/Oe3GlassSurface.kt",
-            "shell/nav/Oe3NavBar.kt",
             "oe3/components/Oe3GlassTabs.kt",
-            "shell/OeScaffold.kt",
         )
         allUiFiles()
             .filter { it.readText().contains("Oe3GlassSurface(") }
@@ -118,11 +108,16 @@ class Oe3GlassGateTest {
     }
 
     @Test
-    fun onlyDashboardOptsIntoScaffoldActionMaterial() {
-        val optIns = allUiFiles().filter { it.readText().contains("materialRole = Oe3MaterialRole.") }
-        assertEquals(listOf("DashboardScreen.kt"), optIns.map { it.name })
-        val shell = File(uiRoot, "shell/OeScaffold.kt").readText()
-        assertTrue(shell.contains("val materialRole: Oe3MaterialRole? = null"))
+    fun pageContentCannotOptIntoGlassActionMaterial() {
+        val pages = sourceFiles(File(uiRoot, "screens"))
+        assertTrue("expected Android screen sources", pages.isNotEmpty())
+        for (page in pages) {
+            val text = page.readText()
+            assertFalse(
+                "${page.name} must leave glass sampling to bounded controls",
+                text.contains("Oe3MaterialRole.ControlChrome") || text.contains("Oe3MaterialRole.EmphasizedOverlay"),
+            )
+        }
     }
 
     private object COUNT {
