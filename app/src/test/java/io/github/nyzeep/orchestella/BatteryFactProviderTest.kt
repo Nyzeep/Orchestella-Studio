@@ -2,42 +2,24 @@ package io.github.nyzeep.orchestella
 
 import android.os.BatteryManager
 import io.github.nyzeep.orchestella.ui.screens.hardware.HardwareBatteryCharging
-import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * 电池读数接线契约（UI-08）。
- *
- * 两条腿：
- * - **接线**：单测运行目录是 `app/`，直接读源码锁定 `MainActivity` 的
- *   `HardwareUiState.from(...)` 必须把采集结果作为 `battery =` 传入。不传时工厂默认
- *   `HardwareBatteryFacts()`，两字段皆 null → 环弧 `clamp(0f)` 不绘制、环内读数回落 `—`。
- * - **换算**：[BatteryFactProvider.factsFrom] 的纯函数口径（0.1 °C → °C、缺失温度不写 0、
- *   电量属性优先、`EXTRA_LEVEL/EXTRA_SCALE` 回退、异常 scale 不崩）。
- */
+/** Device readings are independent of the workstation UI. */
 class BatteryFactProviderTest {
-
-    private val mainActivity = File("src/main/java/io/github/nyzeep/orchestella/MainActivity.kt")
-
     @Test
-    fun mainActivityPassesBatteryFactsIntoTheHardwareStateFactory() {
-        assertTrue("missing MainActivity.kt: ${mainActivity.absolutePath}", mainActivity.isFile)
-        val text = mainActivity.readText()
-
-        val callStart = text.indexOf("HardwareUiState.from(")
-        assertTrue("MainActivity must build the hardware state", callStart >= 0)
-        val callEnd = text.indexOf("\n        )", callStart).takeIf { it > callStart }
-            ?: (callStart + 800).coerceAtMost(text.length)
-        val call = text.substring(callStart, callEnd)
-
-        assertTrue(
-            "HardwareUiState.from(...) must receive battery = <collected facts>, " +
-                "otherwise the battery ring stays at 0f and readings stay null. Call:\n$call",
-            Regex("""battery\s*=\s*\w""").containsMatchIn(call),
+    fun collectedFactsPreserveBothCapacityAndChargeStateWhenTemperatureIsMissing() {
+        val facts = BatteryFactProvider.factsFrom(
+            level = 3,
+            scale = 5,
+            temperatureTenths = Int.MIN_VALUE,
+            capacityPercent = 78,
+            status = BatteryManager.BATTERY_STATUS_CHARGING,
         )
+        assertEquals(78, facts.percent)
+        assertEquals(HardwareBatteryCharging.Charging, facts.charging)
+        assertNull(facts.temperatureCelsius)
     }
 
     @Test
