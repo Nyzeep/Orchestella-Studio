@@ -5,6 +5,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -94,6 +95,78 @@ class CompatProtocolTest {
             }
             val input = DataInputStream(frames.toByteArray().inputStream())
             assertEquals(1, CompatProtocol.read(input, System.nanoTime(), preserveOutput = true).exitCode)
+        }
+    }
+
+    @Test
+    fun commandPipesKeepArgumentAndBinaryDataSeparateAndRespectFinalFrame() {
+        val frames = ByteArrayOutputStream()
+        val payload = ByteArray(65536) { it.toByte() }
+        val sql = "select ?1 || ' | ; > '"
+        DataOutputStream(frames).use { out ->
+            for ((app, arg, bytes) in listOf(Triple("base64", "", payload), Triple("query", sql, "OCA1".toByteArray()))) {
+                out.writeInt(0x4f434131)
+                out.writeInt(app.length)
+                out.writeInt(arg.length)
+                out.writeInt(bytes.size)
+                out.writeBytes(app + arg)
+                out.write(bytes)
+            }
+            out.writeInt(0x4f435331)
+            out.writeInt(1)
+            out.writeInt(5)
+            out.writeInt(4)
+            out.writeBytes("/homeOCS1")
+        }
+        val input = DataInputStream(frames.toByteArray().inputStream())
+        val sent = ByteArrayOutputStream()
+        val reply = CompatProtocol.command("sh a".toByteArray(), input, DataOutputStream(sent), System.nanoTime()) {
+                tool, arg, data ->
+            if (tool == LinuxApp.BASE64) {
+                assertEquals(0, arg.size)
+                assertArrayEquals(payload, data)
+                CompatProtocol.Reply(0, byteArrayOf(0, -1), 0, "/home")
+            } else {
+                assertEquals(LinuxApp.QUERY, tool)
+                assertEquals(sql, arg.decodeToString())
+                assertEquals("OCA1", data.decodeToString())
+                CompatProtocol.Reply(1, byteArrayOf(), 0, "/home")
+            }
+        }
+        assertEquals(1, reply.exitCode)
+        assertEquals("OCS1", reply.text().output)
+        assertEquals(0, input.available())
+        val result = DataInputStream(sent.toByteArray().inputStream())
+        assertEquals(0x4f435431, result.readInt())
+        assertEquals(4, result.readInt())
+        assertEquals("sh a", ByteArray(4).also(result::readFully).decodeToString())
+        assertEquals(0, result.readInt())
+        assertEquals(2, result.readInt())
+        assertEquals(255, result.readUnsignedShort())
+        assertEquals(1, result.readInt())
+        assertEquals(0, result.readInt())
+        assertEquals(0, result.available())
+    }
+
+    @Test
+    fun invalidAppFramesNeverReachTheLauncher() {
+        for ((id, arg, size) in listOf(
+            Triple("../sql", 0, 0), Triple("sh", 0, 0), Triple("sqlfuncs", 0, 0),
+            Triple("query", 0, 0), Triple("query", 4097, 0), Triple("sql", 1, 0),
+            Triple("base64", 0, 65537), Triple("sha3sum", 0, -1), Triple("query", 1, 1),
+        )) {
+            val frames = ByteArrayOutputStream()
+            DataOutputStream(frames).use {
+                it.writeInt(0x4f434131)
+                it.writeInt(id.length)
+                it.writeInt(arg)
+                it.writeInt(size)
+                it.writeBytes(id)
+            }
+            assertThrows(IOException::class.java) {
+                CompatProtocol.command("x".toByteArray(), DataInputStream(frames.toByteArray().inputStream()),
+                    DataOutputStream(ByteArrayOutputStream()), 0L) { _, _, _ -> error("unexpected launch") }
+            }
         }
     }
 

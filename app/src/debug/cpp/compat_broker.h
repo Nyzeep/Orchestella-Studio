@@ -6,7 +6,7 @@
 // the worker only a command line or a reply to a bounded workspace request.
 enum Operation {
     OP_COMPLETE, OP_BUILTIN, OP_INPUT, OP_PIPE, OP_READ, OP_REPLACE, OP_APPEND,
-    OP_DIRECTORY, OP_REGULAR, OP_RESTORE, OP_PROBE,
+    OP_DIRECTORY, OP_REGULAR, OP_RESTORE, OP_PROBE, OP_CREATE,
 };
 
 struct Request {
@@ -33,7 +33,7 @@ static int workspace(int op, int n, char **args, const char *input) {
             words[request.words++] = *s;
         } while (*s++);
     }
-    if (op == OP_PIPE || op == OP_REPLACE || op == OP_APPEND) request.size = used;
+    if (op == OP_PIPE || op == OP_REPLACE || op == OP_APPEND || op == OP_CREATE) request.size = used;
     struct Answer answer;
     if (write_all(1, (char *)&request, sizeof(request)) || write_all(1, words, request.words) ||
         write_all(1, output, request.size) || !read_all((char *)&answer, sizeof(answer)) ||
@@ -120,6 +120,11 @@ static int broker_operation(int op, int count, char **args, const char *original
     if (op == OP_BUILTIN || op == OP_PIPE) return broker_builtin(count, args, NULL, op == OP_PIPE);
     if (count != 1) return -EINVAL;
     if (op == OP_READ) return read_named(args[0]);
+    if (op == OP_CREATE) {
+        int rc = publish_file(args[0], output, used, CREATE_ONLY);
+        used = 0;
+        return rc;
+    }
     if (op == OP_APPEND || op == OP_REPLACE) return broker_save(args[0], op == OP_APPEND);
     if (op != OP_DIRECTORY && op != OP_REGULAR) return -EINVAL;
     int fd = guest_open(args[0], op == OP_DIRECTORY ? DIRECTORY : READ_FILE);
@@ -149,7 +154,7 @@ static int broker_command(const char *line, unsigned size) {
             return request.status;
         }
         if (request.status || (used && request.op != OP_PIPE && request.op != OP_APPEND &&
-                                request.op != OP_REPLACE)) finish(1);
+                                request.op != OP_REPLACE && request.op != OP_CREATE)) finish(1);
         int count = 0;
         if (request.words && words[request.words - 1]) finish(1);
         for (unsigned i = 0; i < request.words; ++i) {

@@ -21,6 +21,7 @@ BASE = "io.github.nyzeep.orchestella"
 INTERNAL_LIBS = {f"liborchestella_{tool}.so" for tool in (
     "compat", "wc", "lua", "vkplot", "musl", "sqlite", "sql", "wlshm",
     "zlib", "gzstream", "gzip", "gunzip", "crc32", "json",
+    "sqlfuncs", "query", "sha3sum", "base64", "unbase64",
 )}
 INTERNAL_CLASSES = ("compat.", "CompatTerminalPane", "bench.TerminalBenchActivity", "GatewaySlotProbeProvider")
 

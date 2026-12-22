@@ -52,7 +52,8 @@ class CompatLinuxAppsTest {
                 assertTrue(file.setExecutable(true))
                 assertTrue(file.setWritable(false, false))
             }
-            for (id in listOf("musl", "sql", "sqlite", "json", "gzstream", "zlib", "gzip", "gunzip", "crc32")) install(id)
+            for (id in listOf("musl", "sqlite", "sqlfuncs", "gzstream", "zlib") +
+                LinuxApp.entries.map { it.command }) install(id)
             fun inspect(app: LinuxApp) = CompatLinuxImages.inspect(dir, app).dependencies.toSet()
             assertThrows(IOException::class.java) { inspect(LinuxApp.JSON) }
             assertTrue(dir.setWritable(false, false))
@@ -61,11 +62,13 @@ class CompatLinuxAppsTest {
             assertEquals(setOf("gzstream", "zlib", "musl"), inspect(LinuxApp.GZIP))
             assertEquals(setOf("gzstream", "zlib", "musl"), inspect(LinuxApp.GUNZIP))
             assertEquals(setOf("zlib", "musl"), inspect(LinuxApp.CRC32))
+            for (tool in listOf(LinuxApp.SQL, LinuxApp.QUERY, LinuxApp.BASE64, LinuxApp.UNBASE64, LinuxApp.SHA3SUM))
+                assertEquals(setOf("sqlfuncs", "sqlite", "musl"), inspect(tool))
             assertTrue(dir.setWritable(true))
             assertTrue(image("zlib").delete())
             assertTrue(dir.setWritable(false, false))
             assertTrue(assertThrows(IOException::class.java) { inspect(LinuxApp.JSON) }.message!!.contains("zlib"))
-            assertEquals(setOf("sqlite", "musl"), inspect(LinuxApp.SQL))
+            assertEquals(setOf("sqlfuncs", "sqlite", "musl"), inspect(LinuxApp.SQL))
             assertTrue(dir.setWritable(true))
             Files.createSymbolicLink(image("zlib").toPath(), image("sqlite").toPath())
             assertTrue(dir.setWritable(false, false))
