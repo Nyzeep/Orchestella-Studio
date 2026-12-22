@@ -219,6 +219,18 @@ class DesktopActivityHudLayoutTest {
                         assertEquals(originalWidth, surface.width)
                     }
                     assertTrue(dock.height in 96..(h - ime))
+                    val rail = (dock.getChildAt(3) as android.widget.ScrollView).getChildAt(0) as DesktopActionRail
+                    assertTrue(rail.childCount >= 6)
+                    val expected = rail.getChildAt(0).height
+                    for (index in 0 until rail.childCount) {
+                        val action = rail.getChildAt(index) as Button
+                        assertEquals(expected, action.height)
+                        assertTrue(action.height >= 48 && action.width >= 48)
+                        assertTrue(action.left >= 0 && action.right <= rail.width)
+                        assertTrue(!action.contentDescription.isNullOrBlank())
+                        assertEquals(0f, action.elevation, 0f)
+                    }
+                    rail.focusItem(rail.getChildAt(2))
                 }
                 val toggle = activity.hudControllerForQa().hudContainer()
                 toggle.isFocusableInTouchMode = true
