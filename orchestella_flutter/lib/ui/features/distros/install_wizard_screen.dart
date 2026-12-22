@@ -462,13 +462,17 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
         ? '重试部署'
         : '创建实例';
     final actions = OpticalGlassPane(
+      key: ValueKey('install_actions_$_step'),
       borderRadius: BorderRadius.circular(36),
       padding: const EdgeInsets.all(6),
       child: Row(
+        // A native reply can take several frames. Do not change the pressed
+        // Prism button to disabled in place while its tap animation is active.
+        key: ValueKey((_busy, blocked, _creating, _yes('canCancel'), _unknown)),
         spacing: 6,
         children: [
           if (!_creating && _yes('canBack'))
-            Flexible(
+            Expanded(
               child: prism.TextButton(
                 key: const ValueKey('install_back'),
                 onPressed: _back,

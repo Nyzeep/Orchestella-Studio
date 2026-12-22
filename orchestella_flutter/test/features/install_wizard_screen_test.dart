@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -221,6 +223,44 @@ void main() {
     expect(target('recoverRam'), findsOneWidget);
     expect(host.calls, isNot(contains('next')));
   });
+
+  testWidgets(
+    'an early host event retires the pressed footer before its reply',
+    (tester) async {
+      host.data.addAll({'step': 2, 'canBack': true, 'distro': 'ubuntu'});
+      await open(tester, size: const Size(360, 800), reduceMotion: false);
+      final reply = Completer<Object?>();
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) {
+        if (call.method == 'next') return reply.future;
+        return host.handle(call);
+      });
+      final previousFooter = tester.element(target('actions_2'));
+      await tester.tap(target('next'));
+      await tester.pump(const Duration(milliseconds: 16));
+      final snapshot = {...host.data, 'step': 3, 'revision': ++host.revision};
+      await messenger.handlePlatformMessage(
+        channel.name,
+        channel.codec.encodeMethodCall(MethodCall('changed', snapshot)),
+        (_) {},
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(previousFooter.mounted, isFalse);
+      expect(find.text('核对配置'), findsNothing);
+      expect(target('actions_3'), findsOneWidget);
+      reply.complete(snapshot);
+      for (var i = 0; i < 18; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(target('next'), findsOneWidget);
+        expect(target('back'), findsOneWidget);
+        expect(find.text('创建实例'), findsOneWidget);
+        expect(find.text('核对配置'), findsNothing);
+        expect(find.byType(ErrorWidget), findsNothing);
+        expect(tester.takeException(), isNull);
+      }
+    },
+  );
 
   for (final (tier, scale) in [
     (GlassTierValue.light, 1.0),
