@@ -25,6 +25,7 @@
 #include "generated/vk_remoting_pnext_gen.h"
 #include "src/vk_remoting_proto.h"
 #include "src/uml_vk_config.h"
+#include "src/uml_vk_shm_pixels.h"
 
 /* Direct declarations of Khronos Loader ICD v5 exported entrypoints */
 extern VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pSupportedVersion);
@@ -2314,7 +2315,28 @@ static void test_host_composite_4img_slot_mapping_and_transient_not_ready(void) 
     printf("PASS test_host_composite_4img_slot_mapping_and_transient_not_ready\n");
 }
 
+static void test_wsi_ten_bit_channels(void) {
+    assert(wsi_packed_ten(VK_FORMAT_A2R10G10B10_UNORM_PACK32));
+    assert(wsi_packed_ten(VK_FORMAT_A2B10G10R10_UNORM_PACK32));
+    assert(!wsi_packed_ten(VK_FORMAT_B8G8R8A8_UNORM));
+    uint32_t pixels[] = {0xfff00000u, 0xc00003ffu, 0x80100401u, 0x40000000u, 0};
+    wsi_unpack_ten((uint8_t *)pixels, 5, VK_FORMAT_A2R10G10B10_UNORM_PACK32, false);
+    assert(pixels[0] == 0xffff0000u && pixels[1] == 0xff0000ffu);
+    assert(pixels[2] == 0xaa000000u && pixels[3] == 0x55000000u && pixels[4] == 0);
+    uint32_t amber = 1023u | (512u << 10);
+    wsi_unpack_ten((uint8_t *)&amber, 1, VK_FORMAT_A2B10G10R10_UNORM_PACK32, true);
+    assert(amber == 0xffff8000u);
+    for (uint32_t i = 0; i <= 255; ++i) {
+        uint32_t channel = (i * 1023u + 127u) / 255u;
+        uint32_t gray = channel | (channel << 10) | (channel << 20);
+        wsi_unpack_ten((uint8_t *)&gray, 1, VK_FORMAT_A2R10G10B10_UNORM_PACK32, true);
+        assert(gray == (0xff000000u | i * 0x10101u));
+    }
+    puts("PASS test_wsi_ten_bit_channels");
+}
+
 int main(void) {
+    test_wsi_ten_bit_channels();
     test_config_auto_discovery();
     test_icd_loader_negotiation_and_extensions();
     test_protocol_v2_opcodes_and_wsi_filtering();
