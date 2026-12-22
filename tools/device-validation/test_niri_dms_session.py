@@ -9,7 +9,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import niri_dms_session as session
 
@@ -31,6 +31,42 @@ class NestedDesktopTest(unittest.TestCase):
         with patch.object(session.sp, "run", side_effect=subprocess.TimeoutExpired([], 40)):
             with self.assertRaises(ValueError):
                 session.check_pixels({}, Path(__file__))
+
+    def test_late_gpu_failure_closes_ready_desktop_with_full_startup_buffer(self):
+        for cue in (b"wayland=failed", b"presenter=failed", b"descriptors=failed",
+                    b"submit=legacy timeline=1 result=-4", b"submit=sync2 timeline=0 result=-4",
+                    b"queue seq=53 wait=0 signal=53 same=1 commands=2 result=-4"):
+            with self.subTest(cue=cue):
+                fault = session.Future()
+                trace = b"[uml-vk] " + cue + b"\n[uml-vk] wayland=mixed\n"
+                session.monitor(io.BytesIO(trace), ["startup"] * 32, fault=fault)
+                process = Mock()
+                process.poll.return_value = None
+                with self.assertRaisesRegex(ValueError, "Vulkan"):
+                    session.wait_for_desktop(process, Mock(), fault, None, threading.Event(), None)
+                process.wait.assert_not_called()
+
+    def test_normal_frames_and_unrelated_lines_do_not_end_desktop(self):
+        fault = session.Future()
+        data = (b"[uml-vk] submit=legacy timeline=1 result=0\n[uml-vk] wayland=mixed\n"
+                b"ignored [uml-vk] wayland=failed\n[uml-vk] wayland=failed private\n"
+                b"ignored result=-4\n[uml-vk] waiting=semaphore\n")
+        session.monitor(io.BytesIO(data), [], fault=fault)
+        self.assertFalse(fault.done())
+        process, reader = Mock(), Mock()
+        process.poll.side_effect = [None, 0]
+        process.returncode = 0
+        self.assertEqual(0, session.wait_for_desktop(process, reader, fault, None, threading.Event(), None))
+        reader.join.assert_called_once_with(timeout=1)
+
+    def test_failed_last_submit_wins_over_clean_process_exit(self):
+        fault = session.Future()
+        process, reader = Mock(), Mock()
+        process.poll.return_value = 0
+        reader.join.side_effect = lambda timeout: session.monitor(
+            io.BytesIO(b"[uml-vk] submit=legacy timeline=1 result=-4\n"), [], fault=fault)
+        with self.assertRaisesRegex(ValueError, "VK_ERROR_DEVICE_LOST"):
+            session.wait_for_desktop(process, reader, fault, None, threading.Event(), None)
 
     def test_submitted_wait_requires_unresponsive_ipc_before_recovery(self):
         waiting = b"[uml-vk] waiting=semaphore\n"

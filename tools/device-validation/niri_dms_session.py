@@ -14,9 +14,11 @@ For black Mesa wl_shm windows, --driver --readback ./libniri_shm.so uses
 full-frame GLES readback for the single Winit window. It adds a CPU copy.
 Hardware mode closes the private nested group if a submitted GPU wait stays
 blocked and the compositor cannot answer a health check within 12 seconds.
+Device loss or a failed presentation closes the test even after the first frame.
 Close the nested window or press Ctrl+C in the parent terminal to finish.
 """
 import argparse
+from concurrent.futures import Future
 import json
 import os
 from pathlib import Path
@@ -100,12 +102,42 @@ def qt_renderer(trace):
     return renderer_kind(re.findall(r"OpenGL VENDOR: .*? RENDERER: (.*?) VERSION: ", trace))
 
 
-def monitor(stream, evidence, delayed=None):
+def check_fault(fault):
+    if fault.done():
+        raise ValueError(fault.result())
+
+
+def wait_for_desktop(proc, reader, fault, request, delayed, deadline):
+    """Monitor late device errors even after the nested shell has rendered."""
+    while proc.poll() is None:
+        check_fault(fault)
+        deadline = check_stall(request, delayed, deadline)
+        try:
+            proc.wait(timeout=1)
+        except sp.TimeoutExpired:
+            continue
+    # A final receipt can arrive concurrently with a clean process exit.
+    reader.join(timeout=1)
+    check_fault(fault)
+    return proc.returncode
+
+
+def monitor(stream, evidence, delayed=None, fault=None):
     """Drain stderr throughout the session. Only keep bounded startup cues in memory."""
     queued = 0
     with stream:
         for raw in iter(lambda: stream.readline(8192), b""):
             line = raw.decode(errors="replace").strip()
+            # The bounded startup buffer may already be full. Keep the first
+            # terminal failure separately and keep draining the stream.
+            if fault is not None and not fault.done():
+                if ((RECEIPT.fullmatch(line) or QUEUE_RECEIPT.fullmatch(line))
+                        and line.endswith(" result=-4")):
+                    fault.set_result("Vulkan device lost (VK_ERROR_DEVICE_LOST)")
+                elif line in {"[uml-vk] wayland=failed", "[uml-vk] presenter=failed"}:
+                    fault.set_result("Vulkan frame presentation failed")
+                elif line == "[uml-vk] descriptors=failed":
+                    fault.set_result("Vulkan descriptor update failed")
             # Receipts are emitted together for the same device wait. A slow
             # frame alone is never a reason to close the session.
             if line == "[uml-vk] waiting=semaphore":
@@ -518,6 +550,7 @@ def main():
         print("Starting a nested Wayland desktop. Press Ctrl+C here to close.", flush=True)
         evidence = []
         delayed = threading.Event()
+        fault = Future()
         deadline = None
         request = folder / "check-ipc"
         if args.driver:
@@ -528,18 +561,20 @@ def main():
                         stderr=sp.PIPE if args.driver else None, env=env, start_new_session=True)
         try:
             if args.driver:
-                reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed), daemon=True)
+                reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed, fault), daemon=True)
                 reader.start()
             for _ in range(150):
                 if proc.poll() is not None:
                     if args.driver:
                         reader.join(timeout=1)
+                        check_fault(fault)
                         stage = failure_stage("\n".join(evidence))
                         raise ValueError(f"Niri exited during {stage}")
                     return 2
                 if (folder / "clients-failed").exists():
                     raise ValueError("Nested clients exited or Niri IPC did not respond")
                 if args.driver:
+                    check_fault(fault)
                     deadline = check_stall(request, delayed, deadline)
                     trace = "\n".join(evidence)
                     status = driver_status(trace, folder, args.qt_gl, require_device=gpu is None)
@@ -554,15 +589,7 @@ def main():
                     print(status, flush=True)
                     if not args.driver:
                         return proc.wait()
-                    # Keep the guard armed after the first frame. An idle shell
-                    # never generates compositor queries or periodic GPU work.
-                    while proc.poll() is None:
-                        deadline = check_stall(request, delayed, deadline)
-                        try:
-                            return proc.wait(timeout=1)
-                        except sp.TimeoutExpired:
-                            continue
-                    return proc.returncode
+                    return wait_for_desktop(proc, reader, fault, request, delayed, deadline)
                 time.sleep(0.5)
             stage = failure_stage("\n".join(evidence)) if args.driver else "nested terminal and DMS panel"
             raise ValueError(f"Timed out waiting for {stage}")
