@@ -40,6 +40,7 @@ class CompatSqlVmTest(unittest.TestCase):
             (root / "member.gz").write_bytes(gzip.compress(bytes(range(256)) * 128, mtime=0))
             files = ["init", "lib", "member.gz"]
             for tool in ("musl", "sql", "sqlite", "zlib", "crc32", "gzip", "gunzip", "gzstream", "json",
+                         "sqlfuncs", "query", "sha3sum", "base64", "unbase64",
                          "compat", "wc", "lua"):
                 name = f"liborchestella_{tool}.so"
                 target = root / "lib" / name

@@ -17,9 +17,24 @@ internal object CompatLinuxImages {
     private val libraries = mapOf(
         "libc.so" to "musl",
         "liborchestella_sqlite.so" to "sqlite",
+        "liborchestella_sqlfuncs.so" to "sqlfuncs",
         "liborchestella_zlib.so" to "zlib",
         "liborchestella_gzstream.so" to "gzstream",
     )
+
+    // A valid SONAME alone does not establish that an upgraded or partially
+    // installed executable still has its intended direct dependency graph.
+    private fun expected(id: String): Set<String> = when (id) {
+        "musl" -> emptySet()
+        "sqlite", "zlib" -> setOf("musl")
+        "sqlfuncs" -> setOf("sqlite", "musl")
+        "sql", "query" -> setOf("sqlfuncs", "sqlite", "musl")
+        "sha3sum", "base64", "unbase64" -> setOf("sqlfuncs", "musl")
+        "gzstream", "crc32" -> setOf("zlib", "musl")
+        "gzip", "gunzip" -> setOf("gzstream", "musl")
+        "json" -> setOf("sqlite", "gzstream", "musl")
+        else -> throw IOException("未识别的随包程序")
+    }
 
     class Install(val loader: File, val dependencies: List<String>)
 
@@ -50,6 +65,7 @@ internal object CompatLinuxImages {
             } catch (_: IllegalArgumentException) {
                 throw IOException("$id 的 ARM64 ELF、入口或依赖不受支持")
             }
+            if (needed.toSet() != expected(id)) throw IOException("$id 的依赖与随包清单不符")
             needed.forEach { visit(it) }
             pending.remove(id)
             done.add(id)

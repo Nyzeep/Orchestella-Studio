@@ -9,6 +9,8 @@
 #define COMMAND_CAP 4096
 #define MAX_ARGS 64
 #define FRAME_MAGIC 0x4f435331u  // OCS1
+#define TOOL_COMMAND 0x4f435431u // OCT1: caller can service bounded tool requests
+#define APP_REQUEST 0x4f434131u  // OCA1
 #define FILE_REQUEST 0x4f434631u // OCF1
 #define BINARY_REQUEST 0x4f434231u // OCB1
 #define TRANSFER_REQUEST 0x4f435831u // OCX1
@@ -19,6 +21,7 @@ static char wc_path[4096];
 static char lua_path[4096];
 static char output[65536];
 static unsigned used;
+static int tool_channel;
 
 static void append(const char *s) {
     while (*s && used < sizeof(output)) output[used++] = *s++;
@@ -336,10 +339,58 @@ static int broker_save(const char *name, int append_mode) {
     return rc;
 }
 
+// Use the same closed set as the musl loader, on both sides of the
+// interpreter boundary. Only the Android parent can start a dynamic tool.
+static int is_app(const char *cmd) {
+#define APP(name) if (equal(cmd, #name)) return 1;
+#include "compat_apps.h"
+#undef APP
+    return 0;
+}
+
+static int broker_app(int n, char **args, const char *input, int piped) {
+    if (!tool_channel) return -EPERM;
+    const char *name = args[0], *argument = "";
+    int next = 1;
+    if (equal(name, "query")) {
+        if (n < 2 || !*args[1]) return -EINVAL;
+        argument = args[next++];
+    } else if (equal(name, "base64") && n > 1 && equal(args[1], "-d")) {
+        name = "unbase64";
+        ++next;
+    }
+    if (!piped && !input && next < n) input = args[next++];
+    if (next != n || (!input && !piped)) return -EINVAL;
+    if (input) {
+        char path[PATH_CAP];
+        int rc = normalize(input, path);
+        if (rc) return rc;
+        if (!writable(path)) return -EPERM;
+        rc = read_named(path);
+        if (rc) return rc;
+    }
+    unsigned id = length(name), arg = length(argument);
+    uint32_t header[] = {__builtin_bswap32(APP_REQUEST), __builtin_bswap32(id),
+                         __builtin_bswap32(arg), __builtin_bswap32(used)};
+    uint32_t reply[2];
+    // Do not hold a project lock across the round trip. Every subsequent
+    // path operation reopens and validates the target, including publication.
+    if (sys(flock, root_fd, LOCK_UN, 0, 0) ||
+        write_all(1, (const char *)header, sizeof header) || write_all(1, name, id) ||
+        write_all(1, argument, arg) || write_all(1, output, used) ||
+        !read_all((char *)reply, sizeof reply)) finish(1);
+    unsigned status = __builtin_bswap32(reply[0]);
+    used = __builtin_bswap32(reply[1]);
+    if (status > 255 || used > sizeof output || !read_all(output, used) ||
+        sys(flock, root_fd, LOCK_SH, 0, 0)) finish(1);
+    return (int)status;
+}
+
 // The broker rechecks arity, paths and tool options. It never evaluates
 // syntax or accepts an executable path, environment or file descriptor.
 static int broker_builtin(int n, char **args, const char *input, int piped) {
     const char *cmd = args[0];
+    if (is_app(cmd)) return broker_app(n, args, input, piped);
     if (equal(cmd, "lua")) return run_lua(n, args, input, piped);
     if (equal(cmd, "wc")) {
         if (!piped && !input) {
@@ -578,7 +629,8 @@ static int dispatch(int n, char **args) {
                "No globbing, eval, bench, nested sh or command substitution. Stops on errors.\n"
                "Filters: grep [-Finvc] TEXT (fixed, ASCII -i), cut [-d SEP] -f N,\n"
                "head/tail [-n N], sort [-nru], uniq [-c]. Pass a file or use < or |.\n"
-               "Up to 8 stages. Pipe to filters, Lua input() or a final wc.\n"
+               "Up to 8 stages. Pipe to filters, apps, Lua input() or a final wc.\n"
+               "Packaged apps also work in sh. Use < FILE or pipe input. Output files must be new.\n"
                "Example: printf '%s\\n' a b a | sort | uniq -c | sort -nr > counts\n"
                "> replaces, >> appends under /home or /tmp on success.\n"
                "Lua source, input and each buffered stage: 64 KiB.");
@@ -615,7 +667,7 @@ static int stage(struct Pipeline *p, int i) {
     char **args = p->args + p->start[i];
     int n = p->start[i + 1] - p->start[i];
     const char *cmd = args[0], *input = i ? NULL : p->input;
-    if (equal(cmd, "lua") || equal(cmd, "wc")) {
+    if (equal(cmd, "lua") || equal(cmd, "wc") || is_app(cmd)) {
         if (equal(cmd, "wc") && i && i + 1 != p->stages) return -EINVAL;
         return workspace(i ? OP_PIPE : input ? OP_INPUT : OP_BUILTIN, n, args, input);
     }
@@ -635,8 +687,14 @@ static int stage(struct Pipeline *p, int i) {
 }
 
 static int execute_pipeline(struct Pipeline *p, struct Script *script) {
+    int app = 0;
     for (int i = 0; i < p->stages; ++i) {
         const char *cmd = p->args[p->start[i]];
+        if (is_app(cmd)) {
+            app = 1;
+            if (p->append || (equal(cmd, "gzip") && i + 1 == p->stages && !p->redirect))
+                return -EINVAL;
+        }
         if (script && (equal(cmd, "bench") || equal(cmd, "isolation") || equal(cmd, "writehex")))
             return -EINVAL;
         if (script && equal(cmd, "rmdir") && i == 0 && p->start[1] == 2) {
@@ -648,7 +706,7 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
             if (i || p->input || script) return -EINVAL;
             rc = run_script(p->start[1], p->args);
         } else {
-            if (equal(cmd, "wc") || equal(cmd, "lua")) {
+            if (equal(cmd, "wc") || equal(cmd, "lua") || is_app(cmd)) {
                 rc = within_deadline();
                 if (rc) return rc;
             }
@@ -661,6 +719,7 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
             (equal(cmd, "pwd") || equal(cmd, "id") || equal(cmd, "uname") ||
              equal(cmd, "help") || equal(cmd, "bench"))) append("\n");
     }
+    if (app && p->redirect) return workspace_path(OP_CREATE, p->redirect);
     return p->redirect ? save_output(p->redirect, p->append) : 0;
 }
 
@@ -776,6 +835,11 @@ static int run(int argc, char **argv) {
         } else if (n == FILE_REQUEST || n == TRANSFER_REQUEST || n == BINARY_REQUEST) {
             if (!file_request(&rc, n)) return 2;
         } else {
+            tool_channel = n == TOOL_COMMAND;
+            if (tool_channel) {
+                if (!read_all((char *)&header, sizeof header)) return 2;
+                n = __builtin_bswap32(header);
+            }
             if (!n || n > COMMAND_CAP || !read_all(line, n)) return 2;
             line[n] = 0;
             for (unsigned i = 0; i < n; ++i) {
