@@ -19,6 +19,41 @@ import org.robolectric.annotation.Config;
 @RunWith(AndroidJUnit4.class) @Config(sdk = 35)
 public class TerminalDrawerConfirmationTest {
     @Test @Config(qualifiers="w360dp-h320dp-mdpi")
+    public void fileAndCreateActionsUseEqualTargetsAndReflowWithLargeText() {
+        var controller = Robolectric.buildActivity(Activity.class).create().start();
+        Activity a = controller.get();
+        try {
+            for (float scale : new float[]{1f, 2f}) {
+                var cfg = new android.content.res.Configuration(a.getResources().getConfiguration());
+                cfg.fontScale = scale;
+                var ctx = new ContextThemeWrapper(a.createConfigurationContext(cfg), R.style.Theme_Orchestella);
+                var panel = new TerminalDrawerPanel(ctx, "drawer-layout", null);
+                var files = new Button(ctx);
+                files.setText(R.string.terminal_files);
+                io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle.action(files);
+                panel.setFilesAction(files);
+                panel.setNewTerminalAvailable(true, false);
+                panel.wrapControlsForShortWindows();
+                panel.setWorkspaceChrome(true);
+                relayout(panel);
+                View create = find(panel, ctx.getString(R.string.terminal_drawer_new), View.FIND_VIEWS_WITH_TEXT);
+                assertSame(files.getParent(), create.getParent());
+                assertTrue(create.getHeight() >= 48);
+                assertEquals(files.getWidth(), create.getWidth());
+                if (scale == 1f) {
+                    assertEquals(files.getTop(), create.getTop());
+                    assertEquals(files.getBottom(), create.getBottom());
+                }
+                panel.setNewTerminalAvailable(false, true);
+                relayout(panel);
+                assertFalse(create.isEnabled());
+                assertTrue(create.getRight() <= ((View) create.getParent()).getWidth());
+                if (scale == 2f) assertTrue(create.getTop() >= files.getBottom());
+            }
+        } finally { controller.stop().destroy(); }
+    }
+
+    @Test @Config(qualifiers="w360dp-h320dp-mdpi")
     public void lastRowClickRevealsCancelAndConfirmAtDoubleFontWithoutChangingImeTarget() {
         var controller = Robolectric.buildActivity(Activity.class).create().start();
         Activity a = controller.get();

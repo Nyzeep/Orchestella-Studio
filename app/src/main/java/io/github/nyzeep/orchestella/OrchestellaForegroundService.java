@@ -787,9 +787,7 @@ public class OrchestellaForegroundService extends Service {
             bootExecutor.shutdownNow();
             bootExecutor = null;
         }
-        for (String id : binding.activeInstanceIds()) {
-            ServerLeaseRegistry.getInstance().unregisterVmInstance(id);
-        }
+        binding.generationByInstance().forEach(ServerLeaseRegistry.getInstance()::unregisterVmInstance);
         binding.clear();
         if (powerCoordinator != null) {
             powerCoordinator.stop();

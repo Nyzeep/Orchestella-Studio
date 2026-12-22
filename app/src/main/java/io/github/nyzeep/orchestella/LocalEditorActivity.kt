@@ -4,6 +4,8 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -12,9 +14,14 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.google.android.material.button.MaterialButton
+import io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute
 import io.github.nyzeep.orchestella.runtime.contract.services.EndpointPolicy
 import io.github.nyzeep.orchestella.runtime.contract.services.LocalTcpRelay
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogAction
@@ -23,6 +30,7 @@ import io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec
 import io.github.nyzeep.orchestella.ui.design.components.OeLegacyViewStyle
 import io.github.nyzeep.orchestella.ui.design.tokens.OeTypeRole
 import io.github.nyzeep.orchestella.ui.theme.ThemeApplier
+import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
@@ -46,6 +54,14 @@ class LocalEditorActivity : AppCompatActivity() {
     @Volatile private var cookiesReady = false
     private val main = Handler(Looper.getMainLooper())
     private lateinit var status: TextView
+    private lateinit var guidance: ScrollView
+    private lateinit var summary: TextView
+    private lateinit var explanation: TextView
+    private lateinit var retry: MaterialButton
+    private lateinit var manage: MaterialButton
+    private var canManage = false
+    private var needsRevocation = false
+    private var editorGeneration: String? = null
     private lateinit var web: WebView
     private lateinit var lanButton: MaterialButton
     private var id: String? = null
@@ -57,29 +73,30 @@ class LocalEditorActivity : AppCompatActivity() {
     @Volatile private var ownedSession: ExecutionSession? = null
     private val health = object : Runnable {
         override fun run() {
-            if (closed || !foreground || work.isShutdown || !healthPending.compareAndSet(false, true)) return
+            if (closed || !foreground || policy == null || !cookiesReady || !healthPending.compareAndSet(false, true)) return
             work.execute {
                 try {
                     if (closed || !foreground) return@execute
                     authenticated = currentAuthentication()
                     val alive = forward?.isActive == true && healthy() && authenticated
                     if (!alive) {
-                        cleanup()
-                        main.post { if (!closed) { web.stopLoading(); web.loadUrl("about:blank") } }
+                        val revoked = cleanup()
+                        main.post { if (!closed) showProblem("连接已中断，请检查服务和认证状态后重试。", revoked) }
+                        return@execute
                     }
                     main.post {
                         if (!closed) {
                             status.text = when {
-                                !alive -> "开发服务不可达；局域网监听已关闭。请返回功能页检查 guest 状态。"
                                 lan?.binding() != null -> "局域网已显式开启：0.0.0.0:${lan?.binding()?.port()}，十分钟内自动关闭。"
-                                else -> "当前只供本机访问。认证由 guest 服务处理。"
+                                else -> "仅本机访问 · 使用 code-server 密码登录"
                             }
+                            lanButton.text = if (lan?.binding() != null) "关闭局域网协作" else "开启局域网协作"
                             lanButton.isEnabled = alive && authenticated
                         }
                     }
                 } finally {
                     healthPending.set(false)
-                    main.post { if (!closed && foreground) main.postDelayed(this, 2000) }
+                    main.post { if (!closed && foreground && policy != null) main.postDelayed(this, 2000) }
                 }
             }
         }
@@ -88,16 +105,16 @@ class LocalEditorActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         ThemeApplier.prepare(this)
         super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         owner?.takeIf { it !== this }?.retireEditor()
         owner = this
         id = intent.getStringExtra("instanceId")
         if (id.isNullOrBlank()) { finish(); return }
         status = TextView(this).apply {
-            text = "正在核对 guest 服务与本地监听…"
-            OeLegacyViewStyle.text(this, OeTypeRole.Body)
+            OeLegacyViewStyle.text(this, OeTypeRole.Caption)
         }
         lanButton = MaterialButton(this).apply {
-            text = "开启/关闭局域网协作"
+            text = "开启局域网协作"
             isEnabled = false
             OeLegacyViewStyle.action(this)
             setOnClickListener {
@@ -107,7 +124,7 @@ class LocalEditorActivity : AppCompatActivity() {
                     OeDialogSpec(
                         title = "开启十分钟局域网协作",
                         message = "将临时监听 0.0.0.0:18081。局域网设备可访问开发服务，" +
-                            "仍需实例密码登录；关闭页面、服务失败或到期会撤销监听。" +
+                            "仍需 code-server 密码登录。离开页面、服务失败或到期会撤销监听。" +
                             "当前传输未启用 TLS，使用可信网络。",
                         positive = OeDialogAction("明确开启") { enableLan() },
                         negative = OeDialogAction("取消"),
@@ -115,7 +132,7 @@ class LocalEditorActivity : AppCompatActivity() {
                 )
             }
         }
-        web = WebView(this)
+        web = WebView(this).apply { visibility = View.GONE }
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -142,43 +159,115 @@ class LocalEditorActivity : AppCompatActivity() {
                     if (allowed(request.url.toString(), true)) null else denied()
             })
         }
+        val inset = resources.getDimensionPixelSize(R.dimen.oe_space_xl)
+        val gap = resources.getDimensionPixelSize(R.dimen.oe_space_sm)
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val inset = resources.getDimensionPixelSize(R.dimen.oe_space_xl)
-            val gap = resources.getDimensionPixelSize(R.dimen.oe_space_sm)
-            setPadding(inset, gap, inset, gap)
-            addView(status)
-            addView(lanButton)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(inset, 0, inset, 0)
+            addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(lanButton, LinearLayout.LayoutParams(0, -2, 1f))
+            visibility = View.GONE
         }
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(ThemeStore(context).resolve().background)
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(column) { view, insets ->
+            val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            insets
+        }
+        fun label(role: OeTypeRole) = TextView(this).apply {
+            OeLegacyViewStyle.text(this, role)
+            setPadding(0, 0, 0, gap)
+        }
+        fun button(title: String, primary: Boolean = false, click: () -> Unit) = MaterialButton(this).apply {
+            text = title
+            OeLegacyViewStyle.action(this)
+            ThemeApplier.setRole(this, if (primary) ThemeApplier.Role.PRIMARY_ACTION else ThemeApplier.Role.SECONDARY_ACTION)
+            setOnClickListener { click() }
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = gap }
+        }
+        summary = label(OeTypeRole.Body).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        explanation = label(OeTypeRole.Caption)
+        retry = button("重新检查", true) { connect() }
+        manage = button("管理 code-server") {
+            val selected = id ?: return@button
+            startActivity(if (canManage) WorkstationRoute.guestFeatures(this, selected)
+                else Intent(this, TerminalActivity::class.java).putExtra("instanceId", selected))
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(inset, inset, inset, inset)
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(OeTypeRole.PageTitle).apply { text = "本地编辑器" })
+            addView(summary)
+            addView(explanation)
+            addView(manage)
+            addView(retry)
+            addView(button("返回") { finish() })
+        }
+        guidance = ScrollView(this).apply { isFillViewport = true; addView(panel) }
+        column.addView(guidance, LinearLayout.LayoutParams(-1, 0, 1f))
         column.addView(header)
         column.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(column)
         ThemeApplier.bind(this)
+        connect()
+    }
+
+    private fun showProblem(message: String, revoked: Boolean) {
+        main.removeCallbacks(health)
+        web.stopLoading()
+        web.loadUrl("about:blank")
+        web.visibility = View.GONE
+        (lanButton.parent as View).visibility = View.GONE
+        lanButton.isEnabled = false
+        guidance.visibility = View.VISIBLE
+        summary.text = message
+        explanation.text = if (revoked) "未开放编辑器访问端口。无需开启局域网协作。"
+            else "未能确认端口已撤销，请先停止对应实例。"
+        manage.text = if (canManage) "管理 code-server" else "打开实例终端"
+        manage.visibility = if (revoked && ExecutionSessionRegistry.get(id) != null) View.VISIBLE else View.GONE
+        retry.visibility = View.VISIBLE
+    }
+
+    private fun connect() {
+        summary.text = "正在检查实例、code-server 认证和本机连接…"
+        explanation.text = "此检查不会安装软件或开启局域网。"
+        retry.visibility = View.GONE
+        manage.visibility = View.GONE
+        canManage = false
         work.execute {
             try {
                 if (closed) error("页面已关闭")
                 val previous = pendingRevocation
                 if (previous != null && !previous.cleanup()) error("上一次服务端口撤销未确认，请先停止对应实例")
-                val session = ExecutionSessionRegistry.get(id) ?: error("实例未运行")
+                val session = ExecutionSessionRegistry.get(id) ?: error("实例未运行。请返回实例列表启动实例，再重新检查。")
+                canManage = session is QemuInstanceLauncher.Session
                 ownedSession = session
                 val client = session.bridgeClient() ?: error("控制通道不可用")
                 if (!client.isReady) error("控制通道尚未认证")
                 val state = client.feature("STATUS", "code-server")
-                if (!state.accepted()) error("开发服务状态未取得")
-                val json = JSONObject(state.payload() ?: "{}")
-                if (json.optString("state") != "ready") error("开发服务尚未通过 guest 验证，请先启动")
-                authenticated = json.optBoolean("authenticationConfigured", false)
-                if (!authenticated) error("认证配置尚未核验，未打开访问端口")
-                if (!client.feature("EXPOSE", "code-server").accepted()) error("guest 本机服务转发未受理")
+                val checked = if (state.accepted()) LocalEditorReadiness.parse(state.payload()) else null
+                if (!canManage || !LocalEditorReadiness.ready(checked)) error(LocalEditorReadiness.guidance(checked, canManage))
+                if (closed || ExecutionSessionRegistry.get(id) !== session) error("实例已更换，请重新检查。")
+                editorGeneration = checked!!.generation()
+                authenticated = true
+                needsRevocation = true
+                if (!client.feature("EXPOSE", "code-server").accepted()) error("未能建立实例内的编辑器转发，请检查服务。")
                 var exposed = false
                 for (attempt in 0 until 30) {
                     if (closed) error("页面已关闭")
                     val next = client.feature("STATUS", "code-server")
-                    if (next.accepted() && JSONObject(next.payload() ?: "{}").optBoolean("exposed", false)) { exposed = true; break }
+                    if (next.accepted() && LocalEditorReadiness.ready(LocalEditorReadiness.parse(next.payload()), editorGeneration)) {
+                        exposed = true
+                        break
+                    }
                     Thread.sleep(200)
                 }
-                if (!exposed) error("guest 转发未完成")
+                if (!exposed || closed || ExecutionSessionRegistry.get(id) !== session) error("未能核验本次编辑器转发，请重新检查。")
                 forward = session.openServiceForward(18080)
                 policy = EndpointPolicy.loopback("http", forward!!.hostPort())
                 if (!healthy()) error("实际 HTTP 健康检查未通过")
@@ -190,14 +279,18 @@ class LocalEditorActivity : AppCompatActivity() {
                             WebStorage.getInstance().deleteAllData()
                             web.clearCache(true)
                             cookiesReady = true
+                            guidance.visibility = View.GONE
+                            (lanButton.parent as View).visibility = View.VISIBLE
+                            web.visibility = View.VISIBLE
                             web.loadUrl(selected.origin().toString())
                             main.post(health)
                         }
                     }
                 }
             } catch (failure: Exception) {
-                cleanup()
-                main.post { if (!closed) status.text = failure.message ?: "本地服务连接失败" }
+                val revoked = cleanup() && pendingRevocation == null
+                val message = if (failure is IllegalStateException) failure.message else null
+                main.post { if (!closed) showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
             }
         }
     }
@@ -231,9 +324,8 @@ class LocalEditorActivity : AppCompatActivity() {
         val session = ownedSession
         val client = if (session != null && ExecutionSessionRegistry.get(id) === session) session.bridgeClient() else null
         val result = client?.feature("STATUS", "code-server")
-        result != null && result.accepted() && JSONObject(result.payload() ?: "{}").let {
-            it.optString("state") == "ready" && it.optBoolean("authenticationConfigured", false)
-        }
+        result != null && result.accepted() && editorGeneration != null &&
+            LocalEditorReadiness.ready(LocalEditorReadiness.parse(result.payload()), editorGeneration)
     } catch (_: Exception) { false }
 
     private fun healthy(): Boolean {
@@ -271,13 +363,15 @@ class LocalEditorActivity : AppCompatActivity() {
 
     private fun cleanup(): Boolean {
         cookiesReady = false
+        authenticated = false
+        editorGeneration = null
         policy = null
         var revoked = true
         try { closeLan() } catch (_: Exception) { revoked = false }
         try { forward?.close(); forward = null } catch (_: Exception) { revoked = false }
         try {
             val session = ownedSession
-            if (session != null && ExecutionSessionRegistry.get(id) === session) {
+            if (needsRevocation && session != null && ExecutionSessionRegistry.get(id) === session) {
                 val client = session.bridgeClient() ?: error("控制连接不可用")
                 val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30)
                 var accepted = false
@@ -299,6 +393,8 @@ class LocalEditorActivity : AppCompatActivity() {
         } catch (_: Exception) { revoked = false }
         policy = null
         if (revoked) {
+            needsRevocation = false
+            ownedSession = null
             if (pendingRevocation === this) pendingRevocation = null
         } else {
             pendingRevocation = this

@@ -33,7 +33,9 @@ public final class ServerLeaseRegistry {
     private final Map<String, VmLease> vmLeases = new ConcurrentHashMap<>();
     private final Map<String, Object> restartHolds = new ConcurrentHashMap<>();
     private final Map<String, LanSshLease> lanSshLeases = new ConcurrentHashMap<>();
-    private final Map<String, LanForwardingLease> lanForwardingLeases = new ConcurrentHashMap<>();
+    // Rule IDs are local to a disk. A delayed callback from a retired engine
+    // must also not release the next engine's grant for the same endpoint.
+    private final Map<LanForwardingLease, Object> lanForwardingLeases = new ConcurrentHashMap<>();
     private final Set<String> watchdogRecoveryLeases = ConcurrentHashMap.newKeySet();
     private final Object interactiveUiLock = new Object();
     private final Set<String> interactiveUiTokens = ConcurrentHashMap.newKeySet();
@@ -75,15 +77,6 @@ public final class ServerLeaseRegistry {
         return !restartHolds.isEmpty();
     }
 
-    public void unregisterVmInstance(String instanceId) {
-        if (instanceId == null) {
-            return;
-        }
-        if (vmLeases.remove(instanceId) != null) {
-            notifyListeners();
-        }
-    }
-
     public void unregisterVmInstance(String instanceId, String generation) {
         if (instanceId == null) {
             return;
@@ -92,7 +85,7 @@ public final class ServerLeaseRegistry {
         if (existing == null) {
             return;
         }
-        if (generation == null || Objects.equals(existing.generation(), generation)) {
+        if (Objects.equals(existing.generation(), generation)) {
             if (vmLeases.remove(instanceId, existing)) {
                 notifyListeners();
             }
@@ -129,36 +122,16 @@ public final class ServerLeaseRegistry {
         }
     }
 
-    public void registerLanForwarding(String ruleId, String instanceId) {
-        if (ruleId == null || ruleId.trim().isEmpty()) {
+    void registerLanForwarding(String ruleId, String instanceId, Object owner) {
+        if (ruleId == null || ruleId.isBlank() || instanceId == null || instanceId.isBlank()) {
             return;
         }
-        lanForwardingLeases.put(ruleId, new LanForwardingLease(ruleId, instanceId));
+        lanForwardingLeases.put(new LanForwardingLease(ruleId, instanceId), owner);
         notifyListeners();
     }
 
-    public void unregisterLanForwarding(String ruleId) {
-        if (ruleId == null) {
-            return;
-        }
-        if (lanForwardingLeases.remove(ruleId) != null) {
-            notifyListeners();
-        }
-    }
-
-    public void unregisterLanForwardingForInstance(String instanceId) {
-        if (instanceId == null) {
-            return;
-        }
-        boolean removed = false;
-        for (Map.Entry<String, LanForwardingLease> entry : lanForwardingLeases.entrySet()) {
-            if (Objects.equals(instanceId, entry.getValue().instanceId())) {
-                if (lanForwardingLeases.remove(entry.getKey(), entry.getValue())) {
-                    removed = true;
-                }
-            }
-        }
-        if (removed) {
+    void unregisterLanForwarding(String ruleId, String instanceId, Object owner) {
+        if (lanForwardingLeases.remove(new LanForwardingLease(ruleId, instanceId), owner)) {
             notifyListeners();
         }
     }

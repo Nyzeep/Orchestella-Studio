@@ -313,7 +313,8 @@ class InstanceDetailViewModel(
             }
 
         val sshCommand = try {
-            InstanceDetailActionRules.sshCommand(instance.defaultUser(), portForwardingRulesProvider(instance.id()))
+            InstanceDetailActionRules.sshCommand(instance.defaultUser(), portForwardingRulesProvider(instance.id()),
+                effectiveStrategy, liveSession?.takeIf { isRunning }?.portForwardingEngine())
         } catch (_: Exception) {
             null
         }

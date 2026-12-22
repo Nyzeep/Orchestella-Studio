@@ -546,7 +546,7 @@
     <string name="terminal_drawer_hint">每个终端都有独立的 Shell 与回看记录，文件仍由同一实例共享。</string>
     <string name="terminal_drawer_saved_runtime">已保存 · %1$s</string>
     <string name="terminal_drawer_disconnected_runtime">%1$s · %2$s</string>
-    <string name="terminal_drawer_new">＋ 新建终端会话</string>
+    <string name="terminal_drawer_new">新建终端</string>
     <string name="terminal_session_create">新建终端会话</string>
     <string name="terminal_session_short">＋ 会话</string>
     <string name="terminal_session_opening">正在连接新终端…</string>

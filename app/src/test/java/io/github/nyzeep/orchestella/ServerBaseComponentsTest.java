@@ -76,14 +76,16 @@ public final class ServerBaseComponentsTest {
         assertTrue(registry.activeLeaseSummary().contains("VM"));
         assertTrue(registry.activeLeaseSummary().contains("SSH"));
 
-        registry.registerLanForwarding("rule-lan-8080", "inst-1");
+        Object owner = new Object();
+        registry.registerLanForwarding("rule-lan-8080", "inst-1", owner);
         assertEquals(3, registry.activeLeaseCount());
 
         // Stale generation unregister must be ignored.
         registry.unregisterVmInstance("inst-1", "stale-gen");
+        registry.unregisterVmInstance("inst-1", null);
         assertEquals(3, registry.activeLeaseCount());
 
-        registry.unregisterLanForwardingForInstance("inst-1");
+        registry.unregisterLanForwarding("rule-lan-8080", "inst-1", owner);
         assertEquals(2, registry.activeLeaseCount());
 
         registry.unregisterVmInstance("inst-1", "gen-a");
@@ -97,6 +99,22 @@ public final class ServerBaseComponentsTest {
         assertTrue(listenerCalls.get() >= 5);
 
         registry.removeListener(listener);
+    }
+
+    @Test
+    public void forwardingLeaseSurvivesOtherInstancesAndLateRevocationFromReplacedGrant() {
+        var registry = new ServerLeaseRegistry();
+        var old = new Object();
+        var current = new Object();
+        registry.registerLanForwarding("web", "one", old);
+        registry.registerLanForwarding("web", "two", current);
+        registry.registerLanForwarding("web", "one", current);
+        registry.unregisterLanForwarding("web", "one", old);
+        assertEquals(2, registry.lanForwardingLeaseCount());
+        registry.unregisterLanForwarding("web", "two", current);
+        assertTrue(registry.hasNetworkServingLease());
+        registry.unregisterLanForwarding("web", "one", current);
+        assertFalse(registry.hasAnyActiveLease());
     }
 
     @Test

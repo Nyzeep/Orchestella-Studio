@@ -36,6 +36,7 @@ final class W04ServiceContinuity implements AutoCloseable {
     private final String name = "oe-continuity-" + UUID.randomUUID();
     private final String volume = name + "-data";
     private final PortForwardingManager forwarding;
+    private final String instance;
     private final String proof;
     private final JSONObject evidence;
     private final Path pending;
@@ -51,6 +52,7 @@ final class W04ServiceContinuity implements AutoCloseable {
     W04ServiceContinuity(String instance, Path files, String token, JSONObject evidence) throws Exception {
         check(token.matches("[a-f0-9]{32}"), "invalid_service_token");
         this.proof = "w04-" + token;
+        this.instance = instance;
         this.evidence = evidence;
         forwarding = PortForwardingManager.forInstance(instance, files.resolve("network"));
         pending = files.resolve("w04-pending-service-" + instance);
@@ -208,35 +210,91 @@ final class W04ServiceContinuity implements AutoCloseable {
         evidence.put("container_started", true);
     }
 
-    void backgroundChecks(Context context, int seconds, BooleanSupplier background) throws Exception {
+    interface Checkpoint { void save() throws Exception; }
+
+    // Compare changes, not wall clock age. A host crash or disconnected USB must
+    // unwind the same try-with-resources as a failed HTTP check.
+    private static final class HostLease {
+        private final Path path;
+        private long stamp = -1;
+        private long changedAt;
+
+        HostLease(Path path) { this.path = path; }
+
+        void checkOwner() throws Exception {
+            if (path == null) return;
+            check(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS), "owner_cancelled");
+            long current = Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis();
+            long now = SystemClock.elapsedRealtime();
+            if (stamp != current) {
+                stamp = current;
+                changedAt = now;
+            }
+            check(now - changedAt < 240_000L, "owner_expired");
+        }
+    }
+
+    void backgroundChecks(Context context, int seconds, BooleanSupplier background,
+            Path ownerFile, Checkpoint checkpoint) throws Exception {
         var power = context.getSystemService(PowerManager.class);
         var connectivity = context.getSystemService(ConnectivityManager.class);
         var network = connectivity.getActiveNetwork();
-        int count = Math.max(6, (seconds + 29) / 30);
+        int cadence = seconds <= 3600 ? 30 : 300;
+        int count = Math.max(6, (seconds + cadence - 1) / cadence);
         long interval = (seconds * 1000L + count - 1) / count;
         int noninteractive = 0;
         int changes = 0;
         long maxGap = 0;
-        evidence.put("background_target_s", seconds);
+        int wake = 0;
+        int protectedSamples = 0;
+        var lease = new HostLease(ownerFile);
+        var generation = ExecutionSessionRegistry.generation(instance, owner);
+        evidence.put("background_planned", count).put("interval_ms", interval);
+        checkpoint.save();
+        lease.checkOwner();
         long start = SystemClock.elapsedRealtime();
         long last = start;
         for (int i = 1; i <= count; i++) {
-            long remaining = start + seconds * 1000L * i / count - SystemClock.elapsedRealtime();
-            if (remaining > 0) Thread.sleep(remaining);
-            check(background.getAsBoolean(), "not_background");
-            check(owner.isRuntimeAlive() && engine.isApplied(local), "background_listener_lost");
+            long due = start + seconds * 1000L * i / count;
+            long remaining;
+            while ((remaining = due - SystemClock.elapsedRealtime()) > 0) {
+                Thread.sleep(Math.min(60_000L, remaining));
+                lease.checkOwner();
+                check(background.getAsBoolean(), "not_background");
+                check(owner.isRuntimeAlive() && ExecutionSessionRegistry.get(instance) == owner, "background_runtime_lost");
+                check(engine.isApplied(local), "background_listener_lost");
+            }
+            long late = SystemClock.elapsedRealtime() - due;
+            evidence.put("sample_due_late_ms", late);
+            check(late <= 10_000L, "background_gap");
+            var snapshot = OrchestellaForegroundService.leaseSnapshot();
+            if (snapshot.serviceRunning() && generation != null
+                    && generation.equals(snapshot.generationByInstance().get(instance))) protectedSamples++;
+            if (snapshot.wakeLockHeld()) wake++;
             if (!power.isInteractive()) noninteractive++;
             var next = connectivity.getActiveNetwork();
             if (!Objects.equals(network, next)) changes++;
             network = next;
-            expectHttp(0);
+            try {
+                expectHttp(0);
+            } catch (Failure unavailable) {
+                evidence.put("listener_present", engine.isApplied(local));
+                if (engine instanceof UmlPasstNetwork relay) {
+                    evidence.put("relay_status", relay.status().name());
+                }
+                throw unavailable;
+            }
             check(background.getAsBoolean(), "not_background");
             long now = SystemClock.elapsedRealtime();
             maxGap = Math.max(maxGap, now - last);
             evidence.put("background_checks", i).put("background_ms", now - start)
                     .put("max_gap_ms", maxGap).put("noninteractive_checks", noninteractive)
-                    .put("network_changes", changes);
+                    .put("network_changes", changes).put("foreground_service_checks", protectedSamples)
+                    .put("wake_lock_checks", wake);
             check(maxGap <= interval + 10_000L, "background_gap");
+            check(now - due <= 10_000L, "background_gap");
+            if (seconds > 3600) check(protectedSamples == i, "foreground_service_lost");
+            if (seconds > 3600 || i % 10 == 0 || i == count) checkpoint.save();
             last = now;
         }
     }
@@ -300,7 +358,16 @@ final class W04ServiceContinuity implements AutoCloseable {
                 s.setSoTimeout(3500);
                 s.getOutputStream().write("GET / HTTP/1.0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
                 // Read exactly the known response. No trailing newline or EOF is required.
-                new DataInputStream(s.getInputStream()).readFully(received);
+                var input = new DataInputStream(s.getInputStream());
+                long readDeadline = SystemClock.elapsedRealtime() + 3500L;
+                for (int offset = 0; offset < received.length;) {
+                    long left = readDeadline - SystemClock.elapsedRealtime();
+                    if (left <= 0) throw new java.net.SocketTimeoutException();
+                    s.setSoTimeout((int) left);
+                    int n = input.read(received, offset, received.length - offset);
+                    if (n < 0) throw new java.io.EOFException();
+                    offset += n;
+                }
                 if (Arrays.equals(expected, received)) return;
             } catch (java.io.IOException unavailable) {
                 // Docker may still be restoring its bridge. Do not start the container here.

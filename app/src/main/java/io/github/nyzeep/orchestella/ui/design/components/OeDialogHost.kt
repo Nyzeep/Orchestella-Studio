@@ -14,6 +14,7 @@ import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.MainThread
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
@@ -39,6 +41,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -68,11 +71,15 @@ import io.github.nyzeep.orchestella.ui.oe3.tokens.OeSpring
 import io.github.nyzeep.orchestella.ui.design.tokens.OeMotion
 import io.github.nyzeep.orchestella.ui.oe3.motion.Oe3MotionSystem
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3Theme
+import io.github.nyzeep.orchestella.ui.oe3.theme.LocalOe3CornerRadius
 import io.github.nyzeep.orchestella.ui.oe3.theme.Oe3ThemeValues
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Spacing
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3TextRole
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Typography
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import io.github.nyzeep.orchestella.ui.theme.ThemeColors
+import io.github.nyzeep.orchestella.TerminalActivity
+import io.github.nyzeep.orchestella.LocalEditorActivity
 import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import java.util.function.Consumer
@@ -225,6 +232,7 @@ class OeDialogHost private constructor(activity: Activity) {
         val root = activity.findViewById<ViewGroup>(android.R.id.content) ?: return
         reducedMotion.value = Oe3MotionSystem.isReducedMotion(activity)
         val themeStore = ThemeStore(activity)
+        val terminal = activity is TerminalActivity || activity is LocalEditorActivity
         val view = DialogLayer(activity) { current.value != null }
         val compose = ComposeView(activity).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
@@ -233,6 +241,7 @@ class OeDialogHost private constructor(activity: Activity) {
                 val textScale = remember { themeStore.textScaleFactor() }
                 Oe3Theme(
                     theme = theme,
+                    pureBlack = terminal && theme.isDark && themeStore.uiPureBlack(),
                     textScale = textScale,
                     reduceMotion = reducedMotion.value,
                     cornerRadiusDp = themeStore.cornerRadiusDpOrNull(),
@@ -248,7 +257,7 @@ class OeDialogHost private constructor(activity: Activity) {
                             removeAfterEvent()
                         }
                     }
-                    if (spec != null) OeDialogOverlay(spec, open,
+                    if (spec != null) OeDialogOverlay(spec, open, terminal,
                         progress = { if (instant) (if (open) 1f else 0f) else transition.value.coerceIn(0f, 1f) },
                         onDismiss = { dismissIfShowing(spec, userInitiated = true) })
 
@@ -347,8 +356,13 @@ class OeDialogAction(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, progress: () -> Float, onDismiss: () -> Boolean) {
+private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, terminal: Boolean, progress: () -> Float, onDismiss: () -> Boolean) {
     val colors = Oe3ThemeValues.colors
+    val shape = RoundedCornerShape(if (terminal) LocalOe3CornerRadius.current ?: OeShape.alert else OeShape.alert)
+    val surface = if (terminal) ThemeColors.blend(colors.surface, colors.primary, 0.06f) else colors.surface
+    val titleInk = if (terminal) ThemeColors.readable(colors.primary, surface) else colors.onSurface
+    val bodyInk = if (terminal) ThemeColors.readable(colors.onSurfaceVariant, surface) else colors.onSurfaceVariant
+    val document = key(spec) { rememberScrollState() }
     var input by remember(spec) { mutableStateOf(spec.input?.initial.orEmpty()) }
     val cancelFocus = remember(spec) { if (spec.modal && spec.negative != null) FocusRequester() else null }
     LaunchedEffect(cancelFocus, open) { if (open) cancelFocus?.requestFocus() }
@@ -369,7 +383,11 @@ private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, progress: () -> F
             .pointerInput(spec) {
                 detectTapGestures { if (spec.cancelable) onDismiss() }
             }
-            .then(if (spec.modal) Modifier.imePadding() else Modifier),
+            .then(when {
+                terminal -> Modifier.safeDrawingPadding().padding(vertical = Oe3Spacing.sm)
+                spec.modal -> Modifier.imePadding()
+                else -> Modifier
+            }),
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.graphicsLayer {
@@ -381,11 +399,15 @@ private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, progress: () -> F
                 modifier = Modifier
                     .padding(horizontal = Oe3Spacing.xl)
                     .widthIn(max = 560.dp)
-                    .clip(RoundedCornerShape(OeShape.alert))
-                    .background(colors.surface.oe3Color())
+                    .clip(shape)
+                    .background(surface.oe3Color())
+                    .then(if (terminal) Modifier.border(1.dp, colors.divider.oe3Color(), shape) else Modifier)
                     .pointerInput(Unit) { detectTapGestures { } }
                     .then(spec.testTag?.let { Modifier.testTag(it) } ?: Modifier)
                     .then(if (spec.modal) Modifier.semantics { paneTitle = spec.title } else Modifier)
+                    // The title, body, choices and actions must remain reachable
+                    // even if only a few lines fit above the landscape keyboard.
+                    .then(if (terminal) Modifier.verticalScroll(document) else Modifier)
                     .padding(
                         start = Oe3Spacing.xl,
                         end = Oe3Spacing.xl,
@@ -396,18 +418,18 @@ private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, progress: () -> F
                 Text(
                     text = spec.title,
                     style = Oe3Typography.style(Oe3TextRole.Section),
-                    color = colors.onSurface.oe3Color(),
+                    color = titleInk.oe3Color(),
                 )
 
                 spec.message?.let { message ->
-                    val scroll = if (spec.modal) {
+                    val scroll = if (spec.modal && !terminal) {
                         Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
                     } else Modifier
                     Text(
                         text = message,
                         modifier = Modifier.padding(top = Oe3Spacing.sm).then(scroll),
                         style = Oe3Typography.style(Oe3TextRole.Body),
-                        color = colors.onSurfaceVariant.oe3Color(),
+                        color = bodyInk.oe3Color(),
                     )
                 }
 
@@ -418,14 +440,19 @@ private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, progress: () -> F
                                 text = label,
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .then(if (terminal) Modifier
+                                        .padding(vertical = 2.dp)
+                                        .clip(RoundedCornerShape(OeShape.md))
+                                        .background(colors.surfaceRaised.oe3Color()) else Modifier)
                                     .heightIn(min = 48.dp)
                                     .clickable {
                                         if (onDismiss()) spec.onItemSelected?.invoke(index)
                                     }
-                                    .padding(vertical = Oe3Spacing.sm),
+                                    .padding(horizontal = if (terminal) Oe3Spacing.md else 0.dp, vertical = Oe3Spacing.sm),
                                 style = Oe3Typography.style(Oe3TextRole.Body),
-                                color = colors.onSurface.oe3Color(),
-                                maxLines = 2,
+                                color = if (terminal) ThemeColors.readable(colors.onSurface, colors.surfaceRaised).oe3Color()
+                                    else colors.onSurface.oe3Color(),
+                                maxLines = if (terminal) Int.MAX_VALUE else 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -495,7 +522,7 @@ private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, progress: () -> F
                             Oe3DialogButton(
                                 text = action.label,
                                 destructive = action.destructive,
-                                containerColor = colors.surface.oe3Color(),
+                                containerColor = surface.oe3Color(),
                                 modifier = actionFocus(action).then(actionWidth),
                                 onClick = {
                                     if (onDismiss()) action.onClick(input)

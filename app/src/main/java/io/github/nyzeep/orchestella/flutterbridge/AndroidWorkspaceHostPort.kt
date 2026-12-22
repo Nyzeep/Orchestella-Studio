@@ -503,7 +503,9 @@ class AndroidWorkspaceHostPort(
             emptyList()
         }
         val sshCmd = try {
-            InstanceDetailActionRules.sshCommand(instance.defaultUser(), pfRules)
+            InstanceDetailActionRules.sshCommand(instance.defaultUser(), pfRules,
+                session?.capabilityMatrix()?.executionStrategy() ?: instance.executionIdentity().strategy().strategy(),
+                session?.takeIf { liveAlive }?.portForwardingEngine())
         } catch (_: Exception) {
             null
         }

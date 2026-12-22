@@ -20,6 +20,7 @@ import io.github.nyzeep.orchestella.DebianSetup.Report
 import io.github.nyzeep.orchestella.flutterbridge.DockerEngineControl
 import io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogAction
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogInput
@@ -136,7 +137,7 @@ internal class DebianWorkspace(
         val detail = if (profile == Profile.DEVELOPMENT) {
             "检查 Git、Python 3、venv 和终端编辑器。工具齐全时会在临时目录试建 Git 仓库并运行虚拟环境，完成后清理。"
         } else {
-            "检查 Python 3、SQLite、curl、ss 和服务状态。向实例内 127.0.0.1:8001 发送一次 GET /health，核验手机与实例间的转发通道。不会启动服务或开放端口。"
+            "检查 Python 3、SQLite、curl、ss 和服务状态。访问实例内 127.0.0.1:8001/health，核验转发通道。已有本机 SSH 转发时会读取一次 OpenSSH 标识，不登录或新增监听。"
         }
         confirm("检查${title(profile)}？", detail, "开始检测") { check(target, profile) }
     }
@@ -176,7 +177,7 @@ internal class DebianWorkspace(
         if (state.missing.isNotEmpty()) append("\n待安装  " + state.missing.joinToString("、"))
     }.trim()
 
-    private fun serverReport(target: TerminalProjectTarget, state: Report, relay: Relay) {
+    private fun serverReport(target: TerminalProjectTarget, state: Report, relay: Relay, ssh: String) {
         val demo = running
         val last = projects().lastNotes(target)
         val detail = buildString {
@@ -195,6 +196,7 @@ internal class DebianWorkspace(
             })
             append("\nDocker " + unit(state.dockerActive) + " · ssh.service " + unit(state.sshActive))
             append("\n" + relay.result)
+            append("\n本机 SSH · " + ssh)
         }
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         if (demo != null) {
@@ -225,6 +227,7 @@ internal class DebianWorkspace(
         val detail = buildString {
             append(tools(state) + "。实例剩余 ${state.freeMiB} MiB。\n\n")
             append(if (bound) "本次实例已关联前台服务。" else "未确认本次实例的前台服务。")
+            if (bound) append(if (snapshot.wakeLockHeld()) "应用持有 CPU 唤醒锁。" else "未确认 CPU 唤醒锁。")
             if (Build.VERSION.SDK_INT >= 28 && activity.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted == true)
                 append("系统已限制应用后台运行。")
             if (activity.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true)
@@ -255,6 +258,25 @@ internal class DebianWorkspace(
         } else actions.add("重新检测本机服务器" to { check(target, Profile.SERVER) })
         menu("工具、后台与网络", detail, actions)
         reportTarget = target
+    }
+
+    private fun sshHealth(target: TerminalProjectTarget): String {
+        val id = target.bindingKey
+        val session = ExecutionSessionRegistry.get(id) ?: return "会话未连接"
+        if (!foreground || !target.current() || ExecutionSessionRegistry.generation(id, session) != target.bound.generation)
+            return "会话已变化，请重新检测"
+        val engine = session.portForwardingEngine() as? UmlPasstNetwork ?: return "转发通道未连接"
+        return try {
+            val rules = PortForwardingManager.forInstance(id, activity.filesDir.toPath().resolve("network")).listRules()
+            if (rules.none(LocalSshCheck::local)) return "如需连接，请在实例详情添加本机 TCP 转发到实例端口 22。"
+            val rule = LocalSshCheck.select(rules, engine) ?: return "已有转发规则，本机端口尚未监听。"
+            val address = "127.0.0.1:${rule.hostPort()}"
+            when {
+                !LocalSshCheck.openSshBanner(engine, rule) -> "$address 未收到 OpenSSH 标识，请检查实例内 22 端口。"
+                !target.current() || !foreground -> "会话已变化，请重新检测"
+                else -> "$address 收到 OpenSSH 标识。登录时仍需核对主机密钥并认证。"
+            }
+        } catch (_: IOException) { "无法读取本机转发规则。" }
     }
 
     private fun relayHealth(target: TerminalProjectTarget, recover: Boolean): Relay {
@@ -337,7 +359,7 @@ internal class DebianWorkspace(
         job = activity.lifecycleScope.launch {
             var pending: Demo? = null
             try {
-                val (state, relay) = withTimeout(if (approved == null) 60_000L else 900_000L) {
+                val (state, relay, ssh) = withTimeout(if (approved == null) 60_000L else 900_000L) {
                     runInterruptible(Dispatchers.IO) {
                         if (stop != null) {
                             try { wire(stop.port, target).stopNotes() } finally { stop.port.close() }
@@ -358,7 +380,9 @@ internal class DebianWorkspace(
                             val channel = wire(port, target)
                             if (approved == null) channel.inspect(profile) else channel.install(approved)
                         } finally { port.close() }
-                        report to (recovered ?: if (profile == Profile.SERVER) relayHealth(target, false) else null)
+                        val relay = recovered ?: if (profile == Profile.SERVER) relayHealth(target, false) else null
+                        Triple(report, relay, if (relay != null && relay != Relay.UNAVAILABLE && relay != Relay.FAILED)
+                            sshHealth(target) else "转发通道未核验")
                     }
                 }
                 if (start != null && !state.serving(pending?.run)) {
@@ -377,7 +401,7 @@ internal class DebianWorkspace(
                     if (profile == Profile.SERVER && SystemClock.elapsedRealtime() - inspected > 30_000L) {
                         reportTarget = target
                         expireReport()
-                    } else if (relay != null) serverReport(target, state, relay)
+                    } else if (relay != null) serverReport(target, state, relay, ssh)
                     else developmentReport(target, state)
                 }
             } catch (e: Exception) {

@@ -15,8 +15,18 @@ Use --service-reboot after the managed Docker check. It needs a previously
 validated Alpine image or cached rootfs and an enabled docker.service. It
 exercises a read-only HTTP container while the app is in the background,
 shuts the guest down, and checks automatic recovery with no second docker run.
-For a longer local run add --background-seconds 600. During the background
-phase you may turn off the screen or change the default network manually.
+For an eight-hour USB run add --background-seconds 28800 (maximum 43200).
+Keep the host awake. Above one hour HTTP is sampled every five minutes.
+Ctrl+C requests cleanup. If USB or the host disappears, the device stops the
+background test when its host lease expires. --last-status reads the last
+private checkpoint without starting a test. It cannot certify a pass.
+--check-ssh instead checks an existing guest OpenSSH listener via a temporary
+phone loopback port, without installation, login, saved rules or LAN access.
+It also reports managed editor status without starting or exposing it.
+During the background phase you may turn off the screen or change the default
+network manually. Read a checkpoint with the same --instance-id and --last-status.
+If cleanup_pending is true, check the stopped instance and rerun --service-reboot
+with its short default on the same disk to reconcile only the marked resources.
 The receipt counts observations only. No network addresses or handles are saved.
 """
 import argparse
@@ -33,6 +43,7 @@ import uuid
 
 PACKAGE = "io.github.nyzeep.orchestella.qa.w04"
 RUNNER = PACKAGE + ".test/io.github.nyzeep.orchestella.W04DesktopAcceptanceProbe"
+MAX_SECONDS = 43200
 
 
 def verified_peer(adb):
@@ -93,12 +104,20 @@ def exchange(adb, peer, token, process, service_reboot=False):
 def background_ok(service, seconds):
     # Match the on-device sample schedule. A frozen process must not catch up
     # with a burst of successful checks at the end of the requested duration.
-    if not 15 <= seconds <= 3600:
+    if type(seconds) is not int or not 15 <= seconds <= MAX_SECONDS:
         return False
-    count = max(6, (seconds + 29) // 30)
+    cadence = 30 if seconds <= 3600 else 300
+    count = max(6, (seconds + cadence - 1) // cadence)
     interval_ms = (seconds * 1000 + count - 1) // count
     keys = ("background_target_s", "background_checks", "background_ms", "max_gap_ms",
             "noninteractive_checks", "network_changes")
+    if seconds > 3600:
+        keys += ("background_planned", "interval_ms", "foreground_service_checks", "wake_lock_checks")
+        if not (service.get("supervised") is True and all(type(service.get(k)) is int for k in keys)
+                and service["background_planned"] == service["foreground_service_checks"] == count
+                and service["interval_ms"] == interval_ms and 0 <= service["wake_lock_checks"] <= count
+                and service["background_ms"] <= seconds * 1000 + 10000):
+            return False
     return (all(type(service.get(k)) is int for k in keys)
             and service["background_target_s"] == seconds and service["background_checks"] == count
             and seconds * 1000 <= service["background_ms"] <= count * service["max_gap_ms"]
@@ -106,13 +125,21 @@ def background_ok(service, seconds):
             and 0 <= service["noninteractive_checks"] <= count and 0 <= service["network_changes"] <= count)
 
 
-def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_seconds=15):
+def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_seconds=15, check_ssh=False):
+    if not isinstance(phases, dict) or any(not isinstance(phases[k], dict) for k in
+            ("service", "stop", "first_stop", "forwarding", "docker", "local_ssh") if k in phases):
+        return False
+
     def stopped(name):
         receipt = phases.get(name, {})
         return receipt.get("stopped") is True and receipt.get("forced") is False
 
     if not stopped("stop"):
         return False
+    if check_ssh:
+        ssh = phases.get("local_ssh", {})
+        return (not (verify_lan or forward_only or service_reboot)
+                and all(ssh.get(k) is True for k in ("relay_ready", "loopback_bound", "openssh_banner", "revoked")))
     if service_reboot:
         service = phases.get("service", {})
         return (stopped("first_stop")
@@ -130,6 +157,40 @@ def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_s
             and (forward_only or phases.get("docker", {}).get("container_port") is True))
 
 
+def owner(adb, token, action):
+    # A refresh must never recreate a revoked lease.
+    command = {"create": "touch", "refresh": "touch -c", "cancel": "rm -f"}[action]
+    subprocess.run([*adb, "shell", f"run-as {PACKAGE} {command} cache/w04-owner-{token}"],
+                   capture_output=True, check=True, timeout=10)
+
+
+def wait_for_result(process, adb, token, seconds, supervised):
+    deadline = time.monotonic() + seconds + 2400
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("instrumentation_timeout")
+        try:
+            return process.communicate(timeout=min(90, left) if supervised else left)[0]
+        except subprocess.TimeoutExpired:
+            if supervised:
+                owner(adb, token, "refresh")
+
+
+def checkpoint(adb, instance_id, token=None):
+    try:
+        raw = subprocess.check_output([*adb, "shell", f"run-as {PACKAGE} cat files/w04-probe-result.json"],
+                                      stderr=subprocess.DEVNULL, text=True, timeout=10)
+        result = json.loads(raw)
+        if (result.get("phase") != "server" or result.get("instance_id") != str(instance_id)
+                or token is not None and result.get("run_token") != token):
+            return {}
+        return {"status": result.get("status"), "stage": result.get("failed_stage", result.get("stage")),
+                "error": result.get("error"), "phases": result.get("phases", {})}
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        return {}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", default=os.environ.get("ADB", "adb"))
@@ -138,34 +199,67 @@ def main():
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--forward-only", action="store_true")
     scope.add_argument("--service-reboot", action="store_true")
-    parser.add_argument("--background-seconds", type=int, help="15-3600 seconds, with --service-reboot only")
+    scope.add_argument("--check-ssh", action="store_true")
+    scope.add_argument("--last-status", action="store_true")
+    parser.add_argument("--background-seconds", type=int, help="15-43200 seconds, with --service-reboot only")
     args = parser.parse_args()
-    if args.background_seconds is not None and (not args.service_reboot or not 15 <= args.background_seconds <= 3600):
-        parser.error("--background-seconds requires --service-reboot and a value from 15 to 3600")
+    if args.background_seconds is not None and (not args.service_reboot or not 15 <= args.background_seconds <= MAX_SECONDS):
+        parser.error("--background-seconds requires --service-reboot and a value from 15 to 43200")
+    if args.verify_lan and (args.check_ssh or args.last_status):
+        parser.error("LAN is unavailable for this local check")
     seconds = args.background_seconds or 15
     adb = [args.adb, "-d"]
+    if args.last_status:
+        last = checkpoint(adb, args.instance_id)
+        print(json.dumps({"observation_only": True, "last": last}, ensure_ascii=True))
+        return 0 if last else 1
     peer = verified_peer(adb) if args.verify_lan else None
     token = uuid.uuid4().hex
     command = [*adb, "shell", "am", "instrument", "-w", "-r", "-e", "phase", "server",
                "-e", "run_token", token, "-e", "instance_id", str(args.instance_id),
                "-e", "verify_lan", str(args.verify_lan).lower(),
                "-e", "forward_only", str(args.forward_only).lower(),
+               "-e", "check_ssh", str(args.check_ssh).lower(),
+               "-e", "supervised", str(args.service_reboot).lower(),
                "-e", "background_seconds", str(seconds),
                "-e", "service_reboot", str(args.service_reboot).lower(), RUNNER]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, encoding="utf-8") as process:
-        try:
-            lan_ok = not peer or exchange(adb, peer, token, process, args.service_reboot)
-            output, _ = process.communicate(timeout=2400 + seconds)
-        except BaseException:
-            process.kill()
-            raise
-    prefix = "INSTRUMENTATION_RESULT: w04_desktop_result="
-    result = next((json.loads(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)), {})
-    if result.get("run_token") != token or result.get("phase") != "server":
-        raise RuntimeError("Missing or stale W04 receipt")
+    try:
+        if args.service_reboot:
+            owner(adb, token, "create")
+        with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                              start_new_session=os.name != "nt",
+                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0) as process:
+            try:
+                lan_ok = not peer or exchange(adb, peer, token, process, args.service_reboot)
+                output = wait_for_result(process, adb, token, seconds, args.service_reboot)
+            except BaseException:
+                # Give the device a chance to remove only this run's resources.
+                # Killing the adb client alone does not cancel instrumentation.
+                try:
+                    if args.service_reboot:
+                        owner(adb, token, "cancel")
+                    process.communicate(timeout=180 if args.service_reboot else 45)
+                except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+                    process.kill()
+                raise
+        prefix = "INSTRUMENTATION_RESULT: w04_desktop_result="
+        result = next((json.loads(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)), {})
+        if (not isinstance(result, dict) or result.get("run_token") != token or result.get("phase") != "server"
+                or (result.get("instance_id") != str(args.instance_id) and result.get("status") == "ok")):
+            raise RuntimeError("Missing or stale W04 receipt")
+    except (KeyboardInterrupt, OSError, subprocess.SubprocessError, RuntimeError, ValueError) as failure:
+        print(json.dumps({"passed": False, "error": type(failure).__name__,
+                          "last": checkpoint(adb, args.instance_id, token)}, ensure_ascii=True))
+        return 130 if isinstance(failure, KeyboardInterrupt) else 1
+    finally:
+        if args.service_reboot:
+            try:
+                owner(adb, token, "cancel")
+            except (OSError, subprocess.SubprocessError):
+                pass  # The on-device lease expires independently of the USB client.
     phases = result.get("phases", {})
     valid = (process.returncode == 0 and result.get("status") == "ok" and lan_ok
-             and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only, seconds))
+             and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only, seconds, args.check_ssh))
     print(json.dumps({"passed": valid, "phases": phases, "stage": result.get("failed_stage"),
                       "error": result.get("error")}, ensure_ascii=True))
     return 0 if valid else 1

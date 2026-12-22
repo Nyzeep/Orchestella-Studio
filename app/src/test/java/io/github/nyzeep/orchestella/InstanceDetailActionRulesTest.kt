@@ -1,6 +1,8 @@
 package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.BridgeClient
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule
 import io.github.nyzeep.orchestella.runtime.contract.Protocol
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
@@ -40,7 +42,7 @@ class InstanceDetailActionRulesTest {
 
     @Test fun sshPrefersConfiguredLoopbackAndDoesNotConnectToWildcardAddress() {
         val lan = rule("lan", Protocol.TCP, 5022, 22, "0.0.0.0")
-        assertEquals("ssh -p 5022 root@127.0.0.1", InstanceDetailActionRules.sshCommand("root", listOf(lan)))
+        assertNull(InstanceDetailActionRules.sshCommand("root", listOf(lan)))
         val local = rule("local", Protocol.TCP, 6022, 22)
         assertEquals("ssh -p 6022 root@127.0.0.1", InstanceDetailActionRules.sshCommand("root", listOf(lan, local)))
     }
@@ -55,6 +57,38 @@ class InstanceDetailActionRulesTest {
                 InstanceDetailActionRules.canColdBackup(state, true, false))
             assertFalse("launch guard blocks export before registration",
                 InstanceDetailActionRules.canColdBackup(state, false, true))
+        }
+    }
+
+    @Test fun umlSshRequiresAnAppliedLoopbackRuleAndDoesNotTrustATcpAccept() {
+        val uml = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        val engine = object : PortForwardingEngine.Live {
+            var applied: PortForwardingRule? = null
+            override fun refresh() = error("detail must not perform I/O")
+            override fun addRule(rule: PortForwardingRule) = error("read only")
+            override fun removeRule(rule: PortForwardingRule) = error("read only")
+            override fun isRunning() = true
+            override fun isApplied(rule: PortForwardingRule) = rule == applied
+        }
+        for ((line, expected) in listOf("SSH-2.0-OpenSSH_9.9p1 Debian\r\n" to true,
+            "HTTP/1.0 200 OK\r\n" to false, "SSH-2.0-OpenSSH_\r\n" to false,
+            "SSH-2.0-OpenSSH_9.9\n" to false, "SSH-2.0-OpenSSH_9.9" + "x".repeat(240) + "\r\n" to false)) {
+            java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { listener ->
+                val ssh = rule("live", Protocol.TCP, listener.localPort, 22)
+                val rules = listOf(rule("saved", Protocol.TCP, 4022, 22), ssh)
+                engine.applied = null
+                assertNull(InstanceDetailActionRules.sshCommand("dev", rules, uml, engine))
+                engine.applied = ssh
+                assertEquals("ssh -p ${listener.localPort} dev@127.0.0.1",
+                    InstanceDetailActionRules.sshCommand("dev", rules, uml, engine))
+                listener.soTimeout = 5000
+                val peer = kotlin.concurrent.thread(isDaemon = true) {
+                    listener.accept().use { it.getOutputStream().write(line.toByteArray()) }
+                }
+                assertEquals(expected, LocalSshCheck.openSshBanner(engine, ssh))
+                peer.join(5000)
+                assertFalse(peer.isAlive)
+            }
         }
     }
 
