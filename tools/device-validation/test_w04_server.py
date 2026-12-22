@@ -5,7 +5,7 @@ import unittest
 import uuid
 from unittest.mock import Mock, patch
 
-from run_w04_server import checkpoint, main, valid_receipt, wait_for_result
+from run_w04_server import checkpoint, main, reboot_waiting, valid_receipt, wait_for_result
 
 
 class ServiceReceiptTest(unittest.TestCase):
@@ -94,6 +94,40 @@ class ServiceReceiptTest(unittest.TestCase):
         self.assertEqual("result", wait_for_result(process, ["fake"], "run", 28800, True))
         renew.assert_called_once_with(["fake"], "run", "refresh")
         self.assertEqual(90, process.communicate.call_args_list[0].kwargs["timeout"])
+
+    @patch("run_w04_server.time.monotonic", side_effect=[0, 0, 18, 18, 29, 29])
+    @patch("run_w04_server.owner")
+    @patch("run_w04_server.checkpoint")
+    @patch("run_w04_server.subprocess.run")
+    def test_optional_display_wake_occurs_once_after_verified_shutdown(self, run, read, renew, clock):
+        process = Mock()
+        process.poll.return_value = None
+        process.communicate.side_effect = [subprocess.TimeoutExpired("test", 15),
+                                           subprocess.TimeoutExpired("test", 90), ("done", "")]
+        read.return_value = dict(status="incomplete", stage="second_boot", phases=self.phases)
+        self.assertEqual("done", wait_for_result(process, ["fake"], "run", 15, True, wake_instance="guest"))
+        read.assert_called_once_with(["fake"], "guest", "run")
+        run.assert_called_once_with(["fake", "shell", "input", "keyevent", "KEYCODE_WAKEUP"],
+                                    check=True, capture_output=True, timeout=10)
+        self.assertEqual(2, renew.call_count)
+
+    def test_no_wake_for_partial_or_unrelated_observations(self):
+        candidate = dict(status="incomplete", stage="second_boot", phases=self.phases)
+        self.assertTrue(reboot_waiting(candidate, 15))
+        for change in (dict(stage="service_background"), dict(stage="service_cleanup"), dict(status="ok"),
+                       dict(phases=[]), dict(phases={}), dict(phases={**self.phases, "first_stop": {"forced": True}}),
+                       dict(phases={**self.phases, "service": {**self.service, "first_listener_closed": False}}),
+                       dict(phases={**self.phases, "service": {**self.service, "background_checks": 5}})):
+            self.assertFalse(reboot_waiting({**candidate, **change}, 15))
+        self.assertFalse(reboot_waiting(candidate, 28800))
+        self.assertFalse(reboot_waiting({}, 15))
+
+    @patch("run_w04_server.subprocess.Popen")
+    def test_display_wake_requires_reboot_test(self, start):
+        with patch("sys.argv", ["probe", "--instance-id", str(uuid.uuid4()), "--wake-for-reboot"]), \
+                patch("sys.stderr"), self.assertRaises(SystemExit):
+            main()
+        start.assert_not_called()
 
     @patch("run_w04_server.subprocess.check_output")
     def test_mismatched_checkpoints_are_never_reported_as_current(self, read):
