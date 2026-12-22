@@ -45,6 +45,16 @@ class LocalEditorActivity : AppCompatActivity() {
         private val editorWork = Executors.newSingleThreadExecutor()
         @Volatile private var owner: LocalEditorActivity? = null
         @Volatile private var pendingRevocation: LocalEditorActivity? = null
+        private fun denied() = WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(),
+            ByteArrayInputStream("访问范围未授权".toByteArray()))
+    }
+
+    @androidx.annotation.RequiresApi(24)
+    private class EditorWorker(activity: LocalEditorActivity) : android.webkit.ServiceWorkerClient() {
+        // The process-wide WebView controller outlives a closed activity.
+        private val page = java.lang.ref.WeakReference(activity)
+        override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? =
+            if (page.get()?.allowed(request.url.toString(), true) == true) null else denied()
     }
     private val work = editorWork
     private val retired = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -62,7 +72,9 @@ class LocalEditorActivity : AppCompatActivity() {
     private var canManage = false
     private var needsRevocation = false
     private var editorGeneration: String? = null
-    private lateinit var web: WebView
+    private lateinit var column: LinearLayout
+    private lateinit var header: LinearLayout
+    private var web: WebView? = null
     private lateinit var lanButton: MaterialButton
     private var id: String? = null
     @Volatile private var forward: ExecutionSession.ServiceForward? = null
@@ -132,43 +144,16 @@ class LocalEditorActivity : AppCompatActivity() {
                 )
             }
         }
-        web = WebView(this).apply { visibility = View.GONE }
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            setSupportMultipleWindows(false)
-            javaScriptCanOpenWindowsAutomatically = false
-        }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                !allowed(request.url.toString(), false)
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                if (allowed(request.url.toString(), true)) null else denied()
-            override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler,
-                error: android.net.http.SslError) { handler.cancel() }
-        }
-        if (android.os.Build.VERSION.SDK_INT >= 24) android.webkit.ServiceWorkerController.getInstance().apply {
-            serviceWorkerWebSettings.allowFileAccess = false
-            serviceWorkerWebSettings.allowContentAccess = false
-            setServiceWorkerClient(object : android.webkit.ServiceWorkerClient() {
-                override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? =
-                    if (allowed(request.url.toString(), true)) null else denied()
-            })
-        }
         val inset = resources.getDimensionPixelSize(R.dimen.oe_space_xl)
         val gap = resources.getDimensionPixelSize(R.dimen.oe_space_sm)
-        val header = LinearLayout(this).apply {
+        header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(inset, 0, inset, 0)
             addView(status, LinearLayout.LayoutParams(0, -2, 1f))
             addView(lanButton, LinearLayout.LayoutParams(0, -2, 1f))
             visibility = View.GONE
         }
-        val column = LinearLayout(this).apply {
+        column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(ThemeStore(context).resolve().background)
         }
@@ -211,7 +196,6 @@ class LocalEditorActivity : AppCompatActivity() {
         guidance = ScrollView(this).apply { isFillViewport = true; addView(panel) }
         column.addView(guidance, LinearLayout.LayoutParams(-1, 0, 1f))
         column.addView(header)
-        column.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(column)
         ThemeApplier.bind(this)
         connect()
@@ -219,10 +203,8 @@ class LocalEditorActivity : AppCompatActivity() {
 
     private fun showProblem(message: String, revoked: Boolean) {
         main.removeCallbacks(health)
-        web.stopLoading()
-        web.loadUrl("about:blank")
-        web.visibility = View.GONE
-        (lanButton.parent as View).visibility = View.GONE
+        disposeWeb()
+        header.visibility = View.GONE
         lanButton.isEnabled = false
         guidance.visibility = View.VISIBLE
         summary.text = message
@@ -272,27 +254,79 @@ class LocalEditorActivity : AppCompatActivity() {
                 policy = EndpointPolicy.loopback("http", forward!!.hostPort())
                 if (!healthy()) error("实际 HTTP 健康检查未通过")
                 val selected = policy ?: error("服务访问范围已撤销")
-                main.post {
-                    if (!closed && owner === this && policy === selected) CookieManager.getInstance().removeAllCookies {
-                        if (!closed && owner === this && policy === selected) {
-                            CookieManager.getInstance().flush()
-                            WebStorage.getInstance().deleteAllData()
-                            web.clearCache(true)
-                            cookiesReady = true
-                            guidance.visibility = View.GONE
-                            (lanButton.parent as View).visibility = View.VISIBLE
-                            web.visibility = View.VISIBLE
-                            web.loadUrl(selected.origin().toString())
-                            main.post(health)
-                        }
-                    }
-                }
+                main.post { openEditor(selected) }
             } catch (failure: Exception) {
                 val revoked = cleanup() && pendingRevocation == null
                 val message = if (failure is IllegalStateException) failure.message else null
                 main.post { if (!closed) showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
             }
         }
+    }
+
+    // A missing WebView provider must not prevent an offline user from
+    // seeing service diagnostics or opening the terminal.
+    private fun openEditor(selected: EndpointPolicy) {
+        fun current() = !closed && owner === this && policy === selected
+        fun unavailable() {
+            cookiesReady = false
+            disposeWeb()
+            work.execute {
+                val revoked = cleanup()
+                main.post {
+                    if (!closed) showProblem("无法打开系统 WebView。请检查它是否已启用，再重新检查。", revoked)
+                }
+            }
+        }
+        if (!current()) return
+        try {
+            val page = WebView(this)
+            web = page
+            page.settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                setSupportMultipleWindows(false)
+                javaScriptCanOpenWindowsAutomatically = false
+            }
+            CookieManager.getInstance().setAcceptThirdPartyCookies(page, false)
+            page.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    !allowed(request.url.toString(), false)
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                    if (allowed(request.url.toString(), true)) null else denied()
+                override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler,
+                    error: android.net.http.SslError) { handler.cancel() }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 24) android.webkit.ServiceWorkerController.getInstance().apply {
+                serviceWorkerWebSettings.allowFileAccess = false
+                serviceWorkerWebSettings.allowContentAccess = false
+                setServiceWorkerClient(EditorWorker(this@LocalEditorActivity))
+            }
+            CookieManager.getInstance().removeAllCookies {
+                if (!current() || web !== page) return@removeAllCookies
+                try {
+                    CookieManager.getInstance().flush()
+                    WebStorage.getInstance().deleteAllData()
+                    page.clearCache(true)
+                    cookiesReady = true
+                    page.loadUrl(selected.origin().toString())
+                    column.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
+                    guidance.visibility = View.GONE
+                    header.visibility = View.VISIBLE
+                    main.post(health)
+                } catch (_: RuntimeException) { unavailable() }
+            }
+        } catch (_: RuntimeException) { unavailable() }
+    }
+
+    private fun disposeWeb() {
+        val page = web ?: return
+        web = null
+        column.removeView(page)
+        try { page.stopLoading() } catch (_: RuntimeException) { /* provider unavailable */ }
+        try { page.destroy() } catch (_: RuntimeException) { /* still revoke the forwarding lease */ }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -316,9 +350,6 @@ class LocalEditorActivity : AppCompatActivity() {
             true
         } catch (_: Exception) { false }
     }
-
-    private fun denied() = WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(),
-        ByteArrayInputStream("访问范围未授权".toByteArray()))
 
     private fun currentAuthentication(): Boolean = try {
         val session = ownedSession
@@ -427,7 +458,7 @@ class LocalEditorActivity : AppCompatActivity() {
         cookiesReady = false
         try { closeLan() } catch (_: Exception) { /* The queued cleanup retains this owner for retry. */ }
         main.removeCallbacksAndMessages(null)
-        if (::web.isInitialized) { web.stopLoading(); web.loadUrl("about:blank"); web.destroy() }
+        disposeWeb()
         work.execute { cleanup() }
         if (owner === this) owner = null
     }
