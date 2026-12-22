@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -130,6 +131,7 @@ struct IcdDevice {
     bool             batch_rpc_enabled;
     bool             async_present_enabled;
     bool             trace_wayland;
+    atomic_bool      descriptor_failed;
     atomic_uint      traced_submits;
     SubmitTrace      recent[SUBMIT_HISTORY]; /* diagnostic only, under batch_lock */
     pthread_mutex_t  batch_lock;
@@ -654,8 +656,25 @@ static VkResult mem_push_dirty_chunks(IcdDevice *dev, IcdMem *m, uint64_t base, 
                 if (memcmp(m->shadow + pos, m->last_synced + pos, (size_t)s2) == 0) break;
                 pos += s2;
             }
-            VkResult vr = mem_push_range(dev, m, span_start, pos - span_start);
-            if (vr != VK_SUCCESS) return vr;
+            if (!m->can_gpu_write || !m->gpu_dirty) {
+                VkResult vr = mem_push_range(dev, m, span_start, pos - span_start);
+                if (vr != VK_SUCCESS) return vr;
+                continue;
+            }
+            /* On a persistent mapping, a pixel readback and a new uniform
+             * can share the same page. Uploading an entire dirty page here
+             * would replace device writes we have not observed yet. Keep
+             * the page comparisons above, then send only CPU changes. */
+            uint64_t cursor = span_start;
+            while (cursor < pos) {
+                while (cursor < pos && m->shadow[cursor] == m->last_synced[cursor]) ++cursor;
+                const uint64_t start = cursor;
+                while (cursor < pos && m->shadow[cursor] != m->last_synced[cursor]) ++cursor;
+                if (cursor != start) {
+                    VkResult vr = mem_push_range(dev, m, start, cursor - start);
+                    if (vr != VK_SUCCESS) return vr;
+                }
+            }
         } else {
             pos += step;
         }
@@ -1604,6 +1623,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             const char *trace = getenv("ORCHESTELLA_VK_WAYLAND_TRACE");
             dev->trace_wayland = trace && !strcmp(trace, "1");
             atomic_init(&dev->traced_submits, 0u);
+            atomic_init(&dev->descriptor_failed, false);
             if (dev->trace_wayland) {
                 VkPhysicalDeviceProperties props = {0};
                 icd_GetPhysicalDeviceProperties(physicalDevice, &props);
@@ -2884,9 +2904,18 @@ static VKAPI_ATTR void VKAPI_CALL icd_UpdateDescriptorSets(
     }
     RemBuf resp;
     rb_init(&resp, 32u);
-    (void)icd_dev_rpc(dev, OP_UPDATE_DESC_SETS, 0u, &req, &resp, NULL);
+    if (icd_dev_rpc(dev, OP_UPDATE_DESC_SETS, 0u, &req, &resp, NULL) != VK_SUCCESS)
+        atomic_store(&dev->descriptor_failed, true);
     rb_free(&req);
     rb_free(&resp);
+}
+
+static size_t descriptor_size(VkDescriptorType type) {
+    switch (desc_write_kind(type)) {
+    case 1: return sizeof(VkDescriptorImageInfo);
+    case 3: return sizeof(VkBufferView);
+    default: return sizeof(VkDescriptorBufferInfo);
+    }
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorUpdateTemplate(
@@ -2898,6 +2927,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorUpdateTemplate(
     if (!dev || !pCreateInfo || !pDescriptorUpdateTemplate) return VK_ERROR_OUT_OF_HOST_MEMORY;
 
     uint32_t ecnt = pCreateInfo->descriptorUpdateEntryCount;
+    if (ecnt > VKREM_MAX_DESC_BINDINGS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < ecnt; ++i) {
+        const VkDescriptorUpdateTemplateEntry *e = &pCreateInfo->pDescriptorUpdateEntries[i];
+        if (e->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        size_t item = descriptor_size(e->descriptorType);
+        if (!e->descriptorCount || e->descriptorCount > VKREM_MAX_DESC_INFOS ||
+            e->offset > SIZE_MAX - item || (e->descriptorCount > 1u &&
+            e->stride > (SIZE_MAX - item - e->offset) / (e->descriptorCount - 1u)))
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     IcdDescTemplate *t = (IcdDescTemplate *)calloc(1u, sizeof(*t));
     if (!t) return VK_ERROR_OUT_OF_HOST_MEMORY;
     t->templateType = pCreateInfo->templateType;
@@ -2914,17 +2954,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorUpdateTemplate(
         memcpy(t->entries, pCreateInfo->pDescriptorUpdateEntries, (size_t)ecnt * sizeof(*t->entries));
     }
 
-    size_t item_sz = sizeof(VkDescriptorImageInfo) > sizeof(VkDescriptorBufferInfo)
-                         ? sizeof(VkDescriptorImageInfo) : sizeof(VkDescriptorBufferInfo);
-    size_t max_end = 0u;
-    for (uint32_t i = 0u; i < ecnt; ++i) {
-        const VkDescriptorUpdateTemplateEntry *e = &t->entries[i];
-        size_t end = e->offset + (size_t)e->descriptorCount * (e->stride ? e->stride : item_sz);
-        if (end > max_end) max_end = end;
-    }
-    t->data_size = max_end;
-
-    /* Forward to Protocol v2 Host OP_CREATE_DESC_UPDATE_TEMPLATE */
+    /* Keep the caller's offsets locally. Pack independent wire slots so
+     * gaps, trailing strides and overlapping entries never reach the host.
+     * The host translates handles in place, once per wire slot. */
     if (ecnt > 0u) {
         RemBuf req;
         rb_init(&req, 128u + (size_t)ecnt * 32u);
@@ -2942,8 +2974,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDescriptorUpdateTemplate(
             rb_u32(&req, e->dstArrayElement);
             rb_u32(&req, e->descriptorCount);
             rb_u32(&req, (uint32_t)e->descriptorType);
-            rb_u64(&req, (uint64_t)e->offset);
-            rb_u64(&req, (uint64_t)e->stride);
+            size_t item = descriptor_size(e->descriptorType);
+            rb_u64(&req, t->data_size);
+            rb_u64(&req, item);
+            t->data_size += item * e->descriptorCount;
         }
         RemBuf resp;
         rb_init(&resp, 32u);
@@ -3017,7 +3051,7 @@ static uint32_t unpack_template_writes(const IcdDescTemplate *t, VkDescriptorSet
         if (kind == 1u) {
             if (cnt > VKREM_MAX_DESC_INFOS - iu) cnt = VKREM_MAX_DESC_INFOS - iu;
             if (cnt == 0u) continue;
-            size_t step = e->stride ? e->stride : sizeof(VkDescriptorImageInfo);
+            size_t step = e->stride;
             VkWriteDescriptorSet *w = &writes[out_writes++];
             memset(w, 0, sizeof(*w));
             w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3028,12 +3062,12 @@ static uint32_t unpack_template_writes(const IcdDescTemplate *t, VkDescriptorSet
             w->descriptorType = e->descriptorType;
             w->pImageInfo = &imgs[iu];
             for (uint32_t j = 0u; j < cnt; ++j) {
-                memcpy(&imgs[iu++], base + e->offset + (size_t)j * step, sizeof(VkDescriptorImageInfo));
+                imgs[iu++] = descriptor_image(e->descriptorType, base + e->offset + (size_t)j * step);
             }
         } else if (kind == 2u) {
             if (cnt > VKREM_MAX_DESC_INFOS - bu) cnt = VKREM_MAX_DESC_INFOS - bu;
             if (cnt == 0u) continue;
-            size_t step = e->stride ? e->stride : sizeof(VkDescriptorBufferInfo);
+            size_t step = e->stride;
             VkWriteDescriptorSet *w = &writes[out_writes++];
             memset(w, 0, sizeof(*w));
             w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3049,7 +3083,7 @@ static uint32_t unpack_template_writes(const IcdDescTemplate *t, VkDescriptorSet
         } else {
             if (cnt > VKREM_MAX_DESC_INFOS - tu) cnt = VKREM_MAX_DESC_INFOS - tu;
             if (cnt == 0u) continue;
-            size_t step = e->stride ? e->stride : sizeof(VkBufferView);
+            size_t step = e->stride;
             VkWriteDescriptorSet *w = &writes[out_writes++];
             memset(w, 0, sizeof(*w));
             w->sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -3111,10 +3145,24 @@ static VKAPI_ATTR void VKAPI_CALL icd_UpdateDescriptorSetWithTemplate(
         rb_u64(&req, (uint64_t)descriptorSet);
         rb_u64(&req, remote_id);
         rb_u32(&req, (uint32_t)data_size);
-        rb_write(&req, pData, data_size);
+        /* Vulkan requires the application to keep the template alive for
+         * this call. Only dereference the elements specified by its entries. */
+        for (uint32_t i = 0; i < t->entryCount; ++i) {
+            const VkDescriptorUpdateTemplateEntry *e = &t->entries[i];
+            for (uint32_t j = 0; j < e->descriptorCount; ++j) {
+                const uint8_t *src = (const uint8_t *)pData + e->offset + j * e->stride;
+                if (desc_write_kind(e->descriptorType) == 1u) {
+                    VkDescriptorImageInfo image = descriptor_image(e->descriptorType, src);
+                    rb_write(&req, &image, sizeof(image));
+                } else {
+                    rb_write(&req, src, descriptor_size(e->descriptorType));
+                }
+            }
+        }
         RemBuf resp;
         rb_init(&resp, 32u);
-        (void)icd_dev_rpc(dev, OP_UPDATE_DESC_SET_WITH_TEMPLATE, 0u, &req, &resp, NULL);
+        if (icd_dev_rpc(dev, OP_UPDATE_DESC_SET_WITH_TEMPLATE, 0u, &req, &resp, NULL) != VK_SUCCESS)
+            atomic_store(&dev->descriptor_failed, true);
         rb_free(&req);
         rb_free(&resp);
         return;
@@ -4304,6 +4352,12 @@ static VKAPI_ATTR void VKAPI_CALL icd_ResetQueryPool(
 }
 
 static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req, bool timeline, SubmitTrace trace) {
+    /* Descriptor writes are void Vulkan calls. Never submit a draw using
+     * stale bindings after the host rejected an update. */
+    if (atomic_load(&dev->descriptor_failed)) {
+        if (dev->trace_wayland) fprintf(stderr, "[uml-vk] descriptors=failed\n");
+        return VK_ERROR_DEVICE_LOST;
+    }
     /* A timeline signal can unblock an independent consumer immediately.
      * Keep preceding commands batched but require host acknowledgement for
      * the submit. Do not report success for a failed command or lost signal. */

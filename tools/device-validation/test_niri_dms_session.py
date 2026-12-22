@@ -14,6 +14,29 @@ import niri_dms_session as session
 
 
 class NestedDesktopTest(unittest.TestCase):
+    def test_driver_requires_completed_pixels_and_a_real_device(self):
+        ok = "probe renderer=bridge\nprobe clear=ok\nprobe texture=32\nprobe exit=ok"
+        gpu = "[uml-vk] device=integrated"
+        good = subprocess.CompletedProcess([], 0, ok, gpu)
+        with patch.object(session.sp, "run", return_value=good) as run:
+            session.check_pixels({}, Path(__file__))
+            self.assertEqual(run.call_args.kwargs["timeout"], 40)
+        for bad in [subprocess.CompletedProcess([], 0, ok, "[uml-vk] device=cpu"),
+                    subprocess.CompletedProcess([], 0, ok, gpu + "\n[uml-vk] descriptors=failed"),
+                    subprocess.CompletedProcess([], 2, ok, gpu),
+                    subprocess.CompletedProcess([], 0, "probe clear=ok", gpu)]:
+            with patch.object(session.sp, "run", return_value=bad), self.assertRaises(ValueError):
+                session.check_pixels({}, Path(__file__))
+        with patch.object(session.sp, "run", side_effect=subprocess.TimeoutExpired([], 40)):
+            with self.assertRaises(ValueError):
+                session.check_pixels({}, Path(__file__))
+
+    def test_descriptor_failure_blocks_even_a_ready_session(self):
+        trace = "[uml-vk] descriptors=failed"
+        self.assertEqual(session.failure_stage(trace), "descriptor update")
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            session.driver_status(trace, Path("."), True)
+
     def test_requires_both_nested_surfaces(self):
         foot = [{"app_id": session.APP}]
         bar = [{"namespace": "dms:bar"}]
