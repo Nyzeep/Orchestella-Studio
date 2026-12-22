@@ -729,9 +729,16 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
             (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
             (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
         return VK_SUCCESS;
-    case OP_UPDATE_DESC_SET_WITH_TEMPLATE:
+    case OP_UPDATE_DESC_SET_WITH_TEMPLATE: {
+        (void)rr_u64(&r); (void)rr_u64(&r); (void)rr_u64(&r);
+        uint32_t size = rr_u32(&r);
+        assert(size == sizeof(VkDescriptorBufferInfo));
+        VkDescriptorBufferInfo item;
+        rr_read(&r, &item, sizeof(item));
+        assert(!r.err && item.offset == 0u && item.range == 4096u);
         m->seen_update_tpl++;
         return VK_SUCCESS;
+    }
     case OP_DESTROY_DESC_UPDATE_TEMPLATE:
         m->seen_destroy_tpl++;
         return VK_SUCCESS;
@@ -1392,6 +1399,15 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     assert(mock.seen_update_tpl == 1u);
     fn_dtpl(dev, tpl, NULL);
     assert(mock.seen_destroy_tpl == 1u);
+    /* Mesa passes a pointer to its context. Only the addressed descriptor
+     * belongs on the wire. The final element is not followed by a stride. */
+    struct { uint8_t prefix[128]; VkDescriptorBufferInfo item; } sparse = {.item = dbi};
+    te.offset = sizeof(sparse.prefix);
+    te.stride = 512;
+    assert(fn_ctpl(dev, &tci, NULL, &tpl) == VK_SUCCESS);
+    fn_utpl(dev, (VkDescriptorSet)123u, tpl, &sparse);
+    fn_dtpl(dev, tpl, NULL);
+    assert(mock.seen_update_tpl == 2u);
 
     /* v2 command stream opcodes + PRESENT_SRC_KHR sanitization */
     PFN_vkCreateCommandPool fn_ccp = (PFN_vkCreateCommandPool)fn_gdpa(dev, "vkCreateCommandPool");
@@ -1794,9 +1810,14 @@ static void test_mapped_readback(MockHostState *mock, VkDevice dev, VkQueue queu
                               .pSemaphores = &sem, .pValues = &value};
     assert(wait(dev, &wi, 0) == VK_SUCCESS);
     assert(pixels[4] == 0xa5 && pixels[6] == 0x53);
+    /* The next GPU result is not in the shadow yet. Uploading a nearby
+     * uniform in the same page must leave that result untouched. */
+    mock->mem_store[11] = 0x91;
+    pixels[16] = 0x87;
     value = 5;
     assert(submit(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(mock->mem_store[3] == 0x82 && mock->mem_store[4] == 0xa5 && mock->mem_store[6] == 0x53);
+    assert(mock->mem_store[11] == 0x91 && mock->mem_store[16] == 0x87);
     /* Diagnostic reads must never turn an unfinished signal into success.
      * The mock accepts submit 5 while its completed counter stays at 4. */
     int logs[2], saved = dup(STDERR_FILENO);

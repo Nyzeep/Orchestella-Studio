@@ -6,7 +6,9 @@ Requires a compatible niri, DMS, foot, dbus-run-session and an existing Wayland
 desktop. Optional --prefix points to a trusted private usr tree on Debian arm64.
 Use --fit to request fullscreen via wlrctl when there was no prior niri window.
 Use --driver for Niri on the managed UML Vulkan bridge. The optional vulkaninfo
-tool also checks the physical device before launch.
+tool also checks the physical device before launch. Keep niri_gles_probe.py
+beside this script. --driver checks 32 texture frames before starting Niri.
+Use --driver --probe to stop after checking pixels.
 Add --qt-gl to try Zink in DMS too. Use --qt-gl alone for CPU rendering.
 For black Mesa wl_shm windows, --driver --readback ./libniri_shm.so uses
 full-frame GLES readback for the single Winit window. It adds a CPU copy.
@@ -35,7 +37,7 @@ RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"swapchain=(?:wayland|overlay|headless)|waiting=(?:fence|semaphore)|"
                      r"submit=(?:legacy|sync2) timeline=[01] result=-?[0-9]{1,11}|"
                      r"timeline target=[0-9]{1,20} current=[0-9]{1,20} count=[0-9]{1,10}|"
-                     r"wayland=(?:flat|mixed|failed))")
+                     r"descriptors=failed|wayland=(?:flat|mixed|failed))")
 CONFIG = """xwayland-satellite { off; }
 hotkey-overlay { skip-at-startup; }
 layout {
@@ -118,7 +120,32 @@ def monitor(stream, evidence):
                     evidence.append(line[:512])
 
 
+def check_pixels(env, probe):
+    """Require real, completed Zink texture reads before creating a nested shell."""
+    if not probe.is_file():
+        raise ValueError("Missing niri_gles_probe.py next to the launcher")
+    try:
+        result = sp.run([sys.executable, "-I", str(probe), "--driver"], env=env,
+                        capture_output=True, text=True, errors="replace", timeout=40)
+    except (OSError, sp.TimeoutExpired) as exc:
+        raise ValueError("The offscreen GLES test did not finish") from exc
+    receipts = set(result.stderr.splitlines())
+    output = set(result.stdout.splitlines())
+    if result.returncode or not {"probe renderer=bridge", "probe clear=ok",
+                                  "probe texture=32", "probe exit=ok"} <= output:
+        stage = next((line for line in output if re.fullmatch(
+            r"probe failed=(?:clear|texture frame=\d{1,2})(?: GL| mismatched_bytes=\d{1,7})?", line)), "")
+        raise ValueError("Offscreen GLES pixel test failed" + (f" ({stage})" if stage else ""))
+    if not receipts.intersection({"[uml-vk] device=integrated", "[uml-vk] device=discrete"}) or (
+            receipts.intersection({"[uml-vk] device=cpu", "[uml-vk] device=other",
+                                   "[uml-vk] descriptors=failed"})):
+        raise ValueError("The pixel test did not verify the requested physical GPU")
+    print("Offscreen GLES: clear and 32 texture frames verified.", flush=True)
+
+
 def failure_stage(trace):
+    if "[uml-vk] descriptors=failed" in trace:
+        return "descriptor update"
     if "[uml-vk] presenter=failed" in trace:
         return "GLES window readback"
     if "QueuePresent failed" in trace or "[uml-vk] wayland=failed" in trace:
@@ -135,6 +162,8 @@ def failure_stage(trace):
 
 
 def driver_status(trace, folder, qt_gl, require_device=False):
+    if "[uml-vk] descriptors=failed" in trace:
+        raise ValueError("The host rejected a descriptor update")
     renderer = niri_renderer(trace)
     if "[uml-vk] presenter=failed" in trace:
         raise ValueError("GLES window readback failed")
@@ -379,10 +408,13 @@ def main():
     parser.add_argument("--driver", action="store_true", help="try Niri on UML Zink with Wayland presentation")
     parser.add_argument("--icd", type=Path, help="trusted local libvulkan_orchestella.so for --driver only")
     parser.add_argument("--readback", type=Path, help="trusted single-window libniri_shm.so for --driver only")
+    parser.add_argument("--probe", action="store_true", help="verify hardware texture output without starting a desktop")
     parser.add_argument("--check", action="store_true", help="check setup and requested driver without rendering")
     args = parser.parse_args()
     if (args.icd or args.readback) and not args.driver:
         parser.error("--icd and --readback require --driver")
+    if args.probe and (args.check or not args.driver):
+        parser.error("--probe requires --driver and cannot be combined with --check")
     if not sys.platform.startswith("linux"):
         parser.error("Run this utility in a Linux Wayland session.")
     if os.geteuid() == 0:
@@ -420,6 +452,13 @@ def main():
         if args.check:
             print("Configuration accepted. Rendering has not been tested.")
             return 0
+        if args.driver:
+            try:
+                check_pixels(env, Path(__file__).resolve().with_name("niri_gles_probe.py"))
+            except ValueError as exc:
+                parser.error(f"{exc}. Use --qt-gl alone for a software session.")
+            if args.probe:
+                return 0
         fit = shutil.which("wlrctl", path=env["PATH"]) if args.fit else None
         if fit_target(env, fit) != []:
             fit = None
