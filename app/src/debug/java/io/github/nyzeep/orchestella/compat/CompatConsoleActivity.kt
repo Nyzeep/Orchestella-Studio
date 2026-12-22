@@ -476,7 +476,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                             "\nprojects 浏览手机目录、管理项目和模板（单文件 4 MiB，项目 8 MiB）" +
                             "\n用 wc -c 文件名 查看字节数，或用 cp 源文件 目标文件 复制。" +
                             "\nedit [文件] 编辑文本、.lua、.sh 或 .sql 脚本" +
-                            "\napps 查看 SQL、JSON、CRC32 和 gzip 用法" +
+                            "\napps 查看查询、压缩、编码与校验命令" +
+                            "\n试试 printf abc | base64 | unbase64 | wc -c" +
                             "\napps --check 检查动态库与运行限制" +
                             "\nwlview 打开 Wayland 示例 · vkview 打开 Vulkan 视图" +
                             "\nclear 清屏 · exit 关闭会话")

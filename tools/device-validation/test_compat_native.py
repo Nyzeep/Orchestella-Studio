@@ -41,6 +41,7 @@ class CompatSourceTest(unittest.TestCase):
     def test_new_native_sources_carry_the_project_license(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
         for name in ("compat_loader.c", "compat_sql.c", "compat_app.c", "compat_app.h", "compat_crc32.c",
+                     "compat_codec.c", "compat_sqlfuncs.c", "compat_sqlfuncs.h",
                      "compat_gzip.c", "compat_gzstream.c", "compat_gzstream.h", "compat_json.c", "wayland/wlshm.cpp"):
             with self.subTest(name=name):
                 self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later",
@@ -58,6 +59,10 @@ class CompatSourceTest(unittest.TestCase):
                 name + suffix for suffix in ("/", "/shell.c", "/sqlite3.c", "/sqlite3.h", "/sqlite3ext.h")
             ])
             self.assertIn(b"disclaims copyright", archive.read(name + "/sqlite3.c")[:2048])
+            shell = archive.read(name + "/shell.c")
+            for ext in (b"shathree", b"base64", b"decimal", b"regexp", b"series"):
+                start = shell.index(b"Begin ext/misc/" + ext + b".c ")
+                self.assertIn(b"disclaims copyright", shell[start:start + 512])
         self.assertIn(digest, (cpp / "sql.cmake").read_text(encoding="utf-8"))
 
     def test_pinned_source_archives(self):
@@ -90,6 +95,7 @@ class CompatDynamicElfTest(unittest.TestCase):
         first, second = Path(BIN_DIR), Path(REBUILD_DIR)
         self.assertFalse(first.samefile(second))
         for tool in ("compat", "wc", "lua", "wlshm", "musl", "sql", "sqlite", "json",
+                     "sqlfuncs", "query", "sha3sum", "base64", "unbase64",
                      "gzip", "gunzip", "gzstream", "zlib", "crc32"):
             name = f"liborchestella_{tool}.so"
             with self.subTest(tool=tool):
@@ -110,12 +116,17 @@ class CompatDynamicElfTest(unittest.TestCase):
                 ("json", "liborchestella_json.so", [
                     "liborchestella_sqlite.so", "liborchestella_gzstream.so", "libc.so"]),
                 ("sqlite", "liborchestella_sqlite.so", ["libc.so"]),
-                ("sql", "liborchestella_sql.so", ["liborchestella_sqlite.so", "libc.so"])):
+                ("sqlfuncs", "liborchestella_sqlfuncs.so", ["liborchestella_sqlite.so", "libc.so"]),
+                *((name, f"liborchestella_{name}.so", ["liborchestella_sqlfuncs.so", "libc.so"])
+                  for name in ("base64", "unbase64", "sha3sum")),
+                *((name, f"liborchestella_{name}.so", [
+                    "liborchestella_sqlfuncs.so", "liborchestella_sqlite.so", "libc.so"])
+                  for name in ("sql", "query"))):
             elf = (Path(BIN_DIR) / f"liborchestella_{name}.so").read_bytes()
             self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
             self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))
             entry, offset = struct.unpack_from("<QQ", elf, 24)
-            self.assertEqual(entry != 0, name not in {"sqlite", "zlib", "gzstream"})
+            self.assertEqual(entry != 0, name not in {"sqlite", "sqlfuncs", "zlib", "gzstream"})
             stride, count = struct.unpack_from("<HH", elf, 54)
             segments = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * stride) for i in range(count)]
             for segment in segments:
@@ -139,6 +150,7 @@ class CompatDynamicElfTest(unittest.TestCase):
                 self.assertIn(b"restricted-v1\n", elf)
             if name == "sql":
                 for notice in (b"www.sqlite.org/copyright.html", b"Public domain", b"Rich Felker",
+                               b"SQLite ext/misc", b"base64, shathree, decimal, regexp, series",
                                b"Arm Limited", b"Sun Microsystems", b"Permission is hereby granted",
                                b"zlib 1.3.1", b"Jean-loup Gailly and Mark Adler", b"Altered source versions"):
                     self.assertIn(notice, elf)

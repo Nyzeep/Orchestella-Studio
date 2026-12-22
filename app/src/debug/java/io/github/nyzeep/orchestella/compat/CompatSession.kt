@@ -116,15 +116,46 @@ class CompatSession(context: Context) : Closeable {
         val bytes = CompatProtocol.encode(command)
             ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
         val line = command.trim()
-        val token = LinuxRequest.command(line)
-        if (token == "apps" || LinuxApp.named(token) != null) {
+        val request = LinuxRequest.parse(if (line == "apps --license") "sql --license" else line, cwd)
+        if (LinuxRequest.command(line) == "apps" || request != null) {
             if (closed.get() || !child.isAlive) throw IOException("No active session")
-            return executeApp(child, line, startNs)
+            return executeApp(child, line, request, startNs)
         }
-        return exchange(child, bytes, startNs).text()
+        // The restricted interpreter owns quoting, expansion, file access
+        // and pipes. Service only typed callbacks on this command exchange.
+        return withWatchdog(5) {
+            val input = DataInputStream(child.inputStream)
+            val output = DataOutputStream(child.outputStream)
+            var usedApp = false
+            val reply = CompatProtocol.command(bytes, input, output, startNs) { tool, arg, data ->
+                usedApp = true
+                runStage(tool, arg, data)
+            }
+            cwd = reply.cwd
+            if (usedApp && reply.exitCode == 0 && !textData(reply.data)) {
+                CompatResult(1, "结果包含二进制数据。请用 > 新文件名 保存。", reply.elapsedUs, cwd)
+            } else reply.text()
+        }
     }
 
-    private fun executeApp(broker: Process, line: String, started: Long): CompatResult {
+    private fun runStage(tool: LinuxApp, argument: ByteArray, data: ByteArray): CompatProtocol.Reply {
+        fun error(code: Int, message: String) = CompatProtocol.Reply(code, message.toByteArray(), 0, cwd)
+        val directory = CompatLaunchPolicy.shell(app)?.parentFile
+            ?: return error(122, "无法确认随包应用的安装目录。")
+        val install = try {
+            CompatLinuxImages.inspect(directory, tool)
+        } catch (e: IOException) {
+            return error(122, "${e.message}。输入 apps --check 检查随包应用。")
+        }
+        if ((tool == LinuxApp.SQL && (data.isEmpty() || !textData(data))) ||
+            (tool == LinuxApp.QUERY && (!textData(argument) || !textData(data)))) {
+            return error(2, "SQL 查询需要 UTF-8 文本。")
+        }
+        val payload = if (tool == LinuxApp.QUERY) argument + 0.toByte() + data else data
+        return runTool(install.loader, tool, payload)
+    }
+
+    private fun executeApp(broker: Process, line: String, request: LinuxRequest?, started: Long): CompatResult {
         fun result(code: Int, text: String) = CompatResult(code, text, (System.nanoTime() - started) / 1000, cwd)
         fun file(path: String, data: ByteArray? = null) =
             exchange(broker, requireNotNull(LinuxRequest.frame(path, data)), started, framed = true)
@@ -154,8 +185,7 @@ class CompatSession(context: Context) : Closeable {
             }
             return result(if (failed) 1 else 0, "ARM64 Linux · 动态库、seccomp 与实际输出\n" + checks.joinToString("\n"))
         }
-        val request = LinuxRequest.parse(if (line == "apps --license") "sql --license" else line, cwd)
-            ?: return result(2, LinuxApp.help)
+        if (request == null) return result(2, LinuxApp.help)
         val installs = try {
             request.stages.map { CompatLinuxImages.inspect(directory, it) }
         } catch (error: IOException) {
@@ -332,8 +362,8 @@ internal object CompatProtocol {
 
     class Header(val code: Int, val cwd: String, val size: Int)
 
-    fun readHeader(input: DataInputStream, maxSuccessBytes: Int): Header {
-        if (input.readInt() != MAGIC) throw IOException("Unknown session protocol")
+    fun readHeader(input: DataInputStream, maxSuccessBytes: Int, magic: Int = input.readInt()): Header {
+        if (magic != MAGIC) throw IOException("Unknown session protocol")
         val code = input.readInt()
         val cwdSize = input.readInt()
         val size = input.readInt()
@@ -346,9 +376,42 @@ internal object CompatProtocol {
         return Header(code, cwd, size)
     }
 
-    fun readReply(input: DataInputStream, startNs: Long): Reply {
-        val header = readHeader(input, CompatFiles.LIMIT)
+    fun readReply(input: DataInputStream, startNs: Long, magic: Int = input.readInt()): Reply {
+        val header = readHeader(input, CompatFiles.LIMIT, magic)
         val bytes = ByteArray(header.size).also { input.readFully(it) }
         return Reply(header.code, bytes, (System.nanoTime() - startNs) / 1000, header.cwd)
+    }
+
+    /** OCT1 opts in to OCA1 requests. Never accepted during startup, editor or project traffic. */
+    fun command(
+        bytes: ByteArray,
+        input: DataInputStream,
+        output: DataOutputStream,
+        startNs: Long,
+        stage: (LinuxApp, ByteArray, ByteArray) -> Reply,
+    ): Reply {
+        output.writeInt(0x4f435431)
+        output.writeInt(bytes.size)
+        output.write(bytes)
+        output.flush()
+        while (true) {
+            val magic = input.readInt()
+            if (magic != 0x4f434131) return readReply(input, startNs, magic)
+            val id = input.readInt()
+            val arg = input.readInt()
+            val size = input.readInt()
+            if (id !in 1..32 || arg !in 0..4096 || size !in 0..CompatFiles.LIMIT)
+                throw IOException("Invalid application frame")
+            val tool = LinuxApp.named(ByteArray(id).also(input::readFully).toString(Charsets.US_ASCII))
+                ?: throw IOException("Unknown application")
+            if ((tool == LinuxApp.QUERY) != (arg > 0)) throw IOException("Invalid application argument")
+            val reply = stage(tool, ByteArray(arg).also(input::readFully), ByteArray(size).also(input::readFully))
+            if (reply.exitCode !in 0..255 || reply.data.size > CompatFiles.LIMIT)
+                throw IOException("Invalid application response")
+            output.writeInt(reply.exitCode)
+            output.writeInt(reply.data.size)
+            output.write(reply.data)
+            output.flush()
+        }
     }
 }

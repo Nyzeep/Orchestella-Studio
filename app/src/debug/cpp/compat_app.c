@@ -14,7 +14,13 @@ int main(void) {
     if (setitimer(ITIMER_REAL, &timer, NULL) < 0 ||
         write(1, TOOL_READY, sizeof TOOL_READY - 1) != sizeof TOOL_READY - 1)
         return ISOLATION_FAILURE;
+    // query receives one separately framed SQL argument, a NUL, then the
+    // full bounded stdin. No SQL is assembled from the data being queried.
+#ifdef COMPAT_QUERY
+    static unsigned char input[4096 + 1 + APP_LIMIT + 1];
+#else
     static unsigned char input[APP_LIMIT + 1];
+#endif
     size_t n = 0;
     while (n < sizeof input) {
         ssize_t part = read(0, input + n, sizeof input - n);
@@ -23,7 +29,7 @@ int main(void) {
         if (!part) break;
         n += part;
     }
-    if (n > APP_LIMIT) return 2;
+    if (n == sizeof input) return 2;
     int status = compat_run(input, n);
     return fflush(stdout) || ferror(stdout) ? 1 : status;
 }

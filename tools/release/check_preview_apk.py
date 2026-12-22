@@ -112,15 +112,18 @@ def check(archive):
     sql = archive.read(ABI + "liborchestella_sql.so")
     require(all(marker in sql for marker in (
         b"restricted-v1\n", b"liborchestella_sqlite.so", b"Public domain",
+        b"liborchestella_sqlfuncs.so", b"SQLite ext/misc",
         b"www.sqlite.org/copyright.html", b"Rich Felker",
         b"zlib 1.3.1", b"Jean-loup Gailly and Mark Adler", b"Altered source versions",
     )), "SQL_PAYLOAD")
     for name, imports in (
         ("gzip", ("gzstream",)), ("gunzip", ("gzstream",)), ("crc32", ("zlib",)),
         ("json", ("sqlite", "gzstream")), ("gzstream", ("zlib",)),
+        ("query", ("sqlfuncs", "sqlite")), ("sqlfuncs", ("sqlite",)),
+        ("base64", ("sqlfuncs",)), ("unbase64", ("sqlfuncs",)), ("sha3sum", ("sqlfuncs",)),
     ):
         image = archive.read(ABI + f"liborchestella_{name}.so")
-        require(name == "gzstream" or b"restricted-v1\n" in image, "LINUX_PAYLOAD")
+        require(name in ("gzstream", "sqlfuncs") or b"restricted-v1\n" in image, "LINUX_PAYLOAD")
         require(all(f"liborchestella_{lib}.so".encode() in image for lib in imports), "LINUX_PAYLOAD")
 
 

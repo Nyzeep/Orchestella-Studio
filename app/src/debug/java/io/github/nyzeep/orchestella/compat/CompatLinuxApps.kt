@@ -9,7 +9,11 @@ internal enum class LinuxApp(val command: String, val usage: String) {
     JSON("json", "json < data.json · 校验并排版，也可读 .gz"),
     CRC32("crc32", "crc32 < data.json · 计算文件校验值"),
     GZIP("gzip", "gzip < data.json > data.gz · 压缩"),
-    GUNZIP("gunzip", "gunzip < data.gz > copy.json · 解压");
+    GUNZIP("gunzip", "gunzip < data.gz > copy.json · 解压"),
+    BASE64("base64", "base64 < data.gz > data.b64 · 编码"),
+    UNBASE64("unbase64", "base64 -d < data.b64 | gunzip · 解码，也可用 unbase64"),
+    SHA3SUM("sha3sum", "sha3sum data.gz · 计算 SHA3-256"),
+    QUERY("query", "query 'select sum(value) from json_each(?1)' < numbers.json · ?1 是输入文本");
 
     /** Known inputs and exact outputs. No user data or workspace writes during diagnosis. */
     fun probe(): Pair<ByteArray, ByteArray> {
@@ -24,6 +28,11 @@ internal enum class LinuxApp(val command: String, val usage: String) {
             CRC32 -> "123456789".toByteArray() to "cbf43926\n".toByteArray()
             GZIP -> json to compressed
             GUNZIP -> compressed to json
+            BASE64 -> "abc".toByteArray() to "YWJj\n".toByteArray()
+            UNBASE64 -> "YQ==\n".toByteArray() to "a".toByteArray()
+            SHA3SUM -> "abc".toByteArray() to
+                "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532\n".toByteArray()
+            QUERY -> "select sum(value) from json_each(?1)\u0000[14,28]".toByteArray() to "42\n".toByteArray()
         }
     }
 
@@ -31,7 +40,9 @@ internal enum class LinuxApp(val command: String, val usage: String) {
         fun named(name: String) = entries.firstOrNull { it.command == name }
 
         val help: String get() = entries.joinToString("\n") { it.usage } +
-            "\n可串联最多 5 个随包应用，例如 gunzip < data.gz | json > pretty.json" +
+            "\n可与 Lua、文本筛选和 wc 串联，也可写进可信的 .sh 脚本。" +
+            "\n试试 printf abc | base64 | unbase64 | wc -c" +
+            "\nSQL 支持 regexp、decimal_sum、generate_series、base64 和 sha3。" +
             "\n文件限 /home、/tmp，每步输入和输出各 64 KiB，只能新建文件。" +
             "\napps --check 试运行并检查依赖 · apps --license 查看许可"
     }
@@ -48,11 +59,12 @@ internal class LinuxRequest private constructor(
 
         fun parse(line: String, cwd: String): LinuxRequest? {
             val first = LinuxApp.named(command(line)) ?: return null
+            if (first == LinuxApp.QUERY) return null // Needs the shell's quoted argument.
             val args = line.drop(first.command.length).trimStart()
             // Inline SQL and JSON can contain comparisons, pipes and quotes.
             // Only an explicit leading '<' starts the file/pipeline grammar.
             if (!args.startsWith('<')) {
-                if (first == LinuxApp.GZIP || first == LinuxApp.GUNZIP) return null
+                if (first != LinuxApp.SQL && first != LinuxApp.JSON && first != LinuxApp.CRC32) return null
                 val text = when {
                     args.isNotEmpty() -> args
                     first == LinuxApp.SQL -> "select 'SQLite ' || sqlite_version(), 6*7"
@@ -67,6 +79,7 @@ internal class LinuxRequest private constructor(
             val input = CompatScript.resolvePath(stages.first(), cwd) ?: return null
             val output = if (parts.size == 2) CompatScript.resolvePath(parts.last(), cwd) ?: return null else null
             val tools = listOf(first) + stages.drop(1).map { LinuxApp.named(it.trim()) ?: return null }
+            if (LinuxApp.QUERY in tools) return null
             if (input == output || (tools.last() == LinuxApp.GZIP && output == null)) return null
             return LinuxRequest(tools, input = input, output = output)
         }

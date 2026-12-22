@@ -19,6 +19,7 @@
 #define LOADER "/lib/liborchestella_musl.so"
 #define APP "/lib/liborchestella_sql.so"
 #define SQLITE "/lib/liborchestella_sqlite.so"
+#define SQLFUNCS "/lib/liborchestella_sqlfuncs.so"
 #define ZLIB "/lib/liborchestella_zlib.so"
 #define GZSTREAM "/lib/liborchestella_gzstream.so"
 #define READY "restricted-v1\n"
@@ -49,7 +50,8 @@ static void launch(enum scenario test, const char *tool) {
 
 // Inspect the waiting worker from the test parent. It has no permission
 // to open procfs itself. None of this evidence depends on SQL output.
-enum { USE_SQLITE = 1, USE_ZLIB = 2, USE_GZSTREAM = 4, COMPRESSION = USE_ZLIB | USE_GZSTREAM };
+enum { USE_SQLITE = 1, USE_ZLIB = 2, USE_GZSTREAM = 4, USE_SQLFUNCS = 8,
+       COMPRESSION = USE_ZLIB | USE_GZSTREAM, FUNCTIONS = USE_SQLITE | USE_SQLFUNCS };
 
 static int restricted_and_mapped(pid_t child, const char *tool, unsigned expected) {
     char path[64], line[512], image[96];
@@ -72,6 +74,7 @@ static int restricted_and_mapped(pid_t child, const char *tool, unsigned expecte
         if (strstr(line, image)) app = 1;
         else if (strstr(line, LOADER "\n")) loader = 1;
         else if (strstr(line, SQLITE "\n")) mapped |= USE_SQLITE;
+        else if (strstr(line, SQLFUNCS "\n")) mapped |= USE_SQLFUNCS;
         else if (strstr(line, ZLIB "\n")) mapped |= USE_ZLIB;
         else if (strstr(line, GZSTREAM "\n")) mapped |= USE_GZSTREAM;
         else if (strchr(line, '/')) { fclose(file); return 0; }
@@ -80,9 +83,9 @@ static int restricted_and_mapped(pid_t child, const char *tool, unsigned expecte
     return app && loader && mapped == expected && restricted && filtered;
 }
 
-static int check_tool(enum scenario test, const char *tool, unsigned deps,
-                      const void *data, size_t length, int exit_code,
-                      const void *expected, size_t expected_size) {
+static int exercise(enum scenario test, const char *tool, unsigned deps,
+                    const void *data, size_t length, int exit_code,
+                    const void *expected, size_t expected_size, FILE *forward) {
     static unsigned step;
     ++step;
     int input[2], output[2], status;
@@ -112,14 +115,51 @@ static int check_tool(enum scenario test, const char *tool, unsigned deps,
     close(output[0]);
     if (waitpid(child, &status, 0) != child) return 0;
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    if (forward && ok && !n && code >= 0 && code <= 2 && size <= 65536) {
+        uint32_t result[] = {htonl(code), htonl(size)};
+        return fwrite(result, sizeof result, 1, forward) && fwrite(reply, 1, size, forward) == size &&
+               !fflush(forward);
+    }
     if (ok && !n && code == exit_code && size == expected_size && !memcmp(reply, expected, size))
         return 1;
     printf("%s case %u failed: status=%d, handshake=%d, bytes=%zu\n", tool, step, status, ok, size);
     return 0;
 }
 
+static int check_tool(enum scenario test, const char *tool, unsigned deps,
+                      const void *data, size_t length, int exit_code,
+                      const void *expected, size_t expected_size) {
+    return exercise(test, tool, deps, data, length, exit_code, expected, expected_size, NULL);
+}
+
 static int run(enum scenario test, const char *sql, int exit_code, const char *expected) {
-    return check_tool(test, "sql", USE_SQLITE, sql, sql ? strlen(sql) : 0, exit_code, expected, strlen(expected));
+    return check_tool(test, "sql", FUNCTIONS, sql, sql ? strlen(sql) : 0, exit_code, expected, strlen(expected));
+}
+
+static int check_functions(void) {
+    const char digest[] = "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532\n";
+    const char sum[] = "select sum(value) from json_each(?1)\0[14,28]";
+    const char literal[] = "select ?1\0'; drop table users; --";
+    const char bad[] = "select ?1; select 2\0xyz";
+    const char reject[] = "query: expected one read-only statement with ?1\n";
+    const char invalid[] = "unbase64: invalid input\n";
+    const char full[] = "base64: output exceeds 64 KiB\n";
+    static unsigned char bytes[65536];
+    if (!check_tool(NORMAL, "base64", FUNCTIONS, "\0\xff", 2, 0, "AP8=\n", 5) ||
+        !check_tool(NORMAL, "base64", FUNCTIONS, bytes, sizeof bytes, 1, full, sizeof full - 1) ||
+        !check_tool(NORMAL, "unbase64", FUNCTIONS, "A P8=\r\n", 7, 0, "\0\xff", 2) ||
+        !check_tool(NORMAL, "unbase64", FUNCTIONS, "AB==", 4, 1, invalid, sizeof invalid - 1) ||
+        !check_tool(NORMAL, "unbase64", FUNCTIONS, "YQ==x", 5, 1, invalid, sizeof invalid - 1) ||
+        !check_tool(NORMAL, "sha3sum", FUNCTIONS, "abc", 3, 0, digest, sizeof digest - 1) ||
+        !check_tool(NORMAL, "query", FUNCTIONS, sum, sizeof sum - 1, 0, "42\n", 3) ||
+        !check_tool(NORMAL, "query", FUNCTIONS, bad, sizeof bad - 1, 1, reject, sizeof reject - 1) ||
+        !check_tool(NORMAL, "query", FUNCTIONS, literal, sizeof literal - 1, 0,
+                    "'; drop table users; --\n", strlen("'; drop table users; --\n"))) return 0;
+    return run(NORMAL, "select sum(value) from generate_series(1,9)", 0, "45\n") &&
+           run(NORMAL, "select decimal_add('0.1','0.2'), 'abc' regexp '^a', hex(base64('AP8='))",
+               0, "0.3|1|00FF\n") &&
+           run(NORMAL, "select lower(hex(sha3('abc')))", 0, digest) &&
+           run(NORMAL, "select sha3_query('select 1')", 1, "sql: no such function: sha3_query\n");
 }
 
 // Exercise concatenated streams, trailer verification and the input/output
@@ -149,6 +189,34 @@ static int check_limits(void) {
            check_tool(NORMAL, "crc32", USE_ZLIB, binary, sizeof binary, 2, "", 0) &&
            check_tool(NORMAL, "crc32", USE_ZLIB, "", 0, 0, "00000000\n", 9) &&
            check_tool(NORMAL, "gunzip", COMPRESSION, joined, n, 0, binary, 32768);
+}
+
+// Act as the terminal parent, forwarding raw bytes to real, separately
+// restricted workers. The test has no shell interpreter of its own.
+static int command(FILE *in, FILE *out, const char *line, int status, const char *expect) {
+    uint32_t request[] = {htonl(0x4f435431), htonl(strlen(line))};
+    if (!fwrite(request, sizeof request, 1, in) || fputs(line, in) < 0 || fflush(in)) return 0;
+    for (int i = 0; i <= 8; ++i) {
+        uint32_t fields[4];
+        char name[33] = {0}, payload[4096 + 1 + 65536];
+        if (!fread(fields, sizeof fields, 1, out)) return 0;
+        unsigned tag = ntohl(fields[0]), id = ntohl(fields[1]);
+        unsigned arg = ntohl(fields[2]), size = ntohl(fields[3]);
+        if (size > 65536) return 0;
+        if (tag == 0x4f435331) {
+            if (arg != 5 || !fread(name, 5, 1, out) || strcmp(name, "/home") ||
+                fread(payload, 1, size, out) != size) return 0;
+            if (id == (unsigned)status && size == strlen(expect) && !memcmp(payload, expect, size)) return 1;
+            printf("Command failed: %s, status=%u, size=%u\n", line, id, size);
+            return 0;
+        }
+        if (tag != 0x4f434131 || !id || id >= sizeof name || arg > 4096 ||
+            !fread(name, id, 1, out) || fread(payload, 1, arg, out) != arg) return 0;
+        if (arg) payload[arg++] = 0;
+        if (fread(payload + arg, 1, size, out) != size ||
+            !exercise(NORMAL, name, FUNCTIONS, payload, arg + size, -1, "", 0, in)) return 0;
+    }
+    return 0;
 }
 
 // Use the actual restricted broker with a private, non-root workspace.
@@ -190,6 +258,16 @@ static int check_files(void) {
         if (n > sizeof bytes || (n && !fread(bytes, n, 1, out))) return 0;
         if (i == 5 && (n != sizeof data || memcmp(bytes, data, n))) return 0;
     }
+    if (!command(in, out, "printf abc | base64 | unbase64 | wc -c", 0, "3\n") ||
+        !command(in, out, "echo '[14,28]' | query 'select sum(value) from json_each(?1)'", 0, "42\n") ||
+        !command(in, out, "echo 'base64 -d < \"$1\" | lua -e \"print(input():upper())\"' > convert.sh", 0, "") ||
+        !command(in, out, "printf abc | base64 > input", 0, "") ||
+        !command(in, out, "printf xyz | base64 > input", 1, "File exists") ||
+        !command(in, out, "sh convert.sh input", 0, "ABC\n") ||
+        !command(in, out, "echo ABC! | unbase64 > missing", 1, "unbase64: invalid input\n") ||
+        !command(in, out, "cat missing", 1, "No such file or directory") ||
+        !command(in, out, "base64 < /etc/os-release", 1, "Path refused") ||
+        !command(in, out, "pwd", 0, "/home")) return 0;
     fclose(in); fclose(out);
     return waitpid(child, &status, 0) == child && status == 0;
 }
@@ -205,6 +283,7 @@ static int check(void) {
         return 0;
     }
     if (!check_files()) { puts("broker file exchange failed"); return 0; }
+    if (!check_functions()) { puts("SQLite functions failed"); return 0; }
     if (!check_limits()) { puts("stream limits failed"); return 0; }
     if (!check_tool(NORMAL, "crc32", USE_ZLIB, "123456789", 9, 0, "cbf43926\n", 9)) return 0;
     // Python zlib.compress(b'{"x":1}', level=6, wbits=31) on Linux.
@@ -213,7 +292,7 @@ static int check(void) {
     const char pretty[] = "{\n  \"x\": 1\n}\n";
     const char malformed[] = "gunzip: invalid gzip stream\n";
     const char invalid_json[] = "json: invalid document\n";
-    const char *tools[] = {"json", "gzip", "gunzip", "crc32"};
+    const char *tools[] = {"json", "gzip", "gunzip", "crc32", "sha3sum", "query", "base64", "unbase64"};
     for (size_t i = 0; i < sizeof tools / sizeof tools[0]; ++i) {
         if (!check_tool(DENY_FILTER, tools[i], 0, NULL, 0, 122, "", 0) ||
             !check_tool(INJECT_ENV, tools[i], 0, NULL, 0, 122, "", 0)) return 0;
@@ -240,7 +319,11 @@ static int check(void) {
         !check_tool(MISSING_IMAGE, APP, 0, NULL, 0, 122, "", 0)) return 0;
     // Only modify the disposable initramfs. A missing DSO must be fatal
     // even when another copy is available in the working directory.
-    return !chdir("/") && !rename(ZLIB, "/liborchestella_zlib.so") &&
+    return !chdir("/") && !rename(SQLFUNCS, "/liborchestella_sqlfuncs.so") &&
+           check_tool(MISSING_IMAGE, "base64", 0, NULL, 0, 127, "", 0) &&
+           check_tool(NORMAL, "crc32", USE_ZLIB, "", 0, 0, "00000000\n", 9) &&
+           !rename("/liborchestella_sqlfuncs.so", SQLFUNCS) &&
+           !rename(ZLIB, "/liborchestella_zlib.so") &&
            check_tool(MISSING_IMAGE, "json", 0, NULL, 0, 127, "", 0) &&
            run(NORMAL, "select 42", 0, "42\n") &&
            !rename("/liborchestella_zlib.so", ZLIB) &&
