@@ -529,6 +529,31 @@ class DesktopActivityHudLayoutTest {
         } finally { ExecutionSessionRegistry.unregister(id, s); s.close() }
     }
 
+    @Test
+    @Config(qualifiers = "zh-rCN-w800dp-h360dp-land-mdpi")
+    fun openingHostMenuDismissesGuestKeyboardAndNeverTogglesItBackOn() {
+        val id = "desktop-menu-ime"
+        val session = TestDesktopSession(umlDisplayMatrix()).apply { activeChannel = RecordingChannel() }
+        ExecutionSessionRegistry.register(id, session)
+        try {
+            Robolectric.buildActivity(DesktopActivity::class.java, desktopIntent(id)).setup().use { ctrl ->
+                val host = ctrl.get()
+                val ime = host.getSystemService(android.view.inputmethod.InputMethodManager::class.java)!!
+                val input = shadowOf(ime)
+                ime.showSoftInput(host.window.decorView, 0)
+                assertTrue(input.isSoftInputVisible)
+                repeat(2) {
+                    host.chooseDesktopAction("窗口快捷键", arrayOf("切换窗口")) {}
+                    shadowOf(Looper.getMainLooper()).idle()
+                    assertFalse(input.isSoftInputVisible)
+                }
+            }
+        } finally {
+            ExecutionSessionRegistry.unregister(id, session)
+            session.close()
+        }
+    }
+
     @Test fun deliveredKeysSettleOnceOnTerminalOverlayAndNativeWindowHandoff() {
         val id = "desktop-window-keys"
         val s = TestDesktopSession(umlDisplayMatrix())
