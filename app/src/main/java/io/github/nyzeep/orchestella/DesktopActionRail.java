@@ -40,7 +40,6 @@ final class DesktopActionRail extends LinearLayout {
         gutter = dp(3);
         setOrientation(VERTICAL);
         setBaselineAligned(false);
-        setPadding(0, 0, 0, gutter);
         setWillNotDraw(false);
         ThemeApplier.setRole(this, ThemeApplier.Role.PRESERVE);
         material(useSolid);
@@ -82,6 +81,13 @@ final class DesktopActionRail extends LinearLayout {
         item.setOnFocusChangeListener((v, focus) -> { if (focus) focusItem(v); });
         int height = Math.max(dp(48), item.getLineHeight() * 2 + dp(8));
         item.setLayoutParams(new LayoutParams(LayoutParams.MATCH_PARENT, height));
+    }
+
+    int viewportHeight(int available) {
+        if (getChildCount() == 0) return available;
+        int row = getChildAt(0).getLayoutParams().height;
+        if (row <= 0 || available < row) return available;
+        return Math.min(getChildCount(), available / row) * row;
     }
 
     private int dp(int value) {
