@@ -7,6 +7,29 @@ import org.junit.Test
 
 class LocalEditorReentryTest {
     @Test
+    fun aReadyLabelAloneOrAnotherServiceGenerationCannotAuthorizeTheEditor() {
+        val generation = "a".repeat(32)
+        val json = """{"version":1,"profile":"code-server","state":"ready","installed":true,"generation":"$generation","health":"authenticated-http","authenticationConfigured":true,"exposed":true}"""
+        val valid = LocalEditorReadiness.parse(json)
+        assertTrue(LocalEditorReadiness.ready(valid, generation))
+        assertFalse(LocalEditorReadiness.ready(valid, "b".repeat(32)))
+        assertFalse(LocalEditorReadiness.ready(LocalEditorReadiness.parse(json.replace("authenticated-http", "unverified"))))
+        assertFalse(LocalEditorReadiness.ready(LocalEditorReadiness.parse(json.replace("code-server", "desktop-labwc"))))
+        assertFalse(LocalEditorReadiness.ready(LocalEditorReadiness.parse(json.replace("exposed\":true", "exposed\":false")), generation))
+        assertFalse(LocalEditorReadiness.ready(LocalEditorReadiness.parse(null)))
+    }
+
+    @Test
+    fun routeAndAdviceDistinguishMissingStoppedAndUnsupportedEditors() {
+        val installed = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"installed","installed":true}""")
+        val missing = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"planned"}""")
+        assertTrue(LocalEditorReadiness.guidance(installed, true).contains("尚未启动"))
+        assertTrue(LocalEditorReadiness.guidance(missing, true).contains("尚未安装"))
+        assertTrue(LocalEditorReadiness.guidance(installed, false).contains("不支持原生编辑器转发"))
+        assertFalse(LocalEditorReadiness.guidance(installed, false).contains("「功能」"))
+    }
+
+    @Test
     fun selectingAnotherInstanceRetiresItsOldScopeBeforeRecreation() {
         val events = mutableListOf<String>()
         var oldScopeAllowed = true

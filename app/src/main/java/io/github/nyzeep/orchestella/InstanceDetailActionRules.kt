@@ -2,7 +2,8 @@ package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.BridgeControl
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule
-import io.github.nyzeep.orchestella.runtime.contract.Protocol
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import java.io.IOException
 
@@ -29,23 +30,15 @@ internal object InstanceDetailActionRules {
         }
     }
 
-    fun sshRule(rules: List<PortForwardingRule>): PortForwardingRule? = rules
-        .filter { it.protocol() == Protocol.TCP && it.guestPort() == 22 }
-        .minWithOrNull(compareBy<PortForwardingRule> {
-            when (it.bindAddress()) {
-                PortForwardingRule.LOOPBACK_ADDRESS -> 0
-                PortForwardingRule.LAN_EXPOSED_ADDRESS -> 1
-                else -> 2
-            }
-        }.thenBy { it.hostPort() }.thenBy { it.id() })
-
-    fun sshHost(rule: PortForwardingRule): String =
-        if (rule.bindAddress() == PortForwardingRule.LAN_EXPOSED_ADDRESS)
-            PortForwardingRule.LOOPBACK_ADDRESS else rule.bindAddress()
-
-    fun sshCommand(user: String, rules: List<PortForwardingRule>): String? {
+    // Rendering details must never open sockets. A LAN template has no phone loopback endpoint.
+    fun sshCommand(
+        user: String, rules: List<PortForwardingRule>,
+        strategy: FullLinuxContract.ExecutionStrategy? = null, engine: PortForwardingEngine.Live? = null,
+    ): String? {
         if (!user.matches(Regex("[a-z_][a-z0-9_-]{1,15}"))) return null
-        val rule = sshRule(rules) ?: return null
-        return "ssh -p ${rule.hostPort()} $user@${sshHost(rule)}"
+        val rule = if (strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+            LocalSshCheck.select(rules, engine)
+        } else rules.filter(LocalSshCheck::local).minByOrNull { it.hostPort() }
+        return rule?.let { "ssh -p ${it.hostPort()} $user@${it.bindAddress()}" }
     }
 }

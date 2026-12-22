@@ -50,6 +50,7 @@ final class LanForwardingScope {
     }
 
     private static final class Grant {
+        final Object leaseOwner = new Object();
         final Link link;
         final LanBinding binding;
         volatile boolean revoked;
@@ -95,7 +96,7 @@ final class LanForwardingScope {
                 revoke(grant);
                 throw new IOException("网络已变化，请重新确认局域网转发");
             }
-            ServerLeaseRegistry.getInstance().registerLanForwarding(rule.id(), instanceId);
+            ServerLeaseRegistry.getInstance().registerLanForwarding(rule.id(), instanceId, grant.leaseOwner);
         } finally {
             if (active.isEmpty()) close();
         }
@@ -131,6 +132,7 @@ final class LanForwardingScope {
     private void invalidate(Grant grant) {
         // Stop admitting peers immediately. Unbinding can wait for a guest
         // handshake or gateway response, so keep it off Android's callback thread.
+        if (grant.revoked) return;
         grant.revoked = true;
         CLEANUP.execute(() -> {
             synchronized (engineLock) {
@@ -152,7 +154,9 @@ final class LanForwardingScope {
     }
 
     void remove(String id) {
-        if (active.remove(id) != null) ServerLeaseRegistry.getInstance().unregisterLanForwarding(id);
+        if (active.remove(id) != null) {
+            ServerLeaseRegistry.getInstance().unregisterLanForwarding(id, instanceId, current.leaseOwner);
+        }
         if (active.isEmpty()) close();
     }
 
@@ -160,8 +164,9 @@ final class LanForwardingScope {
         if (current == null) return;
         current.revoked = true;
         AutoCloseable observer = current.observer;
+        Object owner = current.leaseOwner;
         current = null;
-        for (String id : active.keySet()) ServerLeaseRegistry.getInstance().unregisterLanForwarding(id);
+        for (String id : active.keySet()) ServerLeaseRegistry.getInstance().unregisterLanForwarding(id, instanceId, owner);
         active.clear();
         if (observer != null) {
             try { observer.close(); } catch (Exception ignored) { /* Already revoked. */ }

@@ -47,6 +47,55 @@ final class W04ServerForwarding {
 
     private W04ServerForwarding() {}
 
+    static void verifySsh(UmlInstanceLauncher.Session session, W04GuestShell shell, JSONObject result)
+            throws Exception {
+        // Observe the editor independently. A service receipt cannot prove WebView connectivity.
+        result.put("editor", "unknown").put("editor_transport", "unsupported");
+        try {
+            var response = session.bridgeClient().feature("STATUS", "code-server");
+            if (response.accepted()) {
+                var state = io.github.nyzeep.orchestella.runtime.instance.features.GuestFeatureStatus
+                        .parse(response.payload());
+                if ("code-server".equals(state.profile())) {
+                    result.put("editor", state.state()).put("editor_authenticated", state.authenticationConfigured());
+                }
+            }
+        } catch (IllegalArgumentException | IOException unavailable) {
+            // No managed editor on this disk. Do not bootstrap, start or expose it.
+        }
+        var installed = shell.run("test -x /usr/sbin/sshd", 5000);
+        result.put("sshd_installed", installed.completed() && installed.exitCode() == 0);
+        var active = shell.run("timeout 4 systemctl is-active --quiet ssh.service", 6000);
+        result.put("ssh_unit_active", active.completed() && active.exitCode() == 0);
+        var engine = session.portForwardingEngine();
+        if (!(engine instanceof UmlPasstNetwork network) || !network.awaitReady(15_000L)) {
+            throw new W04ServiceContinuity.Failure("server_relay_not_ready");
+        }
+        result.put("relay_ready", true);
+        InetAddress local = InetAddress.getByName(PortForwardingRule.LOOPBACK_ADDRESS);
+        PortForwardingRule rule;
+        try (ServerSocket candidate = new ServerSocket(0, 1, local)) {
+            rule = PortForwardingRule.defaultRule("qa-ssh-" + UUID.randomUUID(), Protocol.TCP,
+                    candidate.getLocalPort(), 22);
+        }
+        engine.addRule(rule);
+        try {
+            result.put("loopback_bound", LocalSshCheck.listening(engine, rule));
+            result.put("openssh_banner", LocalSshCheck.openSshBanner(engine, rule));
+        } finally {
+            engine.removeRule(rule);
+        }
+        try (ServerSocket released = new ServerSocket()) {
+            released.setReuseAddress(true);
+            released.bind(new InetSocketAddress(local, rule.hostPort()));
+            result.put("revoked", !engine.isApplied(rule));
+        }
+        if (!result.getBoolean("openssh_banner")) {
+            throw new W04ServiceContinuity.Failure(result.getBoolean("sshd_installed")
+                    ? "guest_openssh_not_responding" : "guest_openssh_missing");
+        }
+    }
+
     /** Only upgrade recognized, unmodified copies on a disposable W04 Debian disk. */
     static boolean refreshLegacyRelay(W04GuestShell shell) throws Exception {
         boolean setup = refreshScript(shell, "/usr/lib/orchestella/setup-creds.sh",

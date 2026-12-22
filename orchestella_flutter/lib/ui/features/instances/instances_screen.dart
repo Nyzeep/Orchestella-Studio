@@ -370,7 +370,8 @@ class _InstancesScreenState extends State<InstancesScreen> {
     // breathing rim on screen (prefer active instance if running, else first running).
     String? glowingRunningId;
     for (final item in filtered) {
-      if (item.status == InstanceStatus.running) {
+      if (item.status == InstanceStatus.running ||
+          item.status == InstanceStatus.preparing) {
         if (item.id == activeId) {
           glowingRunningId = item.id;
           break;
@@ -541,10 +542,10 @@ class _InstancesScreenState extends State<InstancesScreen> {
               final res = await vm.startInstanceById(item.id);
               if (mounted) {
                 setState(() {
-                  _bannerMessage = res.message;
                   _bannerIsError =
                       res.status == CommandStatus.failed ||
                       res.status == CommandStatus.rejected;
+                  _bannerMessage = _bannerIsError ? res.message : null;
                 });
               }
             } else {
@@ -556,10 +557,10 @@ class _InstancesScreenState extends State<InstancesScreen> {
                   final res = await vm.stopInstanceById(item.id);
                   if (mounted) {
                     setState(() {
-                      _bannerMessage = res.message;
                       _bannerIsError =
                           res.status == CommandStatus.failed ||
                           res.status == CommandStatus.rejected;
+                      _bannerMessage = _bannerIsError ? res.message : null;
                     });
                   }
                 }
@@ -680,6 +681,8 @@ class _InstanceListCard extends StatelessWidget {
         : OrchestellaIconAssets.icSymTune;
 
     final card = OpticalSurfaceCard(
+      // The catalog remains a lazy list. Its selected row shares the rim
+      // and a lightweight material; never capture a separate texture per row.
       flat: true,
       emphasized: isActive,
       backgroundColor: isActive
@@ -828,9 +831,11 @@ class _InstanceListCard extends StatelessWidget {
     if (!showRunningGlow) return card;
     return OpticalBreathingRim(
       isRunning: true,
-      reduceMotion: reduceMotion,
-      borderRadius: theme.cornerRadius,
-      accentColor: theme.statusRunning,
+      reduceMotion: reduceMotion || OpticalTheme.motionOff(context),
+      borderRadius: theme.cardCornerRadius,
+      accentColor: instance.status == InstanceStatus.preparing
+          ? theme.signal
+          : theme.statusRunning,
       staticBorderColor: theme.rimBorder,
       child: card,
     );

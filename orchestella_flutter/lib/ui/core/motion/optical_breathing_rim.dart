@@ -2,8 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-/// Restrained low-amplitude breathing rim strictly bound to a real running,
-/// selected instance. Lives in an isolated [RepaintBoundary] so ticking never
+/// A single moving spectral highlight for the selected starting or running instance. Lives in an isolated [RepaintBoundary] so ticking never
 /// rebuilds or repaints the rest of the workstation.
 ///
 /// Immediately halts ticking when:
@@ -39,9 +38,9 @@ class OpticalBreathingRim extends StatefulWidget {
 class OpticalBreathingRimState extends State<OpticalBreathingRim>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _controller;
-  // Quantize the slow 3.2s breathing cosine to 1% alpha steps so idle running
-  // sessions repaint ~20 times/sec instead of forcing 120Hz glass atlas passes.
-  final ValueNotifier<double> _wave = ValueNotifier<double>(0.24);
+  // Advance the narrow band at 24 steps/s regardless of device refresh rate.
+  // Only the border repaints. The glass content stays in its own layer.
+  final ValueNotifier<double> _wave = ValueNotifier<double>(0);
   bool _appResumed = true;
   int _paintNotifications = 0;
 
@@ -50,10 +49,7 @@ class OpticalBreathingRimState extends State<OpticalBreathingRim>
   @visibleForTesting
   int get debugPaintNotificationCount => _paintNotifications;
 
-  double _quantizedWave(double progress) {
-    final raw = 0.24 + 0.32 * (0.5 - 0.5 * math.cos(progress * math.pi * 2));
-    return (raw * 100.0).round() / 100.0;
-  }
+  double _quantizedWave(double progress) => (progress * 120).floor() / 120;
 
   void _syncWave() {
     final next = _quantizedWave(_controller.value);
@@ -69,7 +65,7 @@ class OpticalBreathingRimState extends State<OpticalBreathingRim>
     WidgetsBinding.instance.addObserver(this);
     _controller = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 3200),
+      duration: const Duration(milliseconds: 5000),
     )..addListener(_syncWave);
   }
 
@@ -101,6 +97,7 @@ class OpticalBreathingRimState extends State<OpticalBreathingRim>
         widget.isVisible &&
         !widget.reduceMotion &&
         !systemDisable &&
+        TickerMode.valuesOf(context).enabled &&
         _appResumed;
     if (shouldAnimate) {
       if (!_controller.isAnimating) {
@@ -187,43 +184,39 @@ class _BreathingRimPainter extends CustomPainter {
       return;
     }
 
-    // Restrained breathing curve: 0.24 .. 0.56 opacity, never full-card strobe.
-    final alpha = reduceMotion ? 0.42 : wave.value;
-
-    final rimPaint = Paint()
+    if (size.isEmpty) return;
+    final base = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4
-      ..shader = LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          accentColor.withValues(alpha: alpha),
-          accentColor.withValues(alpha: alpha * 0.35),
-          staticBorderColor,
-        ],
-      ).createShader(rect);
-    canvas.drawRRect(rrect, rimPaint);
+      ..strokeWidth = 1.2
+      ..color = Color.lerp(staticBorderColor, accentColor, .38)!;
+    canvas.drawRRect(rrect, base);
+    if (reduceMotion) return;
 
-    // Subtle top edge optical catchlight (1.5px).
-    final topCatch = Paint()
+    // A continuous sweep around the complete rounded rectangle, without
+    // brightness pulses or a blurred backdrop on every animation tick.
+    final glow = SweepGradient(
+      transform: GradientRotation(wave.value * 2 * math.pi),
+      colors: [
+        accentColor.withValues(alpha: 0),
+        accentColor.withValues(alpha: .7),
+        const Color(0xff70e8ef),
+        const Color(0xff95adff),
+        const Color(0xffe0bcff),
+        const Color(0xffffa5ce),
+        const Color(0xffffd294),
+        accentColor.withValues(alpha: 0),
+      ],
+      stops: const [0, .12, .21, .32, .39, .46, .54, .68],
+    ).createShader(rect);
+    final light = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5
-      ..strokeCap = StrokeCap.round
-      ..shader =
-          LinearGradient(
-            colors: [
-              accentColor.withValues(alpha: 0.0),
-              accentColor.withValues(alpha: (alpha + 0.18).clamp(0.0, 0.78)),
-              accentColor.withValues(alpha: 0.0),
-            ],
-          ).createShader(
-            Rect.fromLTWH(borderRadius, 0, size.width - borderRadius * 2, 2),
-          );
-    canvas.drawLine(
-      Offset(borderRadius + 6, 1.0),
-      Offset(math.max(borderRadius + 6, size.width - borderRadius - 6), 1.0),
-      topCatch,
-    );
+      ..shader = glow;
+    for (final (width, alpha) in const [(8.0, .08), (4.0, .15), (1.85, .98)]) {
+      light
+        ..strokeWidth = width
+        ..color = Color.fromRGBO(255, 255, 255, alpha);
+      canvas.drawRRect(rrect.deflate(.4), light);
+    }
   }
 
   @override
