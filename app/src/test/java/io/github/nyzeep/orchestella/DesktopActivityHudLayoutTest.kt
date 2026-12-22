@@ -222,6 +222,10 @@ class DesktopActivityHudLayoutTest {
                     val rail = (dock.getChildAt(3) as android.widget.ScrollView).getChildAt(0) as DesktopActionRail
                     assertTrue(rail.childCount >= 6)
                     val expected = rail.getChildAt(0).height
+                    val viewport = dock.getChildAt(3)
+                    assertEquals(0, viewport.height % expected)
+                    assertEquals(expected * 3, rail.viewportHeight(expected * 3 + expected / 2))
+                    assertEquals(expected * rail.childCount, rail.height)
                     for (index in 0 until rail.childCount) {
                         val action = rail.getChildAt(index) as Button
                         assertEquals(expected, action.height)
