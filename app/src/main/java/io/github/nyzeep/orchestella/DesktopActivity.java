@@ -81,6 +81,7 @@ public class DesktopActivity extends ComponentActivity
     private DesktopGlassControlPill pill;
     private View tools, keys;
     private ScrollView dock;
+    private DesktopActionRail railActions;
     private Button touchMode, clipboard, pointerCapture, dockVulkan;
     private boolean layoutAwaitingFrame;
     private long layoutResizeGeneration;
@@ -113,6 +114,7 @@ public class DesktopActivity extends ComponentActivity
         boolean pointerInside;
         boolean compact, tiny, showKeys, side, shortSide, singleTarget;
         int insetBottom;
+        private android.graphics.drawable.Drawable expandedHud;
         DesktopGlassControlPill() {
             super(DesktopActivity.this);
             setClipToPadding(false); // the compact line occupies all 48dp; cutout sides are positioned explicitly
@@ -131,13 +133,18 @@ public class DesktopActivity extends ComponentActivity
                     GlassDeviceCap.L0, true, role, resize, contrast, false) == GlassTier.Solid;
             if (Boolean.valueOf(solid).equals(lastSolid)) return;
             lastSolid = solid;
-            int fill = resolveThemeColor(com.google.android.material.R.attr.colorSurface);
-            int ink = resolveThemeColor(com.google.android.material.R.attr.colorOnSurface);
-            int edge = ColorUtils.blendARGB(fill, ink, 0.65f);
-            int top = solid ? fill : ColorUtils.blendARGB(fill, ink, 0.10f);
-            GradientDrawable shell = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    new int[]{top, solid ? fill : ColorUtils.setAlphaComponent(fill, 245)});
-            shell.setCornerRadius(dp(16));
+            ThemeStore settings = new ThemeStore(getContext());
+            var palette = settings.resolve(getContext());
+            int fill = palette.getSurface();
+            int ink = palette.getText();
+            int edge = ColorUtils.blendARGB(fill, ink, solid ? .48f : .30f);
+            int body = ColorUtils.blendARGB(fill, palette.getPrimary(), .09f);
+            int top = ColorUtils.blendARGB(body, Color.WHITE, level == Oe3GlassLevel.Ultra ? .20f : .10f);
+            GradientDrawable shell = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    solid ? new int[]{fill, fill} : new int[]{top, body,
+                            ColorUtils.setAlphaComponent(fill, 242), body});
+            shell.setCornerRadius(dp(Math.min(24, settings.surfaceCornerRadiusDp())));
+            if (railActions != null) railActions.material(solid);
             shell.setStroke(Math.max(1, dp(1)), edge);
             setBackground(shell);
         }
@@ -156,6 +163,11 @@ public class DesktopActivity extends ComponentActivity
                 a.setImportantForAccessibility(tiny ? IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                         : IMPORTANT_FOR_ACCESSIBILITY_YES);
                 hudController.setNarrow(compact, rail);
+                View badge = getChildAt(1);
+                if (expandedHud == null) expandedHud = badge.getBackground();
+                android.graphics.drawable.Drawable desired = rail ? null : expandedHud;
+                if (badge.getBackground() != desired) badge.setBackground(desired);
+                setClipToOutline(rail);
                 dock.setVisibility(rail && !collapsed && !tiny ? VISIBLE : GONE);
                 tools.setVisibility(!rail && !collapsed && (!compact || !showKeys) && !tiny ? VISIBLE : GONE);
                 keys.setVisibility(!collapsed && (!compact || showKeys) && !tiny ? VISIBLE : GONE);
@@ -502,10 +514,12 @@ public class DesktopActivity extends ComponentActivity
     private ScrollView buildLandscapeDock() {
         ScrollView scroll = new ScrollView(this);
         scroll.setVisibility(View.GONE);
-        scroll.setScrollbarFadingEnabled(false);
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(row);
+        scroll.setScrollbarFadingEnabled(true);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        railActions = new DesktopActionRail(this, Boolean.TRUE.equals(pill.lastSolid));
+        LinearLayout row = railActions;
+        scroll.addView(row, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
         dockAction(row, "键盘", "打开屏幕键盘", () -> inputController.virtualKeyBar().toggleSoftKeyboard());
         dockAction(row, "窗口", "排列或切换窗口", this::showWindowLayout);
         dockAction(row, "按键", "显示虚拟按键", this::showGuestKeys);
@@ -518,15 +532,14 @@ public class DesktopActivity extends ComponentActivity
     }
 
     private Button dockAction(LinearLayout row, String label, String description, Runnable action) {
-        Button button = addAction(row, label, action);
+        MaterialButton button = (MaterialButton) addAction(row, label, action);
         button.setContentDescription(description);
         button.setTooltipText(description);
-        button.setPaddingRelative(dp(2), 0, dp(2), 0);
-        button.setMinWidth(0);
-        button.setSingleLine(false);
-        button.setMaxLines(2);
-        button.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        railActions.style(button);
+        button.setOnClickListener(view -> {
+            railActions.focusItem(view);
+            action.run();
+        });
         return button;
     }
 
