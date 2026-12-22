@@ -400,6 +400,8 @@ static uint32_t wsi_find_mem_type(const VkPhysicalDeviceMemoryProperties *mp,
     return 0u;
 }
 
+#include "uml_vk_shm_pixels.h"
+
 static void wsi_swap_rb_inplace(uint8_t *pixels, uint32_t width, uint32_t height, bool force_opaque) {
     size_t count = (size_t)width * (size_t)height;
     for (size_t i = 0u; i < count; ++i) {
@@ -817,6 +819,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
     if (!dev || !pCreateInfo || !pSwapchain) return VK_ERROR_INITIALIZATION_FAILED;
     if (dev->inst->lost) return VK_ERROR_DEVICE_LOST;
 
+    /* Only formats whose readback layout fits the 4-byte wl_shm stride
+     * are safe here. Kopper may request a packed ten-bit EGL visual. */
+    VkFormat fmt = pCreateInfo->imageFormat;
+    if (!wsi_packed_ten(fmt) && fmt != VK_FORMAT_B8G8R8A8_UNORM &&
+        fmt != VK_FORMAT_B8G8R8A8_SRGB && fmt != VK_FORMAT_R8G8B8A8_UNORM &&
+        fmt != VK_FORMAT_R8G8B8A8_SRGB) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
     uint32_t width = pCreateInfo->imageExtent.width;
     uint32_t height = pCreateInfo->imageExtent.height;
     if (width == 0u || height == 0u || width > 8192u || height > 8192u) {
@@ -864,7 +873,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
     }
     pthread_mutex_init(&sc->lock, NULL);
 
-    sc->comp_present = dev->host_composite_enabled &&
+    sc->comp_present = dev->host_composite_enabled && !wsi_packed_ten(sc->format) &&
                        (pCreateInfo->imageArrayLayers == 1u) &&
                        width <= VKREM_COMP_MAX_EDGE && height <= VKREM_COMP_MAX_EDGE;
 #ifdef ORCHESTELLA_QA_WINDOW
@@ -1367,7 +1376,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             vr = mem_read_into_dst(dev, (uint64_t)im->staging_mem, 0u, im->staging_size, im->shm_pixels);
         }
         if (vr == VK_SUCCESS && im->shm_pixels) {
-            if (sc->needs_rb_swap) {
+            if (wsi_packed_ten(sc->format)) {
+                wsi_unpack_ten(im->shm_pixels, (size_t)sc->width * sc->height,
+                               sc->format, sc->force_opaque_alpha);
+            } else if (sc->needs_rb_swap) {
                 wsi_swap_rb_inplace(im->shm_pixels, sc->width, sc->height, sc->force_opaque_alpha);
             } else if (sc->force_opaque_alpha && sc->wl_shm_format == WL_SHM_FORMAT_ARGB8888) {
                 wsi_force_opaque_inplace(im->shm_pixels, sc->width, sc->height);
