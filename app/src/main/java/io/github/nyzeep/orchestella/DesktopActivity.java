@@ -185,8 +185,12 @@ public class DesktopActivity extends ComponentActivity
                 int inner = tiny ? 0 : usable;
                 getChildAt(1).measure(exact(inner), exact(anchor));
                 int room = Math.max(0, h - anchor);
-                if (dock.getVisibility() == VISIBLE)
-                    dock.measure(exact(inner), MeasureSpec.makeMeasureSpec(room, MeasureSpec.AT_MOST));
+                if (dock.getVisibility() == VISIBLE) {
+                    // Size the viewport in whole tap targets. The scroll view
+                    // keeps overflow reachable without a sliced bottom label.
+                    int visible = railActions.viewportHeight(room);
+                    dock.measure(exact(inner), MeasureSpec.makeMeasureSpec(visible, MeasureSpec.AT_MOST));
+                }
                 setMeasuredDimension(tiny ? 0 : limit, anchor +
                         (dock.getVisibility() == VISIBLE ? dock.getMeasuredHeight() : 0));
                 return;
