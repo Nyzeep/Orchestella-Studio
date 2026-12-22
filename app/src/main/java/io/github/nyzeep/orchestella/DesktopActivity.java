@@ -142,7 +142,7 @@ public class DesktopActivity extends ComponentActivity
             int top = ColorUtils.blendARGB(body, Color.WHITE, level == Oe3GlassLevel.Ultra ? .20f : .10f);
             GradientDrawable shell = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
                     solid ? new int[]{fill, fill} : new int[]{top, body,
-                            ColorUtils.setAlphaComponent(fill, 242), body});
+                            ColorUtils.blendARGB(body, fill, .55f), ColorUtils.setAlphaComponent(body, 245)});
             shell.setCornerRadius(dp(Math.min(24, settings.surfaceCornerRadiusDp())));
             if (railActions != null) railActions.material(solid);
             shell.setStroke(Math.max(1, dp(1)), edge);
