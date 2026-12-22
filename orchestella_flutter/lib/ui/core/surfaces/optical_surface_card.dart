@@ -91,6 +91,13 @@ class OpticalSurfaceCard extends StatelessWidget {
             ? theme.featureFill
             : theme.effectiveCardSurface(hasBackdropArtwork: art));
     final corners = BorderRadius.circular(radius);
+    final relief =
+        !plain &&
+        !theme.pureBlack &&
+        !feature &&
+        flat &&
+        emphasized &&
+        OpticalTheme.platesOf(context);
     final content = Material(
       type: MaterialType.transparency,
       child: Padding(padding: padding, child: child),
@@ -106,7 +113,13 @@ class OpticalSurfaceCard extends StatelessWidget {
               ? theme.controlBorder
               : emphasized
               ? theme.signal.withValues(alpha: .36)
-              : theme.text.withValues(alpha: flat ? .07 : .115),
+              : theme.text.withValues(
+                  alpha: relief
+                      ? .16
+                      : flat
+                      ? .07
+                      : .115,
+                ),
           width: focused ? 2 : .8,
         ),
       ),
@@ -114,8 +127,22 @@ class OpticalSurfaceCard extends StatelessWidget {
         borderRadius: corners,
         child: feature
             ? OpticalFeatureLens(radius: radius, fill: fill, child: content)
-            : ColoredBox(
-                color: plain ? Color.alphaBlend(fill, theme.surface) : fill,
+            : DecoratedBox(
+                decoration: BoxDecoration(
+                  color: plain ? Color.alphaBlend(fill, theme.surface) : fill,
+                  gradient: relief
+                      ? LinearGradient(
+                          begin: Alignment.topLeft,
+                          end: Alignment.bottomRight,
+                          colors: [
+                            theme.primary.withValues(alpha: .048),
+                            theme.text.withValues(alpha: .013),
+                            theme.primary.withValues(alpha: .012),
+                          ],
+                          stops: const [0, .42, 1],
+                        )
+                      : null,
+                ),
                 child: content,
               ),
       ),

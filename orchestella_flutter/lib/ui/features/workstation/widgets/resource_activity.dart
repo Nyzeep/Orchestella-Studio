@@ -257,8 +257,42 @@ class _ChartHeader extends StatelessWidget {
   }
 }
 
-/// Draw the data in a single layer. Empty buckets never acquire a value
-/// between readings, including when the app has just returned from pause.
+/// Select a complete column-major grid without stretching historical samples.
+@visibleForTesting
+class MemoryDotGrid {
+  MemoryDotGrid(Size size) {
+    var best = 0.0;
+    for (final count in const [7, 8, 4, 14, 2, 16]) {
+      if (ResourceHistory.limit % count != 0) continue;
+      final step = math.min(
+        size.width / (ResourceHistory.limit ~/ count),
+        size.height / count,
+      );
+      if (step > best) {
+        rows = count;
+        best = step;
+      }
+    }
+    pitch = best;
+    origin = Offset(
+      (size.width - columns * pitch) / 2,
+      (size.height - rows * pitch) / 2,
+    );
+  }
+  late final Offset origin;
+  late final double pitch;
+  int rows = 7;
+  int get columns => ResourceHistory.limit ~/ rows;
+
+  Rect cell(int i) => Rect.fromLTWH(
+    origin.dx + (i ~/ rows + .105) * pitch,
+    origin.dy + (i % rows + .105) * pitch,
+    pitch * .79,
+    pitch * .79,
+  );
+}
+
+/// An unsampled interval stays empty after backgrounding the app.
 class _ActivityPainter extends CustomPainter {
   const _ActivityPainter({
     required this.samples,
@@ -330,10 +364,9 @@ class _ActivityPainter extends CustomPainter {
       );
       return;
     }
-    final stepX = size.width / 32;
-    final stepY = size.height / 7;
-    final gap = math.min(stepX, stepY) * .21;
-    final cellRect = Offset.zero & size;
+    final grid = MemoryDotGrid(size);
+    final cellRect =
+        grid.origin & Size(grid.pitch * grid.columns, grid.pitch * grid.rows);
     if (capacity != null) {
       final filled = capacity! * ResourceHistory.limit;
       final filledPath = Path();
@@ -342,14 +375,8 @@ class _ActivityPainter extends CustomPainter {
       Color? partialColor;
       for (var i = 0; i < ResourceHistory.limit; i++) {
         final v = (filled - i).clamp(0.0, 1.0);
-        final x = i ~/ 7;
-        final y = i % 7;
-        final cell = Rect.fromLTWH(
-          x * stepX,
-          y * stepY,
-          stepX,
-          stepY,
-        ).deflate(gap / 2);
+        final x = i ~/ grid.rows;
+        final cell = grid.cell(i);
         final rrect = RRect.fromRectAndRadius(
           cell,
           Radius.circular(cell.shortestSide * .19),
@@ -363,7 +390,7 @@ class _ActivityPainter extends CustomPainter {
           partialColor = Color.lerp(
             tint,
             ink,
-            .5 + .5 * x / 31,
+            .5 + .5 * x / (grid.columns - 1),
           )!.withValues(alpha: .15 + .78 * v);
         }
       }
@@ -371,19 +398,13 @@ class _ActivityPainter extends CustomPainter {
       final emptyGradient = LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
-        colors: [
-          gradStart.withValues(alpha: .15),
-          ink.withValues(alpha: .15),
-        ],
+        colors: [gradStart.withValues(alpha: .15), ink.withValues(alpha: .15)],
       ).createShader(cellRect);
       canvas.drawPath(emptyPath, paint..shader = emptyGradient);
       final filledGradient = LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
-        colors: [
-          gradStart.withValues(alpha: .93),
-          ink.withValues(alpha: .93),
-        ],
+        colors: [gradStart.withValues(alpha: .93), ink.withValues(alpha: .93)],
       ).createShader(cellRect);
       canvas.drawPath(filledPath, paint..shader = filledGradient);
       if (partialRRect != null && partialColor != null) {
@@ -403,14 +424,8 @@ class _ActivityPainter extends CustomPainter {
     for (var i = 0; i < ResourceHistory.limit; i++) {
       final pos = i - ResourceHistory.limit + samples.length;
       final v = pos < 0 ? null : samples[pos];
-      final x = i ~/ 7;
-      final y = i % 7;
-      final cell = Rect.fromLTWH(
-        x * stepX,
-        y * stepY,
-        stepX,
-        stepY,
-      ).deflate(gap / 2);
+      final x = i ~/ grid.rows;
+      final cell = grid.cell(i);
       final rrect = RRect.fromRectAndRadius(
         cell,
         Radius.circular(cell.shortestSide * .19),
@@ -423,7 +438,7 @@ class _ActivityPainter extends CustomPainter {
       paint.color = Color.lerp(
         tint,
         ink,
-        .5 + .5 * x / 31,
+        .5 + .5 * x / (grid.columns - 1),
       )!.withValues(alpha: .15 + .78 * intensity);
       canvas.drawRRect(rrect, paint);
     }

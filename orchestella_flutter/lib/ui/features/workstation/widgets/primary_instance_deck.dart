@@ -129,23 +129,12 @@ class PrimaryInstanceDeck extends StatelessWidget {
       label: statusText,
       color: statusColor,
     );
-    Widget buildStatusRim(bool visible) => OpticalBreathingRim(
-      key: const ValueKey('primary_breathing_rim'),
-      isRunning: isTrulyRunning,
-      isVisible: isVisible && visible,
-      accentColor: theme.positive,
-      staticBorderColor: theme.rimBorder,
-      borderRadius: 22,
-      reduceMotion: reduceMotion,
-      child: statusPill,
-    );
-    final status = isVisibleListenable == null
-        ? buildStatusRim(true)
-        : ValueListenableBuilder<bool>(
-            valueListenable: isVisibleListenable!,
-            builder: (_, visible, _) => buildStatusRim(visible),
-          );
-    return LayoutBuilder(
+    final status = statusPill;
+    final starting =
+        hostConnected &&
+        (current.status == InstanceStatus.preparing ||
+            pending && commandFeedback.action == 'start');
+    final plate = LayoutBuilder(
       builder: (context, constraints) {
         final inset = tightVertical ? 10.0 : 13.0;
         final room = constraints.maxWidth - 2 * inset;
@@ -380,6 +369,23 @@ class PrimaryInstanceDeck extends StatelessWidget {
         );
       },
     );
+    Widget rim(bool visible) => OpticalBreathingRim(
+      key: const ValueKey('primary_breathing_rim'),
+      isRunning: isTrulyRunning || starting,
+      isVisible: isVisible && visible,
+      accentColor: starting ? theme.signal : theme.positive,
+      staticBorderColor: Colors.transparent,
+      borderRadius: theme.cornerRadius,
+      reduceMotion: reduceMotion || OpticalTheme.motionOff(context),
+      child: plate,
+    );
+    final visibility = isVisibleListenable;
+    return visibility == null
+        ? rim(true)
+        : ValueListenableBuilder<bool>(
+            valueListenable: visibility,
+            builder: (_, visible, _) => rim(visible),
+          );
   }
 
   Widget _buildEmptyDeck(BuildContext context, OpticalThemeData theme) {

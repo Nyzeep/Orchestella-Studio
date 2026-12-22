@@ -35,6 +35,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
   final _scroll = List.generate(4, (_) => ScrollController());
   Map<String, dynamic> _data = {};
   String? _error, _draft;
+  bool _stepBlocked = false;
   bool _confirming = false, _sending = false;
   final _editing = <String, int>{};
 
@@ -90,6 +91,10 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
     final oldHostError = _data['hostError'];
     setState(() {
       _data = incoming;
+      if (oldStep != _step ||
+          incoming['hardwareError'] == null && incoming['diskError'] == null) {
+        _stepBlocked = false;
+      }
       _draft = incoming['draft'] as String? ?? _draft;
       for (final entry in _fields.entries) {
         if ((_editing[entry.key] ?? 0) != 0) continue;
@@ -210,10 +215,12 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
     if (_creating) {
       _back();
     } else if (_step == 2 && _data['diskError'] != null) {
+      setState(() => _stepBlocked = true);
       if (_yes('invalidDisk')) _focus['disk']!.requestFocus();
       if (_scroll[_step].hasClients) _scroll[_step].jumpTo(0);
     } else if (_step == 1 && _data['hardwareError'] != null) {
-      _scroll[_step].jumpTo(0);
+      if (_scroll[_step].hasClients) _scroll[_step].jumpTo(0);
+      setState(() => _stepBlocked = true);
     } else if (_step != 3) {
       _send('next');
     } else if (_data['hardwareError'] != null) {
@@ -323,7 +330,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
           if (auth)
             ..._authorization()
           else ...[
-            if (_data['refusal'] != null && !_creating)
+            if (_data['refusal'] != null && !_creating && !_yes('pending'))
               OpticalErrorBanner(message: _text('refusal')),
             if (_creating || _step == 3)
               ..._confirmation(wide)
@@ -367,43 +374,94 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
     );
   }
 
-  Widget _steps(List<String> labels) => Row(
-    spacing: 4,
-    children: [
-      for (final (i, label) in labels.indexed)
-        Expanded(
-          child: Semantics(
-            label: '第 ${i + 1} 步，$label',
-            child: PreferenceChoice(
-              key: ValueKey('install_step_$i'),
-              selected: _step == i,
-              onSelected: i < _step ? (_) => _send('return', i) : null,
-              label: Text('${i + 1}'),
-              avatar: i < _step && MediaQuery.sizeOf(context).width > 430
-                  ? const Icon(Icons.check, size: 15)
-                  : null,
-            ),
+  Widget _steps(List<String> labels) {
+    const names = ['系统', '资源', '存储', '部署'];
+    final theme = _colors;
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final showName =
+            bounds.maxWidth >= MediaQuery.textScalerOf(context).scale(260);
+        return OpticalGlassPane(
+          borderRadius: BorderRadius.circular(28),
+          padding: const EdgeInsets.all(4),
+          child: Row(
+            children: [
+              for (final (i, label) in labels.indexed)
+                Expanded(
+                  child: Semantics(
+                    selected: _step == i,
+                    button: i < _step,
+                    label: '第 ${i + 1} 步，$label',
+                    onTap: i < _step && !_busy
+                        ? () => _send('return', i)
+                        : null,
+                    excludeSemantics: true,
+                    child: Material(
+                      color: i == _step ? theme.primary : Colors.transparent,
+                      borderRadius: BorderRadius.circular(24),
+                      child: InkWell(
+                        key: ValueKey('install_step_$i'),
+                        borderRadius: BorderRadius.circular(24),
+                        onTap: i < _step && !_busy
+                            ? () => _send('return', i)
+                            : null,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 48),
+                          child: Center(
+                            child: Text(
+                              showName
+                                  ? '${i < _step ? "✓" : i + 1} ${names[i]}'
+                                  : '${i + 1}',
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.labelLarge
+                                  ?.copyWith(
+                                    fontWeight: FontWeight.w600,
+                                    color: i == _step
+                                        ? theme.onPrimary
+                                        : i < _step
+                                        ? theme.primaryOnSurface
+                                        : theme.textDim,
+                                  ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
-        ),
-    ],
-  );
+        );
+      },
+    );
+  }
 
   Widget _footer() {
-    final blocked = _step == 3 && (_yes('pending') || _data['refusal'] != null);
+    final checking = _yes('pending') || _step == 2 && _yes('checkingDisk');
+    final blocked = checking || _step == 3 && _data['refusal'] != null;
+    final problem = switch (_step) {
+      1 => _data['hardwareError'],
+      2 => _data['diskError'],
+      _ => null,
+    };
     final label = _creating
         ? (_unknown
               ? '核对实例'
               : _yes('canCancel')
               ? '停止部署'
               : '请稍候')
+        : checking
+        ? '正在检查…'
+        : problem != null
+        ? (_step == 1 ? '检查资源' : '检查存储')
         : _step < 3
-        ? '下一步'
+        ? const ['分配资源', '配置存储', '核对配置'][_step]
         : _data['hardwareError'] != null
         ? '调整资源'
         : _text('phase') == 'Failed'
         ? '重试部署'
         : '创建实例';
-    return OpticalGlassPane(
+    final actions = OpticalGlassPane(
       borderRadius: BorderRadius.circular(36),
       padding: const EdgeInsets.all(6),
       child: Row(
@@ -414,7 +472,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
               child: prism.TextButton(
                 key: const ValueKey('install_back'),
                 onPressed: _back,
-                child: const Text('上一步'),
+                child: const Text('上一步', textAlign: TextAlign.center),
               ),
             ),
           Expanded(
@@ -427,11 +485,33 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
                   ? null
                   : _advance,
               style: prism.ButtonStyle.from(minimumSize: const Size(64, 48)),
-              child: Text(label),
+              child: Text(label, textAlign: TextAlign.center),
             ),
           ),
         ],
       ),
+    );
+    if (!_stepBlocked || problem == null || checking || _creating) {
+      return actions;
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+          child: Semantics(
+            liveRegion: true,
+            child: Text(
+              _step == 1 ? '请按提示调整处理器或内存' : '请先检查虚拟磁盘容量',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: _colors.statusError),
+            ),
+          ),
+        ),
+        actions,
+      ],
     );
   }
 
@@ -584,7 +664,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
   }
 
   List<Widget> _hardware() => [
-    if (_data['hardwareError'] != null)
+    if (_data['hardwareError'] != null && !_yes('pending'))
       OpticalErrorBanner(message: _text('hardwareError')),
     if (_data['strategy'] != null) _strategy(),
     _section(Icons.memory_rounded, '处理器与内存', [
@@ -594,7 +674,8 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       if (!_yes('ramEnabled')) _note('此镜像的内存配额不可调。请检查最低要求或选择更小的镜像。'),
       if (_data['hostRam'] != null)
         _note('宿主可用 ${_text('hostRam')} MiB，建议分配上限 ${_text('safeRam')} MiB。'),
-      _note(_text('budget'), alert: _yes('recoverRam')),
+      if (!_yes('pending') && _data['hardwareError'] == null)
+        _note(_text('budget')),
       if (_yes('recoverRam')) _button('recoverRam', '恢复建议内存'),
       if (_data['gpu'] != null)
         _switch(
@@ -605,7 +686,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
         )
       else if (_data['gpuNote'] != null)
         _note(_text('gpuNote')),
-    ]),
+    ], hero: true),
     _availability(),
     _section(Icons.security_rounded, 'AVF 平台预检', [
       Text(_text('avf')),
@@ -724,7 +805,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
           ),
         if (_data['diskError'] != null && !_yes('checkingDisk'))
           _button('checkDisk', '重新检查存储预算'),
-      ]),
+      ], hero: true),
       _section(Icons.folder_outlined, '项目与文件传输', [
         _note(
           '实例启动后，可在「终端 → 文件 → 项目目录与开发模板」关联手机项目目录。'
@@ -828,7 +909,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
         ),
       if (_data['notice'] != null) OpticalInfoBanner(message: _text('notice')),
       if (!_creating) ...[
-        if (_data['hardwareError'] != null)
+        if (_data['hardwareError'] != null && !_yes('pending'))
           OpticalErrorBanner(message: _text('hardwareError')),
         if (_data['strategy'] != null) _strategy(),
         _section(Icons.person_outline_rounded, 'Linux 用户与主机名', [
@@ -836,7 +917,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
           _input('host', '主机名'),
           _switch('sudo', _text('sudoLabel'), enabled: _yes('sudoEnabled')),
           _note('密码为此实例随机生成，可在实例详情中查看。桌面与开发服务需要普通用户。'),
-        ]),
+        ], hero: !failed),
         _section(Icons.apps_rounded, '图形与开发环境', [
           _note('可选服务需在基础环境启动后联网安装。实验功能仍需在本机验证。'),
           if (_yes('afterBoot'))

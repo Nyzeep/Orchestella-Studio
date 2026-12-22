@@ -156,6 +156,7 @@ class _CreateInstanceWizardScreenState
                   backKey: const ValueKey('wizard_back_btn'),
                   onBack: _opening ? null : _close,
                   title: '创建 Linux 实例',
+                  subtitle: '选择系统，再按需设置资源和开发环境',
                 ),
                 Expanded(
                   child: SingleChildScrollView(
@@ -262,6 +263,47 @@ class _CreateInstanceWizardScreenState
                                   ),
                                 ),
                                 const SizedBox(height: 12),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: [
+                                    for (final engine in [
+                                      if (selected.supportsUml) 'UML',
+                                      if (selected.supportsQemu) 'QEMU',
+                                    ])
+                                      DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: theme.primary.withValues(
+                                            alpha: .12,
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            16,
+                                          ),
+                                        ),
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                            vertical: 6,
+                                          ),
+                                          child: Text(
+                                            engine,
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .labelMedium
+                                                ?.copyWith(
+                                                  color:
+                                                      OpticalSurfaceCard.inkOnCard(
+                                                        context,
+                                                        theme.primary,
+                                                        hero: true,
+                                                      ),
+                                                ),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
                                 Text(
                                   _installHint(selected),
                                   style: Theme.of(context).textTheme.bodySmall
@@ -317,9 +359,7 @@ class _CreateInstanceWizardScreenState
                                       'wizard_native_install',
                                     ),
                                     onPressed: _opening ? null : _open,
-                                    child: Text(
-                                      _opening ? '等待向导返回' : '继续配置',
-                                    ),
+                                    child: Text(_opening ? '等待向导返回' : '继续配置'),
                                   ),
                                 ),
                             ],

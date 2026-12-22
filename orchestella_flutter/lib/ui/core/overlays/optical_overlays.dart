@@ -132,6 +132,7 @@ class OpticalInfoBanner extends StatelessWidget {
       container: true,
       liveRegion: true,
       child: OpticalSurfaceCard(
+        heroHighlight: true,
         hasBackdropArtwork: hasBackdropArtwork,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         child: Row(

@@ -30,11 +30,9 @@ class HardwareScreen extends StatefulWidget {
     required this.dockHeightReserve,
     required this.compact,
   });
-
   final WorkstationViewModel viewModel;
   final double dockHeightReserve;
   final bool compact;
-
   @override
   State<HardwareScreen> createState() => _HardwareScreenState();
 }
@@ -49,7 +47,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
   bool _loading = true;
   String? _feedback;
   bool _feedbackError = false;
-
   SshProfileData? _editingSsh;
   final _sshForm = GlobalKey();
   final TextEditingController _sshLabelCtrl = TextEditingController();
@@ -62,7 +59,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
   final TextEditingController _sshUserCtrl = TextEditingController(
     text: 'ubuntu',
   );
-
   String? _editingRuleId;
   String? _portError;
   final _portForm = GlobalKey();
@@ -71,7 +67,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
   final TextEditingController _pfDescCtrl = TextEditingController();
   PortProtocolValue _pfProtocol = PortProtocolValue.tcp;
   String _pfBindAddress = '127.0.0.1';
-
   @override
   void initState() {
     super.initState();
@@ -106,7 +101,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
           widget.viewModel.activeInstance?.id ??
           (instances.isNotEmpty ? instances.first.id : null);
       _selectedInstanceId = targetId;
-
       final (hostInfo, sshProfiles, portRules) = await (
         widget.viewModel.getHostHardwareInfo(),
         widget.viewModel.listSshProfiles(null),
@@ -239,7 +233,12 @@ class _HardwareScreenState extends State<HardwareScreen> {
     final guestPort = int.tryParse(_pfGuestCtrl.text.trim()) ?? -1;
     final isLan = _pfBindAddress == lanPortScope;
     if (isLan) {
-      final confirmed = await confirmLanForward(context, _pfProtocol, hostPort, guestPort);
+      final confirmed = await confirmLanForward(
+        context,
+        _pfProtocol,
+        hostPort,
+        guestPort,
+      );
       if (!mounted || !confirmed || _selectedInstanceId != targetId) return;
     }
     await _applyPortChange(
@@ -259,8 +258,15 @@ class _HardwareScreenState extends State<HardwareScreen> {
 
   Future<void> _toggleForward(PortForwardRuleData rule, bool enable) async {
     if (enable && rule.usesLan) {
-      final confirmed = await confirmLanForward(context, rule.protocol, rule.hostPort, rule.guestPort);
-      if (!mounted || !confirmed || rule.instanceId != _selectedInstanceId) return;
+      final confirmed = await confirmLanForward(
+        context,
+        rule.protocol,
+        rule.hostPort,
+        rule.guestPort,
+      );
+      if (!mounted || !confirmed || rule.instanceId != _selectedInstanceId) {
+        return;
+      }
     }
     await _applyPortChange(
       widget.viewModel.togglePortForward(rule.instanceId, rule.id, enable),
@@ -292,7 +298,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
   }
 
   String _capacity(num amount) => '${amount.toStringAsFixed(1)} GB';
-
   String _hostPageSizeLabel(int bytes) {
     if (bytes <= 0) return '页大小未知';
     if (bytes % 1024 != 0) return '$bytes B 页';
@@ -304,7 +309,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
     final theme = OpticalTheme.of(context);
     final instances =
         widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[];
-
     return CustomScrollView(
       key: const ValueKey('hardware_scroll_view'),
       slivers: [
@@ -413,9 +417,8 @@ class _HardwareScreenState extends State<HardwareScreen> {
 
   Widget _diskQuotas(OpticalThemeData theme) {
     final allInstances = widget.viewModel.snapshot!.instances;
-    final disks =
-        allInstances.where((i) => i.diskGb > 0).toList()
-          ..sort((a, b) => b.diskGb.compareTo(a.diskGb));
+    final disks = allInstances.where((i) => i.diskGb > 0).toList()
+      ..sort((a, b) => b.diskGb.compareTo(a.diskGb));
     final extras = disks.skip(3).fold<int>(0, (sum, disk) => sum + disk.diskGb);
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 16, 8, 4),
@@ -467,7 +470,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
     const gib = 1024 * 1024 * 1024;
     String summary(int available, int total, int divisor) =>
         '${(available / divisor).toStringAsFixed(1)} / ${_capacity(total / divisor)}';
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -484,7 +486,6 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   title: '设备资源',
                   summary: '推荐 ${info.recommendedEngineLabel}',
                 ),
-
                 const SizedBox(height: 16),
                 CapacityRow(
                   key: const ValueKey('hardware_cpu_recommended'),
@@ -637,6 +638,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
         ),
         const SizedBox(height: 12),
         OpticalSurfaceCard(
+          heroHighlight: true,
           padding: const EdgeInsets.all(16),
           hasBackdropArtwork: theme.hasWallpaper,
           child: Column(
@@ -781,56 +783,47 @@ class _HardwareScreenState extends State<HardwareScreen> {
                   final compactScale =
                       box.maxWidth < 340 ||
                       MediaQuery.textScalerOf(context).scale(1.0) >= 1.5;
-                  double fieldWidth(double preferred) => compactScale
+                  final width = compactScale
                       ? box.maxWidth
-                      : preferred.clamp(0.0, box.maxWidth);
+                      : (box.maxWidth - 12) / 2;
                   return Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
+                    spacing: 12,
+                    runSpacing: 12,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       SizedBox(
-                        width: fieldWidth(170),
-                        child: TextField(
-                          key: const ValueKey('ssh_label_input'),
+                        width: width,
+                        child: _connectionField(
+                          id: 'ssh_label_input',
+                          label: '名称（可选）',
                           controller: _sshLabelCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '名称（可选）',
-                            border: OutlineInputBorder(),
-                          ),
                         ),
                       ),
                       SizedBox(
-                        width: fieldWidth(160),
-                        child: TextField(
-                          key: const ValueKey('ssh_host_input'),
+                        width: width,
+                        child: _connectionField(
+                          id: 'ssh_host_input',
+                          label: '主机',
                           controller: _sshHostCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '主机',
-                            border: OutlineInputBorder(),
-                          ),
+                          keyboardType: TextInputType.url,
                         ),
                       ),
                       SizedBox(
-                        width: fieldWidth(120),
-                        child: TextField(
-                          key: const ValueKey('ssh_port_input'),
+                        width: width,
+                        child: _connectionField(
+                          id: 'ssh_port_input',
+                          label: '端口',
                           controller: _sshPortCtrl,
                           keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: '端口',
-                            border: OutlineInputBorder(),
-                          ),
                         ),
                       ),
                       SizedBox(
-                        width: fieldWidth(140),
-                        child: TextField(
-                          key: const ValueKey('ssh_user_input'),
+                        width: width,
+                        child: _connectionField(
+                          id: 'ssh_user_input',
+                          label: '用户名',
                           controller: _sshUserCtrl,
-                          decoration: const InputDecoration(
-                            labelText: '用户名',
-                            border: OutlineInputBorder(),
-                          ),
+                          last: true,
                         ),
                       ),
                       ConstrainedBox(
@@ -861,11 +854,50 @@ class _HardwareScreenState extends State<HardwareScreen> {
     );
   }
 
+  Widget _connectionField({
+    required String id,
+    required String label,
+    required TextEditingController controller,
+    TextInputType? keyboardType,
+    String? error,
+    ValueChanged<String>? onChanged,
+    bool last = false,
+  }) {
+    final theme = OpticalTheme.of(context);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 6,
+      children: [
+        Text(label, style: Theme.of(context).textTheme.labelLarge),
+        Semantics(
+          label: label,
+          child: prism.TextField(
+            key: ValueKey(id),
+            controller: controller,
+            autocorrect: false,
+            enableSuggestions: false,
+            keyboardType: keyboardType ?? TextInputType.text,
+            textInputAction: last ? TextInputAction.done : TextInputAction.next,
+            onChanged: onChanged,
+            decoration: prism.InputDecoration(
+              filled: true,
+              fillColor: theme.surfaceRaised,
+              errorText: error,
+              errorMaxLines: 3,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildPortsSection(
     OpticalThemeData theme,
     List<InstanceSummary> instances,
   ) {
     return OpticalSurfaceCard(
+      heroHighlight: true,
       padding: const EdgeInsets.all(16),
       hasBackdropArtwork: theme.hasWallpaper,
       child: Column(
@@ -1048,9 +1080,8 @@ class _HardwareScreenState extends State<HardwareScreen> {
             Text(
               '仅允许当前 Wi-Fi 或有线私网的同一子网访问。切换网络或重启实例后需重新确认。',
               key: const ValueKey('hw_pf_lan_warning'),
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: theme.statusError,
-              ),
+              style: Theme.of(context).textTheme.bodySmall
+                  ?.copyWith(color: theme.statusError),
             ),
           ],
           const SizedBox(height: 10),
@@ -1068,50 +1099,42 @@ class _HardwareScreenState extends State<HardwareScreen> {
                 children: [
                   SizedBox(
                     width: fieldWidth(150),
-                    child: TextField(
-                      key: const ValueKey('hw_pf_host_input'),
+                    child: _connectionField(
+                      id: 'hw_pf_host_input',
+                      label: '宿主端口 (1024+)',
                       controller: _pfHostCtrl,
                       onChanged: (_) => setState(_clearPortError),
                       keyboardType: TextInputType.number,
-                      decoration: InputDecoration(
-                        labelText: '宿主端口 (1024+)',
-                        border: const OutlineInputBorder(),
-                        errorText: switch (_portError) {
-                          'INVALID_HOST_PORT' => '范围 1024–65535',
-                          'CONFLICT_HOST_PORT' => '端口已占用',
-                          'RESERVED_HOST_PORT' => '编译通道保留端口',
-                          'RETARGET_UNSUPPORTED' => '请更换宿主端口',
-                          _ => null,
-                        },
-                      ),
+                      error: switch (_portError) {
+                        'INVALID_HOST_PORT' => '范围 1024–65535',
+                        'CONFLICT_HOST_PORT' => '端口已占用',
+                        'RESERVED_HOST_PORT' => '编译通道保留端口',
+                        'RETARGET_UNSUPPORTED' => '请更换宿主端口',
+                        _ => null,
+                      },
                     ),
                   ),
                   SizedBox(
                     width: fieldWidth(140),
-                    child: TextField(
-                      key: const ValueKey('hw_pf_guest_input'),
+                    child: _connectionField(
+                      id: 'hw_pf_guest_input',
+                      label: 'Guest 端口',
                       controller: _pfGuestCtrl,
                       onChanged: (_) => setState(_clearPortError),
                       keyboardType: TextInputType.number,
-                      decoration: InputDecoration(
-                        labelText: 'Guest 端口',
-                        border: const OutlineInputBorder(),
-                        errorText: _portError == 'INVALID_GUEST_PORT'
-                            ? '范围 1–65535'
-                            : null,
-                      ),
+                      error: _portError == 'INVALID_GUEST_PORT'
+                          ? '范围 1–65535'
+                          : null,
                     ),
                   ),
                   SizedBox(
                     width: fieldWidth(170),
-                    child: TextField(
-                      key: const ValueKey('hw_pf_desc_input'),
+                    child: _connectionField(
+                      id: 'hw_pf_desc_input',
+                      label: '备注',
                       controller: _pfDescCtrl,
                       onChanged: (_) => setState(_clearPortError),
-                      decoration: const InputDecoration(
-                        labelText: '备注',
-                        border: OutlineInputBorder(),
-                      ),
+                      last: true,
                     ),
                   ),
                   ConstrainedBox(
@@ -1149,12 +1172,12 @@ class _HardwareScreenState extends State<HardwareScreen> {
       return OpticalEmptyState(
         iconAsset: OrchestellaIconAssets.icSymTune,
         title: '暂无可调优实例',
-        description: '创建实例后即可调整配额、编辑本地文件。',
+        description: '创建实例后可以调整配额，并在开发服务启动后编辑文件。',
       );
     }
     return OpticalSurfaceCard(
-      flat: true,
-      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 4),
+      heroHighlight: true,
+      padding: const EdgeInsets.all(16),
       hasBackdropArtwork: theme.hasWallpaper,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1165,7 +1188,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
           ),
           const SizedBox(height: 6),
           Text(
-            '关闭实例后可调整处理器、内存和磁盘容量。',
+            '停机后可调整配额。编辑器需要运行中的实例和已就绪的开发服务。',
             style: Theme.of(context).textTheme.bodySmall
                 ?.copyWith(color: theme.textDim),
           ),
@@ -1173,10 +1196,13 @@ class _HardwareScreenState extends State<HardwareScreen> {
           for (final inst in instances) ...[
             Container(
               margin: const EdgeInsets.only(bottom: 10),
-              padding: const EdgeInsets.all(12),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
               decoration: BoxDecoration(
-                color: theme.surface,
-                borderRadius: BorderRadius.circular(theme.cardCornerRadius),
+                color: theme.surfaceRaised.withValues(alpha: .72),
+                border: Border.all(color: theme.rimBorder),
+                borderRadius: BorderRadius.circular(
+                  (theme.cardCornerRadius - 8).clamp(12, 24),
+                ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1236,6 +1262,19 @@ class _HardwareScreenState extends State<HardwareScreen> {
                         child: OutlinedButton.icon(
                           key: ValueKey('tuning_open_editor_${inst.id}'),
                           onPressed: () async {
+                            if (inst.status != InstanceStatus.running) {
+                              final view = await OpticalConfirmDialog.show(
+                                context,
+                                title: '先启动 Linux 实例',
+                                message: '编辑器连接实例内的 code-server。请启动实例，再到组件配置中安装并启动开发服务。',
+                                confirmLabel: '查看实例',
+                                cancelLabel: '返回',
+                              );
+                              if (mounted && view != null) {
+                                widget.viewModel.openInstanceDetail(inst.id);
+                              }
+                              return;
+                            }
                             final res = await widget.viewModel.openLocalEditor(
                               inst.id,
                             );
@@ -1253,7 +1292,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
                             color: theme.text,
                           ),
                           label: Text(
-                            '原生本地编辑器',
+                            inst.status == InstanceStatus.running
+                                ? '打开开发编辑器'
+                                : '查看编辑器要求',
                             style: TextStyle(color: theme.text),
                           ),
                         ),

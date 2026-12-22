@@ -6,6 +6,9 @@ import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/glass/prism_controls.dart';
 
+import 'package:orchestella_flutter/ui/features/workstation/widgets/resource_activity.dart';
+import 'package:orchestella_flutter/ui/features/workstation/workstation_view_model.dart';
+
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
 
@@ -156,6 +159,68 @@ void main() {
     await tester.tap(target(key));
     await tester.pumpAndSettle();
   }
+
+  test('memory history keeps every cell square on phones and landscape', () {
+    for (final size in const [
+      Size(288, 63),
+      Size(226, 54),
+      Size(786, 106),
+      Size(1440, 106),
+    ]) {
+      final grid = MemoryDotGrid(size);
+      final cells = List.generate(ResourceHistory.limit, grid.cell);
+      expect(cells.toSet().length, ResourceHistory.limit);
+      for (final cell in cells) {
+        expect(cell.width, closeTo(cell.height, .0001));
+        expect(cell.left, greaterThanOrEqualTo(0));
+        expect(cell.top, greaterThanOrEqualTo(0));
+        expect(cell.right, lessThanOrEqualTo(size.width));
+        expect(cell.bottom, lessThanOrEqualTo(size.height));
+      }
+    }
+  });
+
+  testWidgets(
+    'each forward action names its destination, one action per frame',
+    (tester) async {
+      await open(tester, size: const Size(360, 800), reduceMotion: false);
+      for (final title in ['分配资源', '配置存储', '核对配置', '创建实例']) {
+        expect(
+          find.descendant(of: target('next'), matching: find.text(title)),
+          findsOneWidget,
+        );
+        if (title == '创建实例') break;
+        await tester.tap(target('next'));
+        for (var frame = 0; frame < 24; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(target('next'), findsOneWidget);
+          expect(find.byType(ErrorWidget), findsNothing);
+          expect(tester.takeException(), isNull);
+        }
+      }
+      expect(host.calls.where((c) => c == 'next'), hasLength(3));
+      expect(host.calls, isNot(contains('create')));
+      for (final option in ['editor', 'desktop', 'upgrade']) {
+        expect(target(option), findsOneWidget);
+      }
+    },
+  );
+
+  testWidgets('hardware validation gives a recovery action without advancing', (
+    tester,
+  ) async {
+    host.data.addAll({
+      'step': 1,
+      'hardwareError': '超过本机可用内存',
+      'recoverRam': true,
+    });
+    await open(tester);
+    await tap(tester, 'next');
+    expect(find.text('超过本机可用内存'), findsOneWidget);
+    expect(find.text('检查资源'), findsOneWidget);
+    expect(target('recoverRam'), findsOneWidget);
+    expect(host.calls, isNot(contains('next')));
+  });
 
   for (final (tier, scale) in [
     (GlassTierValue.light, 1.0),
