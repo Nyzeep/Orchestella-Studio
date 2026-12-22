@@ -187,6 +187,7 @@ public final class TerminalDrawerPanel extends LinearLayout {
     private final TextView tvHeader;
     private final TextView tvHeaderSubtitle;
     private final Button btnNewTerminal;
+    private final ActionRow sessionActions;
     private final Button btnDesktopMode;
     private final TextView tvDesktopReason;
     private final Button btnCollapse;
@@ -201,6 +202,66 @@ public final class TerminalDrawerPanel extends LinearLayout {
         refreshDesktopEntry();
     }
 
+    /** Equal touch targets and face insets. Stack when a translated label, the
+     * opening state or large type cannot fit in half the current safe width. */
+    private static final class ActionRow extends LinearLayout {
+        private final int gap;
+
+        ActionRow(Context context) {
+            super(context);
+            setBaselineAligned(false);
+            gap = context.getResources().getDimensionPixelSize(R.dimen.oe_space_sm);
+        }
+
+        void addButton(Button button, int index) {
+            button.setSingleLine(false);
+            button.setEllipsize(null);
+            button.setGravity(Gravity.CENTER);
+            addView(button, index, new LayoutParams(0, LayoutParams.MATCH_PARENT, 1f));
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int visible = 0;
+            float longest = 0;
+            for (int i = 0; i < getChildCount(); i++) {
+                Button button = (Button) getChildAt(i);
+                if (button.getVisibility() == GONE) continue;
+                visible++;
+                longest = Math.max(longest, button.getPaint().measureText(button.getText().toString())
+                        + button.getCompoundPaddingLeft() + button.getCompoundPaddingRight());
+            }
+            // Leave room for script fallback and system nonlinear font scaling.
+            boolean stack = visible > 1 && (getResources().getConfiguration().fontScale >= 1.5f
+                    || longest * visible + gap > MeasureSpec.getSize(widthSpec));
+            setOrientation(stack ? VERTICAL : HORIZONTAL);
+            boolean first = true;
+            for (int i = 0; i < getChildCount(); i++) {
+                View button = getChildAt(i);
+                if (button.getVisibility() == GONE) continue;
+                LayoutParams lp = (LayoutParams) button.getLayoutParams();
+                lp.width = stack ? LayoutParams.MATCH_PARENT : 0;
+                lp.height = stack ? LayoutParams.WRAP_CONTENT : LayoutParams.MATCH_PARENT;
+                lp.weight = stack ? 0f : 1f;
+                lp.setMarginStart(first || stack ? 0 : gap);
+                lp.topMargin = first || !stack ? 0 : gap;
+                lp.resolveLayoutDirection(getLayoutDirection());
+                first = false;
+            }
+            super.onMeasure(widthSpec, heightSpec);
+        }
+    }
+
+    public static LinearLayout actionRow(Context context, Button first, Button second) {
+        ActionRow row = new ActionRow(context);
+        row.addButton(first, 0);
+        row.addButton(second, 1);
+        return row;
+    }
+
+    public void setFilesAction(Button files) {
+        sessionActions.addButton(files, 0);
+    }
+
     public TerminalDrawerPanel(Context context, String instanceId, DrawerCallback callback) {
         super(context);
         ThemeApplier.setRole(this, ThemeApplier.Role.PRESERVE);
@@ -212,28 +273,17 @@ public final class TerminalDrawerPanel extends LinearLayout {
         int pad = dpToPx(12);
         setPadding(pad, pad, pad, pad);
 
-        // Compact header bar: title on the left, "+ 新建终端" action pill on the right so the
-        // session RecyclerView keeps generous vertical room even when the soft keyboard is open.
-        LinearLayout headerRow = new LinearLayout(context);
-        headerRow.setOrientation(HORIZONTAL);
-        headerRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams headerRowLp = new LinearLayout.LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        headerRowLp.setMargins(0, dpToPx(2), 0, dpToPx(2));
-
+        sessionActions = new ActionRow(context);
         tvHeader = new TextView(context);
         tvHeader.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_title));
         tvHeader.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         tvHeader.setTypeface(OeLegacyViewStyle.monoTypeface(context, Typeface.BOLD));
         tvHeader.setTextColor(theme.getText());
-        headerRow.addView(tvHeader, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.0f));
 
         btnNewTerminal = new Button(context);
         OeLegacyViewStyle.action(btnNewTerminal, ButtonSize.COMPACT);
         btnNewTerminal.setText(context.getString(io.github.nyzeep.orchestella.R.string.terminal_drawer_new));
         btnNewTerminal.setTooltipText(context.getString(R.string.terminal_drawer_hint));
-        btnNewTerminal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        btnNewTerminal.setMinHeight(dpToPx(48));
         setNewTerminalAvailable(false, false);
 
         btnNewTerminal.setOnClickListener(v -> {
@@ -241,9 +291,10 @@ public final class TerminalDrawerPanel extends LinearLayout {
                 this.callback.onNewSessionRequested();
             }
         });
-        headerRow.addView(btnNewTerminal, new LinearLayout.LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
-        addView(headerRow, headerRowLp);
+        sessionActions.addButton(btnNewTerminal, 0);
+        addView(sessionActions, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        tvHeader.setPaddingRelative(0, dpToPx(8), 0, dpToPx(2));
+        addView(tvHeader, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         // Reuse the subtitle row so the runtime identity takes no extra drawer height.
         tvHeaderSubtitle = new TextView(context);
@@ -402,7 +453,8 @@ public final class TerminalDrawerPanel extends LinearLayout {
         tvSessionCount.setTextColor(colors.getOnSurfaceVariant());
         int surface = colors.getSurface();
         int primary = colors.getPrimary();
-        OeLegacyViewStyle.terminalAction(btnNewTerminal, chrome, primary, ThemeColors.INSTANCE.onColor(primary));
+        OeLegacyViewStyle.terminalAction(btnNewTerminal, chrome, primary,
+                ThemeColors.INSTANCE.onColor(primary), R.drawable.ic_sym_terminal);
         OeLegacyViewStyle.terminalAction(btnDesktopMode, chrome,
                 ThemeColors.INSTANCE.blend(surface, primary, .14f), primary, R.drawable.ic_sym_desktop_windows);
         OeLegacyViewStyle.terminalAction(btnCollapse, chrome, surface, colors.getOnSurface());

@@ -153,7 +153,25 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
             JSONObject phases = new JSONObject();
             payload.put("phases", phases);
-            executePipeline(phases);
+            boolean server = "server".equals(phase);
+            if (server) {
+                instanceId = requestedInstanceId;
+                persistResult(payload.put("instance_id", instanceId).put("status", "incomplete").put("stage", "boot"));
+                payload.remove("stage");
+            }
+            try {
+                executePipeline(phases);
+            } finally {
+                if (server && Boolean.parseBoolean(arguments.getString("supervised", "false"))) {
+                    Files.deleteIfExists(ownerFile());
+                }
+            }
+            if (server) {
+                stage = "final_stop";
+                var stop = phases.optJSONObject("stop");
+                require(stop != null && stop.optBoolean("stopped") && !stop.optBoolean("forced", true),
+                        "server_shutdown_unconfirmed");
+            }
             var gpuVerdict = session == null ? null : session.umlGpuRuntimeVerdict();
             payload.put("instance_id", instanceId == null ? JSONObject.NULL : instanceId)
                     .put("distro_id", activeDistroId)
@@ -201,12 +219,14 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         application.registerActivityLifecycleCallbacks(activities);
         try {
             wakeAndUnlock();
-            settings.setTerminalKeepScreenOn(true);
-            settings.setDesktopClipboardSyncEnabled(true);
-            if ("true".equals(requestedDisplayShm)) {
-                settings.setUmlDisplayShmEnabled(true);
-            } else if ("false".equals(requestedDisplayShm)) {
-                settings.setUmlDisplayShmEnabled(false);
+            if (!"server".equals(phase)) {
+                settings.setTerminalKeepScreenOn(true);
+                settings.setDesktopClipboardSyncEnabled(true);
+                if ("true".equals(requestedDisplayShm)) {
+                    settings.setUmlDisplayShmEnabled(true);
+                } else if ("false".equals(requestedDisplayShm)) {
+                    settings.setUmlDisplayShmEnabled(false);
+                }
             }
 
             if ("stop".equals(phase)) {
@@ -217,17 +237,27 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 require(!requestedInstanceId.isEmpty(), "explicit_server_instance_required");
                 boolean reboot = Boolean.parseBoolean(arguments.getString("service_reboot", "false"));
                 boolean verifyLan = Boolean.parseBoolean(arguments.getString("verify_lan", "false"));
+                boolean ssh = Boolean.parseBoolean(arguments.getString("check_ssh", "false"));
+                boolean supervised = Boolean.parseBoolean(arguments.getString("supervised", "false"));
                 int seconds = Integer.parseInt(arguments.getString("background_seconds", "15"));
-                require(seconds >= 15 && seconds <= 3600 && (reboot || seconds == 15), "background_duration");
-                if (reboot) {
-                    require(!skipStop && !Boolean.parseBoolean(arguments.getString("forward_only", "false")),
-                            "service_reboot_incompatible_options");
-                }
+                require(seconds >= 15 && seconds <= 43_200 && (reboot || seconds == 15)
+                        && (seconds <= 3600 || supervised), "background_duration");
+                boolean forwardOnly = Boolean.parseBoolean(arguments.getString("forward_only", "false"));
+                require(!skipStop && !(reboot && forwardOnly) && (!ssh || (!verifyLan && !reboot && !forwardOnly)),
+                        "server_options");
+                if (supervised) require(reboot && Files.isRegularFile(ownerFile()), "missing_server_owner");
                 results.put("boot", ensureDesktopReady());
+                if (ssh) {
+                    stage = "local_ssh";
+                    JSONObject checks = new JSONObject();
+                    results.put("local_ssh", checks);
+                    W04ServerForwarding.verifySsh(session, guestShell, checks);
+                    return;
+                }
                 stage = "server_relay";
                 results.put("legacy_relay_refreshed", W04ServerForwarding.refreshLegacyRelay(guestShell));
                 if (reboot) {
-                    verifyServiceReboot(results, verifyLan, seconds);
+                    verifyServiceReboot(results, verifyLan, seconds, supervised);
                     return;
                 }
                 // A minimal Debian root may not have Python until the managed
@@ -243,7 +273,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                     W04ServerForwarding.verifyLan(session, guestShell, target.getCacheDir().toPath(), runToken);
                     forwarding.put("lan_tcp_udp", true);
                 }
-                if (!Boolean.parseBoolean(arguments.getString("forward_only", "false"))) verifyDocker(results);
+                if (!forwardOnly) verifyDocker(results);
                 return;
             }
 
@@ -298,9 +328,11 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 // Best-effort rotation restore.
             }
             application.unregisterActivityLifecycleCallbacks(activities);
-            settings.setTerminalKeepScreenOn(previousKeepScreenOn);
-            settings.setDesktopClipboardSyncEnabled(previousClipboardSync);
-            settings.setUmlDisplayShmEnabled(previousDisplayShm);
+            if (!"server".equals(phase)) {
+                settings.setTerminalKeepScreenOn(previousKeepScreenOn);
+                settings.setDesktopClipboardSyncEnabled(previousClipboardSync);
+                settings.setUmlDisplayShmEnabled(previousDisplayShm);
+            }
             if (!skipStop && ("full".equals(phase) || "network".equals(phase) || "static_resize".equals(phase)
                     || "server".equals(phase))
                     && session != null
@@ -339,7 +371,16 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         Path filesDir = target.getFilesDir().toPath();
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(filesDir.resolve("instances"));
         InstanceLifecycle.Controller controller = new InstanceLifecycle.Controller(store, Clock.systemUTC());
-        InstanceLifecycle.Instance instance = findOrCreateDebianDesktopInstance(store, controller, filesDir);
+        // Never provision a typo, upgrade a different engine or take over a running disk.
+        InstanceLifecycle.Instance instance = "server".equals(phase)
+                ? store.load(requestedInstanceId) : findOrCreateDebianDesktopInstance(store, controller, filesDir);
+        if ("server".equals(phase)) {
+            require(instance.state() == InstanceLifecycle.State.STOPPED && instance.isProvisioned()
+                    && instance.executionIdentity().strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                    && "debian".equals(instance.distro().id()) && "13".equals(instance.distro().version())
+                    && "full-smp-arm64".equals(instance.kernelProfile()) && !InstanceLaunchGuard.isInFlight(instance.id()),
+                    "requires_stopped_full_debian_13");
+        }
         instanceId = instance.id();
         activeDistroId = instance.distro() != null && instance.distro().id() != null
                 ? instance.distro().id().toLowerCase(Locale.ROOT)
@@ -363,7 +404,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                     .putExtra("qa_enable_desktop_entry", true)
                     .putExtra("qa_enable_experimental_zrle", true)
                     .putExtra("action_launch_instance_id", instanceId);
-            if ("server".equals(phase) && Boolean.parseBoolean(arguments.getString("service_reboot", "false"))) {
+            if ("server".equals(phase)) {
                 // NEW_TASK alone can simply foreground the stopped terminal without
                 // delivering the next launch request to MainActivity.
                 launch.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -397,6 +438,9 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
         if ("server".equals(phase)) {
             require("debian".equals(activeDistroId), "server_requires_debian");
+            if (Boolean.parseBoolean(arguments.getString("check_ssh", "false"))) {
+                return new JSONObject().put("ready_ms", guestReadyMs);
+            }
             return new JSONObject().put("ready_ms", guestReadyMs)
                     .put("synced_files", syncPackagedGuestFeatureBundleIfStale());
         }
@@ -1857,6 +1901,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             SystemClock.sleep(300L);
         }
         ExecutionSession live = instanceId != null ? ExecutionSessionRegistry.get(instanceId) : session;
+        if ("server".equals(phase)) require(live != null && live == session, "server_session_changed");
         boolean forced = false;
         if (live != null) {
             try {
@@ -1878,20 +1923,31 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
 
     // ------------------------------------------------------------------ Helpers
 
-    private void verifyServiceReboot(JSONObject results, boolean verifyLan, int seconds) throws Exception {
+    private Path ownerFile() {
+        return target.getCacheDir().toPath().resolve("w04-owner-" + runToken);
+    }
+
+    private void verifyServiceReboot(JSONObject results, boolean verifyLan, int seconds, boolean supervised) throws Exception {
         Path files = target.getFilesDir().toPath();
         var store = new InstanceLifecycle.FileStore(files.resolve("instances"));
         Path root = store.load(instanceId).rootVolume();
         var status = new JSONObject();
         results.put("service", status);
+        var progress = new JSONObject().put("phase", "server").put("run_token", runToken)
+                .put("instance_id", instanceId).put("status", "incomplete").put("phases", results);
+        status.put("background_target_s", seconds).put("supervised", supervised);
+        persistResult(progress.put("stage", "service_deploy"));
         try (var service = new W04ServiceContinuity(instanceId, files, runToken, status)) {
             stage = "service_deploy";
+            if (supervised) require(Files.isRegularFile(ownerFile()), "owner_cancelled");
             service.deploy(session, guestShell);
             if (verifyLan) {
                 stage = "service_lan";
+                persistResult(progress.put("stage", stage));
                 service.verifyLan(target.getCacheDir().toPath(), runToken);
             }
             stage = "service_controls";
+            persistResult(progress.put("stage", stage));
             service.verifyControls();
             stage = "service_background";
             require(device.pressHome(), "home_failed");
@@ -1904,8 +1960,11 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             // UI Automator may have no active window once the screen sleeps.
             // Observe our own activities, including brief returns between samples.
             int starts = activities.startCount;
-            service.backgroundChecks(target, seconds, () -> activities.started == 0 && activities.startCount == starts);
+            service.backgroundChecks(target, seconds, () -> activities.started == 0 && activities.startCount == starts,
+                    supervised ? ownerFile() : null, () -> persistResult(progress.put("stage", stage)));
+            if (supervised) require(Files.isRegularFile(ownerFile()), "owner_cancelled");
             var previous = session;
+            persistResult(progress.put("stage", "first_stop"));
             var stopped = stopInstanceCleanly();
             results.put("first_stop", stopped);
             require(!stopped.getBoolean("forced"), "service_forced_stop");
@@ -1923,12 +1982,16 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             session = null;
             holder = null;
             guestShell = null;
+            persistResult(progress.put("stage", "second_boot"));
             results.put("second_boot", ensureDesktopReady());
             stage = "service_recovery";
+            persistResult(progress.put("stage", stage));
             require(session != previous, "same_runtime");
             service.verifyColdBoot(session, guestShell);
             stage = "service_cleanup";
+            persistResult(progress.put("stage", stage));
         }
+        persistResult(progress.put("stage", "final_stop"));
     }
 
     private void prepareDocker() throws Exception {

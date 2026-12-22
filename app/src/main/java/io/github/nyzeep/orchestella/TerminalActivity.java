@@ -404,10 +404,6 @@ public class TerminalActivity extends ComponentActivity {
         drawerPanel.setInstanceRunningProvider(() ->
                 instanceId != null && ExecutionSessionRegistry.get(instanceId) != null);
 
-        LinearLayout drawerTopActions = new LinearLayout(this);
-        drawerTopActions.setOrientation(LinearLayout.HORIZONTAL);
-        drawerTopActions.setGravity(Gravity.CENTER_VERTICAL);
-
         drawerSettingsButton = new Button(this);
         drawerSettingsButton.setText(R.string.terminal_drawer_advanced_settings);
         OeLegacyViewStyle.action(drawerSettingsButton, ButtonSize.COMPACT);
@@ -415,25 +411,16 @@ public class TerminalActivity extends ComponentActivity {
             drawerLayout.closeDrawer(GravityCompat.END, false);
             startActivity(WorkstationRoute.advanced(this, instanceId));
         });
-        LinearLayout.LayoutParams settingsLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-        drawerTopActions.addView(drawerSettingsButton, settingsLp);
-
         drawerPowerButton = new Button(this);
         drawerPowerButton.setText(R.string.console_btn_power);
         OeLegacyViewStyle.action(drawerPowerButton, ButtonSize.COMPACT);
         drawerPowerButton.setOnClickListener(v -> showInstancePowerMenu());
-        LinearLayout.LayoutParams powerLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-        powerLp.setMarginStart(dpToPx(8));
-        drawerTopActions.addView(drawerPowerButton, powerLp);
-
+        LinearLayout drawerTopActions = TerminalDrawerPanel.actionRow(this, drawerSettingsButton, drawerPowerButton);
         LinearLayout.LayoutParams topActionsLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         topActionsLp.bottomMargin = dpToPx(4);
         drawerPanel.addView(drawerTopActions, 0, topActionsLp);
 
-        // Keep the two existing actions at full width when text is scaled or the IME is open.
         drawerFilesButton = new Button(this);
         drawerFilesButton.setText(R.string.terminal_files);
         drawerFilesButton.setContentDescription(getString(R.string.terminal_files_description));
@@ -443,21 +430,15 @@ public class TerminalActivity extends ComponentActivity {
             WindowCompat.getInsetsController(getWindow(), drawerFilesButton).hide(WindowInsetsCompat.Type.ime());
             fileExchange.show(ownerHolder, attachedHolder);
         });
-        drawerPanel.addView(drawerFilesButton, 1, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        drawerPanel.setFilesAction(drawerFilesButton);
 
-        LinearLayout formatRow = new LinearLayout(this);
         railPinButton = new Button(this);
         chromeModeButton = new Button(this);
         for (Button button : new Button[]{railPinButton, chromeModeButton}) {
             OeLegacyViewStyle.action(button, ButtonSize.COMPACT);
             button.setFocusableInTouchMode(false);
-            LinearLayout.LayoutParams action = new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-            if (button == chromeModeButton) action.setMarginStart(dpToPx(8));
-            formatRow.addView(button, action);
         }
-        drawerPanel.addView(formatRow);
+        drawerPanel.addView(TerminalDrawerPanel.actionRow(this, railPinButton, chromeModeButton));
         railPinButton.setOnClickListener(v -> {
             railPinned = !railPinned;
             applyRailPinColors();
