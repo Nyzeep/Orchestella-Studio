@@ -25,6 +25,8 @@ phone loopback port, without installation, login, saved rules or LAN access.
 It also reports managed editor status without starting or exposing it.
 During the background phase you may turn off the screen or change the default
 network manually. Read a checkpoint with the same --instance-id and --last-status.
+Use --wake-for-reboot to request a single display wake for the second UI boot
+after a verified background interval and clean shutdown. This never unlocks a device.
 If cleanup_pending is true, check the stopped instance and rerun --service-reboot
 with its short default on the same disk to reconcile only the marked resources.
 The receipt counts observations only. No network addresses or handles are saved.
@@ -37,6 +39,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 import uuid
 
@@ -164,17 +167,43 @@ def owner(adb, token, action):
                    capture_output=True, check=True, timeout=10)
 
 
-def wait_for_result(process, adb, token, seconds, supervised):
-    deadline = time.monotonic() + seconds + 2400
+def reboot_waiting(result, seconds):
+    """Only a verified end of the background phase may trigger a display wake."""
+    phases = result.get("phases")
+    if not isinstance(phases, dict) or result.get("stage") != "second_boot" or result.get("status") != "incomplete":
+        return False
+    stop = phases.get("first_stop")
+    service = phases.get("service")
+    return (isinstance(stop, dict) and stop.get("stopped") is True and stop.get("forced") is False
+            and isinstance(service, dict) and service.get("first_listener_closed") is True
+            and background_ok(service, seconds))
+
+
+def wait_for_result(process, adb, token, seconds, supervised, *, wake_instance=None):
+    earliest = time.monotonic() + seconds
+    deadline = earliest + 2400
+    pending = supervised and wake_instance is not None
     while True:
-        left = deadline - time.monotonic()
+        now = time.monotonic()
+        left = deadline - now
         if left <= 0:
             raise TimeoutError("instrumentation_timeout")
+        # Keep normal lease cadence for long soaks. Check more frequently only
+        # when the controlled reboot could be waiting for Android's UI thread.
+        interval = min(90, max(10, earliest - now)) if pending else 90
         try:
-            return process.communicate(timeout=min(90, left) if supervised else left)[0]
+            return process.communicate(timeout=min(interval, left) if supervised else left)[0]
         except subprocess.TimeoutExpired:
             if supervised:
                 owner(adb, token, "refresh")
+            if pending and time.monotonic() >= earliest:
+                status = checkpoint(adb, wake_instance, token)
+                if reboot_waiting(status, seconds) and process.poll() is None:
+                    subprocess.run([*adb, "shell", "input", "keyevent", "KEYCODE_WAKEUP"],
+                                   check=True, capture_output=True, timeout=10)
+                    pending = False
+                    print("Sent one display wake for the second boot after verified background checks.",
+                          file=sys.stderr, flush=True)
 
 
 def checkpoint(adb, instance_id, token=None):
@@ -202,7 +231,11 @@ def main():
     scope.add_argument("--check-ssh", action="store_true")
     scope.add_argument("--last-status", action="store_true")
     parser.add_argument("--background-seconds", type=int, help="15-43200 seconds, with --service-reboot only")
+    parser.add_argument("--wake-for-reboot", action="store_true",
+                        help="wake the screen once during the second UI boot, without unlocking")
     args = parser.parse_args()
+    if args.wake_for_reboot and not args.service_reboot:
+        parser.error("--wake-for-reboot requires --service-reboot")
     if args.background_seconds is not None and (not args.service_reboot or not 15 <= args.background_seconds <= MAX_SECONDS):
         parser.error("--background-seconds requires --service-reboot and a value from 15 to 43200")
     if args.verify_lan and (args.check_ssh or args.last_status):
@@ -231,7 +264,8 @@ def main():
                               creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0) as process:
             try:
                 lan_ok = not peer or exchange(adb, peer, token, process, args.service_reboot)
-                output = wait_for_result(process, adb, token, seconds, args.service_reboot)
+                output = wait_for_result(process, adb, token, seconds, args.service_reboot,
+                                         wake_instance=args.instance_id if args.wake_for_reboot else None)
             except BaseException:
                 # Give the device a chance to remove only this run's resources.
                 # Killing the adb client alone does not cancel instrumentation.
