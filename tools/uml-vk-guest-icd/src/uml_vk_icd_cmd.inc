@@ -266,6 +266,22 @@ static uint32_t desc_write_kind(VkDescriptorType t) {
     }
 }
 
+/* Ignored fields may contain unrelated handles. The host translates every
+ * non-null wire handle, so never ask it to look up an unused field. */
+static VkDescriptorImageInfo descriptor_image(VkDescriptorType type, const void *src) {
+    VkDescriptorImageInfo image;
+    memset(&image, 0, sizeof(image));
+    const uint8_t *p = src;
+    if (type == VK_DESCRIPTOR_TYPE_SAMPLER || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+        memcpy(&image.sampler, p + offsetof(VkDescriptorImageInfo, sampler), sizeof(image.sampler));
+    if (type != VK_DESCRIPTOR_TYPE_SAMPLER) {
+        memcpy(&image.imageView, p + offsetof(VkDescriptorImageInfo, imageView), sizeof(image.imageView));
+        memcpy(&image.imageLayout, p + offsetof(VkDescriptorImageInfo, imageLayout), sizeof(image.imageLayout));
+        image.imageLayout = icd_sanitize_layout(image.imageLayout);
+    }
+    return image;
+}
+
 static void serialize_desc_write(RemBuf *s, const VkWriteDescriptorSet *w, bool include_dst_set) {
     if (include_dst_set) rb_u64(s, (uint64_t)w->dstSet);
     rb_u32(s, w->dstBinding);
@@ -276,9 +292,10 @@ static void serialize_desc_write(RemBuf *s, const VkWriteDescriptorSet *w, bool 
     rb_u32(s, kind);
     if (kind == 1u) {
         for (uint32_t j = 0u; j < w->descriptorCount; ++j) {
-            rb_u64(s, (uint64_t)w->pImageInfo[j].sampler);
-            rb_u64(s, (uint64_t)w->pImageInfo[j].imageView);
-            rb_u32(s, (uint32_t)icd_sanitize_layout(w->pImageInfo[j].imageLayout));
+            VkDescriptorImageInfo image = descriptor_image(w->descriptorType, &w->pImageInfo[j]);
+            rb_u64(s, (uint64_t)image.sampler);
+            rb_u64(s, (uint64_t)image.imageView);
+            rb_u32(s, (uint32_t)image.imageLayout);
         }
     } else if (kind == 2u) {
         for (uint32_t j = 0u; j < w->descriptorCount; ++j) {
