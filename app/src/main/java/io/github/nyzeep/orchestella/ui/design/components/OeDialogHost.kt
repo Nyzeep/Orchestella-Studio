@@ -14,7 +14,6 @@ import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.annotation.MainThread
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -233,6 +232,7 @@ class OeDialogHost private constructor(activity: Activity) {
         reducedMotion.value = Oe3MotionSystem.isReducedMotion(activity)
         val themeStore = ThemeStore(activity)
         val terminal = activity is TerminalActivity || activity is LocalEditorActivity
+        val glass = themeStore.uiGlassMode() != "off" && !themeStore.uiPureBlack()
         val view = DialogLayer(activity) { current.value != null }
         val compose = ComposeView(activity).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
@@ -257,7 +257,7 @@ class OeDialogHost private constructor(activity: Activity) {
                             removeAfterEvent()
                         }
                     }
-                    if (spec != null) OeDialogOverlay(spec, open, terminal,
+                    if (spec != null) OeDialogOverlay(spec, open, terminal, glass && !instant,
                         progress = { if (instant) (if (open) 1f else 0f) else transition.value.coerceIn(0f, 1f) },
                         onDismiss = { dismissIfShowing(spec, userInitiated = true) })
 
@@ -356,7 +356,7 @@ class OeDialogAction(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, terminal: Boolean, progress: () -> Float, onDismiss: () -> Boolean) {
+private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, terminal: Boolean, glass: Boolean, progress: () -> Float, onDismiss: () -> Boolean) {
     val colors = Oe3ThemeValues.colors
     val shape = RoundedCornerShape(if (terminal) LocalOe3CornerRadius.current ?: OeShape.alert else OeShape.alert)
     val surface = if (terminal) ThemeColors.blend(colors.surface, colors.primary, 0.06f) else colors.surface
@@ -400,8 +400,17 @@ private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, terminal: Boolean
                     .padding(horizontal = Oe3Spacing.xl)
                     .widthIn(max = 560.dp)
                     .clip(shape)
-                    .background(surface.oe3Color())
-                    .then(if (terminal) Modifier.border(1.dp, colors.divider.oe3Color(), shape) else Modifier)
+                    .then(
+                        if (glass) Modifier.background(
+                            androidx.compose.ui.graphics.Brush.verticalGradient(
+                                listOf(
+                                    ThemeColors.blend(surface, colors.primary, .085f).oe3Color(),
+                                    surface.oe3Color().copy(alpha = .98f),
+                                    ThemeColors.blend(surface, colors.primary, .025f).oe3Color(),
+                                ),
+                            ),
+                        ) else Modifier.background(surface.oe3Color()),
+                    )
                     .pointerInput(Unit) { detectTapGestures { } }
                     .then(spec.testTag?.let { Modifier.testTag(it) } ?: Modifier)
                     .then(if (spec.modal) Modifier.semantics { paneTitle = spec.title } else Modifier)
