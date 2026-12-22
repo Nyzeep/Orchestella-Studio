@@ -12,6 +12,8 @@ Use --driver --probe to stop after checking pixels.
 Add --qt-gl to try Zink in DMS too. Use --qt-gl alone for CPU rendering.
 For black Mesa wl_shm windows, --driver --readback ./libniri_shm.so uses
 full-frame GLES readback for the single Winit window. It adds a CPU copy.
+Hardware mode closes the private nested group if a submitted GPU wait stays
+blocked and the compositor cannot answer a health check within 12 seconds.
 Close the nested window or press Ctrl+C in the parent terminal to finish.
 """
 import argparse
@@ -98,15 +100,28 @@ def qt_renderer(trace):
     return renderer_kind(re.findall(r"OpenGL VENDOR: .*? RENDERER: (.*?) VERSION: ", trace))
 
 
-def monitor(stream, evidence):
+def monitor(stream, evidence, delayed=None):
     """Drain stderr throughout the session. Only keep bounded startup cues in memory."""
+    queued = 0
     with stream:
         for raw in iter(lambda: stream.readline(8192), b""):
-            if len(evidence) >= 32:
-                continue
             line = raw.decode(errors="replace").strip()
+            # Receipts are emitted together for the same device wait. A slow
+            # frame alone is never a reason to close the session.
+            if line == "[uml-vk] waiting=semaphore":
+                queued = 0
             if QUEUE_RECEIPT.fullmatch(line):
+                if " same=1 " in line and line.endswith(" result=0"):
+                    queued = max(queued, int(line.split(" signal=")[1].split()[0]))
                 print(f"Niri {line}", flush=True)
+                continue
+            if delayed is not None and RECEIPT.fullmatch(line) and line.startswith("[uml-vk] timeline "):
+                if line.endswith(" count=1"):
+                    target, current = (int(field.split("=")[1]) for field in line.split()[2:4])
+                    if current < target <= queued:
+                        delayed.set()
+                queued = 0
+            if len(evidence) >= 32:
                 continue
             if RECEIPT.fullmatch(line) and line not in evidence:
                 evidence.append(line)
@@ -225,11 +240,40 @@ def query(kind):
     return json.loads(sp.check_output(["niri", "msg", "--json", kind], timeout=4))
 
 
-def wait_for_clients(alive):
+def check_stall(request, delayed, deadline):
+    """Require the nested client to prove that its own IPC still responds."""
+    if deadline is not None:
+        if not request.exists():
+            deadline = None
+        elif time.monotonic() >= deadline:
+            raise ValueError("Vulkan wait and unresponsive Niri IPC; closing this test session")
+    if delayed.is_set():
+        delayed.clear()
+        if deadline is None:
+            request.touch(mode=0o600)
+            deadline = time.monotonic() + 12
+    return deadline
+
+
+def acknowledge(request):
+    # Never query the parent compositor. Only the clients process inherits
+    # the nested NIRI_SOCKET. Do not claim that an IPC reply signals the GPU.
+    if not request.exists():
+        return
+    try:
+        if isinstance(query("outputs"), dict):
+            request.unlink(missing_ok=True)
+    except (sp.TimeoutExpired, sp.CalledProcessError, ValueError, OSError):
+        pass
+
+
+def wait_for_clients(alive, request=None):
     # A first Zink shader compile or swap can temporarily stall the IPC loop.
     # Retry individual queries while both children are live, within one budget.
     deadline = time.monotonic() + 55
     while alive() and time.monotonic() < deadline:
+        if request is not None:
+            acknowledge(request)
         try:
             if ready(query("windows"), query("layers")):
                 return True
@@ -277,11 +321,20 @@ def clients(folder):
     try:
         shell = sp.Popen(["dms", "run"], env=dms_environment(os.environ))
         try:
-            if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None):
+            request = folder / "check-ipc" if os.environ.get("GALLIUM_DRIVER") == "zink" else None
+            if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None, request):
                 (folder / "clients-failed").touch(exist_ok=False)
                 return 2
             (folder / "ready").touch(exist_ok=False)
-            return shell.wait()
+            if request is None:
+                return shell.wait()
+            while shell.poll() is None:
+                acknowledge(request)
+                try:
+                    return shell.wait(timeout=1)
+                except sp.TimeoutExpired:
+                    continue
+            return shell.returncode
         finally:
             stop(shell)
     finally:
@@ -464,13 +517,18 @@ def main():
             fit = None
         print("Starting a nested Wayland desktop. Press Ctrl+C here to close.", flush=True)
         evidence = []
+        delayed = threading.Event()
+        deadline = None
+        request = folder / "check-ipc"
+        if args.driver:
+            print("GPU test: unresponsive nested sessions will close automatically.", flush=True)
         proc = sp.Popen(["dbus-run-session", "--", *compositor, "-c", str(cfg), "--",
                          "/bin/sh", "-c", 'exec env OE_NIRI_CLIENT=1 "$@" >"$OE_SESSION/client.log" 2>&1',
                          "nested", sys.executable, "-I", str(Path(__file__).resolve())],
                         stderr=sp.PIPE if args.driver else None, env=env, start_new_session=True)
         try:
             if args.driver:
-                reader = threading.Thread(target=monitor, args=(proc.stderr, evidence), daemon=True)
+                reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed), daemon=True)
                 reader.start()
             for _ in range(150):
                 if proc.poll() is not None:
@@ -482,6 +540,7 @@ def main():
                 if (folder / "clients-failed").exists():
                     raise ValueError("Nested clients exited or Niri IPC did not respond")
                 if args.driver:
+                    deadline = check_stall(request, delayed, deadline)
                     trace = "\n".join(evidence)
                     status = driver_status(trace, folder, args.qt_gl, require_device=gpu is None)
                     if args.readback and "[uml-vk] presenter=readback" not in trace:
@@ -493,7 +552,17 @@ def main():
                         sp.run([fit, "toplevel", "fullscreen", "app_id:niri"], env=env, timeout=4)
                     print("niri: foot and dms:bar detected on nested Wayland.", flush=True)
                     print(status, flush=True)
-                    return proc.wait()
+                    if not args.driver:
+                        return proc.wait()
+                    # Keep the guard armed after the first frame. An idle shell
+                    # never generates compositor queries or periodic GPU work.
+                    while proc.poll() is None:
+                        deadline = check_stall(request, delayed, deadline)
+                        try:
+                            return proc.wait(timeout=1)
+                        except sp.TimeoutExpired:
+                            continue
+                    return proc.returncode
                 time.sleep(0.5)
             stage = failure_stage("\n".join(evidence)) if args.driver else "nested terminal and DMS panel"
             raise ValueError(f"Timed out waiting for {stage}")

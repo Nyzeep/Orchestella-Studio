@@ -6,6 +6,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +31,35 @@ class NestedDesktopTest(unittest.TestCase):
         with patch.object(session.sp, "run", side_effect=subprocess.TimeoutExpired([], 40)):
             with self.assertRaises(ValueError):
                 session.check_pixels({}, Path(__file__))
+
+    def test_submitted_wait_requires_unresponsive_ipc_before_recovery(self):
+        waiting = b"[uml-vk] waiting=semaphore\n"
+        submit = b"[uml-vk] queue seq=53 wait=0 signal=53 same=1 commands=2 result=0\n"
+        gap = b"[uml-vk] timeline target=53 current=51 count=1\n"
+        event = threading.Event()
+        for trace in [waiting + gap, waiting + submit.replace(b"same=1", b"same=0") + gap,
+                      waiting + submit + gap.replace(b"51", b"53")]:
+            session.monitor(io.BytesIO(trace), [], event)
+            self.assertFalse(event.is_set())
+        session.monitor(io.BytesIO(waiting + submit + gap), ["startup"] * 32, event)
+        self.assertTrue(event.is_set())
+        with tempfile.TemporaryDirectory() as path:
+            check = Path(path) / "check-ipc"
+            with patch.object(session.time, "monotonic", return_value=100):
+                deadline = session.check_stall(check, event, None)
+            self.assertEqual(deadline, 112)
+            with patch.object(session, "query", side_effect=subprocess.TimeoutExpired([], 4)):
+                session.acknowledge(check)
+            event.set()
+            with patch.object(session.time, "monotonic", return_value=104):
+                self.assertEqual(session.check_stall(check, event, deadline), deadline)
+            with patch.object(session.time, "monotonic", return_value=112):
+                with self.assertRaisesRegex(ValueError, "unresponsive Niri"):
+                    session.check_stall(check, event, deadline)
+            with patch.object(session, "query", return_value={"winit": {}}):
+                session.acknowledge(check)
+            self.assertIsNone(session.check_stall(check, event, deadline))
+            self.assertFalse(check.exists())
 
     def test_descriptor_failure_blocks_even_a_ready_session(self):
         trace = "[uml-vk] descriptors=failed"
