@@ -611,6 +611,10 @@ public class DesktopActivity extends ComponentActivity
 
     private Object beginHostDialog() {
         settleWindowKeys();
+        // The host menu shares the guest window. A visible terminal IME can
+        // otherwise cover most of the menu in landscape. Hide, never toggle.
+        var ime = getSystemService(android.view.inputmethod.InputMethodManager.class);
+        if (ime != null) ime.hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
         Object token = new Object();
         activeHostDialog = token;
         return token;
