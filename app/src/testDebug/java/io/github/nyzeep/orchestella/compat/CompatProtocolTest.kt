@@ -149,10 +149,42 @@ class CompatProtocolTest {
     }
 
     @Test
+    fun csvQueryAndInputKeepTheirOwnByteLengths() {
+        val sql = "select sum(数量) from data where 数量 > 0".toByteArray()
+        val csv = "数量,说明\r\n42,\"OCA1|OCS1\"\r\n".toByteArray()
+        val frames = ByteArrayOutputStream()
+        DataOutputStream(frames).use {
+            it.writeInt(0x4f434131)
+            it.writeInt(6)
+            it.writeInt(sql.size)
+            it.writeInt(csv.size)
+            it.writeBytes("csvsql")
+            it.write(sql)
+            it.write(csv)
+            it.writeInt(0x4f435331)
+            it.writeInt(0)
+            it.writeInt(5)
+            it.writeInt(3)
+            it.writeBytes("/home42\n")
+        }
+        val sent = ByteArrayOutputStream()
+        val reply = CompatProtocol.command("sh report".toByteArray(), DataInputStream(frames.toByteArray().inputStream()),
+            DataOutputStream(sent), System.nanoTime()) { tool, argument, data ->
+            assertEquals(LinuxApp.CSVSQL, tool)
+            assertArrayEquals(sql, argument)
+            assertArrayEquals(csv, data)
+            CompatProtocol.Reply(0, "42\n".toByteArray(), 0, "/home")
+        }
+        assertEquals("42", reply.text().output)
+        assertArrayEquals("42\n".toByteArray(), sent.toByteArray().takeLast(3).toByteArray())
+    }
+
+    @Test
     fun invalidAppFramesNeverReachTheLauncher() {
         for ((id, arg, size) in listOf(
             Triple("../sql", 0, 0), Triple("sh", 0, 0), Triple("sqlfuncs", 0, 0),
             Triple("query", 0, 0), Triple("query", 4097, 0), Triple("sql", 1, 0),
+            Triple("csvsql", 0, 0), Triple("csvsql", 4097, 1), Triple("csvsql", 1, 65537),
             Triple("base64", 0, 65537), Triple("sha3sum", 0, -1), Triple("query", 1, 1),
         )) {
             val frames = ByteArrayOutputStream()

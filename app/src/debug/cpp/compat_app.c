@@ -14,8 +14,8 @@ int main(void) {
     if (setitimer(ITIMER_REAL, &timer, NULL) < 0 ||
         write(1, TOOL_READY, sizeof TOOL_READY - 1) != sizeof TOOL_READY - 1)
         return ISOLATION_FAILURE;
-    // query receives one separately framed SQL argument, a NUL, then the
-    // full bounded stdin. No SQL is assembled from the data being queried.
+    // query and csvsql receive one separately framed SQL argument, a NUL,
+    // then the full bounded stdin. Neither argument is passed to the loader.
 #ifdef COMPAT_QUERY
     static unsigned char input[4096 + 1 + APP_LIMIT + 1];
 #else

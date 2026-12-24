@@ -148,10 +148,10 @@ class CompatSession(context: Context) : Closeable {
             return error(122, "${e.message}。输入 apps --check 检查随包应用。")
         }
         if ((tool == LinuxApp.SQL && (data.isEmpty() || !textData(data))) ||
-            (tool == LinuxApp.QUERY && (!textData(argument) || !textData(data)))) {
+            (tool.needsQuery && (!textData(argument) || !textData(data)))) {
             return error(2, "SQL 查询需要 UTF-8 文本。")
         }
-        val payload = if (tool == LinuxApp.QUERY) argument + 0.toByte() + data else data
+        val payload = if (tool.needsQuery) argument + 0.toByte() + data else data
         return runTool(install.loader, tool, payload)
     }
 
@@ -404,7 +404,7 @@ internal object CompatProtocol {
                 throw IOException("Invalid application frame")
             val tool = LinuxApp.named(ByteArray(id).also(input::readFully).toString(Charsets.US_ASCII))
                 ?: throw IOException("Unknown application")
-            if ((tool == LinuxApp.QUERY) != (arg > 0)) throw IOException("Invalid application argument")
+            if (tool.needsQuery != (arg > 0)) throw IOException("Invalid application argument")
             val reply = stage(tool, ByteArray(arg).also(input::readFully), ByteArray(size).also(input::readFully))
             if (reply.exitCode !in 0..255 || reply.data.size > CompatFiles.LIMIT)
                 throw IOException("Invalid application response")

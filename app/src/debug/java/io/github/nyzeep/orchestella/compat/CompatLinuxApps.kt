@@ -13,7 +13,11 @@ internal enum class LinuxApp(val command: String, val usage: String) {
     BASE64("base64", "base64 < data.gz > data.b64 · 编码"),
     UNBASE64("unbase64", "base64 -d < data.b64 | gunzip · 解码，也可用 unbase64"),
     SHA3SUM("sha3sum", "sha3sum data.gz · 计算 SHA3-256"),
-    QUERY("query", "query 'select sum(value) from json_each(?1)' < numbers.json · ?1 是输入文本");
+    QUERY("query", "query 'select sum(value) from json_each(?1)' < numbers.json · ?1 是输入文本"),
+    CSVSQL("csvsql", "csvsql 'select item, sum(qty) from data group by item' < sales.csv\n" +
+        "UTF-8 表头最多 128 列，列名不可重复，每个 1–128 字节。data 表各列按文本读取，仅支持单条无参数只读查询。");
+
+    val needsQuery: Boolean get() = this == QUERY || this == CSVSQL
 
     /** Known inputs and exact outputs. No user data or workspace writes during diagnosis. */
     fun probe(): Pair<ByteArray, ByteArray> {
@@ -33,6 +37,8 @@ internal enum class LinuxApp(val command: String, val usage: String) {
             SHA3SUM -> "abc".toByteArray() to
                 "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532\n".toByteArray()
             QUERY -> "select sum(value) from json_each(?1)\u0000[14,28]".toByteArray() to "42\n".toByteArray()
+            CSVSQL -> ("select item, sum(qty) from data group by item\u0000" +
+                "item,qty\n\"tea,hot\",14\n\"tea,hot\",28\n").toByteArray() to "tea,hot|42\n".toByteArray()
         }
     }
 
@@ -59,7 +65,7 @@ internal class LinuxRequest private constructor(
 
         fun parse(line: String, cwd: String): LinuxRequest? {
             val first = LinuxApp.named(command(line)) ?: return null
-            if (first == LinuxApp.QUERY) return null // Needs the shell's quoted argument.
+            if (first.needsQuery) return null // Needs the shell's quoted argument.
             val args = line.drop(first.command.length).trimStart()
             // Inline SQL and JSON can contain comparisons, pipes and quotes.
             // Only an explicit leading '<' starts the file/pipeline grammar.
@@ -79,7 +85,7 @@ internal class LinuxRequest private constructor(
             val input = CompatScript.resolvePath(stages.first(), cwd) ?: return null
             val output = if (parts.size == 2) CompatScript.resolvePath(parts.last(), cwd) ?: return null else null
             val tools = listOf(first) + stages.drop(1).map { LinuxApp.named(it.trim()) ?: return null }
-            if (LinuxApp.QUERY in tools) return null
+            if (tools.any { it.needsQuery }) return null
             if (input == output || (tools.last() == LinuxApp.GZIP && output == null)) return null
             return LinuxRequest(tools, input = input, output = output)
         }

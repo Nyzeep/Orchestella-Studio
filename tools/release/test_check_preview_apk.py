@@ -31,7 +31,7 @@ class PreviewTest(unittest.TestCase):
             b"\0liborchestella_sqlfuncs.so\0SQLite ext/misc"
         )
         entries[gate.ABI + "liborchestella_sqlfuncs.so"] = b"liborchestella_sqlite.so"
-        for name in ("query", "sha3sum", "base64", "unbase64"):
+        for name in ("query", "csvsql", "sha3sum", "base64", "unbase64"):
             entries[gate.ABI + f"liborchestella_{name}.so"] = (
                 b"restricted-v1\nliborchestella_sqlfuncs.so\0liborchestella_sqlite.so")
         for name in ("gzip", "gunzip", "json", "crc32"):
@@ -54,7 +54,7 @@ class PreviewTest(unittest.TestCase):
 
     def test_missing_dynamic_program_or_display_fails_closed(self):
         for tool in ("musl", "sqlite", "sql", "wlshm", "zlib", "gzstream", "gzip", "gunzip", "crc32", "json",
-                     "sqlfuncs", "query", "sha3sum", "base64", "unbase64"):
+                     "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64"):
             with self.subTest(tool=tool), self.assertRaisesRegex(gate.InvalidPreview, "MISSING_LIBRARY"):
                 self.check(extra={gate.ABI + f"liborchestella_{tool}.so": b""})
 
@@ -65,7 +65,7 @@ class PreviewTest(unittest.TestCase):
 
     def test_rejects_unrestricted_tools_and_broken_transitive_library_links(self):
         for name in ("gzip", "gunzip", "crc32", "json", "gzstream",
-                     "sqlfuncs", "query", "sha3sum", "base64", "unbase64"):
+                     "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64"):
             with self.subTest(name=name), self.assertRaisesRegex(gate.InvalidPreview, "LINUX_PAYLOAD"):
                 self.check(extra={gate.ABI + f"liborchestella_{name}.so": b"wrong program"})
 

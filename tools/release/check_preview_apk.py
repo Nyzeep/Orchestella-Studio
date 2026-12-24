@@ -119,7 +119,7 @@ def check(archive):
     for name, imports in (
         ("gzip", ("gzstream",)), ("gunzip", ("gzstream",)), ("crc32", ("zlib",)),
         ("json", ("sqlite", "gzstream")), ("gzstream", ("zlib",)),
-        ("query", ("sqlfuncs", "sqlite")), ("sqlfuncs", ("sqlite",)),
+        ("query", ("sqlfuncs", "sqlite")), ("csvsql", ("sqlfuncs", "sqlite")), ("sqlfuncs", ("sqlite",)),
         ("base64", ("sqlfuncs",)), ("unbase64", ("sqlfuncs",)), ("sha3sum", ("sqlfuncs",)),
     ):
         image = archive.read(ABI + f"liborchestella_{name}.so")
