@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import run_uml_trial as runner
 
@@ -82,6 +83,17 @@ class TrialTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 path.write_text(json.dumps({**receipt, key: bad}), encoding="utf8")
                 runner.validate(self.path)
+
+    def test_standalone_console_routes_native_receipt_without_interactive_input(self):
+        phone = runner.Phone("adb", "w04")
+        marker = "OE_TRIAL_RESULT id=ubuntu init=systemd mode=native pass=1 tools=1 disk=1 nonce=" + self.nonce
+        with patch.object(phone, "idle") as idle, patch.object(phone, "private", return_value=marker) as call:
+            self.assertTrue(phone.boot("/qa/", self.ubuntu, self.nonce, 1, False)["passed"])
+        self.assertEqual(idle.call_count, 2)
+        command = call.call_args.args[0]
+        for option in ("console=tty0", "con0=fd:0,fd:1", "ncpus=1", "systemd.unit=oe-trial.service"):
+            self.assertIn(option, command.split())
+        self.assertTrue(command.endswith("< /dev/null"))
 
     def test_native_receipt_requires_exact_mode_and_second_disk_read(self):
         marker = "OE_TRIAL_RESULT id=ubuntu init=systemd mode=native pass=2 tools=1 disk=1 nonce=" + self.nonce

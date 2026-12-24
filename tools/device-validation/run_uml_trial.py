@@ -119,11 +119,13 @@ class Phone:
         self.idle()
         init = "/oe-trial" if userspace else "/sbin/init"
         target = "systemd.unit=oe-trial.service" if spec["init"] == "systemd" and not userspace else ""
+        # Keep the standalone probe deterministic. ADB is noninteractive and
+        # init writes the receipt through /dev/console, which must reach fd 1.
         command = (f"cd {self.leaf} && export TMPDIR=$PWD/tmp HOME=$PWD && "
-                   f"exec timeout -k 8 180 {base}{KERNEL} mem=1536M ncpus=2 rw loglevel=4 "
+                   f"exec timeout -k 8 180 {base}{KERNEL} mem=1536M ncpus=1 rw console=tty0 loglevel=4 "
                    f"con=null ssl=null con0=fd:0,fd:1 seccomp=on panic=1 stub_exe={base}{STUB} "
                    f"ubd0=$PWD/disk umroot=/dev/ubda umrootfstype=ext4 uminit={init} "
-                   f"um.standalone=1 orchestella.gpu=0 oe.trial={nonce} oe.pass={number} {target}")
+                   f"um.standalone=1 orchestella.gpu=0 oe.trial={nonce} oe.pass={number} {target} < /dev/null")
         before = time.monotonic()
         try:
             text = self.private(command, 225)
