@@ -704,7 +704,8 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
         int rc;
         if (equal(cmd, "sh")) {
             if (i || p->input || script) return -EINVAL;
-            rc = run_script(p->start[1], p->args);
+            rc = run_script(p->start[1], p->args, &app);
+            if (!rc && app && p->append) return -EINVAL;
         } else {
             if (equal(cmd, "wc") || equal(cmd, "lua") || is_app(cmd)) {
                 rc = within_deadline();
@@ -719,6 +720,9 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
             (equal(cmd, "pwd") || equal(cmd, "id") || equal(cmd, "uname") ||
              equal(cmd, "help") || equal(cmd, "bench"))) append("\n");
     }
+    // The script collects stdout across statements. Only output that actually
+    // flows into this stream needs the same create-only policy as an app pipe.
+    if (script && app && !p->redirect) script->app_stdout = 1;
     if (app && p->redirect) return workspace_path(OP_CREATE, p->redirect);
     return p->redirect ? save_output(p->redirect, p->append) : 0;
 }
