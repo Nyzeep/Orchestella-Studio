@@ -41,7 +41,7 @@ class CompatSourceTest(unittest.TestCase):
     def test_new_native_sources_carry_the_project_license(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
         for name in ("compat_loader.c", "compat_sql.c", "compat_app.c", "compat_app.h", "compat_crc32.c",
-                     "compat_codec.c", "compat_sqlfuncs.c", "compat_sqlfuncs.h",
+                     "compat_codec.c", "compat_sqlfuncs.c", "compat_sqlfuncs.h", "compat_csv.h",
                      "compat_gzip.c", "compat_gzstream.c", "compat_gzstream.h", "compat_json.c", "wayland/wlshm.cpp"):
             with self.subTest(name=name):
                 self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later",
@@ -95,7 +95,7 @@ class CompatDynamicElfTest(unittest.TestCase):
         first, second = Path(BIN_DIR), Path(REBUILD_DIR)
         self.assertFalse(first.samefile(second))
         for tool in ("compat", "wc", "lua", "wlshm", "musl", "sql", "sqlite", "json",
-                     "sqlfuncs", "query", "sha3sum", "base64", "unbase64",
+                     "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
                      "gzip", "gunzip", "gzstream", "zlib", "crc32"):
             name = f"liborchestella_{tool}.so"
             with self.subTest(tool=tool):
@@ -121,7 +121,7 @@ class CompatDynamicElfTest(unittest.TestCase):
                   for name in ("base64", "unbase64", "sha3sum")),
                 *((name, f"liborchestella_{name}.so", [
                     "liborchestella_sqlfuncs.so", "liborchestella_sqlite.so", "libc.so"])
-                  for name in ("sql", "query"))):
+                  for name in ("sql", "query", "csvsql"))):
             elf = (Path(BIN_DIR) / f"liborchestella_{name}.so").read_bytes()
             self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
             self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))

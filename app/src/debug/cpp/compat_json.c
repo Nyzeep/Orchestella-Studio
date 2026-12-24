@@ -5,23 +5,6 @@
 #include <sqlite3.h>
 #include "compat_gzstream.h"
 
-// SQLite's json_valid accepts malformed UTF-8 inside some strings.
-// Validate after decompression, before either display or file publication.
-static int valid_text(const unsigned char *text, size_t size) {
-    for (size_t i = 0; i < size;) {
-        unsigned c = text[i++];
-        if (!c) return 0;
-        if (c < 0x80) continue;
-        if (c < 0xc2 || c > 0xf4) return 0;
-        unsigned more = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
-        if (more > size - i) return 0;
-        if ((c == 0xe0 && text[i] < 0xa0) || (c == 0xed && text[i] > 0x9f) ||
-            (c == 0xf0 && text[i] < 0x90) || (c == 0xf4 && text[i] > 0x8f)) return 0;
-        while (more--) if ((text[i++] & 0xc0) != 0x80) return 0;
-    }
-    return 1;
-}
-
 static int format(sqlite3 *db, const unsigned char *input, size_t size) {
     static const char query[] =
         "SELECT CASE WHEN json_valid(?1) THEN json_pretty(?1,'  ') END";
@@ -57,7 +40,7 @@ int compat_run(const unsigned char *input, size_t size) {
     sqlite3_hard_heap_limit64(8 * 1024 * 1024);
     sqlite3 *db = NULL;
     int rc = sqlite3_open(":memory:", &db);
-    if (rc == SQLITE_OK) rc = valid_text(input, size) ? format(db, input, size) : SQLITE_ERROR;
+    if (rc == SQLITE_OK) rc = compat_valid_text(input, size) ? format(db, input, size) : SQLITE_ERROR;
     sqlite3_close(db);
     if (rc == SQLITE_OK) return 0;
     puts(rc == SQLITE_TOOBIG ? "json: output exceeds 64 KiB" : "json: invalid document");

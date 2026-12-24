@@ -28,7 +28,7 @@ internal object CompatLinuxImages {
         "musl" -> emptySet()
         "sqlite", "zlib" -> setOf("musl")
         "sqlfuncs" -> setOf("sqlite", "musl")
-        "sql", "query" -> setOf("sqlfuncs", "sqlite", "musl")
+        "sql", "query", "csvsql" -> setOf("sqlfuncs", "sqlite", "musl")
         "sha3sum", "base64", "unbase64" -> setOf("sqlfuncs", "musl")
         "gzstream", "crc32" -> setOf("zlib", "musl")
         "gzip", "gunzip" -> setOf("gzstream", "musl")
