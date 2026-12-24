@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.StructStat;
+import android.view.KeyEvent;
 import androidx.test.uiautomator.By;
 import androidx.test.uiautomator.StaleObjectException;
 import androidx.test.uiautomator.UiObject2;
@@ -1718,13 +1719,15 @@ public final class W0105FullValidationProbe extends Instrumentation {
         requireWizardStep(ui, 4);
         UiObject2 username = W0204UiDriver.scrollTo(ui.device,
                 By.clazz("android.widget.EditText").text("root"), W0204_UI_TIMEOUT_MS);
-        username.setText(W0204_USERNAME);
-        W0204UiDriver.requireNode(ui.device,
-                By.clazz("android.widget.EditText").text(W0204_USERNAME), 10_000L);
         if (arch) {
-            W0204UiDriver.scrollTo(ui.device, By.clazz("android.widget.EditText").text(W0204_HOSTNAME),
-                    W0204_UI_TIMEOUT_MS).setText(w0207Hostname());
-            W0204UiDriver.requireNode(ui.device, By.clazz("android.widget.EditText").text(w0207Hostname()), 10_000L);
+            typeWizardIdentity(ui, username, W0204_USERNAME);
+            typeWizardIdentity(ui, W0204UiDriver.scrollTo(ui.device,
+                    By.clazz("android.widget.EditText").text(W0204_HOSTNAME),
+                    W0204_UI_TIMEOUT_MS), w0207Hostname());
+        } else {
+            username.setText(W0204_USERNAME);
+            W0204UiDriver.requireNode(ui.device,
+                    By.clazz("android.widget.EditText").text(W0204_USERNAME), 10_000L);
         }
         if (!candidate) {
             evidence.put("username_typed", W0204_USERNAME);
@@ -1744,6 +1747,26 @@ public final class W0105FullValidationProbe extends Instrumentation {
                         && summary.contains("软件源  " + official) && summary.contains("主机  " + W0204_HOSTNAME),
                 "deployment summary no longer matches the selected distro, strategy, mirror or identity");
         if (!candidate) evidence.put("hostname_kept", W0204_HOSTNAME);
+    }
+
+    // Accessibility setText can update a Flutter semantics node without committing
+    // its editing value. Exercise the focused input path and still verify the summary.
+    private void typeWizardIdentity(UiDeviceRef ui, UiObject2 field, String value) {
+        String previous = field.getText();
+        field.click();
+        W0204UiDriver.requireNode(ui.device,
+                By.clazz("android.widget.EditText").text(previous).focused(true), 10_000L);
+        sendKeySync(new KeyEvent(0, 0, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0,
+                KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON));
+        sendKeySync(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A));
+        sendStringSync(value);
+        W0204UiDriver.requireNode(ui.device,
+                By.clazz("android.widget.EditText").text(value), 10_000L);
+        if (getUiAutomation().getWindows().stream().anyMatch(window ->
+                window.getType() == android.view.accessibility.AccessibilityWindowInfo.TYPE_INPUT_METHOD)) {
+            ui.device.pressBack();
+            ui.device.waitForIdle(1_000L);
+        }
     }
 
     private static void requireWizardStep(UiDeviceRef ui, int step) {
