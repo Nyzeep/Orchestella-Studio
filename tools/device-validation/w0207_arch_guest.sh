@@ -128,10 +128,26 @@ run_pacman() {
     attempt=1
     while :; do
         log="$probe_dir/$name.$attempt.log"
+        if [ "$name" = DOWNLOAD ]; then
+            # Pacman 7 gives the temporary download directory to DownloadUser
+            # and returns completed files to root before publishing them.
+            # Observe a new directory, never a stale one from an older run.
+            test -z "$(find "$cache" -mindepth 1 -maxdepth 1 -type d -name 'download-*' -print -quit)" ||
+                reject 'stale pacman download directory'
+        fi
         printf 'PACMAN_%s_ATTEMPT=%s\n' "$name" "$attempt"
         timeout -s INT -k 30 "$cap" pacman --config "$config" --debug --noconfirm --noprogressbar "$@" > "$log" 2>&1 &
         pacman_pid=$!
         (
+            if [ "$name" = DOWNLOAD ]; then
+                while kill -0 "$pacman_pid" 2>/dev/null; do
+                    if test -n "$(find "$cache" -mindepth 1 -maxdepth 1 -type d -name 'download-*' -user alpm -print -quit 2>/dev/null)"; then
+                        printf 'alpm\n' > "$log.temp-owner"
+                        break
+                    fi
+                    sleep 0.2
+                done
+            fi
             while kill -0 "$pacman_pid" 2>/dev/null; do
                 sleep 60
                 kill -0 "$pacman_pid" 2>/dev/null || break
@@ -153,6 +169,10 @@ run_pacman() {
         attempt=$((attempt + 1))
     done
     printf 'PACMAN_%s_ATTEMPTS=%s\n' "$name" "$attempt"
+    if [ "$name" = DOWNLOAD ]; then
+        grep -qx alpm "$log.temp-owner" || reject 'no alpm-owned temporary download observed'
+        printf 'PACMAN_DOWNLOAD_TEMP_OWNER=alpm\n'
+    fi
     case "$name" in DOWNLOAD|INSTALL)
         fs_count=$(grep -Eic '^debug: filesystem access has been restricted to .*, Landlock ABI is [1-9][0-9]*' "$log" || :)
         filter_count=$(grep -Ec '^debug: successfully restricted [1-9][0-9]* syscalls via seccomp' "$log" || :)
@@ -161,8 +181,8 @@ run_pacman() {
         test "$filter_count" -gt 0 || reject "$name missing seccomp evidence"
         find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' -printf '%u\n' > "$probe_dir/owners"
         total=$(wc -l < "$probe_dir/owners")
-        owned=$(grep -cx alpm "$probe_dir/owners" || :)
-        printf 'PACMAN_%s_CACHE_FILES=%s\nPACMAN_%s_CACHE_ALPM_OWNED=%s\n' "$name" "$total" "$name" "$owned"
+        owned=$(grep -cx root "$probe_dir/owners" || :)
+        printf 'PACMAN_%s_CACHE_FILES=%s\nPACMAN_%s_CACHE_ROOT_OWNED=%s\n' "$name" "$total" "$name" "$owned"
         test "$total" -gt 0 || reject "$name empty package cache"
         test "$total" = "$owned" || reject "$name unexpected cache owners"
     ;; esac
@@ -276,8 +296,8 @@ upgrade_and_install() {
     test "$(sync_digest)" = "$databases" || reject 'repository drift during install'
     set -- "$cache/$package"-*.pkg.tar.*
     test -f "$1" || reject 'probe package missing from cache'
-    test "$(stat -c %U "$1")" = alpm || reject 'probe package not cached by alpm'
-    printf 'PACMAN_CACHE_OWNER=alpm\n'
+    test "$(stat -c %U "$1")" = root || reject 'unexpected final probe package owner'
+    printf 'PACMAN_CACHE_OWNER=root\n'
     rm "$config"
     if [ "$mode" != https ]; then
         umount "$mirror" || reject 'cache still mounted'
