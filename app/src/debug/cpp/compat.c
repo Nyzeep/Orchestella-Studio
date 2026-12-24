@@ -352,7 +352,7 @@ static int broker_app(int n, char **args, const char *input, int piped) {
     if (!tool_channel) return -EPERM;
     const char *name = args[0], *argument = "";
     int next = 1;
-    if (equal(name, "query")) {
+    if (equal(name, "query") || equal(name, "csvsql")) {
         if (n < 2 || !*args[1]) return -EINVAL;
         argument = args[next++];
     } else if (equal(name, "base64") && n > 1 && equal(args[1], "-d")) {

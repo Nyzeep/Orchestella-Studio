@@ -162,6 +162,70 @@ static int check_functions(void) {
            run(NORMAL, "select sha3_query('select 1')", 1, "sql: no such function: sha3_query\n");
 }
 
+static int check_csv(void) {
+    static const struct {
+        const char *request;
+        size_t size;
+        int status;
+        const char *expected;
+    } cases[] = {
+#define CSV(request, status, expected) {request, sizeof(request) - 1, status, expected}
+        CSV("select item, sum(qty) from data group by item\0item,qty\n\"tea,hot\",14\n\"tea,hot\",28\n",
+            0, "tea,hot|42\n"),
+        CSV("select id, \"单价\", note, length(extra) from data\0"
+            "\xef\xbb\xbfid,单价,note,extra\r\n007,0.10,\"a,\"\"b\"\"\r\nc\",", 0, "007|0.10|a,\"b\"\r\nc|0\n"),
+        CSV("select * from data\0\"x\"\" TEXT); DROP TABLE data;--\"\n');select 2;--", 0, "');select 2;--\n"),
+        CSV("select count(*) from data\0name,qty", 0, "0\n"),
+        CSV("select * from data\0", 1, "csvsql: invalid CSV header\n"),
+        CSV("select * from data\0name,NAME\n1,2", 1, "csvsql: invalid CSV header\n"),
+        CSV("select * from data\0a,\n1,2", 1, "csvsql: invalid CSV header\n"),
+        CSV("select * from data\0a,b\n\"1\n2\",2\n3", 1, "csvsql: invalid CSV record 3\n"),
+        CSV("select * from data\0a\n1,2", 1, "csvsql: invalid CSV record 2\n"),
+        CSV("select * from data\0x\n\"open", 1, "csvsql: invalid CSV record 2\n"),
+        CSV("select * from data\0x\n\"x\"y", 1, "csvsql: invalid CSV record 2\n"),
+        CSV("select * from data\0x\nx\"y", 1, "csvsql: invalid CSV record 2\n"),
+        CSV("select * from data\0x\nok\rbad", 1, "csvsql: invalid CSV record 2\n"),
+        CSV("select * from data\0x\n\xff", 2, ""),
+        CSV("select * from data\0x\nok\0bad", 2, ""),
+        CSV("select ?1 from data\0x\nok", 1, "csvsql: expected one read-only query without parameters\n"),
+        CSV("delete from data returning *\0x\nok", 1, "csvsql: expected one read-only query without parameters\n"),
+        CSV("select 1; select 2\0x\nok", 1, "csvsql: expected one read-only query without parameters\n"),
+        CSV("attach 'file' as other\0x\nok", 1, "sql: not authorized\n"),
+        CSV("select * from data limit 'bad'\0x\nok", 1, "sql: datatype mismatch\n"),
+        CSV("select hex(zeroblob(65536)) from data\0x\nok", 1, "sql: output exceeds 64 KiB\n"),
+        CSV("select decimal_sum(price) from data\0price\n0.1\n0.2\n", 0, "0.3\n"),
+#undef CSV
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        if (!check_tool(NORMAL, "csvsql", FUNCTIONS, cases[i].request, cases[i].size,
+                        cases[i].status, cases[i].expected, strlen(cases[i].expected))) return 0;
+    }
+    // Exercise the full stdin budget independently of the query frame.
+    // A 10-byte header and 10,921 six-byte records take exactly 64 KiB.
+    const char sum[] = "select sum(qty) from data", count[] = "select count(*) from data";
+    static char request[4097 + 65537];
+    memcpy(request, sum, sizeof sum);
+    char *csv = request + sizeof sum;
+    memcpy(csv, "item,qty\r\n", 10);
+    for (int i = 0; i < 10921; ++i) memcpy(csv + 10 + i * 6, "tea,1\n", 6);
+    csv[65536] = 'x';
+    if (!check_tool(NORMAL, "csvsql", FUNCTIONS, request, sizeof sum + 65536, 0, "10921\n", 6) ||
+        !check_tool(NORMAL, "csvsql", FUNCTIONS, request, sizeof sum + 65537, 2, "", 0)) return 0;
+
+    const char invalid[] = "csvsql: invalid CSV header\n";
+    memcpy(request, count, sizeof count);
+    csv = request + sizeof count;
+    memset(csv, 'a', 129);
+    if (!check_tool(NORMAL, "csvsql", FUNCTIONS, request, sizeof count + 128, 0, "0\n", 2) ||
+        !check_tool(NORMAL, "csvsql", FUNCTIONS, request, sizeof count + 129, 1, invalid, sizeof invalid - 1))
+        return 0;
+    size_t n = 0;
+    for (int i = 0; i < 128; ++i) n += snprintf(csv + n, 16, "%sc%d", i ? "," : "", i);
+    memcpy(csv + n, ",extra", 6);
+    return check_tool(NORMAL, "csvsql", FUNCTIONS, request, sizeof count + n, 0, "0\n", 2) &&
+           check_tool(NORMAL, "csvsql", FUNCTIONS, request, sizeof count + n + 6, 1, invalid, sizeof invalid - 1);
+}
+
 // Exercise concatenated streams, trailer verification and the input/output
 // budgets, then run valid data again. No error may publish a partial result.
 static int check_limits(void) {
@@ -213,8 +277,9 @@ static int command(FILE *in, FILE *out, const char *line, int status, const char
         if (tag != 0x4f434131 || !id || id >= sizeof name || arg > 4096 ||
             !fread(name, id, 1, out) || fread(payload, 1, arg, out) != arg) return 0;
         if (arg) payload[arg++] = 0;
+        unsigned deps = !strcmp(name, "gzip") || !strcmp(name, "gunzip") ? COMPRESSION : FUNCTIONS;
         if (fread(payload + arg, 1, size, out) != size ||
-            !exercise(NORMAL, name, FUNCTIONS, payload, arg + size, -1, "", 0, in)) return 0;
+            !exercise(NORMAL, name, deps, payload, arg + size, -1, "", 0, in)) return 0;
     }
     return 0;
 }
@@ -260,6 +325,19 @@ static int check_files(void) {
     }
     if (!command(in, out, "printf abc | base64 | unbase64 | wc -c", 0, "3\n") ||
         !command(in, out, "echo '[14,28]' | query 'select sum(value) from json_each(?1)'", 0, "42\n") ||
+        !command(in, out, "printf 'item,qty\\n\"tea,hot\",14\\n\"tea,hot\",28\\n' > sales.csv", 0, "") ||
+        !command(in, out, "csvsql 'select item, sum(qty) from data group by item' < sales.csv", 0, "tea,hot|42\n") ||
+        !command(in, out, "gzip < sales.csv > sales.csv.gz", 0, "") ||
+        !command(in, out, "gunzip < sales.csv.gz | csvsql 'select sum(qty) from data'", 0, "42\n") ||
+        !command(in, out, "echo 'csvsql \"select sum(qty) from data\" < \"$1\"' > total.sh", 0, "") ||
+        !command(in, out, "sh total.sh sales.csv | base64", 0, "NDIK\n") ||
+        !command(in, out, "sh total.sh sales.csv > sales.csv", 1, "File exists") ||
+        !command(in, out, "cat sales.csv | csvsql 'select count(*) from data'", 0, "2\n") ||
+        !command(in, out, "printf 'x,y\\n1,2\\n3' | csvsql 'select * from data' > partial", 1,
+                 "csvsql: invalid CSV record 3\n") ||
+        !command(in, out, "cat partial", 1, "No such file or directory") ||
+        !command(in, out, "csvsql 'select * from data' < /etc/os-release", 1, "Path refused") ||
+        !command(in, out, "csvsql < sales.csv", 2, "Invalid arguments. Try help.") ||
         !command(in, out, "echo 'base64 -d < \"$1\" | lua -e \"print(input():upper())\"' > convert.sh", 0, "") ||
         !command(in, out, "printf abc | base64 > input", 0, "") ||
         !command(in, out, "printf xyz | base64 > input", 1, "File exists") ||
@@ -295,6 +373,7 @@ static int check(void) {
     }
     if (!check_files()) { puts("broker file exchange failed"); return 0; }
     if (!check_functions()) { puts("SQLite functions failed"); return 0; }
+    if (!check_csv()) { puts("CSV queries failed"); return 0; }
     if (!check_limits()) { puts("stream limits failed"); return 0; }
     if (!check_tool(NORMAL, "crc32", USE_ZLIB, "123456789", 9, 0, "cbf43926\n", 9)) return 0;
     // Python zlib.compress(b'{"x":1}', level=6, wbits=31) on Linux.
@@ -303,7 +382,7 @@ static int check(void) {
     const char pretty[] = "{\n  \"x\": 1\n}\n";
     const char malformed[] = "gunzip: invalid gzip stream\n";
     const char invalid_json[] = "json: invalid document\n";
-    const char *tools[] = {"json", "gzip", "gunzip", "crc32", "sha3sum", "query", "base64", "unbase64"};
+    const char *tools[] = {"json", "gzip", "gunzip", "crc32", "sha3sum", "query", "csvsql", "base64", "unbase64"};
     for (size_t i = 0; i < sizeof tools / sizeof tools[0]; ++i) {
         if (!check_tool(DENY_FILTER, tools[i], 0, NULL, 0, 122, "", 0) ||
             !check_tool(INJECT_ENV, tools[i], 0, NULL, 0, 122, "", 0)) return 0;
@@ -332,6 +411,7 @@ static int check(void) {
     // even when another copy is available in the working directory.
     return !chdir("/") && !rename(SQLFUNCS, "/liborchestella_sqlfuncs.so") &&
            check_tool(MISSING_IMAGE, "base64", 0, NULL, 0, 127, "", 0) &&
+           check_tool(MISSING_IMAGE, "csvsql", 0, NULL, 0, 127, "", 0) &&
            check_tool(NORMAL, "crc32", USE_ZLIB, "", 0, 0, "00000000\n", 9) &&
            !rename("/liborchestella_sqlfuncs.so", SQLFUNCS) &&
            !rename(ZLIB, "/liborchestella_zlib.so") &&

@@ -21,9 +21,20 @@ class CompatLinuxAppsTest {
         assertNull(request.text)
         for (line in listOf("gzip < a", "gzip < a >> b", "gunzip < f | sh", "sql < /etc/a",
             "crc32 < a | ../sql", "json < p | crc32 x", "json < p > $home/p", "gunzip < a > x;id",
-            "gunzip < a > ./a", "crc32 < a |", "gunzip < ../secret", "./gzip < a > b", "ldd /tmp/a")) {
+            "gunzip < a > ./a", "crc32 < a |", "gunzip < ../secret", "./gzip < a > b", "ldd /tmp/a",
+            "csvsql < sales.csv", "gunzip < sales.csv.gz | csvsql", "csvsql 'select * from data' < sales.csv")) {
             assertNull(line, LinuxRequest.parse(line, "/home"))
         }
+    }
+
+    @Test fun csvFilesSuggestAReadOnlyPreviewAndCompleteThePackagedCommand() {
+        val file = "${CompatFiles.HOME}/sales.CSV"
+        assertTrue(CompatFiles.instructions(file, 42).contains("csvsql 'select * from data limit 5' < $file"))
+        val editor = CompatLineEditor()
+        editor.feed("csv".toByteArray())
+        editor.feed(byteArrayOf(9))
+        assertEquals("csvsql ", editor.text)
+        assertEquals(setOf(LinuxApp.QUERY, LinuxApp.CSVSQL), LinuxApp.entries.filter { it.needsQuery }.toSet())
     }
 
     @Test fun binaryFramesHaveNoCommandSyntaxAndDistinguishAnEmptyFileFromARead() {
@@ -62,7 +73,8 @@ class CompatLinuxAppsTest {
             assertEquals(setOf("gzstream", "zlib", "musl"), inspect(LinuxApp.GZIP))
             assertEquals(setOf("gzstream", "zlib", "musl"), inspect(LinuxApp.GUNZIP))
             assertEquals(setOf("zlib", "musl"), inspect(LinuxApp.CRC32))
-            for (tool in listOf(LinuxApp.SQL, LinuxApp.QUERY, LinuxApp.BASE64, LinuxApp.UNBASE64, LinuxApp.SHA3SUM))
+            for (tool in listOf(LinuxApp.SQL, LinuxApp.QUERY, LinuxApp.CSVSQL,
+                LinuxApp.BASE64, LinuxApp.UNBASE64, LinuxApp.SHA3SUM))
                 assertEquals(setOf("sqlfuncs", "sqlite", "musl"), inspect(tool))
             assertTrue(dir.setWritable(true))
             assertTrue(image("zlib").delete())
