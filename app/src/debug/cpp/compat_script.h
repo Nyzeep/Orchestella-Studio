@@ -17,7 +17,7 @@ struct Statement {
 };
 struct Binding { char name[SH_NAME], value[COMMAND_CAP + 1]; };
 struct Script {
-    int argc, vars, count, steps, exiting;
+    int argc, vars, count, steps, exiting, app_stdout;
     char **argv;
     unsigned line, bytes;
     const char *caller_cwd;
@@ -262,7 +262,7 @@ static int run_block(struct Script *s, int first, int last) {
     return 0;
 }
 
-static int run_script(int n, char **args) {
+static int run_script(int n, char **args, int *app_stdout) {
     if (n < 2 || args[1][0] == '-') return -EINVAL;
     char path[PATH_CAP], saved[PATH_CAP];
     int rc = normalize(args[1], path);
@@ -274,7 +274,7 @@ static int run_script(int n, char **args) {
     static struct Script s; // Session is sequential; nested sh is rejected.
     s.argc = n - 1;
     s.argv = args + 1;
-    s.vars = s.count = s.steps = s.exiting = 0;
+    s.vars = s.count = s.steps = s.exiting = s.app_stdout = 0;
     s.bytes = 0;
     s.line = 1;
     unsigned size = used;
@@ -303,6 +303,7 @@ static int run_script(int n, char **args) {
         }
         return rc;
     }
+    *app_stdout = s.app_stdout;
     used = s.bytes;
     for (unsigned j = 0; j < used; ++j) output[j] = s.result[j];
     return rc;
