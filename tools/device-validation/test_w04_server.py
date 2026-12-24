@@ -87,6 +87,51 @@ class ServiceReceiptTest(unittest.TestCase):
                     self.assertFalse(valid_receipt(receipt, True, False, False, seconds))
         self.assertFalse(valid_receipt(self.phases, True, False, False, 43201))
 
+    def screen_off_phases(self, seconds=3660, count=13):
+        interval = (seconds * 1000 + count - 1) // count
+        service = dict(self.service, background_target_s=seconds, background_checks=count,
+                       background_planned=count, interval_ms=interval, max_gap_ms=interval + 100,
+                       background_ms=seconds * 1000 + 90, supervised=True, noninteractive_checks=count,
+                       foreground_service_checks=count, wake_lock_checks=count)
+        return dict(self.phases, service=service, boot={"ready_ms": 1500}, second_boot={"ready_ms": 1800})
+
+    def test_screen_off_requires_every_sample_and_both_boot_receipts(self):
+        for seconds, count in ((15, 6), (3660, 13), (28800, 96), (43200, 144)):
+            phases = self.screen_off_phases(seconds, count)
+
+            def valid(receipt):
+                return valid_receipt(receipt, True, False, False, seconds, require_screen_off=True)
+
+            with self.subTest(seconds=seconds):
+                self.assertTrue(valid(phases))
+                for key in ("noninteractive_checks", "foreground_service_checks", "wake_lock_checks"):
+                    for bad in (count - 1, count + 1, True, None, float(count)):
+                        self.assertFalse(valid(dict(phases, service={**phases["service"], key: bad})), key)
+                for key in ("supervised", "same_container", "same_backend", "same_volume",
+                            "new_kernel", "recovered_http", "cleaned", "first_listener_closed"):
+                    self.assertFalse(valid(dict(phases, service={**phases["service"], key: False})), key)
+                self.assertFalse(valid(dict(phases, service={**phases["service"], "cleanup_pending": True})))
+                for key in ("boot", "second_boot"):
+                    for bad in (None, [], {}, {"ready_ms": True}, {"ready_ms": 0}, {"ready_ms": "100"}):
+                        self.assertFalse(valid({**phases, key: bad}), key)
+                for key in ("first_stop", "stop"):
+                    self.assertFalse(valid({**phases, key: {"stopped": True, "forced": True}}))
+
+    def test_screen_off_wake_only_after_complete_background_samples(self):
+        phases = self.screen_off_phases()
+        del phases["second_boot"], phases["stop"]
+        for key in ("cleaned", "same_container", "same_backend", "same_volume", "recovered_http", "new_kernel"):
+            del phases["service"][key]
+        phases["service"]["cleanup_pending"] = True
+        result = dict(status="incomplete", stage="second_boot", phases=phases)
+        self.assertTrue(reboot_waiting(result, 3660, require_screen_off=True))
+        for change in (dict(second_boot={"ready_ms": 1}), dict(stop=self.phases["stop"]),
+                       dict(service={**phases["service"], "cleanup_pending": False})):
+            self.assertFalse(reboot_waiting(dict(result, phases={**phases, **change}), 3660, require_screen_off=True))
+        phases["service"]["noninteractive_checks"] -= 1
+        self.assertTrue(reboot_waiting(result, 3660))
+        self.assertFalse(reboot_waiting(result, 3660, require_screen_off=True))
+
     @patch("run_w04_server.owner")
     def test_wait_blocks_between_renewals_and_stops_on_receipt(self, renew):
         process = Mock()
@@ -123,11 +168,38 @@ class ServiceReceiptTest(unittest.TestCase):
         self.assertFalse(reboot_waiting({}, 15))
 
     @patch("run_w04_server.subprocess.Popen")
-    def test_display_wake_requires_reboot_test(self, start):
-        with patch("sys.argv", ["probe", "--instance-id", str(uuid.uuid4()), "--wake-for-reboot"]), \
-                patch("sys.stderr"), self.assertRaises(SystemExit):
-            main()
+    def test_display_options_require_reboot_test(self, start):
+        for flag in ("--wake-for-reboot", "--require-screen-off"):
+            with patch("sys.argv", ["probe", "--instance-id", str(uuid.uuid4()), flag]), \
+                    patch("sys.stderr"), self.assertRaises(SystemExit):
+                main()
         start.assert_not_called()
+
+    @patch("builtins.print")
+    @patch("run_w04_server.owner")
+    @patch("run_w04_server.subprocess.Popen")
+    def test_screen_off_cli_grades_the_actual_receipt_even_if_probe_reports_ok(self, launch, lease, output):
+        instance = str(uuid.uuid4())
+        token = uuid.uuid4()
+        process = launch.return_value.__enter__.return_value
+        process.returncode = 0
+        phases = self.screen_off_phases()
+        payload = dict(phase="server", instance_id=instance, run_token=token.hex, status="ok", phases=phases)
+        argv = ["probe", "--instance-id", instance, "--service-reboot", "--background-seconds", "3660",
+                "--require-screen-off"]
+        for checks, expected in ((13, 0), (12, 1)):
+            phases["service"]["wake_lock_checks"] = checks
+            process.communicate.return_value = ("INSTRUMENTATION_RESULT: w04_desktop_result=" + json.dumps(payload), "")
+            with patch("sys.argv", argv), patch("run_w04_server.uuid.uuid4", return_value=token):
+                self.assertEqual(expected, main())
+            command = launch.call_args.args[0]
+            self.assertEqual("true", command[command.index("require_screen_off") + 1])
+            report = json.loads(output.call_args.args[0])
+            self.assertEqual(expected == 0, report["passed"])
+            self.assertTrue(report["require_screen_off"])
+            if expected:
+                self.assertTrue(report["error"])
+            self.assertEqual("cancel", lease.call_args.args[-1])
 
     @patch("run_w04_server.subprocess.check_output")
     def test_mismatched_checkpoints_are_never_reported_as_current(self, read):
@@ -141,6 +213,30 @@ class ServiceReceiptTest(unittest.TestCase):
         self.assertNotIn("run_token", latest)
         self.assertNotIn("instance_id", latest)
 
+    @patch("builtins.print")
+    @patch("run_w04_server.subprocess.check_output")
+    @patch("run_w04_server.owner")
+    @patch("run_w04_server.subprocess.Popen")
+    def test_stale_final_error_cannot_expose_other_run_or_reuse_an_old_pass(self, launch, lease, read, output):
+        instance = str(uuid.uuid4())
+        token = uuid.uuid4()
+        old = dict(phase="server", instance_id=instance, run_token=uuid.uuid4().hex, status="ok",
+                   phases=self.screen_off_phases())
+        read.return_value = json.dumps(old)
+        process = launch.return_value.__enter__.return_value
+        process.returncode = 0
+        for stale in (old, dict(old, status="error", run_token=token.hex, instance_id=str(uuid.uuid4()))):
+            process.communicate.return_value = ("INSTRUMENTATION_RESULT: w04_desktop_result=" + json.dumps(stale), "")
+            with patch("sys.argv", ["probe", "--instance-id", instance, "--service-reboot",
+                                    "--background-seconds", "3660", "--require-screen-off"]), \
+                    patch("run_w04_server.uuid.uuid4", return_value=token):
+                self.assertEqual(1, main())
+            report = json.loads(output.call_args.args[0])
+            self.assertFalse(report["passed"])
+            self.assertNotIn("phases", report)
+            self.assertEqual({}, report["last"])
+            self.assertEqual((token.hex, "cancel"), lease.call_args.args[1:])
+
     def test_ssh_does_not_accept_unit_state_or_listening_alone(self):
         ssh = dict(relay_ready=True, loopback_bound=True, openssh_banner=True, revoked=True)
         phases = dict(local_ssh=ssh, stop=self.phases["stop"])
@@ -151,11 +247,13 @@ class ServiceReceiptTest(unittest.TestCase):
             self.assertFalse(valid_receipt(partial, False, False, False, check_ssh=True))
 
     @patch("builtins.print")
-    @patch("run_w04_server.checkpoint", return_value={"status": "incomplete"})
+    @patch("run_w04_server.checkpoint")
     @patch("run_w04_server.owner")
     @patch("run_w04_server.subprocess.Popen")
     def test_interrupt_requests_cleanup_before_waiting_and_reports_failure(self, launch, lease, read, output):
         process = launch.return_value.__enter__.return_value
+        read.return_value = dict(status="incomplete", stage="service_deploy",
+                                 phases={"service": {"cleanup_pending": True}})
         actions = []
         lease.side_effect = lambda adb, token, action: actions.append(action)
 
@@ -168,13 +266,15 @@ class ServiceReceiptTest(unittest.TestCase):
 
         process.communicate.side_effect = communicate
         with patch("sys.argv", ["probe", "--instance-id", str(uuid.uuid4()),
-                                "--service-reboot", "--background-seconds", "28800"]):
+                                "--service-reboot", "--background-seconds", "28800", "--require-screen-off"]):
             self.assertEqual(130, main())
         self.assertEqual("create", actions[0])
         process.kill.assert_not_called()
         read.assert_called_once()
         receipt = json.loads(output.call_args.args[0])
         self.assertFalse(receipt["passed"])
+        self.assertTrue(receipt["require_screen_off"])
+        self.assertTrue(receipt["last"]["phases"]["service"]["cleanup_pending"])
         self.assertEqual("incomplete", receipt["last"]["status"])
 
     def test_malformed_result_fails_closed(self):

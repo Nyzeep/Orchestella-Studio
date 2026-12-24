@@ -40,6 +40,7 @@ final class W04ServiceContinuity implements AutoCloseable {
     private final String proof;
     private final JSONObject evidence;
     private final Path pending;
+    private boolean ownsMarker;
     private UmlInstanceLauncher.Session owner;
     private W04GuestShell shell;
     private PortForwardingEngine.Live engine;
@@ -56,6 +57,7 @@ final class W04ServiceContinuity implements AutoCloseable {
         this.evidence = evidence;
         forwarding = PortForwardingManager.forInstance(instance, files.resolve("network"));
         pending = files.resolve("w04-pending-service-" + instance);
+        if (Files.exists(pending, LinkOption.NOFOLLOW_LINKS)) evidence.put("cleanup_pending", true);
     }
 
     private static void check(boolean success, String step) throws Failure {
@@ -104,7 +106,7 @@ final class W04ServiceContinuity implements AutoCloseable {
         return id;
     }
 
-    void deploy(UmlInstanceLauncher.Session session, W04GuestShell current) throws Exception {
+    void deploy(UmlInstanceLauncher.Session session, W04GuestShell current, Checkpoint checkpoint) throws Exception {
         boot = connect(session, current);
         // A failed second boot cannot clean up through the first boot's dead PTY.
         // Keep a private marker until the next successful cleanup on this disk.
@@ -114,10 +116,13 @@ final class W04ServiceContinuity implements AutoCloseable {
             String old = new String(Files.readAllBytes(pending), StandardCharsets.US_ASCII);
             check(old.matches("oe-continuity-[a-f0-9-]{36}"), "invalid_service_marker");
             clean(old);
-            evidence.put("recovered_cleanup", true);
+            evidence.put("recovered_cleanup", true).put("cleanup_pending", false);
         }
         Files.write(pending, name.getBytes(StandardCharsets.US_ASCII), StandardOpenOption.CREATE_NEW);
+        ownsMarker = true;
         evidence.put("cleanup_pending", true);
+        // A process death during deployment must leave a visible recovery hint.
+        checkpoint.save();
         String image = image();
         String port = run("python3 -c 'import socket;s=socket.socket();s.bind((\"127.0.0.1\",0));"
                 + "print(s.getsockname()[1])'", "guest_port");
@@ -234,7 +239,7 @@ final class W04ServiceContinuity implements AutoCloseable {
         }
     }
 
-    void backgroundChecks(Context context, int seconds, BooleanSupplier background,
+    void backgroundChecks(Context context, int seconds, boolean requireScreenOff, BooleanSupplier background,
             Path ownerFile, Checkpoint checkpoint) throws Exception {
         var power = context.getSystemService(PowerManager.class);
         var connectivity = context.getSystemService(ConnectivityManager.class);
@@ -293,7 +298,12 @@ final class W04ServiceContinuity implements AutoCloseable {
                     .put("wake_lock_checks", wake);
             check(maxGap <= interval + 10_000L, "background_gap");
             check(now - due <= 10_000L, "background_gap");
-            if (seconds > 3600) check(protectedSamples == i, "foreground_service_lost");
+            // Fail while this boot's PTY can still remove the marked containers and volume.
+            if (seconds > 3600 || requireScreenOff) check(protectedSamples == i, "foreground_service_lost");
+            if (requireScreenOff) {
+                check(noninteractive == i, "screen_interactive");
+                check(wake == i, "wake_lock_lost");
+            }
             if (seconds > 3600 || i % 10 == 0 || i == count) checkpoint.save();
             last = now;
         }
@@ -402,8 +412,10 @@ final class W04ServiceContinuity implements AutoCloseable {
     }
 
     @Override public void close() throws Exception {
-        if (evidence.optBoolean("cleanup_pending")) {
+        // An earlier run's marker may still need recovery if connect() or clean(old) failed.
+        if (ownsMarker) {
             clean(name);
+            ownsMarker = false;
             evidence.put("cleanup_pending", false).put("cleaned", true);
         }
     }
