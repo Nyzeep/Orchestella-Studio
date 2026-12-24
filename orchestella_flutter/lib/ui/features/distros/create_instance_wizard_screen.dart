@@ -87,6 +87,13 @@ class _CreateInstanceWizardScreenState
           _notice = reasons.length == 1 ? reasons.single : '请返回发行版目录查看各项原因。';
         }
       });
+      if (requested != null && _selected == requested.id) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _selected != requested.id) return;
+          final card = GlobalObjectKey(requested).currentContext;
+          if (card != null) Scrollable.ensureVisible(card, alignment: .08);
+        });
+      }
     } catch (_) {
       if (mounted) {
         setState(() {
@@ -325,7 +332,6 @@ class _CreateInstanceWizardScreenState
     ];
     final details = open
         ? Padding(
-            key: const ValueKey('wizard_selected_summary'),
             padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
             child: Column(
               spacing: 8,
@@ -374,7 +380,7 @@ class _CreateInstanceWizardScreenState
           )
         : const SizedBox.shrink();
     return OpticalSurfaceCard(
-      key: ValueKey('wizard_plate_${entry.id}'),
+      key: GlobalObjectKey(entry),
       heroHighlight: picked,
       emphasized: picked,
       flat: !picked,
@@ -415,6 +421,9 @@ class _CreateInstanceWizardScreenState
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
+                        key: open
+                            ? const ValueKey('wizard_selected_summary')
+                            : null,
                         spacing: 3,
                         children: [
                           Text(
