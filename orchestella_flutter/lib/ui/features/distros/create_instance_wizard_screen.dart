@@ -39,6 +39,10 @@ class _CreateInstanceWizardScreenState
   bool _checkInstances = false;
 
   String _installHint(DistroCatalogEntryData entry) {
+    if (entry.umlCandidateVersion != null) {
+      return 'UML ${entry.umlCandidateVersion} 仅供隔离测试，需在下一步通过设备检查。'
+          '目录中的版本和缓存信息对应 QEMU 镜像。';
+    }
     if (entry.supportsUml && entry.supportsQemu) {
       return '可在下一步的「执行策略与能力边界」中选择 QEMU 或 UML 完整档。确认安装后才会创建实例。';
     }
@@ -270,6 +274,8 @@ class _CreateInstanceWizardScreenState
                                     for (final engine in [
                                       if (selected.supportsUml) 'UML',
                                       if (selected.supportsQemu) 'QEMU',
+                                      if (selected.umlCandidateVersion != null)
+                                        'UML · 测试',
                                     ])
                                       DecoratedBox(
                                         decoration: BoxDecoration(

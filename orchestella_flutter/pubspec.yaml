@@ -29,6 +29,7 @@ dependencies:
   flutter_svg: ^2.5.1
 
 dev_dependencies:
+  yaml: ^3.1.4
   flutter_test:
     sdk: flutter
   integration_test:

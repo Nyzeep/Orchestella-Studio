@@ -1,0 +1,14 @@
+# Update with dart run tool/generate_distro_collections.dart --write.
+# Display groups for existing native entries only. Changing this file cannot
+# register an image, grant a kernel profile or authorize a download.
+groups:
+  primary: [debian, ubuntu, alpine]
+  community: [arch, fedora]
+  compatibility: [almalinux, rocky, opensuse]
+
+# Match only the regular QEMU manifest version, never a QA-only UML seed.
+# https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034
+# https://news.opensuse.org/2026/04/01/leap-15-eol/
+retired:
+  fedora: '43'
+  opensuse: '15.6'

@@ -12,8 +12,9 @@ import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
+import 'distro_collections.dart';
 
-enum _DistroFilter { all, cachedImage, serverLts, lightweight, other }
+enum _DistroFilter { all, cachedImage, primary, community, compatibility }
 
 /// Phase 2 Stage 2B — Categorized Distro Catalog with vector logos, engine tags,
 /// offline local asset reuse badges, archive import, and 1-tap wizard launch.
@@ -39,6 +40,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
   bool _loading = true;
   String _query = '';
   _DistroFilter _filter = _DistroFilter.all;
+  static const _collections = distroCollections;
   int _catalogRequest = 0;
   String? _catalogError;
   String?
@@ -65,7 +67,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
       if (!mounted || request != _catalogRequest) return;
       setState(() {
         _catalogError = null;
-        _entries = list;
+        _entries = _collections.ordered(list);
         _loading = false;
       });
     } catch (_) {
@@ -84,16 +86,20 @@ class _DistrosScreenState extends State<DistrosScreen> {
       final matchFilter = switch (_filter) {
         _DistroFilter.all => true,
         _DistroFilter.cachedImage => e.localAssetReady,
-        _DistroFilter.serverLts => e.category == 'server_lts',
-        _DistroFilter.lightweight => e.category == 'lightweight',
-        _DistroFilter.other =>
-          e.category != 'server_lts' && e.category != 'lightweight',
+        _DistroFilter.primary => _collections.groups[e.id] == DistroGroup.primary,
+        _DistroFilter.community => _collections.groups[e.id] == DistroGroup.community,
+        _DistroFilter.compatibility => _collections.groups[e.id] == DistroGroup.compatibility,
       };
       if (!matchFilter) return false;
       if (q.isEmpty) return true;
       return e.displayName.toLowerCase().contains(q) ||
           e.id.toLowerCase().contains(q) ||
-          e.version.toLowerCase().contains(q);
+          e.version.toLowerCase().contains(q) ||
+          (e.umlCandidateVersion?.toLowerCase().contains(q) ?? false) ||
+          (q == 'uml' && (e.supportsUml || e.umlCandidateVersion != null)) ||
+          (q == 'qemu' && e.supportsQemu) ||
+          (q == 'lts' && e.category == 'server_lts') ||
+          (q == '轻量' && e.category == 'lightweight');
     }).toList();
   }
 
@@ -108,11 +114,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final cachedCount = _entries.where((e) => e.localAssetReady).length;
-    final matches = _filtered;
-    final filtered = [
-      ...matches.where((entry) => entry.creatable),
-      ...matches.where((entry) => !entry.creatable),
-    ];
+    final filtered = _filtered;
     final reasons = _entries
         .where((entry) => !entry.creatable)
         .map((entry) => entry.refusalReason)
@@ -271,16 +273,17 @@ class _DistrosScreenState extends State<DistrosScreen> {
                 CatalogSearch(
                   fieldKey: const ValueKey('distros_search_field'),
                   controller: _searchCtrl,
-                  hint: '搜索发行版名称或版本',
+                  hint: '搜索发行版、版本或引擎',
                   onQueryChanged: (v) => setState(() => _query = v),
                   filters: [
                     for (final f in [
                       (_DistroFilter.all, '全部', 'all'),
                       (_DistroFilter.cachedImage, '已缓存', 'offline'),
-                      (_DistroFilter.serverLts, 'LTS', 'lts'),
-                      if (_entries.any((e) => e.category == 'lightweight'))
-                        (_DistroFilter.lightweight, '轻量', 'light'),
-                      (_DistroFilter.other, '其他', 'other'),
+                      if (_collections.groups.isNotEmpty) ...[
+                        (_DistroFilter.primary, DistroGroup.primary.label, 'primary'),
+                        (_DistroFilter.community, DistroGroup.community.label, 'community'),
+                        (_DistroFilter.compatibility, DistroGroup.compatibility.label, 'compatibility'),
+                      ],
                     ])
                       CatalogFilter(
                         key: ValueKey('distros_filter_${f.$3}'),
@@ -364,6 +367,8 @@ class _DistrosScreenState extends State<DistrosScreen> {
           child: _DistroCatalogCard(
             key: ValueKey('distro_card_${item.id}'),
             entry: item,
+            group: _collections.groups[item.id],
+            retired: _collections.isRetired(item),
             showReason: sharedReason == null,
             sizeLabel: _formatSize(item.rootfsSizeBytes),
             onInstall: () => widget.viewModel.openWizard(distroId: item.id),
@@ -378,12 +383,16 @@ class _DistroCatalogCard extends StatelessWidget {
   const _DistroCatalogCard({
     super.key,
     required this.entry,
+    required this.group,
+    required this.retired,
     required this.showReason,
     required this.sizeLabel,
     required this.onInstall,
   });
 
   final DistroCatalogEntryData entry;
+  final DistroGroup? group;
+  final bool retired;
   final bool showReason;
   final String sizeLabel;
   final VoidCallback onInstall;
@@ -394,6 +403,10 @@ class _DistroCatalogCard extends StatelessWidget {
     final ink = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
     final accent = OpticalSurfaceCard.inkOnCard(context, theme.primary);
     final type = Theme.of(context).textTheme;
+    final candidate = entry.umlCandidateVersion;
+    final versionNotice = retired
+        ? 'QEMU ${entry.version} 已停止维护，建议仅用于恢复旧环境。'
+        : null;
     return OpticalSurfaceCard(
       flat: true,
       hasBackdropArtwork: theme.hasWallpaper,
@@ -429,7 +442,13 @@ class _DistroCatalogCard extends StatelessWidget {
                     ],
                     child: SingleChildScrollView(
                       child: prism.SelectableText(
-                        '${entry.localAssetSummary}\n\n${entry.architecture}  ·  $sizeLabel\nSHA-256  ${entry.sha256Prefix}…',
+                        [
+                          entry.localAssetSummary,
+                          ?versionNotice,
+                          if (candidate != null)
+                            'UML $candidate 仅供隔离测试，需通过向导预检。以下大小和摘要对应 QEMU 目录镜像。',
+                          '${entry.architecture}  ·  $sizeLabel\nSHA-256  ${entry.sha256Prefix}…',
+                        ].join('\n\n'),
                       ),
                     ),
                   ),
@@ -460,12 +479,23 @@ class _DistroCatalogCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 3),
                 Text(
-                  '${entry.architecture}  ·  $sizeLabel',
+                  [
+                    if (group != null) group!.label,
+                    entry.architecture,
+                    sizeLabel,
+                  ].join('  ·  '),
                   style: type.bodySmall?.copyWith(
                     color: ink,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
+                if (candidate != null)
+                  Text(
+                    'UML $candidate · 仅限测试',
+                    style: type.labelMedium?.copyWith(color: accent),
+                  ),
+                if (versionNotice != null)
+                  Text(versionNotice, style: type.bodySmall?.copyWith(color: ink)),
                 if (!entry.creatable ||
                     (!entry.supportsUml && !entry.supportsQemu))
                   Text(
@@ -501,7 +531,9 @@ class _DistroCatalogCard extends StatelessWidget {
                         onPressed: onInstall,
                         style: SessionCommands.style(theme, active: false),
                         icon: const Icon(Icons.add_rounded, size: 17),
-                        label: const Text('配置'),
+                        label: Text(
+                          !entry.supportsUml && !entry.supportsQemu ? '核对配置' : '配置',
+                        ),
                       ),
                   ],
                 ),

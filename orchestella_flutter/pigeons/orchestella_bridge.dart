@@ -302,6 +302,7 @@ class DistroCatalogEntryData {
     required this.localAssetSummary,
     required this.creatable,
     this.refusalReason,
+    this.umlCandidateVersion,
   });
 
   final String id;
@@ -320,6 +321,7 @@ class DistroCatalogEntryData {
   final String localAssetSummary;
   final bool creatable;
   final String? refusalReason;
+  final String? umlCandidateVersion;
 }
 
 class CreateInstanceRequestData {

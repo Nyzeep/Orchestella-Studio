@@ -984,19 +984,25 @@ class AndroidWorkspaceHostPort(
                 qStatus?.creatable,
                 uStatus?.creatable == true,
             )
-            // Mirror only the existing native QA candidate lookup, never run its on-device probe here.
-            val nativeQaReview = !options.configurable && umlProfiles.hostRestriction() == null &&
+            // A verified QEMU payload must not hide the separate, QA-only UML version.
+            // This is metadata for the native preflight, not a new creation grant.
+            val fullProfile = UmlDistroCapabilityCatalog.evaluate(
+                id, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            )
+            val canReview = umlProfiles.hostRestriction() == null &&
                 StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSize.toLong(), false) &&
                 CatalogPayloadFacts.qaReviewAllowed(
-                BuildConfig.IS_ISOLATED_QA_BUILD, umlProfiles.full(),
-            ) {
-                UmlDistroCapabilityCatalog.evaluate(id, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
-                    .canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(id))
+                    BuildConfig.IS_ISOLATED_QA_BUILD, umlProfiles.full(),
+                ) { fullProfile.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(id)) }
+            val nativeQaReview = !options.configurable && canReview
+            val candidate = fullProfile.version().takeIf {
+                canReview && fullProfile.status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE
             }
             val category = when (id) {
                 "alpine" -> "lightweight"
-                "arch", "archlinux", "opensuse" -> "rolling"
-                "rocky", "almalinux", "fedora" -> "enterprise"
+                "arch", "archlinux" -> "rolling"
+                "fedora", "opensuse" -> "stable"
+                "rocky", "almalinux" -> "enterprise"
                 "kali" -> "security"
                 else -> "server_lts"
             }
@@ -1027,6 +1033,7 @@ class AndroidWorkspaceHostPort(
                     "$localSummary 本隔离测试版允许在原生向导中核对其他配置，尚未确认可创建。" else localSummary,
                 creatable = options.configurable || nativeQaReview,
                 refusalReason = if (nativeQaReview) null else options.reason,
+                umlCandidateVersion = candidate,
             )
         }
         val alpineEntry = if (fastCreationEnabled) {
