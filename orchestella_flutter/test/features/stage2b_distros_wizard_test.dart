@@ -440,6 +440,38 @@ void main() {
     );
   }
 
+  testWidgets('a deep catalog choice opens with its card already on screen', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(343, 646));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final bridge = _AllChoicesBridge();
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    await tester.tap(workspaceTarget('dock_item_distros'));
+    await tester.pumpAndSettle();
+    final install = find.byKey(const ValueKey('distro_install_rocky'));
+    await tester.scrollUntilVisible(install, 260, scrollable: _catalogScroll());
+    await tester.pumpAndSettle();
+    await tester.tap(install);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('wizard_distro_rocky')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('wizard_selected_summary')),
+        matching: find.text('rocky 1'),
+      ),
+      findsOneWidget,
+    );
+    expect(bridge.nativeInstallRequests, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'wizard describes only engines actually available for the selected distro',
     (tester) async {
@@ -507,6 +539,12 @@ class _CountBridge extends FakeWorkspaceBridgeService {
         ..id = 'image$i'
         ..localAssetReady = i < cached,
   ];
+}
+
+class _AllChoicesBridge extends _CapabilityBridge {
+  @override
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() async =>
+      _catalogMatrix(qemu: _catalogIds.toSet());
 }
 
 class _RetryCatalogBridge extends FakeWorkspaceBridgeService {
