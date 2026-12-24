@@ -120,7 +120,12 @@ def package_cache(root: Path | None, pins: list[str] | None) -> tuple[dict, dict
             database = path.name == f"{repo}.db"
             if database and not pins:
                 continue  # Never use unpinned, unsigned local databases.
-            if not database and not PACKAGE_FILE.fullmatch(path.name):
+            # DrvFs exposes ':' in an epoch version as U+F03A to Windows.
+            # Keep the original local Path but publish the literal ALPM filename.
+            name = path.name.replace("\uf03a", ":")
+            if f"{repo}/{name}" in files:
+                raise ValueError("Two local files map to one pacman package")
+            if not database and not PACKAGE_FILE.fullmatch(name):
                 raise ValueError(f"Unexpected package cache filename in {repo}")
             if not path.stat().st_size:
                 raise ValueError(f"Empty cache file in {repo}")
@@ -129,7 +134,7 @@ def package_cache(root: Path | None, pins: list[str] | None) -> tuple[dict, dict
                 if digest != pins[index].lower():
                     raise ValueError(f"Official {repo}.db SHA-256 mismatch")
                 db_hashes.update(f"{digest}  /var/lib/pacman/sync/{repo}.db\n".encode())
-            files[f"{repo}/{path.name}"] = (path, digest)
+            files[f"{repo}/{name}"] = (path, digest)
     packages = [name for name in files if not name.endswith((".db", ".sig"))]
     if not packages or any(name[:-4] not in files for name in files if name.endswith(".sig")):
         raise ValueError("Expected package files and matching optional .sig files under repository names")
