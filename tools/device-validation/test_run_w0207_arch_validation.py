@@ -150,6 +150,20 @@ class PackageCacheTest(unittest.TestCase):
         self.tree.write_bytes(b"tree")
         (self.root / "core/test+1-1-aarch64.pkg.tar.zst").write_bytes(b"package")
 
+    def test_windows_epoch_names_preserve_the_repository_spelling(self):
+        epoch = self.root / "core/lz4-1\uf03a1.11.1-1-aarch64.pkg.tar.xz"
+        epoch.write_bytes(b"epoch")
+        Path(str(epoch) + ".sig").write_bytes(b"signature")
+        files, info = validation.package_cache(self.root, self.pins)
+        actual = "core/lz4-1:1.11.1-1-aarch64.pkg.tar.xz"
+        self.assertEqual(files[actual][0], epoch)
+        self.assertIn(actual + ".sig", files)
+        self.assertEqual(info["package_count"], 3)
+        if os.name == "posix":
+            (self.root / actual).write_bytes(b"other")
+            with self.assertRaisesRegex(ValueError, "Two local files"):
+                validation.package_cache(self.root, self.pins)
+
     def test_unpinned_databases_are_never_staged(self):
         files, info = validation.package_cache(self.root, None)
         self.assertEqual(info["mode"], "packages")
