@@ -244,14 +244,14 @@ class ArchEvidenceTest(unittest.TestCase):
                           PERSIST_SHA256=hashlib.sha256(f"orchestella w0207 arch {token}\n".encode()).hexdigest())
         snapshot = self.lock["rootfs_inspection"]
         self.packages = dict(self.state, BOOT_ID_SHA256="a" * 64, CACHE_MODE="offline", CACHE_SHA256="3" * 64,
-                             UPGRADE_COUNT="4", PACMAN_CACHE_OWNER="alpm",
+                             UPGRADE_COUNT="4", PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
                              BEFORE_MANIFEST_SHA256=snapshot["installed_package_manifest_sha256"],
                              PACMAN_BEFORE=snapshot["package_versions"]["pacman"])
         for op in ("SYNC", "DOWNLOAD", "INSTALL_UPGRADE", "INSTALL"):
             self.packages[f"PACMAN_{op}_ATTEMPTS"] = "1"
             self.packages[f"PACMAN_{op}_RC_1"] = "0"
             if op in ("DOWNLOAD", "INSTALL"):
-                for field in ("CACHE_FILES", "CACHE_ALPM_OWNED", "LANDLOCK_COUNT", "SECCOMP_COUNT"):
+                for field in ("CACHE_FILES", "CACHE_ROOT_OWNED", "LANDLOCK_COUNT", "SECCOMP_COUNT"):
                     self.packages[f"PACMAN_{op}_{field}"] = "5"
         self.life = dict(verified=True, run_token=token, hostname="w0207-arch-" + token[:12], qa_package="qa.w0211",
                          host_page_size=4096, snapshot_id=self.lock["snapshot_id"], seed_restored=True, manual_create=False,
@@ -290,7 +290,9 @@ class ArchEvidenceTest(unittest.TestCase):
         self.reject_changes("kernel", LANDLOCK_ABI="0", SECCOMP_DENY_ERRNO="0", W0207_RC="1")
         self.reject_changes("packages", UPGRADE_COUNT="0", SIGNED_PLAN_COUNT="3", PACMAN_INSTALL_UPGRADE_ATTEMPTS="2",
                             PACMAN_INSTALL_UPGRADE_RC_1="124", PACMAN_DOWNLOAD_SECCOMP_COUNT="0",
-                            PACMAN_DOWNLOAD_CACHE_ALPM_OWNED="4", PACMAN_INSTALL_LANDLOCK_COUNT=None,
+                            PACMAN_DOWNLOAD_CACHE_ROOT_OWNED="4", PACMAN_INSTALL_LANDLOCK_COUNT=None,
+                            PACMAN_INSTALL_CACHE_ROOT_OWNED=None, PACMAN_DOWNLOAD_TEMP_OWNER="root",
+                            PACMAN_CACHE_OWNER="alpm",
                             CACHE_SHA256="0" * 64, SYNC_DB_SHA256="f" * 64, BEFORE_MANIFEST_SHA256=None,
                             SIGNATURE_POLICY="Optional", PACKAGE_SIGNATURE_VERIFIED=True, PENDING_UPGRADES="1")
 
@@ -356,6 +358,14 @@ pacman-conf() {
                                 'prepare_source')
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(error, result.stderr)
+
+    def test_stale_download_cannot_be_used_as_temporary_owner_evidence(self):
+        (self.root / "download-prior").mkdir()
+        result = self.shell('cache=$PWD; run_pacman DOWNLOAD 1 12 -Suw')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("stale pacman download directory", result.stderr)
+        self.assertNotIn("PACMAN_DOWNLOAD_TEMP_OWNER=", result.stdout)
+        self.assertTrue((self.root / "download-prior").is_dir())
 
     def test_retries_only_transient_downloads(self):
         for stage, code, message, retry in (
