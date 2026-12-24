@@ -3218,11 +3218,15 @@ public final class W0105FullValidationProbe extends Instrumentation {
                             && upgraded.getInt("SIGNED_PLAN_COUNT") >= upgraded.getInt("UPGRADE_COUNT")
                             && upgraded.getInt("PENDING_UPGRADES") == 0
                             && "alpm".equals(upgraded.getString("DOWNLOAD_USER"))
-                            && "alpm".equals(upgraded.getString("PACMAN_CACHE_OWNER"))
+                            && "alpm".equals(upgraded.getString("PACMAN_DOWNLOAD_TEMP_OWNER"))
+                            && "root".equals(upgraded.getString("PACMAN_CACHE_OWNER"))
                             && "0".equals(upgraded.getString("SUDO_PRESENT"))
                             && upgraded.getInt("PACMAN_DOWNLOAD_CACHE_FILES") > 0
-                            && upgraded.getInt("PACMAN_DOWNLOAD_CACHE_ALPM_OWNED")
+                            && upgraded.getInt("PACMAN_DOWNLOAD_CACHE_ROOT_OWNED")
                                     == upgraded.getInt("PACMAN_DOWNLOAD_CACHE_FILES")
+                            && upgraded.getInt("PACMAN_INSTALL_CACHE_FILES") > 0
+                            && upgraded.getInt("PACMAN_INSTALL_CACHE_ROOT_OWNED")
+                                    == upgraded.getInt("PACMAN_INSTALL_CACHE_FILES")
                             && upgraded.getInt("PACMAN_INSTALL_UPGRADE_ATTEMPTS") == 1
                             && upgraded.getInt("PACMAN_DOWNLOAD_LANDLOCK_COUNT") > 0
                             && upgraded.getInt("PACMAN_DOWNLOAD_SECCOMP_COUNT") > 0

@@ -246,7 +246,8 @@ def require_lifecycle(receipt: dict, lock: dict) -> None:
     count(kernel, "LANDLOCK_ABI")
 
     upgraded = lifecycle.get("packages")
-    expect(upgraded, CACHE_MODE=cache["mode"], CACHE_SHA256=cache["sha256"], PACMAN_CACHE_OWNER="alpm",
+    expect(upgraded, CACHE_MODE=cache["mode"], CACHE_SHA256=cache["sha256"],
+           PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
            BEFORE_MANIFEST_SHA256=lock["rootfs_inspection"]["installed_package_manifest_sha256"],
            PACMAN_BEFORE=lock["rootfs_inspection"]["package_versions"]["pacman"])
     if cache["mode"] == "offline":
@@ -262,7 +263,7 @@ def require_lifecycle(receipt: dict, lock: dict) -> None:
         if operation in ("DOWNLOAD", "INSTALL"):
             count(upgraded, prefix + "_LANDLOCK_COUNT")
             count(upgraded, prefix + "_SECCOMP_COUNT")
-            if count(upgraded, prefix + "_CACHE_FILES") != count(upgraded, prefix + "_CACHE_ALPM_OWNED"):
+            if count(upgraded, prefix + "_CACHE_FILES") != count(upgraded, prefix + "_CACHE_ROOT_OWNED"):
                 raise ValueError(f"Unexpected cache ownership for {operation}")
 
     expected = dict(RUN_TOKEN=token, W0207_RC="0", DOWNLOAD_USER="alpm", SIGNATURE_POLICY=POLICY, SUDO_PRESENT="0",
