@@ -75,8 +75,15 @@ public final class BridgeClientResponsePumpTest {
                 for (int i = 0; i < 161; i++) require(pair.requests.readLine().startsWith("ORCHESTELLA/HELLO"), "queued hello missing");
                 pair.reply("ORCHESTELLA/READY 1\n");
                 // The real C agent processes read_line_fd/poll/reply sequentially.
-                // Scale expensive TCG processing into a deterministic millisecond replay.
-                for (int i = 0; i < 160; i++) { Thread.sleep(2L); pair.reply("ORCHESTELLA/READY 1\n"); }
+                // Schedule a 320 ms backlog against the same monotonic clock as the
+                // client. 160 independent sleeps accumulate scheduler granularity
+                // and can exceed the 2 s startup deadline on a loaded Windows host.
+                long firstReady = System.nanoTime();
+                for (int i = 1; i <= 160; i++) {
+                    long due = firstReady + TimeUnit.MILLISECONDS.toNanos(2L * i);
+                    TimeUnit.NANOSECONDS.sleep(due - System.nanoTime());
+                    pair.reply("ORCHESTELLA/READY 1\n");
+                }
                 String next = pair.requests.readLine();
                 while (next != null && next.startsWith("ORCHESTELLA/HELLO")) {
                     pair.reply("ORCHESTELLA/READY 1\n");
@@ -223,9 +230,22 @@ public final class BridgeClientResponsePumpTest {
                 }
             });
             pair.client.handshake(TOKEN);
-            Thread resize = guest(failed, () -> { require(pair.client.resize(80, 24).accepted(), "concurrent resize failed"); done.countDown(); });
-            Thread power = guest(failed, () -> { require(pair.client.power("shutdown").accepted(), "concurrent power failed"); done.countDown(); });
-            require(done.await(3, TimeUnit.SECONDS), "concurrent requests deadlocked");
+            // PipedInputStream treats a terminated last writer as a broken pipe.
+            // Keep both senders alive until both responses arrive, without holding
+            // the BridgeClient monitor or changing the operation timeouts.
+            Thread resize = guest(failed, () -> {
+                require(pair.client.resize(80, 24).accepted(), "concurrent resize failed");
+                done.countDown();
+                done.await(3, TimeUnit.SECONDS);
+            });
+            Thread power = guest(failed, () -> {
+                require(pair.client.power("shutdown").accepted(), "concurrent power failed");
+                done.countDown();
+                done.await(3, TimeUnit.SECONDS);
+            });
+            boolean completed = done.await(3, TimeUnit.SECONDS);
+            if (failed.get() != null) throw new AssertionError("concurrent command failed", failed.get());
+            require(completed, "concurrent requests deadlocked");
             join(resize, failed); join(power, failed); join(guest, failed);
         }
     }
