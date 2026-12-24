@@ -73,6 +73,8 @@ If you use v0.7.0 or earlier, shut down your instances in the old app, export ea
 | A first instance, a wider choice of distributions or a device without UML support | **QEMU** | Default in v0.7.1. Software emulation with a separate Linux kernel and persistent disk. Debian, Ubuntu, Fedora, Arch Linux ARM, openSUSE, AlmaLinux and Rocky Linux. |
 | A shell for small files without a system image | **Lightweight Linux** | Development preview. Shares the Android kernel and supports bundled utilities and trusted scripts. |
 
+**UML test entries**　Arch Linux ARM, Fedora 45, AlmaLinux 9.9, Rocky Linux 9.9 and openSUSE Leap 16.1 have run on an isolated test device. Upgrade or system policy limitations remain. Public builds do not offer these five distributions for UML. Check the image version and cache for your chosen engine. QEMU retains [Fedora 43](https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034) and [Leap 15.6](https://news.opensuse.org/2026/04/01/leap-15-eol/) for older environments. Both are past end of life. Start with Debian 13 for a new workstation.
+
 ## In development
 
 Explore the feature branches below. The [release notes](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1) describe what ships today.

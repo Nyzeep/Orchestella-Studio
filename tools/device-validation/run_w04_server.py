@@ -25,6 +25,10 @@ phone loopback port, without installation, login, saved rules or LAN access.
 It also reports managed editor status without starting or exposing it.
 During the background phase you may turn off the screen or change the default
 network manually. Read a checkpoint with the same --instance-id and --last-status.
+For --require-screen-off, turn the screen off after Home and before the first
+sample. Every scheduled HTTP sample must observe a noninteractive device,
+the instance's foreground service and a held CPU wake lock. These observations
+cannot rule out brief changes between samples. The probe stops on a missed check.
 Use --wake-for-reboot to request a single display wake for the second UI boot
 after a verified background interval and clean shutdown. This never unlocks a device.
 If cleanup_pending is true, check the stopped instance and rerun --service-reboot
@@ -104,7 +108,7 @@ def exchange(adb, peer, token, process, service_reboot=False):
     return False
 
 
-def background_ok(service, seconds):
+def background_ok(service, seconds, *, require_screen_off=False):
     # Match the on-device sample schedule. A frozen process must not catch up
     # with a burst of successful checks at the end of the requested duration.
     if type(seconds) is not int or not 15 <= seconds <= MAX_SECONDS:
@@ -114,21 +118,27 @@ def background_ok(service, seconds):
     interval_ms = (seconds * 1000 + count - 1) // count
     keys = ("background_target_s", "background_checks", "background_ms", "max_gap_ms",
             "noninteractive_checks", "network_changes")
-    if seconds > 3600:
+    supervised = seconds > 3600 or require_screen_off
+    if supervised:
         keys += ("background_planned", "interval_ms", "foreground_service_checks", "wake_lock_checks")
-        if not (service.get("supervised") is True and all(type(service.get(k)) is int for k in keys)
+    if not all(type(service.get(k)) is int for k in keys):
+        return False
+    if supervised:
+        if not (service.get("supervised") is True
                 and service["background_planned"] == service["foreground_service_checks"] == count
                 and service["interval_ms"] == interval_ms and 0 <= service["wake_lock_checks"] <= count
                 and service["background_ms"] <= seconds * 1000 + 10000):
             return False
-    return (all(type(service.get(k)) is int for k in keys)
-            and service["background_target_s"] == seconds and service["background_checks"] == count
+    if require_screen_off and not (service["noninteractive_checks"] == service["wake_lock_checks"] == count):
+        return False
+    return (service["background_target_s"] == seconds and service["background_checks"] == count
             and seconds * 1000 <= service["background_ms"] <= count * service["max_gap_ms"]
             and 0 < service["max_gap_ms"] <= interval_ms + 10000
             and 0 <= service["noninteractive_checks"] <= count and 0 <= service["network_changes"] <= count)
 
 
-def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_seconds=15, check_ssh=False):
+def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_seconds=15, check_ssh=False,
+                  *, require_screen_off=False):
     if not isinstance(phases, dict) or any(not isinstance(phases[k], dict) for k in
             ("service", "stop", "first_stop", "forwarding", "docker", "local_ssh") if k in phases):
         return False
@@ -139,6 +149,13 @@ def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_s
 
     if not stopped("stop"):
         return False
+    if require_screen_off:
+        if not service_reboot or check_ssh or forward_only:
+            return False
+        for name in ("boot", "second_boot"):
+            boot = phases.get(name)
+            if not isinstance(boot, dict) or type(boot.get("ready_ms")) is not int or boot["ready_ms"] <= 0:
+                return False
     if check_ssh:
         ssh = phases.get("local_ssh", {})
         return (not (verify_lan or forward_only or service_reboot)
@@ -151,7 +168,7 @@ def valid_receipt(phases, service_reboot, verify_lan, forward_only, background_s
                                                          "same_backend", "same_volume", "recovered_http", "cleaned",
                                                          "container_listed", "container_stopped", "container_started"))
                 and service.get("first_listener_closed") is True
-                and background_ok(service, background_seconds)
+                and background_ok(service, background_seconds, require_screen_off=require_screen_off)
                 and (not verify_lan or (service.get("lan_http") is True and service.get("lan_stayed_closed") is True)))
     forwarding = phases.get("forwarding", {})
     return (all(forwarding.get(k) is True for k in ("tcp_round_trip", "udp_round_trip",
@@ -167,7 +184,7 @@ def owner(adb, token, action):
                    capture_output=True, check=True, timeout=10)
 
 
-def reboot_waiting(result, seconds):
+def reboot_waiting(result, seconds, *, require_screen_off=False):
     """Only a verified end of the background phase may trigger a display wake."""
     phases = result.get("phases")
     if not isinstance(phases, dict) or result.get("stage") != "second_boot" or result.get("status") != "incomplete":
@@ -176,10 +193,12 @@ def reboot_waiting(result, seconds):
     service = phases.get("service")
     return (isinstance(stop, dict) and stop.get("stopped") is True and stop.get("forced") is False
             and isinstance(service, dict) and service.get("first_listener_closed") is True
-            and background_ok(service, seconds))
+            and (not require_screen_off or (service.get("cleanup_pending") is True
+                                            and "second_boot" not in phases and "stop" not in phases))
+            and background_ok(service, seconds, require_screen_off=require_screen_off))
 
 
-def wait_for_result(process, adb, token, seconds, supervised, *, wake_instance=None):
+def wait_for_result(process, adb, token, seconds, supervised, *, wake_instance=None, require_screen_off=False):
     earliest = time.monotonic() + seconds
     deadline = earliest + 2400
     pending = supervised and wake_instance is not None
@@ -198,7 +217,7 @@ def wait_for_result(process, adb, token, seconds, supervised, *, wake_instance=N
                 owner(adb, token, "refresh")
             if pending and time.monotonic() >= earliest:
                 status = checkpoint(adb, wake_instance, token)
-                if reboot_waiting(status, seconds) and process.poll() is None:
+                if reboot_waiting(status, seconds, require_screen_off=require_screen_off) and process.poll() is None:
                     subprocess.run([*adb, "shell", "input", "keyevent", "KEYCODE_WAKEUP"],
                                    check=True, capture_output=True, timeout=10)
                     pending = False
@@ -231,11 +250,15 @@ def main():
     scope.add_argument("--check-ssh", action="store_true")
     scope.add_argument("--last-status", action="store_true")
     parser.add_argument("--background-seconds", type=int, help="15-43200 seconds, with --service-reboot only")
+    parser.add_argument("--require-screen-off", action="store_true",
+                        help="require noninteractive, foreground service and CPU wake lock at every reboot-test sample")
     parser.add_argument("--wake-for-reboot", action="store_true",
                         help="wake the screen once during the second UI boot, without unlocking")
     args = parser.parse_args()
     if args.wake_for_reboot and not args.service_reboot:
         parser.error("--wake-for-reboot requires --service-reboot")
+    if args.require_screen_off and not args.service_reboot:
+        parser.error("--require-screen-off requires --service-reboot")
     if args.background_seconds is not None and (not args.service_reboot or not 15 <= args.background_seconds <= MAX_SECONDS):
         parser.error("--background-seconds requires --service-reboot and a value from 15 to 43200")
     if args.verify_lan and (args.check_ssh or args.last_status):
@@ -254,8 +277,10 @@ def main():
                "-e", "forward_only", str(args.forward_only).lower(),
                "-e", "check_ssh", str(args.check_ssh).lower(),
                "-e", "supervised", str(args.service_reboot).lower(),
+               "-e", "require_screen_off", str(args.require_screen_off).lower(),
                "-e", "background_seconds", str(seconds),
                "-e", "service_reboot", str(args.service_reboot).lower(), RUNNER]
+    report = {"require_screen_off": True} if args.require_screen_off else {}
     try:
         if args.service_reboot:
             owner(adb, token, "create")
@@ -265,7 +290,8 @@ def main():
             try:
                 lan_ok = not peer or exchange(adb, peer, token, process, args.service_reboot)
                 output = wait_for_result(process, adb, token, seconds, args.service_reboot,
-                                         wake_instance=args.instance_id if args.wake_for_reboot else None)
+                                         wake_instance=args.instance_id if args.wake_for_reboot else None,
+                                         require_screen_off=args.require_screen_off)
             except BaseException:
                 # Give the device a chance to remove only this run's resources.
                 # Killing the adb client alone does not cancel instrumentation.
@@ -279,11 +305,11 @@ def main():
         prefix = "INSTRUMENTATION_RESULT: w04_desktop_result="
         result = next((json.loads(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)), {})
         if (not isinstance(result, dict) or result.get("run_token") != token or result.get("phase") != "server"
-                or (result.get("instance_id") != str(args.instance_id) and result.get("status") == "ok")):
+                or result.get("instance_id") != str(args.instance_id)):
             raise RuntimeError("Missing or stale W04 receipt")
     except (KeyboardInterrupt, OSError, subprocess.SubprocessError, RuntimeError, ValueError) as failure:
-        print(json.dumps({"passed": False, "error": type(failure).__name__,
-                          "last": checkpoint(adb, args.instance_id, token)}, ensure_ascii=True))
+        report.update(passed=False, error=type(failure).__name__, last=checkpoint(adb, args.instance_id, token))
+        print(json.dumps(report, ensure_ascii=True))
         return 130 if isinstance(failure, KeyboardInterrupt) else 1
     finally:
         if args.service_reboot:
@@ -293,9 +319,12 @@ def main():
                 pass  # The on-device lease expires independently of the USB client.
     phases = result.get("phases", {})
     valid = (process.returncode == 0 and result.get("status") == "ok" and lan_ok
-             and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only, seconds, args.check_ssh))
-    print(json.dumps({"passed": valid, "phases": phases, "stage": result.get("failed_stage"),
-                      "error": result.get("error")}, ensure_ascii=True))
+             and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only, seconds, args.check_ssh,
+                               require_screen_off=args.require_screen_off))
+    report.update(passed=valid, phases=phases, stage=result.get("failed_stage"), error=result.get("error"))
+    if args.require_screen_off and not valid and not report["error"]:
+        report["error"] = "strict_service_receipt_rejected"
+    print(json.dumps(report, ensure_ascii=True))
     return 0 if valid else 1
 
 

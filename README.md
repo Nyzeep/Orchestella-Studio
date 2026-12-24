@@ -73,6 +73,8 @@
 | 首次尝试、使用更多发行版，或设备未通过 UML 预检 | **QEMU** | v0.7.1 默认。软件虚拟化，独立 Linux 内核和持久磁盘。支持 Debian、Ubuntu、Fedora、Arch Linux ARM、openSUSE、AlmaLinux、Rocky Linux。 |
 | 不下载整套系统，直接打开命令行处理小文件 | **轻量 Linux** | 开发预览。共享 Android 内核，只运行受支持的随包工具和可信脚本。 |
 
+**开发版的「UML · 测试」**　Arch Linux ARM、Fedora 45、AlmaLinux 9.9、Rocky Linux 9.9 和 openSUSE Leap 16.1 已在隔离真机验证过，仍有升级或系统策略限制。普通安装包不开放这五项的 UML 创建入口。目录里的版本和缓存按镜像分别核对。QEMU 目录仍保留 [Fedora 43](https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034) 和 [Leap 15.6](https://news.opensuse.org/2026/04/01/leap-15-eol/) 以兼容旧环境，两者已停止维护。新建工作站优先选 Debian 13。
+
 ## 开发预览
 
 下面的实验可以在相应的功能分支查看。正式版的功能范围以[发布说明](https://github.com/Nyzeep/Orchestella-Studio/releases/tag/v0.7.1)为准。

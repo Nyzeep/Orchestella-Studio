@@ -162,6 +162,16 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('QA engine choice names the separate UML candidate', (tester) async {
+    host.data['umlCandidateVersion'] = '16.1';
+    await open(tester, size: const Size(360, 800), scale: 1.3);
+    expect(find.text('UML · 测试'), findsOneWidget);
+    expect(find.textContaining('UML 测试镜像 16.1'), findsOneWidget);
+    expect(find.text('QEMU'), findsOneWidget);
+    expect(host.calls, isNot(contains('create')));
+    expect(tester.takeException(), isNull);
+  });
+
   test('memory history keeps every cell square on phones and landscape', () {
     for (final size in const [
       Size(288, 63),
