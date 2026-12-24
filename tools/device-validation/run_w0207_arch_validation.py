@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Run the Arch Linux ARM lifecycle in the isolated W02·07 Android app."""
+"""Arch Linux ARM upgrade, cold boot and SAF validation on isolated W0207/W0211.
+
+The stock W04 instrumentation APK lacks W0105. --prepare-w04-console only
+prepares manual commands for a fresh guest, without connecting to a device.
+"""
 
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
+import hashlib
 import json
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -20,8 +28,12 @@ import run_w0105_full_validation as previous
 ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT_LOCK = ROOT / "tools/distro/arch-2026-10-uml-arm64-rootfs.lock.json"
 PROBE_SCRIPT = Path(__file__).with_name("w0207_arch_guest.sh")
-ACTION = "w0207_arch_lifecycle"
+ACTION = "w0207_arch_lifecycle_v2"
 QA_PURPOSE = "w0207"
+REPOS = ("core", "extra", "alarm", "aur")
+HEX = re.compile(r"[0-9a-f]{64}")
+PACKAGE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._+:-]*\.pkg\.tar\.(?:xz|gz|zst)(?:\.sig)?")
+POLICY = "PackageRequired,PackageTrustedOnly,DatabaseOptional,DatabaseTrustedOnly"
 
 
 def require_physical_4k_arm64(profile: dict) -> None:
@@ -60,7 +72,7 @@ def load_snapshot_lock() -> dict:
 
 
 def check_sandbox_probe(probe: Path) -> None:
-    if not probe.is_file() or not 0 < probe.stat().st_size <= 65_536:
+    if not probe.is_file() or probe.is_symlink() or not 0 < probe.stat().st_size <= 65_536:
         raise ValueError("Build the W02·07 static ARM64 sandbox probe before starting")
     with probe.open("rb") as source:
         header = source.read(20)
@@ -76,24 +88,77 @@ def check_guest_script(script: Path) -> None:
     if not script.is_file() or script.is_symlink():
         raise ValueError("W02·07 guest script is missing")
     data = script.read_bytes()
-    if b"\r\n" in data:
+    if b"\r" in data or not data.endswith(b"\n"):
         raise ValueError("W02·07 guest script must use LF line endings")
     if not data.startswith(b"#!/bin/sh\n"):
         raise ValueError("W02·07 guest script must start with a POSIX shebang")
 
 
+def package_cache(root: Path | None, pins: list[str] | None) -> tuple[dict, dict]:
+    """Only stage named repo files. Arch ARM signs packages, not the repository databases."""
+    if root is None:
+        if pins:
+            raise ValueError("--sync-db-sha256 requires --package-cache")
+        return {}, {"mode": "https", "sha256": "none"}
+    if root.is_symlink() or not root.is_dir() or root.resolve().is_relative_to(ROOT):
+        raise ValueError("Use a dedicated external package cache directory")
+    if pins and (len(pins) != len(REPOS) or any(not HEX.fullmatch(pin.lower()) for pin in pins)):
+        raise ValueError("Expected four official SHA-256 pins for core, extra, alarm and aur")
+    files = {}
+    db_hashes = hashlib.sha256()
+    for index, repo in enumerate(REPOS):
+        directory = root / repo
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"Invalid package directory for {repo}")
+        if pins and not (directory / f"{repo}.db").is_file():
+            raise ValueError(f"Missing pinned {repo}.db")
+        if not directory.is_dir():
+            continue
+        for path in directory.iterdir():
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Non-regular cache entry in {repo}")
+            database = path.name == f"{repo}.db"
+            if database and not pins:
+                continue  # Never use unpinned, unsigned local databases.
+            if not database and not PACKAGE_FILE.fullmatch(path.name):
+                raise ValueError(f"Unexpected package cache filename in {repo}")
+            if not path.stat().st_size:
+                raise ValueError(f"Empty cache file in {repo}")
+            digest = qa.sha256_file(path)
+            if database:
+                if digest != pins[index].lower():
+                    raise ValueError(f"Official {repo}.db SHA-256 mismatch")
+                db_hashes.update(f"{digest}  /var/lib/pacman/sync/{repo}.db\n".encode())
+            files[f"{repo}/{path.name}"] = (path, digest)
+    packages = [name for name in files if not name.endswith((".db", ".sig"))]
+    if not packages or any(name[:-4] not in files for name in files if name.endswith(".sig")):
+        raise ValueError("Expected package files and matching optional .sig files under repository names")
+    if pins and not any(re.match(r"extra/tree-[0-9]", name) for name in packages):
+        raise ValueError("Offline cache requires the tree probe package in extra")
+    manifest = "".join(f"{files[name][1]}  {name}\n" for name in sorted(files))
+    info = {"mode": "offline" if pins else "packages", "sha256": hashlib.sha256(manifest.encode()).hexdigest(),
+            "package_count": len(packages)}
+    if pins:
+        info["sync_db_sha256"] = db_hashes.hexdigest()
+    return files, info
+
+
 def upload_app_file(adb_path: str, serial: str, package: str, source: Path, destination: str, expected: str) -> float:
     """Push to a shell-owned staging area, then publish only after a verified app-private copy."""
     directory = destination.rsplit("/", 1)[0]
-    temp = destination + ".w0207-tmp"
-    staged = f"{UPLOAD_TMP}/{source.name}"
+    nonce = secrets.token_hex(12)
+    temp = destination + ".w0207-" + nonce
+    staging = f"{UPLOAD_TMP}-{nonce}"
+    staged = f"{staging}/input"
     adb = previous._AdbClient(serial, adb_path=adb_path)
     started = time.monotonic()
     present = adb.run("shell", "run-as", package, "sha256sum", destination, timeout=300, check=False)
     if present.returncode == 0 and present.stdout.split()[:1] == [expected]:
         # A previous attempt already published these exact bytes; keep the run resumable.
         return 0.0
-    adb.run("shell", f"rm -rf {UPLOAD_TMP} && mkdir -p {UPLOAD_TMP}", timeout=60)
+    if present.returncode == 0:
+        raise ValueError("Refusing to replace a different existing QA input")
+    adb.run("shell", "mkdir", staging, timeout=60)
     try:
         adb.run("push", str(source), staged, timeout=1800)
         pushed = adb.run("shell", "sha256sum", staged, timeout=300).stdout.split()
@@ -108,11 +173,12 @@ def upload_app_file(adb_path: str, serial: str, package: str, source: Path, dest
         actual = adb.run("shell", "run-as", package, "sha256sum", temp, timeout=300).stdout.split()
         if not actual or actual[0] != expected:
             raise ValueError(f"App-private SHA-256 mismatch for {source.name}")
-        adb.run("shell", "run-as", package, "mv", temp, destination, timeout=60)
-        adb.run("shell", "run-as", package, "chmod", "0644", destination, timeout=60)
+        adb.run("shell", f"run-as {package} sh -c 'test ! -e {destination} && test ! -L {destination} && "
+                         f"mv -n {temp} {destination} && test ! -e {temp}'", timeout=60)
     finally:
         adb.run("shell", "run-as", package, "rm", "-f", temp, timeout=60, check=False)
-        adb.run("shell", f"rm -rf {UPLOAD_TMP}", timeout=60, check=False)
+        adb.run("shell", "rm", "-f", staged, timeout=60, check=False)
+        adb.run("shell", "rmdir", staging, timeout=60, check=False)
     return round(time.monotonic() - started, 3)
 
 
@@ -131,6 +197,125 @@ def verify_profile_payload(app_apk: Path) -> dict:
     return result
 
 
+def expect(record: dict, **fields) -> None:
+    if not isinstance(record, dict):
+        raise ValueError("Missing lifecycle evidence block")
+    for key, value in fields.items():
+        if type(record.get(key)) is not type(value) or record[key] != value:
+            raise ValueError(f"Missing or inconsistent Arch evidence: {key}")
+
+
+def count(record: dict, key: str) -> int:
+    value = record.get(key)
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+        raise ValueError(f"Invalid Arch count: {key}")
+    return int(value)
+
+
+def require_lifecycle(receipt: dict, lock: dict) -> None:
+    """Recheck the device's conclusion against this run's inputs and all three boots."""
+    token = receipt["run_token"]
+    cache = receipt["package_cache"]
+    lifecycle = receipt.get("lifecycle")
+    expect(lifecycle, verified=True, run_token=token, qa_package=receipt["qa_package"], manual_create=receipt["manual_create"],
+           snapshot_id=lock["snapshot_id"], host_page_size=4096, hostname="w0207-arch-" + token[:12],
+           seed_sha256=lock["artifact"]["sha256"], seed_size_bytes=lock["artifact"]["size_bytes"],
+           guest_script_sha256=receipt["guest_script_sha256"], sandbox_probe_sha256=receipt["sandbox_probe_sha256"],
+           first_boot="FIRST_PROVISION", authenticated_bridge_pty="34 116", package_stage="VERIFIED",
+           reboot_cred_outcome="HIT", restore_cred_outcome="HIT", seed_restored=True, saf_independent_root=True,
+           saf_transport="ANDROID_CONTENT_RESOLVER_DOWNLOADS")
+    if "package_stage_error" in lifecycle:
+        raise ValueError("Inconsistent package failure evidence")
+    for stage in ("upgrade_stop", "reboot_stop", "saf_stop"):
+        expect(lifecycle, **{stage: "CONFIRMED", stage + "_forced": False, stage + "_exit_code": 0})
+    size = lifecycle.get("rootfs_logical_bytes")
+    volume_digest = lifecycle.get("saf_root_volume_sha256")
+    if type(size) is not int or size <= 0 or not isinstance(volume_digest, str) or not HEX.fullmatch(volume_digest):
+        raise ValueError("Missing SAF volume evidence")
+    expect(lifecycle, saf_restored_logical_bytes=size)
+    expect(lifecycle.get("restore_identity"), distro="arch:rolling", default_user="orchdev",
+           kernel_profile="full-smp-arm64", volume_format="RAW_SPARSE", strategy="EXPLICIT_KNOWN(USER_MODE_KERNEL)")
+    kernel = lifecycle.get("kernel")
+    expect(kernel, RUN_TOKEN=token, W0207_RC="0", GUEST_PAGE_SIZE="16384", LANDLOCK_ALLOW="1", LANDLOCK_DENY_ERRNO="13",
+           SECCOMP_MODE="2", SECCOMP_DENY_ERRNO="1")
+    count(kernel, "LANDLOCK_ABI")
+
+    upgraded = lifecycle.get("packages")
+    expect(upgraded, CACHE_MODE=cache["mode"], CACHE_SHA256=cache["sha256"], PACMAN_CACHE_OWNER="alpm",
+           BEFORE_MANIFEST_SHA256=lock["rootfs_inspection"]["installed_package_manifest_sha256"],
+           PACMAN_BEFORE=lock["rootfs_inspection"]["package_versions"]["pacman"])
+    if cache["mode"] == "offline":
+        expect(upgraded, SYNC_DB_SHA256=cache["sync_db_sha256"])
+    if count(upgraded, "UPGRADE_COUNT") > count(upgraded, "SIGNED_PLAN_COUNT"):
+        raise ValueError("Too few signed packages in the upgrade plan")
+    for operation, limit in (("SYNC", 3), ("DOWNLOAD", 3), ("INSTALL_UPGRADE", 1), ("INSTALL", 1)):
+        prefix = "PACMAN_" + operation
+        attempts = count(upgraded, prefix + "_ATTEMPTS")
+        if attempts > limit:
+            raise ValueError(f"Unexpected retries for {operation}")
+        expect(upgraded, **{f"{prefix}_RC_{attempts}": "0"})
+        if operation in ("DOWNLOAD", "INSTALL"):
+            count(upgraded, prefix + "_LANDLOCK_COUNT")
+            count(upgraded, prefix + "_SECCOMP_COUNT")
+            if count(upgraded, prefix + "_CACHE_FILES") != count(upgraded, prefix + "_CACHE_ALPM_OWNED"):
+                raise ValueError(f"Unexpected cache ownership for {operation}")
+
+    expected = dict(RUN_TOKEN=token, W0207_RC="0", DOWNLOAD_USER="alpm", SIGNATURE_POLICY=POLICY, SUDO_PRESENT="0",
+                    SYSTEM_CONFIG_UNCHANGED="1", PACKAGE_SIGNATURE_VERIFIED="1", PENDING_UPGRADES="0",
+                    PERSIST_SHA256=hashlib.sha256(f"orchestella w0207 arch {token}\n".encode()).hexdigest())
+    if count(upgraded, "INSTANCE_UID") < 1000:
+        raise ValueError("Unexpected guest UID")
+    for key in ("INSTANCE_UID", "SYSTEMD_VERSION", "GUEST_KERNEL", "PACMAN_VERSION", "PACKAGE_VERSION",
+                "SIGNED_PLAN_COUNT", "MACHINE_ID_SHA256", "PACKAGE_SET_SHA256", "PLAN_SHA256",
+                "SYNC_DB_SHA256", "SYNC_CORE_DB_SHA256", "TREE_SHA256"):
+        value = upgraded.get(key)
+        if (not isinstance(value, str) or not value.strip() or value == "absent"
+                or (key.endswith("_SHA256") and not HEX.fullmatch(value))):
+            raise ValueError(f"Missing Arch guest state: {key}")
+        expected[key] = value
+    if upgraded["PACKAGE_SET_SHA256"] == upgraded["BEFORE_MANIFEST_SHA256"]:
+        raise ValueError("Guest package set unchanged")
+    boots = set()
+    for stage in ("packages", "seedless_reboot", "saf_seedless_restore"):
+        state = lifecycle.get(stage)
+        expect(state, **expected)
+        boot = state.get("BOOT_ID_SHA256")
+        if not isinstance(boot, str) or not HEX.fullmatch(boot) or boot in boots:
+            raise ValueError(f"Missing or repeated boot ID for {stage}")
+        boots.add(boot)
+
+
+def prepare_w04_console(output: Path, probe: Path, token: str) -> None:
+    """Prepare bounded, digest-checked terminal inputs. No device access or automatic verdict."""
+    host = "w0207-arch-" + token[:12]
+    directory = "/var/tmp/orchestella-w0207"
+    setup = [f'(set -eu; umask 077; test "$(uname -n)" = {host}; test "$(id -u)" = 0',
+             f"mkdir {directory}", f"cd {directory}"]
+    for name, source in (("arch-guest.sh", PROBE_SCRIPT), ("sandbox-probe", probe)):
+        data = source.read_bytes()
+        packed = base64.encodebytes(gzip.compress(data, mtime=0)).decode("ascii")
+        setup.extend([f"base64 -d <<'W0207_DATA' | gzip -d > {name}", packed.rstrip(), "W0207_DATA",
+                      f"echo '{hashlib.sha256(data).hexdigest()}  {name}' | sha256sum -c -", f"chmod 700 {name}"])
+    command = f"sh {directory}/arch-guest.sh {token} https none"
+    setup.extend([f"{command} kernel </dev/null", f"{command} packages </dev/null", ")"])
+    command = (f'test "$(uname -n)" = {host} && echo \'{qa.sha256_file(PROBE_SCRIPT)}  {directory}/arch-guest.sh\' '
+               f'| sha256sum --status -c - && {command}')
+    output.mkdir(parents=True, exist_ok=False)
+    for name, text in (("01-upgrade", "\n".join(setup)), ("02-reboot", command + " seedless_reboot"),
+                       ("03-restore", command + " saf_seedless_restore")):
+        (output / f"{name}.txt").write_text(text + "\n", encoding="ascii", newline="\n")
+    print(f"Manual W04 only. Create a NEW full-smp-arm64 Arch guest with host {host}, user orchdev, "
+          "official mirror and no extra upgrades. Paste 01, stop normally, boot, paste 02, stop normally, "
+          "export via SAF, import as a new UML copy, boot that copy and paste 03. No automated verdict.")
+
+
+def residual_count(adb) -> int:
+    listing = adb.run("shell", "ps", "-A", "-o", "PID,NAME,ARGS", timeout=20)
+    if listing.returncode or len(listing.stdout.splitlines()) < 2 or not listing.stdout.lstrip().startswith("PID"):
+        raise ValueError("Could not verify idle device")
+    return len(previous.find_residual_uml_processes(listing.stdout))
+
+
 def run(args: argparse.Namespace) -> int:
     alias = previous.validate_device_alias(args.device_alias)
     lock = load_snapshot_lock()
@@ -138,13 +323,25 @@ def run(args: argparse.Namespace) -> int:
     require_pinned_archive(args.arch_tar, artifact)
     check_sandbox_probe(args.sandbox_probe)
     check_guest_script(PROBE_SCRIPT)
+    if args.evidence_dir.resolve().is_relative_to(ROOT):
+        raise ValueError("Use a new evidence directory outside the repository")
+    token = secrets.token_hex(16)
+    if getattr(args, "prepare_w04_console", False) is True:
+        if (args.package_cache or args.sync_db_sha256 or args.skip_install or args.app_apk or args.test_apk
+                or args.manual_create):
+            raise ValueError("W04 manual preparation uses the official HTTPS mirror and takes no APKs")
+        prepare_w04_console(args.evidence_dir, args.sandbox_probe, token)
+        return 0
     qa_purpose = getattr(args, "qa_purpose", None) or QA_PURPOSE
+    if qa_purpose not in ("w0207", "w0211") or not args.app_apk or not args.test_apk:
+        raise ValueError("Automatic validation needs --app-apk and --test-apk for w0207 or w0211")
     target = qa.resolve_qa_target(
         purpose=qa_purpose, package=None, default_purpose=QA_PURPOSE,
         instrumentation_class=previous.INSTRUMENTATION_CLASS,
     )
     apk_proof = qa.verify_qa_apk_pair(args.app_apk, args.test_apk, target)
     payload_gate = verify_profile_payload(args.app_apk)
+    cache_files, cache_info = package_cache(args.package_cache, args.sync_db_sha256)
     adb_path = args.adb or "adb"
     serial = qa.resolve_unique_device(adb_path, args.serial)
     adb = previous._AdbClient(serial, adb_path=adb_path)
@@ -155,6 +352,9 @@ def run(args: argparse.Namespace) -> int:
     args.evidence_dir.mkdir(parents=True, exist_ok=False)
     receipt = {
         "stage": "candidate_verified",
+        "run_token": token,
+        "manual_create": args.manual_create,
+        "package_cache": cache_info,
         "qa_package": target.app_package,
         "device": facts,
         "snapshot_id": lock["snapshot_id"],
@@ -171,62 +371,69 @@ def run(args: argparse.Namespace) -> int:
     report = args.evidence_dir / "summary.json"
     provenance.atomic_write_json(report, receipt)
     try:
-        before = previous._check_residual_processes(adb, cleanup=False)
-        if before:
+        if residual_count(adb):
             raise ValueError("W02·07 needs an idle device; a UML process is already running")
         previous.wait_for_thermal_cooldown(adb, previous.DEFAULT_MAX_TEMP_C)
-        qa.install_qa_candidate(
-            adb, app_apk=args.app_apk, test_apk=args.test_apk, target=target,
-            apk_proof=apk_proof, device_alias=alias,
-        )
+        if not args.skip_install:
+            qa.install_qa_candidate(
+                adb, app_apk=args.app_apk, test_apk=args.test_apk, target=target,
+                apk_proof=apk_proof, device_alias=alias,
+            )
         qa.verify_installed_qa_candidate(
             adb, target=target, apk_proof=apk_proof, device_alias=alias, expected_staged_files={},
         )
+        directory = f"files/w0207-inputs/{token}"
         inputs = {
             f"files/distro-inputs/{artifact['file_name']}": (args.arch_tar, artifact["sha256"]),
-            "files/w0207-inputs/sandbox-probe": (args.sandbox_probe, receipt["sandbox_probe_sha256"]),
-            "files/w0207-inputs/arch-guest.sh": (PROBE_SCRIPT, receipt["guest_script_sha256"]),
+            f"{directory}/sandbox-probe": (args.sandbox_probe, receipt["sandbox_probe_sha256"]),
+            f"{directory}/arch-guest.sh": (PROBE_SCRIPT, receipt["guest_script_sha256"]),
+            **{f"{directory}/cache/{name}": data for name, data in cache_files.items()},
         }
         receipt["staging_seconds"] = {
-            source.name: upload_app_file(adb_path, serial, target.app_package, source, destination, digest)
+            destination: upload_app_file(adb_path, serial, target.app_package, source, destination, digest)
             for destination, (source, digest) in inputs.items()
         }
+        if cache_files:
+            # Only the mounted subtree is accessible to the guest's alpm UID.
+            adb.run("shell", f"run-as {target.app_package} sh -c 'cd {directory}/cache && "
+                             "chmod 0444 */* && chmod 0555 . *'", timeout=60)
+        if residual_count(adb):
+            raise ValueError("Device became busy during staging")
         receipt["stage"] = "instrumentation"
         provenance.atomic_write_json(report, receipt)
+        if args.manual_create:
+            print(f"When the app opens, configure a NEW Arch Linux instance within 15 min. "
+                  f"Select UML full SMP, official mirror, terminal only, user orchdev, hostname w0207-arch-{token[:12]}, "
+                  "no sudo and no extra upgrades. Tap 创建实例 and leave 确认部署 to the probe.", flush=True)
         proc, result = previous._run_instrument(
             adb, ACTION, log_path=args.evidence_dir / "instrumentation.txt",
-            instrumentation_component=target.instrumentation_component, timeout=14400,
+            extras={"w0207_run_token": token, "w0207_cache_mode": cache_info["mode"],
+                    "w0207_cache_sha256": cache_info["sha256"], "w0207_manual_create": str(args.manual_create).lower()},
+            instrumentation_component=target.instrumentation_component, timeout=21600,
         )
         receipt["instrumentation_result"] = result
         device_receipt = adb.run(
-            "shell", "run-as", target.app_package, "cat", "files/w0207-evidence/lifecycle.json",
+            "shell", "run-as", target.app_package, "cat", f"files/w0207-evidence/{token}.json",
             timeout=20, check=False,
         )
         if device_receipt.returncode == 0:
             receipt["lifecycle"] = json.loads(device_receipt.stdout)
-        residual = previous._check_residual_processes(adb, cleanup=False)
-        receipt["residual_process_count"] = len(residual)
-        status = (
-            proc.returncode == 0
-            and result["code"] == -1
-            and result["result"].get("w0105_status") == "PASS"
-            and not residual
-        )
-        lifecycle = receipt.get("lifecycle", {})
-        if not (status and lifecycle.get("verified")):
-            receipt["verdict"] = "FAIL"
-        elif lifecycle.get("package_stage") == "VERIFIED":
-            receipt["verdict"] = "PASS_4K_ARCH"
-        else:
-            # The lifecycle ran on a signed snapshot whose package upgrade the mirror blocked.
-            receipt["verdict"] = "PASS_4K_ARCH_DEGRADED_NETWORK"
+        receipt["residual_process_count"] = residual_count(adb)
+        if (proc.returncode or result["code"] != -1 or result.get("failed_lines") or result.get("short_msg")
+                or result["result"].get("w0105_status") != "PASS" or result["result"].get("w0105_error")
+                or result["result"].get("w0105_summary") != "w0207_arch_lifecycle_ok"):
+            raise ValueError(previous._instrument_failure_detail(proc, result))
+        if receipt["residual_process_count"]:
+            raise ValueError("UML processes remain after validation")
+        require_lifecycle(receipt, lock)
+        receipt["verdict"] = "PASS_4K_ARCH"
     except (OSError, ValueError, qa.QaGuardError, subprocess.SubprocessError, SystemExit) as exc:
         receipt["verdict"] = "FAIL"
         receipt["error"] = previous.sanitize_text(str(exc), max_len=900)
     finally:
         provenance.atomic_write_json(report, receipt)
     print(receipt["verdict"])
-    return 0 if receipt["verdict"].startswith("PASS_4K_ARCH") else 1
+    return 0 if receipt["verdict"] == "PASS_4K_ARCH" else 1
 
 
 def main() -> int:
@@ -234,8 +441,16 @@ def main() -> int:
     parser.add_argument("--adb")
     parser.add_argument("--serial")
     parser.add_argument("--device-alias", default="device-4k")
-    parser.add_argument("--qa-purpose", default=QA_PURPOSE, help=f"isolated QA package purpose (default {QA_PURPOSE})")
-    for argument in ("app-apk", "test-apk", "arch-tar", "sandbox-probe", "evidence-dir"):
+    parser.add_argument("--qa-purpose", default=QA_PURPOSE, choices=("w0207", "w0211"))
+    parser.add_argument("--app-apk", type=Path)
+    parser.add_argument("--test-apk", type=Path)
+    parser.add_argument("--skip-install", action="store_true", help="require the exact verified APK pair already installed")
+    parser.add_argument("--manual-create", action="store_true", help="configure a new instance by hand up to the deployment dialog")
+    parser.add_argument("--prepare-w04-console", action="store_true", help="generate three manual W04 inputs only")
+    parser.add_argument("--package-cache", type=Path, help="external official package cache, organized as REPO/FILENAME")
+    parser.add_argument("--sync-db-sha256", nargs=4, metavar=("CORE", "EXTRA", "ALARM", "AUR"),
+                        help="offline only: independent official HTTPS SHA-256 values for REPO/REPO.db")
+    for argument in ("arch-tar", "sandbox-probe", "evidence-dir"):
         parser.add_argument("--" + argument, type=Path, required=True)
     try:
         return run(parser.parse_args())
