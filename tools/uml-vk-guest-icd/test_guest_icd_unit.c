@@ -73,6 +73,7 @@ typedef struct MockHostState {
     uint32_t        not_ready_remaining;
     bool            not_ready_consumed_sems;
     bool            fail_next_reset_fences;
+    bool            fail_next_fence_wait;
     bool            corrupt_hostfs_read;
     bool            kill_on_next_submit;
     atomic_bool     timeline_wait_started;
@@ -376,10 +377,15 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
     case OP_FREE_COMMAND_BUFFERS:
     case OP_RESET_COMMAND_BUFFER:
     case OP_DESTROY_FENCE:
-    case OP_WAIT_FOR_FENCES:
     case OP_DESTROY_SEMAPHORE:
     case OP_DEVICE_WAIT_IDLE:
     case OP_QUEUE_WAIT_IDLE:
+        return VK_SUCCESS;
+    case OP_WAIT_FOR_FENCES:
+        if (m->fail_next_fence_wait) {
+            m->fail_next_fence_wait = false;
+            return VK_ERROR_DEVICE_LOST;
+        }
         return VK_SUCCESS;
     case OP_RESET_FENCES:
         if (m->fail_next_reset_fences) {
@@ -1569,6 +1575,12 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
     };
     VkSwapchainKHR sc = VK_NULL_HANDLE;
+    /* A broken Wayland target cannot silently turn into a successful
+     * headless swapchain. Winit would never see its frame callback. */
+    VkIcdSurfaceWayland missing = {.base = {VK_ICD_WSI_PLATFORM_WAYLAND}};
+    scci.surface = (VkSurfaceKHR)(uintptr_t)&missing;
+    assert(fn_csc(dev, &scci, NULL, &sc) == VK_ERROR_SURFACE_LOST_KHR && !sc);
+    scci.surface = VK_NULL_HANDLE;
     assert(fn_csc(dev, &scci, NULL, &sc) == VK_SUCCESS && sc != VK_NULL_HANDLE);
     uint32_t sc_img_cnt = 0u;
     assert(fn_gsci(dev, sc, &sc_img_cnt, NULL) == VK_SUCCESS && sc_img_cnt == 2u);
@@ -1580,6 +1592,10 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     assert(fn_csem(dev, &semci, NULL, &sem) == VK_SUCCESS);
 
     uint32_t img_idx = 99u;
+    mock.reject_signal_submit = true;
+    assert(fn_ani(dev, sc, 0, sem, VK_NULL_HANDLE, &img_idx) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(img_idx == 99u && mock.seen_empty_signal_submit == 0);
+    mock.reject_signal_submit = false;
     assert(fn_ani(dev, sc, UINT64_MAX, sem, VK_NULL_HANDLE, &img_idx) == VK_SUCCESS);
     assert(img_idx == 0u);
     assert(mock.seen_empty_signal_submit == 1u);
@@ -1589,6 +1605,11 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         .waitSemaphoreCount = 1u, .pWaitSemaphores = &sem,
         .swapchainCount = 1u, .pSwapchains = &sc, .pImageIndices = &img_idx,
     };
+    /* If the host could not enqueue the copy, the image and wait semaphore
+     * are still owned by the caller for a retry. */
+    mock.reject_signal_submit = true;
+    assert(fn_qp(q, &pi) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    mock.reject_signal_submit = false;
     assert(fn_qp(q, &pi) == VK_SUCCESS);
     assert(mock.seen_cmd_copy_i2b_v1 >= 1u);
 
@@ -1837,6 +1858,54 @@ static void test_mapped_readback(MockHostState *mock, VkDevice dev, VkQueue queu
     assert(strstr(receipt, "timeline target=5 current=4 count=1"));
     mock->timeline_value = value;
     assert(wait(dev, &wi, 0) == VK_SUCCESS);
+
+    /* A WSI copy owns a private staging buffer and fence. It must not
+     * publish the next Mesa upload or read a different GPU job's mapping. */
+    PFN_vkCreateSwapchainKHR create_sc = (PFN_vkCreateSwapchainKHR)get(dev, "vkCreateSwapchainKHR");
+    PFN_vkDestroySwapchainKHR destroy_sc = (PFN_vkDestroySwapchainKHR)get(dev, "vkDestroySwapchainKHR");
+    PFN_vkAcquireNextImageKHR acquire = (PFN_vkAcquireNextImageKHR)get(dev, "vkAcquireNextImageKHR");
+    PFN_vkQueuePresentKHR present = (PFN_vkQueuePresentKHR)get(dev, "vkQueuePresentKHR");
+    VkSwapchainCreateInfoKHR sci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+        .minImageCount = 2, .imageFormat = VK_FORMAT_B8G8R8A8_UNORM, .imageExtent = {16, 16},
+        .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    VkSwapchainKHR chain;
+    assert(create_sc(dev, &sci, NULL, &chain) == VK_SUCCESS);
+    VkSemaphore acquired;
+    ci.pNext = NULL;
+    assert(make_sem(dev, &ci, NULL, &acquired) == VK_SUCCESS);
+    uint32_t index, writes = mock->seen_mem_write;
+    reads = mock->seen_inline_read;
+    pixels[18] = 0x65;
+    mock->mem_store[19] = 0xab;
+    VkResult result = VK_NOT_READY;
+    VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &acquired,
+        .swapchainCount = 1, .pSwapchains = &chain, .pImageIndices = &index, .pResults = &result};
+    assert(acquire(dev, chain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index) == VK_SUCCESS);
+    mock->reject_signal_submit = true;
+    mock->fail_next_fence_wait = true;
+    assert(present(queue, &pi) == VK_ERROR_OUT_OF_DEVICE_MEMORY && result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(mock->fail_next_fence_wait && mock->seen_inline_read == reads);
+    mock->reject_signal_submit = false;
+    mock->fail_next_fence_wait = false;
+    assert(present(queue, &pi) == VK_SUCCESS && result == VK_SUCCESS);
+    assert(mock->seen_mem_write == writes && mock->seen_inline_read == reads + 1);
+    assert(pixels[19] != 0xab && mock->mem_store[18] != 0x65);
+    assert(mock->last_submit_wait_count == 1);
+    /* Public submit and timeline wait still exchange both changes. */
+    value++;
+    assert(submit(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
+    mock->timeline_value = value;
+    assert(wait(dev, &wi, 0) == VK_SUCCESS);
+    assert(pixels[19] == 0xab && mock->mem_store[18] == 0x65);
+
+    assert(acquire(dev, chain, UINT64_MAX, acquired, VK_NULL_HANDLE, &index) == VK_SUCCESS);
+    mock->fail_next_fence_wait = true;
+    reads = mock->seen_inline_read;
+    assert(present(queue, &pi) == VK_ERROR_DEVICE_LOST && result == VK_ERROR_DEVICE_LOST);
+    assert(!mock->fail_next_fence_wait && mock->seen_inline_read == reads);
+    destroy_sc(dev, chain, NULL);
+    free_sem(dev, acquired, NULL);
     free_sem(dev, sem, NULL);
     destroy(dev, buf, NULL);
     puts("PASS test_mapped_readback");

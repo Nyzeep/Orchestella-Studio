@@ -8,11 +8,11 @@
  * Guest memfd wl_shm wl_buffer -> wl_surface_attach + damage + commit. */
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #ifdef ORCHESTELLA_QA_WINDOW
-#include <poll.h>
 #include "uml_vk_qa_window.h"
 #endif
 
@@ -79,11 +79,11 @@ typedef struct WlClientApi {
     PFN_wl_display_roundtrip_queue             display_roundtrip_queue;
     PFN_wl_display_dispatch_queue_pending      display_dispatch_queue_pending;
     PFN_wl_display_flush                       display_flush;
-#ifdef ORCHESTELLA_QA_WINDOW
     int (*display_get_fd)(struct wl_display *);
     int (*prepare_read_queue)(struct wl_display *, struct wl_event_queue *);
     int (*read_events)(struct wl_display *);
     void (*cancel_read)(struct wl_display *);
+#ifdef ORCHESTELLA_QA_WINDOW
     uint32_t (*proxy_id)(struct wl_proxy *);
 #endif
     const struct wl_interface                 *registry_interface;
@@ -129,11 +129,11 @@ static bool wl_api_ensure_loaded(void) {
     WL_SYM(display_roundtrip_queue, wl_display_roundtrip_queue);
     WL_SYM(display_dispatch_queue_pending, wl_display_dispatch_queue_pending);
     WL_SYM(display_flush, wl_display_flush);
-#ifdef ORCHESTELLA_QA_WINDOW
     WL_SYM(display_get_fd, wl_display_get_fd);
     WL_SYM(prepare_read_queue, wl_display_prepare_read_queue);
     WL_SYM(read_events, wl_display_read_events);
     WL_SYM(cancel_read, wl_display_cancel_read);
+#ifdef ORCHESTELLA_QA_WINDOW
     WL_SYM(proxy_id, wl_proxy_get_id);
 #endif
     WL_SYM(registry_interface, wl_registry_interface);
@@ -203,9 +203,10 @@ static void wsi_registry_global_cb(void *data, struct wl_registry *reg,
             (struct wl_proxy *)reg, WL_REGISTRY_BIND_OP,
             g_wl.shm_interface, bind_ver,
             name, "wl_shm", bind_ver, NULL);
-        if (p) {
+        if (p && g_wl.proxy_add_listener(p, (void (**)(void))&g_wsi_shm_listener, s) == 0) {
             s->wl_shm = (struct wl_shm *)p;
-            (void)g_wl.proxy_add_listener(p, (void (**)(void))&g_wsi_shm_listener, s);
+        } else if (p) {
+            g_wl.proxy_destroy(p);
         }
     }
 }
@@ -248,11 +249,10 @@ static bool wsi_wl_state_init(WsiWlState *ws, struct wl_display *display, struct
         return false;
     }
     ws->wl_registry = (struct wl_registry *)reg;
-    (void)g_wl.proxy_add_listener(reg, (void (**)(void))&g_wsi_registry_listener, ws);
     /* Two roundtrips on our private queue: 1) bind wl_shm, 2) receive wl_shm::format events */
-    (void)g_wl.display_roundtrip_queue(display, ws->wl_queue);
-    if (ws->wl_shm) {
-        (void)g_wl.display_roundtrip_queue(display, ws->wl_queue);
+    if (g_wl.proxy_add_listener(reg, (void (**)(void))&g_wsi_registry_listener, ws) == 0 &&
+        g_wl.display_roundtrip_queue(display, ws->wl_queue) >= 0 && ws->wl_shm &&
+        g_wl.display_roundtrip_queue(display, ws->wl_queue) >= 0) {
         return true;
     }
     wsi_wl_state_destroy(ws);
@@ -296,6 +296,7 @@ typedef struct IcdSwapchainImage {
     uint8_t          *shm_pixels;
     size_t            shm_size;
     bool              shm_is_mmap;
+    bool              acquired;
     bool              wl_busy;
 } IcdSwapchainImage;
 
@@ -422,7 +423,6 @@ static void wsi_force_opaque_inplace(uint8_t *pixels, uint32_t width, uint32_t h
 
 static IcdQueue *wsi_get_device_queue(IcdDevice *dev) {
     if (!dev) return NULL;
-    if (dev->queues) return dev->queues;
     VkQueue q = VK_NULL_HANDLE;
     icd_GetDeviceQueue((VkDevice)dev, dev->primary_qf, 0u, &q);
     return (IcdQueue *)q;
@@ -770,14 +770,19 @@ static VkResult wsi_init_readback_buffers(IcdSwapchain *sc) {
                 g_wl.proxy_marshal(pool, WL_SHM_POOL_DESTROY_OP);
                 g_wl.proxy_destroy(pool);
                 if (!wbuf) return VK_ERROR_SURFACE_LOST_KHR;
+                if (g_wl.proxy_add_listener(wbuf, (void (**)(void))&g_wsi_buffer_listener, im) < 0) {
+                    g_wl.proxy_marshal(wbuf, WL_BUFFER_DESTROY_OP);
+                    g_wl.proxy_destroy(wbuf);
+                    return VK_ERROR_SURFACE_LOST_KHR;
+                }
                 im->wl_buffer = (struct wl_buffer *)wbuf;
-                (void)g_wl.proxy_add_listener(wbuf, (void (**)(void))&g_wsi_buffer_listener, im);
             } else {
                 im->shm_pixels = (uint8_t *)calloc(1u, im->shm_size);
                 if (!im->shm_pixels) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 im->shm_is_mmap = false;
             }
         }
+        if (sc->wl_active && !im->wl_buffer) return VK_ERROR_SURFACE_LOST_KHR;
     }
     sc->readback_inited = true;
     return VK_SUCCESS;
@@ -846,9 +851,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
         const VkIcdSurfaceBase *base = (const VkIcdSurfaceBase *)(uintptr_t)pCreateInfo->surface;
         if (base->platform == VK_ICD_WSI_PLATFORM_WAYLAND) {
             const VkIcdSurfaceWayland *wls = (const VkIcdSurfaceWayland *)base;
-            if (wls->display && wls->surface) {
-                sc->wl_active = wsi_wl_state_init(&sc->wl, wls->display, wls->surface);
+            if (!wsi_wl_state_init(&sc->wl, wls->display, wls->surface)) {
+                /* A headless copy can never satisfy Winit's wl_surface.frame. */
+                if (dev->trace_wayland) fprintf(stderr, "[uml-vk] wayland=failed\n");
+                free(sc);
+                return VK_ERROR_SURFACE_LOST_KHR;
             }
+            sc->wl_active = true;
         }
     }
     sc->width = width;
@@ -1021,58 +1030,84 @@ static void wsi_comp_bind_slot_locked(IcdSwapchain *sc, uint32_t slot_idx, uint3
     sc->comp_busy_mask |= (1u << (img_idx & 31u));
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImageKHR(
-        VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
-        VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex) {
-    (void)timeout;
-    IcdDevice *dev = (IcdDevice *)device;
-    IcdSwapchain *sc = (IcdSwapchain *)(uintptr_t)swapchain;
-    if (!dev || !sc || !pImageIndex) return VK_ERROR_UNKNOWN;
-    if (dev->inst->lost) return VK_ERROR_DEVICE_LOST;
+/* Read from the shared display without dispatching Winit's callbacks.
+ * Every successful prepare must be paired with either read or cancel. */
+static VkResult wsi_poll_display(WsiWlState *ws, uint64_t remaining) {
+    struct pollfd pfd = {.fd = g_wl.display_get_fd(ws->display), .events = POLLIN};
+    if (pfd.fd < 0) return VK_ERROR_SURFACE_LOST_KHR;
+    if (g_wl.prepare_read_queue(ws->display, ws->wl_queue) < 0)
+        return errno == EAGAIN ? VK_SUCCESS : VK_ERROR_SURFACE_LOST_KHR;
+    if (g_wl.display_flush(ws->display) < 0) {
+        if (errno != EAGAIN) {
+            g_wl.cancel_read(ws->display);
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        pfd.events |= POLLOUT;
+    }
+    struct timespec delay = {.tv_sec = (time_t)(remaining / 1000000000ull),
+                             .tv_nsec = (long)(remaining % 1000000000ull)};
+    int ready = ppoll(&pfd, 1, remaining == UINT64_MAX ? NULL : &delay, NULL);
+    if (ready > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+        return g_wl.read_events(ws->display) < 0 ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
+    int err = errno;
+    g_wl.cancel_read(ws->display);
+    if ((ready < 0 && err != EINTR) || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+        return VK_ERROR_SURFACE_LOST_KHR;
+    return ready == 0 ? VK_TIMEOUT : VK_SUCCESS;
+}
 
-    pthread_mutex_lock(&sc->lock);
-    if (sc->wl_active && sc->wl.wl_queue && g_wl.loaded) {
-        (void)g_wl.display_dispatch_queue_pending(sc->wl.display, sc->wl.wl_queue);
+static VkResult wsi_choose_image_locked(IcdSwapchain *sc, uint64_t timeout, uint32_t *chosen) {
+    uint64_t start = wait_now_ns();
+    bool polled = false;
 #ifdef ORCHESTELLA_QA_WINDOW
-        /* Some Vulkan clients only dispatch already-queued Wayland events.
-         * Let libwayland read configure and buffer-release messages, but
-         * leave callbacks on the application's own queue to its event loop. */
-        if (g_wl.prepare_read_queue(sc->wl.display, sc->wl.wl_queue) == 0) {
-            struct pollfd pfd = {.fd = g_wl.display_get_fd(sc->wl.display), .events = POLLIN};
-            if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-                (void)g_wl.read_events(sc->wl.display);
-                (void)g_wl.display_dispatch_queue_pending(sc->wl.display, sc->wl.wl_queue);
-            } else {
-                g_wl.cancel_read(sc->wl.display);
-            }
-        }
+    /* Keep configure events moving even while presenting through AHB. */
+    if (sc->wl_active && wsi_poll_display(&sc->wl, 0) < 0) return VK_ERROR_SURFACE_LOST_KHR;
 #endif
-    }
-    uint32_t chosen = sc->next_acquire_idx;
-    if (sc->comp_present) {
+    for (;;) {
+        if (sc->wl_active && g_wl.display_dispatch_queue_pending(sc->wl.display, sc->wl.wl_queue) < 0)
+            return VK_ERROR_SURFACE_LOST_KHR;
+        *chosen = UINT32_MAX;
+        bool awaiting_release = false;
         for (uint32_t k = 0u; k < sc->image_count; ++k) {
             uint32_t idx = (sc->next_acquire_idx + k) % sc->image_count;
-            bool busy = ((sc->comp_busy_mask & (1u << (idx & 31u))) != 0u)
-                        || (sc->readback_inited && sc->images[idx].wl_busy);
-            if (!busy) {
-                chosen = idx;
+            if (sc->images[idx].wl_busy) {
+                awaiting_release = true;
+                continue;
+            }
+            if (sc->images[idx].acquired) continue;
+            /* AHB retirements arrive on the next present. Prefer a retired
+             * slot, but never repurpose an attached wl_shm buffer for it. */
+            if (*chosen == UINT32_MAX) *chosen = idx;
+            if (!sc->comp_present || !(sc->comp_busy_mask & (1u << idx))) {
+                *chosen = idx;
                 break;
             }
         }
-    } else {
-        for (uint32_t k = 0u; k < sc->image_count; ++k) {
-            uint32_t idx = (sc->next_acquire_idx + k) % sc->image_count;
-            if (!sc->images[idx].wl_busy) {
-                chosen = idx;
-                break;
-            }
+        if (*chosen != UINT32_MAX) return VK_SUCCESS;
+        if (timeout == 0 && polled) return VK_NOT_READY;
+        if (!awaiting_release) {
+            /* All images are still held by the application. No Wayland
+             * event can release them under the swapchain lock. */
+            if (timeout == UINT64_MAX) return VK_ERROR_UNKNOWN;
+            return timeout ? VK_TIMEOUT : VK_NOT_READY;
         }
+        uint64_t remaining = timeout;
+        if (timeout && timeout != UINT64_MAX) {
+            uint64_t elapsed = wait_now_ns() - start;
+            if (elapsed >= timeout) return VK_TIMEOUT;
+            remaining -= elapsed;
+        }
+        VkResult vr = wsi_poll_display(&sc->wl, remaining);
+        if (vr == VK_TIMEOUT && !timeout) return VK_NOT_READY;
+        if (vr != VK_SUCCESS) return vr;
+        polled = true;
     }
-    sc->next_acquire_idx = (chosen + 1u) % sc->image_count;
-    *pImageIndex = chosen;
+}
+
+static VkResult wsi_signal_acquire(IcdSwapchain *sc, VkSemaphore semaphore, VkFence fence) {
+    IcdDevice *dev = sc->dev;
     bool use_coalesce = sc->comp_present && dev->batch_rpc_enabled &&
                         semaphore != VK_NULL_HANDLE && fence == VK_NULL_HANDLE;
-    pthread_mutex_unlock(&sc->lock);
 
     if (use_coalesce) {
         IcdQueue *q = wsi_get_device_queue(dev);
@@ -1091,7 +1126,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImageKHR(
         return VK_SUCCESS;
     }
 
-    /* Signal Host semaphore and/or fence via an empty OP_QUEUE_SUBMIT when not coalesced. */
+    /* The Wayland client may immediately submit a wait from another thread.
+     * Publish the index only after the host accepts the empty signal. */
     if (semaphore != VK_NULL_HANDLE || fence != VK_NULL_HANDLE) {
         IcdQueue *q = wsi_get_device_queue(dev);
         if (!q) return VK_ERROR_DEVICE_LOST;
@@ -1100,11 +1136,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImageKHR(
             .signalSemaphoreCount = (semaphore != VK_NULL_HANDLE) ? 1u : 0u,
             .pSignalSemaphores = (semaphore != VK_NULL_HANDLE) ? &semaphore : NULL,
         };
-        VkResult vr = icd_QueueSubmit((VkQueue)q, (semaphore != VK_NULL_HANDLE) ? 1u : 0u,
-                                      (semaphore != VK_NULL_HANDLE) ? &si : NULL, fence);
-        if (vr != VK_SUCCESS) return vr;
+        return queue_submit_rpc(q, semaphore ? 1u : 0u, semaphore ? &si : NULL, fence, true);
     }
     return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImageKHR(
+        VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+        VkSemaphore semaphore, VkFence fence, uint32_t *pImageIndex) {
+    IcdDevice *dev = (IcdDevice *)device;
+    IcdSwapchain *sc = (IcdSwapchain *)(uintptr_t)swapchain;
+    if (!dev || !sc || sc->dev != dev || !pImageIndex) return VK_ERROR_UNKNOWN;
+    if (dev->inst->lost) return VK_ERROR_DEVICE_LOST;
+
+    pthread_mutex_lock(&sc->lock);
+    uint32_t chosen;
+    VkResult vr = wsi_choose_image_locked(sc, timeout, &chosen);
+    if (vr == VK_SUCCESS) vr = wsi_signal_acquire(sc, semaphore, fence);
+    if (vr == VK_SUCCESS) {
+        sc->images[chosen].acquired = true;
+        sc->next_acquire_idx = (chosen + 1u) % sc->image_count;
+        *pImageIndex = chosen;
+    }
+    pthread_mutex_unlock(&sc->lock);
+    if (vr == VK_ERROR_SURFACE_LOST_KHR && dev->trace_wayland)
+        fprintf(stderr, "[uml-vk] wayland=failed\n");
+    return vr;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL icd_AcquireNextImage2KHR(
@@ -1140,6 +1197,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
 
         pthread_mutex_lock(&sc->lock);
         IcdSwapchainImage *im = &sc->images[img_idx];
+        if (!im->acquired || im->wl_busy) {
+            pthread_mutex_unlock(&sc->lock);
+            if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
+            overall = VK_ERROR_OUT_OF_DATE_KHR;
+            continue;
+        }
         uint32_t wcnt = (i == 0u) ? pPresentInfo->waitSemaphoreCount : 0u;
         if (wcnt > VKREM_MAX_SEMAPHORES) wcnt = VKREM_MAX_SEMAPHORES;
 
@@ -1193,9 +1256,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                 if ((comp_rflags & VKREM_RESP_FLAG_SEMAPHORES_CONSUMED) != 0u) {
                     /* Host already submitted vkQueueSubmit consuming binary wait semaphores;
                      * never re-wait on them during retry or readback fallback. */
+                    im->acquired = false;
                     wcnt = 0u;
                 }
                 if (cvr == VK_SUCCESS) {
+                    im->acquired = false;
                     uint32_t host_slot = img_idx % VKREM_COMP_SLOTS_PER_SURFACE;
                     if (cresp.len >= 4u) {
                         RemReader crr;
@@ -1228,10 +1293,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                 /* Deliver pending Wayland state and frame requests even while
                  * the pixel data travels exclusively through the host. */
                 g_wl.proxy_marshal((struct wl_proxy *)sc->wl.surface, WL_SURFACE_COMMIT_OP);
-                (void)g_wl.display_flush(sc->wl.display);
+                if (g_wl.display_flush(sc->wl.display) < 0 && errno != EAGAIN)
+                    cvr = VK_ERROR_SURFACE_LOST_KHR;
 #endif
                 pthread_mutex_unlock(&sc->lock);
-                if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_SUCCESS;
+                if (pPresentInfo->pResults) pPresentInfo->pResults[i] = cvr;
+                if (overall == VK_SUCCESS) overall = cvr;
                 continue;
             }
             if (cvr == VK_ERROR_FEATURE_NOT_PRESENT) {
@@ -1367,10 +1434,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                 .commandBufferCount = 1u,
                 .pCommandBuffers = &sc->readback_cb,
             };
-            vr = icd_QueueSubmit(queue, 1u, &si, sc->readback_fence);
+            /* Acknowledge the copy under the batch lock. Otherwise another
+             * thread could flush a failed submit and leave us waiting on
+             * an unsignaled fence. A rejected enqueue keeps the acquisition. */
+            vr = queue_submit_rpc(q, 1u, &si, sc->readback_fence, true);
         }
         if (vr == VK_SUCCESS) {
-            vr = icd_WaitForFences((VkDevice)dev, 1u, &sc->readback_fence, VK_TRUE, UINT64_MAX);
+            im->acquired = false;
+            /* The transfer-to-host barrier and this fence cover the private
+             * staging buffer. Leave Mesa's other mappings to its own waits. */
+            vr = wait_fences_rpc(dev, 1u, &sc->readback_fence, VK_TRUE, UINT64_MAX);
         }
         if (vr == VK_SUCCESS && im->shm_pixels) {
             vr = mem_read_into_dst(dev, (uint64_t)im->staging_mem, 0u, im->staging_size, im->shm_pixels);
@@ -1385,12 +1458,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                 wsi_force_opaque_inplace(im->shm_pixels, sc->width, sc->height);
             }
         }
-        if (vr != VK_SUCCESS && g_icd_debug) {
-            fprintf(stderr, "[orchestella-vk-icd] QueuePresent failed vr=%d wl_active=%d img=%u\n",
-                    (int)vr, (int)sc->wl_active, img_idx);
-        }
-        if (vr != VK_SUCCESS && dev->trace_wayland)
-            fprintf(stderr, "[uml-vk] wayland=failed\n");
         if (vr == VK_SUCCESS && im->wl_buffer && sc->wl_active && sc->wl.surface && g_wl.loaded) {
             im->wl_busy = true;
             struct wl_proxy *ws = (struct wl_proxy *)sc->wl.surface;
@@ -1404,12 +1471,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             }
             g_wl.proxy_marshal(ws, WL_SURFACE_COMMIT_OP);
             int flushed = g_wl.display_flush(sc->wl.display);
-            if (dev->trace_wayland) {
-                if (flushed >= 0) wsi_trace_commit(sc, im);
-                else if (errno != EAGAIN) fprintf(stderr, "[uml-vk] wayland=failed\n");
-            }
+            if (flushed < 0 && errno != EAGAIN) vr = VK_ERROR_SURFACE_LOST_KHR;
+            if (dev->trace_wayland && flushed >= 0) wsi_trace_commit(sc, im);
 #ifdef ORCHESTELLA_QA_WINDOW
-            if (sc->comp_present && !sc->window.offered) {
+            if (vr == VK_SUCCESS && sc->comp_present && !sc->window.offered) {
                 if (!qa_window_offer(&sc->window, sc->surface_id, g_wl.display_get_fd(sc->wl.display),
                                      g_wl.proxy_id(ws), sc->width, sc->height,
                                      g_wl.proxy_id((struct wl_proxy *)im->wl_buffer))) {
@@ -1420,6 +1485,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             }
 #endif
         }
+        if (vr != VK_SUCCESS && g_icd_debug) {
+            fprintf(stderr, "[orchestella-vk-icd] QueuePresent failed vr=%d wl_active=%d img=%u\n",
+                    (int)vr, (int)sc->wl_active, img_idx);
+        }
+        if (vr != VK_SUCCESS && dev->trace_wayland)
+            fprintf(stderr, "[uml-vk] wayland=failed\n");
         pthread_mutex_unlock(&sc->lock);
 
         if (pPresentInfo->pResults) pPresentInfo->pResults[i] = vr;

@@ -4042,11 +4042,9 @@ static VkResult wait_rpc(IcdDevice *dev, uint32_t opcode, RemBuf *req,
     }
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
-        VkDevice device, uint32_t fenceCount, const VkFence *pFences,
+static VkResult wait_fences_rpc(
+        IcdDevice *dev, uint32_t fenceCount, const VkFence *pFences,
         VkBool32 waitAll, uint64_t timeout) {
-    IcdDevice *dev = (IcdDevice *)device;
-    if (!dev) return VK_ERROR_DEVICE_LOST;
     RemBuf req;
     rb_init(&req, 128u);
     rb_u64(&req, dev->remote_id);
@@ -4057,6 +4055,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
     for (uint32_t i = 0u; i < fenceCount; ++i) rb_u64(&req, (uint64_t)pFences[i]);
     VkResult vr = wait_rpc(dev, OP_WAIT_FOR_FENCES, &req, timeout_pos, timeout, NULL);
     rb_free(&req);
+    return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_WaitForFences(
+        VkDevice device, uint32_t fenceCount, const VkFence *pFences,
+        VkBool32 waitAll, uint64_t timeout) {
+    IcdDevice *dev = (IcdDevice *)device;
+    if (!dev) return VK_ERROR_DEVICE_LOST;
+    VkResult vr = wait_fences_rpc(dev, fenceCount, pFences, waitAll, timeout);
     if (vr == VK_SUCCESS) vr = refresh_coherent(dev, VK_NULL_HANDLE, 0, false);
     return vr;
 }
@@ -4351,7 +4358,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_ResetQueryPool(
     rb_free(&resp);
 }
 
-static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req, bool timeline, SubmitTrace trace) {
+static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req,
+                                bool timeline, bool require_ack, SubmitTrace trace) {
     /* Descriptor writes are void Vulkan calls. Never submit a draw using
      * stale bindings after the host rejected an update. */
     if (atomic_load(&dev->descriptor_failed)) {
@@ -4361,8 +4369,8 @@ static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req, bool t
     /* A timeline signal can unblock an independent consumer immediately.
      * Keep preceding commands batched but require host acknowledgement for
      * the submit. Do not report success for a failed command or lost signal. */
-    VkResult vr = timeline ? icd_dev_rpc(dev, op, 0u, req, NULL, NULL)
-                           : dev_batch_enqueue(dev, op, 0u, req);
+    VkResult vr = (timeline || require_ack) ? icd_dev_rpc(dev, op, 0u, req, NULL, NULL)
+                                            : dev_batch_enqueue(dev, op, 0u, req);
     if (dev->trace_wayland) {
         pthread_mutex_lock(&dev->batch_lock);
         uint32_t n = atomic_fetch_add(&dev->traced_submits, 1u);
@@ -4377,12 +4385,11 @@ static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req, bool t
     return vr;
 }
 
-static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
-        VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
-    IcdQueue *q = (IcdQueue *)queue;
-    if (!q || !q->dev || q->dev->inst->lost) return VK_ERROR_DEVICE_LOST;
-    VkResult pvr = dev_push_coherent_before_submit(q->dev);
-    if (pvr != VK_SUCCESS) return pvr;
+/* Only public submissions publish application mappings. WSI's empty
+ * acquire signal and private image copy do not access those allocations. */
+static VkResult queue_submit_rpc(
+        IcdQueue *q, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence, bool require_ack) {
+    if (q->dev->inst->lost) return VK_ERROR_DEVICE_LOST;
     RemBuf req;
     rb_init(&req, 512u);
     rb_u64(&req, q->dev->remote_id);
@@ -4429,9 +4436,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
             for (uint32_t j = 0u; j < tsi->signalSemaphoreValueCount; ++j) rb_u64(&req, tsi->pSignalSemaphoreValues[j]);
         }
     }
-    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT, &req, timeline, trace);
+    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT, &req, timeline, require_ack, trace);
     rb_free(&req);
     return vr;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit(
+        VkQueue queue, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence) {
+    IcdQueue *q = (IcdQueue *)queue;
+    if (!q || !q->dev || q->dev->inst->lost) return VK_ERROR_DEVICE_LOST;
+    VkResult vr = dev_push_coherent_before_submit(q->dev);
+    if (vr != VK_SUCCESS) return vr;
+    return queue_submit_rpc(q, submitCount, pSubmits, fence, false);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
@@ -4479,7 +4495,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueueSubmit2(
             rb_u32(&req, si->pSignalSemaphoreInfos[j].deviceIndex);
         }
     }
-    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT2, &req, timeline, trace);
+    VkResult vr = submit_commands(q->dev, OP_QUEUE_SUBMIT2, &req, timeline, false, trace);
     rb_free(&req);
     return vr;
 }
