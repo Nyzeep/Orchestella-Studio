@@ -264,6 +264,17 @@ static int check_files(void) {
         !command(in, out, "printf abc | base64 > input", 0, "") ||
         !command(in, out, "printf xyz | base64 > input", 1, "File exists") ||
         !command(in, out, "sh convert.sh input", 0, "ABC\n") ||
+        !command(in, out, "echo 'printf abc | base64; echo done' > encode.sh", 0, "") ||
+        !command(in, out, "echo original > keep", 0, "") ||
+        !command(in, out, "sh encode.sh | head -n1 > keep", 1, "File exists") ||
+        !command(in, out, "sh encode.sh >> keep", 2, "Invalid arguments. Try help.") ||
+        !command(in, out, "cat keep", 0, "original\n") ||
+        !command(in, out, "sh encode.sh > new-file", 0, "") ||
+        !command(in, out, "cat new-file", 0, "YWJj\ndone\n") ||
+        !command(in, out, "echo 'printf abc | base64 > encoded; echo ok' > local.sh", 0, "") ||
+        !command(in, out, "sh local.sh > keep", 0, "") ||
+        !command(in, out, "cat keep", 0, "ok\n") ||
+        !command(in, out, "cat encoded", 0, "YWJj\n") ||
         !command(in, out, "echo ABC! | unbase64 > missing", 1, "unbase64: invalid input\n") ||
         !command(in, out, "cat missing", 1, "No such file or directory") ||
         !command(in, out, "base64 < /etc/os-release", 1, "Path refused") ||
