@@ -239,11 +239,13 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 boolean verifyLan = Boolean.parseBoolean(arguments.getString("verify_lan", "false"));
                 boolean ssh = Boolean.parseBoolean(arguments.getString("check_ssh", "false"));
                 boolean supervised = Boolean.parseBoolean(arguments.getString("supervised", "false"));
+                boolean requireScreenOff = Boolean.parseBoolean(arguments.getString("require_screen_off", "false"));
                 int seconds = Integer.parseInt(arguments.getString("background_seconds", "15"));
                 require(seconds >= 15 && seconds <= 43_200 && (reboot || seconds == 15)
                         && (seconds <= 3600 || supervised), "background_duration");
                 boolean forwardOnly = Boolean.parseBoolean(arguments.getString("forward_only", "false"));
-                require(!skipStop && !(reboot && forwardOnly) && (!ssh || (!verifyLan && !reboot && !forwardOnly)),
+                require(!skipStop && !(reboot && forwardOnly) && (!ssh || (!verifyLan && !reboot && !forwardOnly))
+                        && (!requireScreenOff || (reboot && supervised)),
                         "server_options");
                 if (supervised) require(reboot && Files.isRegularFile(ownerFile()), "missing_server_owner");
                 results.put("boot", ensureDesktopReady());
@@ -257,7 +259,7 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
                 stage = "server_relay";
                 results.put("legacy_relay_refreshed", W04ServerForwarding.refreshLegacyRelay(guestShell));
                 if (reboot) {
-                    verifyServiceReboot(results, verifyLan, seconds, supervised);
+                    verifyServiceReboot(results, verifyLan, seconds, supervised, requireScreenOff);
                     return;
                 }
                 // A minimal Debian root may not have Python until the managed
@@ -1927,7 +1929,8 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         return target.getCacheDir().toPath().resolve("w04-owner-" + runToken);
     }
 
-    private void verifyServiceReboot(JSONObject results, boolean verifyLan, int seconds, boolean supervised) throws Exception {
+    private void verifyServiceReboot(JSONObject results, boolean verifyLan, int seconds, boolean supervised,
+            boolean requireScreenOff) throws Exception {
         Path files = target.getFilesDir().toPath();
         var store = new InstanceLifecycle.FileStore(files.resolve("instances"));
         Path root = store.load(instanceId).rootVolume();
@@ -1936,18 +1939,20 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
         var progress = new JSONObject().put("phase", "server").put("run_token", runToken)
                 .put("instance_id", instanceId).put("status", "incomplete").put("phases", results);
         status.put("background_target_s", seconds).put("supervised", supervised);
-        persistResult(progress.put("stage", "service_deploy"));
+        if (requireScreenOff) status.put("require_screen_off", true);
+        stage = "service_deploy";
         try (var service = new W04ServiceContinuity(instanceId, files, runToken, status)) {
-            stage = "service_deploy";
+            W04ServiceContinuity.Checkpoint checkpoint = () -> persistResult(progress.put("stage", stage));
+            checkpoint.save();
             if (supervised) require(Files.isRegularFile(ownerFile()), "owner_cancelled");
-            service.deploy(session, guestShell);
+            service.deploy(session, guestShell, checkpoint);
             if (verifyLan) {
                 stage = "service_lan";
-                persistResult(progress.put("stage", stage));
+                checkpoint.save();
                 service.verifyLan(target.getCacheDir().toPath(), runToken);
             }
             stage = "service_controls";
-            persistResult(progress.put("stage", stage));
+            checkpoint.save();
             service.verifyControls();
             stage = "service_background";
             require(device.pressHome(), "home_failed");
@@ -1960,8 +1965,9 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             // UI Automator may have no active window once the screen sleeps.
             // Observe our own activities, including brief returns between samples.
             int starts = activities.startCount;
-            service.backgroundChecks(target, seconds, () -> activities.started == 0 && activities.startCount == starts,
-                    supervised ? ownerFile() : null, () -> persistResult(progress.put("stage", stage)));
+            service.backgroundChecks(target, seconds, requireScreenOff,
+                    () -> activities.started == 0 && activities.startCount == starts,
+                    supervised ? ownerFile() : null, checkpoint);
             if (supervised) require(Files.isRegularFile(ownerFile()), "owner_cancelled");
             var previous = session;
             persistResult(progress.put("stage", "first_stop"));
@@ -1985,11 +1991,11 @@ public final class W04DesktopAcceptanceProbe extends Instrumentation {
             persistResult(progress.put("stage", "second_boot"));
             results.put("second_boot", ensureDesktopReady());
             stage = "service_recovery";
-            persistResult(progress.put("stage", stage));
+            checkpoint.save();
             require(session != previous, "same_runtime");
             service.verifyColdBoot(session, guestShell);
             stage = "service_cleanup";
-            persistResult(progress.put("stage", stage));
+            checkpoint.save();
         }
         persistResult(progress.put("stage", "final_stop"));
     }
