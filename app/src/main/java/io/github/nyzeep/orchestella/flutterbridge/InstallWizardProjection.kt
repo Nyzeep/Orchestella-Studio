@@ -8,6 +8,7 @@ import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.ui.screens.wizard.HardwareBadge
 import io.github.nyzeep.orchestella.ui.screens.wizard.StorageGate
 import io.github.nyzeep.orchestella.ui.screens.wizard.SudoUnavailableReason
@@ -49,6 +50,12 @@ internal fun WizardUiState.installationSnapshot(
     }
     val selected = strategy?.selectedStrategy
     val choice = strategy?.takeIf { it.shouldShowCard }
+    val candidate = choice?.takeIf { ExecutionStrategy.USER_MODE_KERNEL in it.selectableStrategies }
+        ?.let {
+            UmlDistroCapabilityCatalog.evaluate(
+                disk.selectedDistroId, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            )
+        }?.takeIf { it.status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE }
     val assessment = gpu?.assessment
     val verdict = if (assessment != null && selected == ExecutionStrategy.USER_MODE_KERNEL) {
         when {
@@ -78,6 +85,7 @@ internal fun WizardUiState.installationSnapshot(
         "engine" to identity,
         "pending" to (strategy?.awaitingDefaultPreflight == true),
         "strategies" to choice?.selectableStrategies.orEmpty().map { it.name },
+        "umlCandidateVersion" to candidate?.version(),
         "strategyNotice" to choice?.notice,
         "unsupported" to choice?.takeIf {
             selected == ExecutionStrategy.USER_MODE_KERNEL && it.resolvedUmlKernelProfile == null

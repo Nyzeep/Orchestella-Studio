@@ -65,7 +65,8 @@
 ## 核心功能
 
 - **双内核免 Root Linux 运行环境**：**QEMU 11.1.1（TCG）+ Linux 7.2.3** 继续作为默认兼容引擎，提供独立稀疏 `ext4` 根盘；在 **4 KB 宿主页的物理 ARM64 设备（Android 11+）** 上现已正式开放 **ARM64 UML 独立用户态内核**，支持 **Alpine 3.22.2 快速档** 与 **Debian 13 / Ubuntu 24.04 LTS 完整档** 按需选用。
-- **8 种官方 ARM64 发行版**：内置 **Ubuntu 24.04 LTS、Debian 13、Alpine 3.22.2（4 KB UML）、Fedora 43、Arch Linux ARM、openSUSE 15.6、AlmaLinux 9、Rocky Linux 9.6**；下载支持多镜像源测速自动回退、SHA-256 严格校验与本地离线缓存复用。
+- **发行版与引擎**　常规目录包含七种 QEMU 镜像，Alpine 单独走 UML。通过预检的 4 KB ARM64 真机可用 Alpine 3.22.2 快速档，或 Debian 13、Ubuntu 24.04 LTS 完整档。共享内核工作区不安装这些根文件系统。
+- **开发版的「UML · 测试」**　Arch Linux ARM、Fedora 45、AlmaLinux 9.9、Rocky Linux 9.9 和 openSUSE Leap 16.1 已在隔离真机验证过，仍有升级或系统策略限制。普通安装包不开放这五项的 UML 创建入口。目录里的版本和缓存按镜像分别核对。QEMU 目录仍保留 [Fedora 43](https://discussion.fedoraproject.org/t/fedora-linux-43-has-reached-end-of-life/210034) 和 [Leap 15.6](https://news.opensuse.org/2026/04/01/leap-15-eol/) 以兼容旧环境，两者已停止维护。新建工作站优先选 Debian 13。
 - **Docker 与开发工作流实测可用**：QEMU 客体 Linux 7.2.3 内核已补齐容器网桥与 `nftables` 伪装等配置，已在真机 QEMU Debian 13 实例上验证 **Docker Engine** 容器运行、数据卷持久化、本地 HTTP 服务、日志与 Git 开发操作；应用内提供 Docker 引擎状态控制卡与各发行版开发工具链快捷命令。
 - **原生多会话终端与网络互联（含局域网 SSH）**：内置高帧率原生终端视图、移动辅助键条（`ESC` / `TAB` / `CTRL` / `ALT` / 方向键）、多会话切换抽屉、独立终端配色、`127.0.0.1` 本机回环端口转发、SSH 配置管理与宿主共享目录编辑，并在 QEMU 与 UML 实例上新增默认关闭、显式确认的 **局域网 SSH（LAN SSH）** 入口。
 - **可靠生命周期、故障隔离与 SAF 冷备份**：支持前台保活、异常状态复位、QEMU 网关恢复、实例删除二次口令确认与损坏元数据单条隔离保护；实例完全停机后可通过 Android 存储访问框架（SAF）导出带摘要校验的冷备份归档，重装或换机后可校验导入恢复。

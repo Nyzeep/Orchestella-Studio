@@ -718,7 +718,8 @@ data class DistroCatalogEntryData (
   val localAssetPath: String? = null,
   val localAssetSummary: String,
   val creatable: Boolean,
-  val refusalReason: String? = null
+  val refusalReason: String? = null,
+  val umlCandidateVersion: String? = null
 )
  {
   companion object {
@@ -739,7 +740,8 @@ data class DistroCatalogEntryData (
       val localAssetSummary = pigeonVar_list[13] as String
       val creatable = pigeonVar_list[14] as Boolean
       val refusalReason = pigeonVar_list[15] as String?
-      return DistroCatalogEntryData(id, displayName, version, architecture, category, rootfsFileName, rootfsSizeBytes, sha256Prefix, supportsUml, supportsQemu, recommendedEngine, localAssetReady, localAssetPath, localAssetSummary, creatable, refusalReason)
+      val umlCandidateVersion = pigeonVar_list[16] as String?
+      return DistroCatalogEntryData(id, displayName, version, architecture, category, rootfsFileName, rootfsSizeBytes, sha256Prefix, supportsUml, supportsQemu, recommendedEngine, localAssetReady, localAssetPath, localAssetSummary, creatable, refusalReason, umlCandidateVersion)
     }
   }
   fun toList(): List<Any?> {
@@ -760,6 +762,7 @@ data class DistroCatalogEntryData (
       localAssetSummary,
       creatable,
       refusalReason,
+      umlCandidateVersion,
     )
   }
   override fun equals(other: Any?): Boolean {

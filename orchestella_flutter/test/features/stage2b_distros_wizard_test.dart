@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
+import 'package:orchestella_flutter/ui/features/distros/distro_collections.dart';
 
+import '../../tool/generate_distro_collections.dart' as generator;
 import '../helpers/workspace_finder.dart';
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -14,6 +17,65 @@ void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     await ensureReadableTestFonts();
+  });
+
+  test('collections describe the shipped IDs but cannot add engines or downloads', () {
+    final compiled = generator.render(File(generator.input).readAsStringSync());
+    expect(File(generator.output).readAsStringSync().replaceAll('\r\n', '\n'), compiled);
+    const categories = distroCollections;
+    expect(categories.groups.keys, unorderedEquals([..._catalogIds, 'alpine']));
+    expect(categories.groups['arch'], DistroGroup.community);
+    expect(categories.groups['rocky'], DistroGroup.compatibility);
+    final items = _catalogMatrix(qemu: {'debian'}, qaReviewId: 'arch');
+    final before = items.map((e) => e.encode()).toList();
+    final ordered = categories.ordered(items);
+    expect(ordered.map((e) => e.id).take(2), ['debian', 'arch']);
+    expect(items.map((e) => e.encode()), before);
+    expect(ordered, unorderedEquals(items));
+    expect(ordered[1].supportsUml, isFalse);
+    final fedora = items.firstWhere((e) => e.id == 'fedora');
+    fedora.version = '43';
+    fedora.umlCandidateVersion = '45';
+    expect(categories.isRetired(fedora), isTrue);
+    final copy = DistroCatalogEntryData.decode(fedora.encode());
+    expect(copy.umlCandidateVersion, '45');
+    expect(copy.supportsUml, isFalse);
+    copy.version = '45';
+    expect(categories.isRetired(copy), isFalse);
+    copy.id = 'future';
+    expect(categories.ordered([copy]), [copy]);
+  });
+
+  test('invalid collections cannot mix display policy with runtime grants', () {
+    for (final source in [
+      'groups: {primary: [arch], community: [arch], compatibility: []}\nretired: {}',
+      'groups: {primary: [], community: [], compatibility: []}\nretired: {typo: 15.6}',
+      'groups: {primary: [], community: [], compatibility: []}\nretired: {}\ncreatable: true',
+    ]) {
+      expect(() => generator.render(source), throwsFormatException);
+    }
+  });
+
+  testWidgets('catalog distinguishes a QA seed from a retired QEMU image', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(412, 910));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _CommunityBridge();
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    await tester.tap(workspaceTarget('dock_item_distros'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('distros_filter_community')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('distro_card_debian')), findsNothing);
+    expect(find.text('UML 45 · 仅限测试'), findsOneWidget);
+    expect(find.textContaining('QEMU 43 已停止维护'), findsOneWidget);
+    expect(find.text('UML'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('distro_install_fedora')));
+    await tester.pumpAndSettle();
+    expect(find.text('UML · 测试'), findsOneWidget);
+    expect(find.textContaining('UML 45 仅供隔离测试'), findsOneWidget);
+    expect(bridge.nativeInstallRequests, isEmpty);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -417,6 +479,17 @@ class _UmlCatalogBridge extends FakeWorkspaceBridgeService {
       ..creatable = true
       ..refusalReason = null,
   ];
+}
+
+class _CommunityBridge extends _CapabilityBridge {
+  @override
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() async {
+    final items = _catalogMatrix(qemu: {'debian', 'fedora'});
+    items.firstWhere((e) => e.id == 'fedora')
+      ..version = '43'
+      ..umlCandidateVersion = '45';
+    return items;
+  }
 }
 
 class _CapabilityBridge extends FakeWorkspaceBridgeService {

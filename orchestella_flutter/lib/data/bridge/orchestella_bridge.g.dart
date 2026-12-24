@@ -929,6 +929,7 @@ class DistroCatalogEntryData {
     required this.localAssetSummary,
     required this.creatable,
     this.refusalReason,
+    this.umlCandidateVersion,
   });
 
   String id;
@@ -963,6 +964,8 @@ class DistroCatalogEntryData {
 
   String? refusalReason;
 
+  String? umlCandidateVersion;
+
   List<Object?> _toList() {
     return <Object?>[
       id,
@@ -981,6 +984,7 @@ class DistroCatalogEntryData {
       localAssetSummary,
       creatable,
       refusalReason,
+      umlCandidateVersion,
     ];
   }
 
@@ -1006,6 +1010,7 @@ class DistroCatalogEntryData {
       localAssetSummary: result[13]! as String,
       creatable: result[14]! as bool,
       refusalReason: result[15] as String?,
+      umlCandidateVersion: result[16] as String?,
     );
   }
 

@@ -641,6 +641,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
 
   Widget _strategy() {
     final options = _list<String>('strategies');
+    final candidate = _text('umlCandidateVersion');
     return _section(Icons.alt_route_rounded, '执行策略与能力边界', [
       if (_yes('pending')) _note('正在预检本机能力…') else Text(_text('engine')),
       if (options.length > 1 || _yes('pending') && options.isNotEmpty)
@@ -652,7 +653,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
               (
                 id,
                 switch (id) {
-                  'USER_MODE_KERNEL' => 'UML',
+                  'USER_MODE_KERNEL' => candidate.isEmpty ? 'UML' : 'UML · 测试',
                   'SOFTWARE_VIRTUALIZATION' => 'QEMU',
                   'HARDWARE_VIRTUALIZATION' => 'AVF',
                   _ => id,
@@ -661,6 +662,8 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
           ],
           onChanged: (id) => _send('strategy', id),
         ),
+      if (candidate.isNotEmpty && options.contains('USER_MODE_KERNEL'))
+        _note('UML 测试镜像 $candidate 仅供隔离验证。切换引擎会改变所用镜像。'),
       if (_text('strategyNotice').isNotEmpty) _note(_text('strategyNotice')),
       if (_data['unsupported'] != null)
         _note("当前策略未声明的能力包括 ${_text('unsupported')}。"),
