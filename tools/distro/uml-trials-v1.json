@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "arch": "aarch64",
+  "engine": "full-smp-arm64",
+  "profiles": {
+    "ubuntu26": {
+      "display": "Ubuntu 26.04.1 LTS",
+      "os": "ubuntu",
+      "init": "systemd",
+      "size": 241502076,
+      "sha256": "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",
+      "url": "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-arm64-root.tar.xz",
+      "verification": "Canonical Ubuntu cloud images SHA256SUMS.gpg",
+      "trust": "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
+    },
+    "void": {
+      "display": "Void Linux musl",
+      "os": "void",
+      "init": "runit",
+      "size": 35854920,
+      "sha256": "8f66e05401a953d151b3e82d132437840e0b24a51edff27f13202c9010dfa27d",
+      "url": "https://repo-default.voidlinux.org/live/current/void-aarch64-musl-ROOTFS-20250202.tar.xz",
+      "verification": "Void release 20250202 sha256sum.sig",
+      "trust": "https://raw.githubusercontent.com/void-linux/void-packages/master/srcpkgs/void-release-keys/files/void-release-20250202.pub"
+    },
+    "chimera": {
+      "display": "Chimera Linux 20261103",
+      "os": "chimera",
+      "init": "dinit",
+      "size": 194989229,
+      "sha256": "a15cbcae55626748dfdcb9184b5e03d14f65a042435320dde70b7d7c890ba098",
+      "url": "https://repo.chimera-linux.org/live/20261103/chimera-linux-aarch64-ROOTFS-20261103-full.tar.gz",
+      "verification": "Chimera sha256sums.txt.minisig",
+      "trust": "https://raw.githubusercontent.com/chimera-linux/cports/master/main/chimera-image-keys/files/20261103.pub"
+    },
+    "gentoo": {
+      "display": "Gentoo Stage 3 ARM64",
+      "os": "gentoo",
+      "init": "systemd",
+      "size": 260772964,
+      "sha256": "abd7ee39035411d52aa5419d3634adabb5552e43a2d5e87fe8f0a174309ecbf3",
+      "url": "https://distfiles.gentoo.org/releases/arm64/autobuilds/20261220T234601Z/stage3-arm64-systemd-20261220T234601Z.tar.xz",
+      "verification": "Gentoo Release Engineering detached signature",
+      "trust": "13EBBDBEDE7A12775DFDB1BABB572E0E2D182910"
+    },
+    "nixos": {
+      "display": "NixOS 26.11, Linux Containers build",
+      "os": "nixos",
+      "init": "systemd",
+      "size": 285319168,
+      "sha256": "ff4ec48ece11dfb673a739a62d1d47fefd201246f0e9725d5626f3f55900b4de",
+      "url": "https://images.linuxcontainers.org/images/nixos/26.11/arm64/default/20261224_05%3A10/rootfs.squashfs",
+      "verification": "Linux Containers images.sjson and rootfs.squashfs.asc",
+      "trust": "E7FB0CAEC8173D669066514CBAEFF88C22F6E216"
+    }
+  }
+}
