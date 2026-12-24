@@ -77,6 +77,8 @@ def prepare_service(root, spec):
 Description=Orchestella offline userspace check
 DefaultDependencies=no
 After=systemd-remount-fs.service
+SuccessAction=poweroff
+FailureAction=poweroff
 [Service]
 Type=oneshot
 ExecStart=/oe-trial
@@ -87,7 +89,7 @@ TimeoutStartSec=90
         install_file(root, "etc/runit/runsvdir/default/oe-trial/run",
                      "#!/bin/sh\nexec /oe-trial\n", 0o755)
     elif manager == "dinit":
-        install_file(root, "etc/dinit.d/oe-trial", "type = scripted\ncommand = /oe-trial\n")
+        install_file(root, "etc/dinit.d/oe-trial", "type = scripted\ndepends-on: early-root-rw.target\ncommand = /oe-trial\n")
         link = inside(root, "etc/dinit.d/boot.d/oe-trial")
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to("../oe-trial")

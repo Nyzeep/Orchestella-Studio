@@ -65,6 +65,12 @@ int main(void) {
     if (!tag || sscanf(tag, " oe.trial=%32[0-9a-f] oe.pass=%d", nonce, &pass) != 2 ||
         strlen(nonce) != 32 || (pass != 1 && pass != 2)) return 3;
     int minimal = getpid() == 1;
+    // runit can supervise the service again while the first shutdown is pending.
+    if (!minimal) {
+        int once = open("/run/oe-trial-started", O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0600);
+        if (once < 0) return 5;
+        close(once);
+    }
     int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
     if (fd >= 0) {
         dup2(fd, STDOUT_FILENO);
@@ -87,10 +93,10 @@ int main(void) {
     // The native run is accepted only if its own service manager shuts down.
     if (!native) return 4;
     if (!strcmp(init, "systemd"))
-        execlp("systemctl", "systemctl", "--no-block", "poweroff", (char *)NULL);
+        return tools && disk ? 0 : 1; // the unit requests poweroff independently of D-Bus
     else if (!strcmp(init, "runit"))
         execl("/sbin/init", "init", "0", (char *)NULL);
     else if (!strcmp(init, "dinit"))
-        execlp("dinitctl", "dinitctl", "poweroff", (char *)NULL);
+        execlp("poweroff", "poweroff", (char *)NULL);
     return 5;
 }
