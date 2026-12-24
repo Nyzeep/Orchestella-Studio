@@ -4,11 +4,11 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/icons/orchestella_icons.dart';
-import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../workstation/workstation_view_model.dart';
+import 'distro_collections.dart';
 
 /// The Android installer owns disk admission, verified downloads and durable
 /// submit receipts. Opening it does not switch the app's default shell.
@@ -33,6 +33,7 @@ class _CreateInstanceWizardScreenState
     extends State<CreateInstanceWizardScreen> {
   List<DistroCatalogEntryData> _entries = [];
   String? _selected;
+  bool _expanded = true;
   String? _notice;
   bool _loading = true;
   bool _opening = false;
@@ -70,9 +71,12 @@ class _CreateInstanceWizardScreenState
       final requested = entries
           .where((entry) => entry.id == initial)
           .firstOrNull;
-      final choices = entries.where((entry) => entry.creatable).toList();
+      final choices = distroCollections.ordered(
+        entries.where((entry) => entry.creatable),
+      );
       setState(() {
         _entries = choices;
+        _expanded = true;
         _selected = initial == null
             ? choices.firstOrNull?.id
             : choices.where((entry) => entry.id == initial).firstOrNull?.id;
@@ -160,224 +164,303 @@ class _CreateInstanceWizardScreenState
                   backKey: const ValueKey('wizard_back_btn'),
                   onBack: _opening ? null : _close,
                   title: '创建 Linux 实例',
-                  subtitle: '选择系统，再按需设置资源和开发环境',
+                  subtitle: '选择发行版，再配置资源和开发环境',
                 ),
                 Expanded(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.all(16),
-                    child: Align(
-                      alignment: Alignment.topCenter,
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 620),
-                        child: OpticalSurfaceCard(
-                          heroHighlight: true,
-                          hasBackdropArtwork: theme.hasWallpaper,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 12,
-                          ),
-                          child: Column(
+                  child: LayoutBuilder(
+                    builder: (context, box) {
+                      final wide =
+                          box.maxWidth >= 740 &&
+                          MediaQuery.textScalerOf(context).scale(16) <= 22;
+                      final groups = <Widget>[];
+                      for (final group in [...DistroGroup.values, null]) {
+                        final items = _entries
+                            .where(
+                              (e) => distroCollections.groups[e.id] == group,
+                            )
+                            .toList();
+                        if (items.isEmpty) continue;
+                        groups.add(
+                          Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
+                            spacing: 10,
                             children: [
-                              const OpticalSectionHeading(
-                                icon: Icons.layers_outlined,
-                                title: '选择发行版',
+                              OpticalSectionHeading(
+                                title: group?.label ?? '其他',
+                                summary: '${items.length} 个系统',
+                                icon: switch (group) {
+                                  DistroGroup.primary =>
+                                    Icons.star_outline_rounded,
+                                  DistroGroup.community =>
+                                    Icons.people_outline_rounded,
+                                  _ => Icons.layers_outlined,
+                                },
                               ),
-                              const SizedBox(height: 8),
-                              if (_loading)
-                                const prism.LinearProgressIndicator()
-                              else if (_entries.isEmpty)
-                                Text(
-                                  '当前目录没有可进入的 QEMU / UML 配置。',
-                                  style: TextStyle(color: theme.text),
-                                )
-                              else
-                                GlassChoices<String>(
-                                  keyPrefix: 'wizard_distro_',
-                                  items: [
-                                    for (final e in _entries)
-                                      (e.id, e.displayName),
-                                  ],
-                                  value: _selected,
-                                  leading: (id, color) => DistroIcon(
-                                    distroId: id,
-                                    size: 18,
-                                    color: color,
-                                  ),
-                                  onChanged: _opening || _checkInstances
-                                      ? null
-                                      : (id) => setState(() {
-                                          _selected = id;
-                                          _notice = null;
-                                        }),
-                                ),
-                              if (selected != null) ...[
-                                Divider(
-                                  height: 28,
-                                  color: theme.text.withValues(alpha: .12),
-                                ),
-                                Padding(
-                                  key: const ValueKey(
-                                    'wizard_selected_summary',
-                                  ),
-                                  padding: const EdgeInsets.symmetric(
-                                    vertical: 4,
-                                  ),
-                                  child: Row(
+                              for (final item in items) _choice(context, item),
+                            ],
+                          ),
+                        );
+                      }
+                      return SingleChildScrollView(
+                        key: const ValueKey('wizard_distro_scroll'),
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                        child: Align(
+                          alignment: Alignment.topCenter,
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: wide ? 1060 : 620,
+                            ),
+                            child: Column(
+                              spacing: 18,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                if (_loading)
+                                  const prism.LinearProgressIndicator()
+                                else if (_entries.isEmpty)
+                                  OpticalSurfaceCard(
+                                    child: Text(
+                                      '当前目录没有可进入的 QEMU / UML 配置。',
+                                      style: TextStyle(color: theme.text),
+                                    ),
+                                  )
+                                else if (wide && groups.length > 1)
+                                  Row(
+                                    spacing: 16,
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
-                                    spacing: 14,
                                     children: [
-                                      DistroEmblemBadge(
-                                        distroId: selected.id,
-                                        boxSize: 46,
-                                        iconSize: 38,
-                                      ),
+                                      Expanded(child: groups.first),
                                       Expanded(
                                         child: Column(
+                                          spacing: 18,
                                           crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          spacing: 4,
-                                          children: [
-                                            Text(
-                                              '${selected.displayName} ${selected.version}',
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .titleLarge
-                                                  ?.copyWith(color: theme.text),
-                                            ),
-                                            Text(
-                                              selected.localAssetSummary,
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .bodySmall
-                                                  ?.copyWith(
-                                                    color:
-                                                        OpticalSurfaceCard.inkOnCard(
-                                                          context,
-                                                          theme.textDim,
-                                                          hero: true,
-                                                        ),
-                                                  ),
-                                            ),
-                                          ],
+                                              CrossAxisAlignment.stretch,
+                                          children: groups.skip(1).toList(),
                                         ),
                                       ),
                                     ],
-                                  ),
-                                ),
-                                const SizedBox(height: 12),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: [
-                                    for (final engine in [
-                                      if (selected.supportsUml) 'UML',
-                                      if (selected.supportsQemu) 'QEMU',
-                                      if (selected.umlCandidateVersion != null)
-                                        'UML · 测试',
-                                    ])
-                                      DecoratedBox(
-                                        decoration: BoxDecoration(
-                                          color: theme.primary.withValues(
-                                            alpha: .12,
-                                          ),
-                                          borderRadius: BorderRadius.circular(
-                                            16,
-                                          ),
-                                        ),
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 6,
-                                          ),
-                                          child: Text(
-                                            engine,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .labelMedium
-                                                ?.copyWith(
-                                                  color:
-                                                      OpticalSurfaceCard.inkOnCard(
-                                                        context,
-                                                        theme.primary,
-                                                        hero: true,
-                                                      ),
-                                                ),
-                                          ),
-                                        ),
+                                  )
+                                else
+                                  ...groups,
+                                if (_notice != null)
+                                  Semantics(
+                                    liveRegion: true,
+                                    child: OpticalSurfaceCard(
+                                      child: Text(
+                                        _notice!,
+                                        style: TextStyle(color: theme.text),
                                       ),
-                                  ],
-                                ),
-                                const SizedBox(height: 12),
-                                Text(
-                                  _installHint(selected),
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(
-                                        color: OpticalSurfaceCard.inkOnPlane(
-                                          context,
-                                          theme.textDim,
-                                        ),
-                                      ),
-                                ),
-                              ],
-                              if (_notice != null) ...[
-                                const SizedBox(height: 12),
-                                Semantics(
-                                  liveRegion: true,
-                                  child: Text(
-                                    _notice!,
-                                    style: TextStyle(color: theme.text),
-                                  ),
-                                ),
-                              ],
-                              const SizedBox(height: 16),
-                              if (!_loading && _entries.isEmpty)
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    minHeight: 48,
-                                  ),
-                                  child: OutlinedButton(
-                                    onPressed: _load,
-                                    child: const Text('重新检查'),
-                                  ),
-                                )
-                              else if (_checkInstances)
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    minHeight: 48,
-                                  ),
-                                  child: FilledButton(
-                                    onPressed: () {
-                                      widget.viewModel.selectTab('instances');
-                                      widget.onClose();
-                                    },
-                                    child: const Text('核对实例列表'),
-                                  ),
-                                )
-                              else if (!_loading && selected != null)
-                                ConstrainedBox(
-                                  constraints: const BoxConstraints(
-                                    minHeight: 48,
-                                  ),
-                                  child: FilledButton(
-                                    key: const ValueKey(
-                                      'wizard_native_install',
                                     ),
-                                    onPressed: _opening ? null : _open,
-                                    child: Text(_opening ? '等待向导返回' : '继续配置'),
                                   ),
-                                ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
+                      );
+                    },
+                  ),
+                ),
+                if (!_loading &&
+                    (_entries.isEmpty || _checkInstances || selected != null))
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        maxWidth: 620,
+                        minHeight: 48,
+                      ),
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: _checkInstances
+                            ? FilledButton(
+                                onPressed: () {
+                                  widget.viewModel.selectTab('instances');
+                                  widget.onClose();
+                                },
+                                child: const Text('核对实例列表'),
+                              )
+                            : _entries.isEmpty
+                            ? OutlinedButton(
+                                onPressed: _load,
+                                child: const Text('重新检查'),
+                              )
+                            : FilledButton(
+                                key: const ValueKey('wizard_native_install'),
+                                onPressed: _opening ? null : _open,
+                                child: Text(_opening ? '等待向导返回' : '继续配置'),
+                              ),
                       ),
                     ),
                   ),
-                ),
               ],
             ),
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _choice(BuildContext context, DistroCatalogEntryData entry) {
+    final theme = OpticalTheme.of(context);
+    final type = Theme.of(context).textTheme;
+    final picked = entry.id == _selected;
+    final open = picked && _expanded;
+    final ink = OpticalSurfaceCard.inkOnCard(
+      context,
+      theme.textDim,
+      hero: picked,
+    );
+    final accent = OpticalSurfaceCard.inkOnCard(
+      context,
+      theme.primary,
+      hero: picked,
+    );
+    final duration = OpticalTheme.motionOff(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 180);
+    final engines = [
+      if (entry.supportsUml) 'UML',
+      if (entry.supportsQemu) 'QEMU',
+      if (entry.umlCandidateVersion != null) 'UML · 测试',
+    ];
+    final details = open
+        ? Padding(
+            key: const ValueKey('wizard_selected_summary'),
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+            child: Column(
+              spacing: 8,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Divider(height: 1, color: theme.text.withValues(alpha: .13)),
+                if (engines.isNotEmpty)
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      for (final engine in engines)
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: theme.primary.withValues(alpha: .12),
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 11,
+                              vertical: 5,
+                            ),
+                            child: Text(
+                              engine,
+                              style: type.labelMedium?.copyWith(color: accent),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                if (distroCollections.isRetired(entry))
+                  Text(
+                    'QEMU ${entry.version} 已停止维护，建议仅用于恢复旧环境。',
+                    style: type.bodySmall?.copyWith(color: ink),
+                  ),
+                Text(
+                  entry.localAssetSummary,
+                  style: type.bodySmall?.copyWith(color: ink),
+                ),
+                Text(
+                  _installHint(entry),
+                  style: type.bodySmall?.copyWith(color: ink),
+                ),
+              ],
+            ),
+          )
+        : const SizedBox.shrink();
+    return OpticalSurfaceCard(
+      key: ValueKey('wizard_plate_${entry.id}'),
+      heroHighlight: picked,
+      emphasized: picked,
+      flat: !picked,
+      hasBackdropArtwork: theme.hasWallpaper,
+      padding: EdgeInsets.zero,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            selected: picked,
+            button: true,
+            expanded: open,
+            child: InkWell(
+              key: ValueKey('wizard_distro_${entry.id}'),
+              borderRadius: BorderRadius.circular(theme.cardCornerRadius),
+              focusColor: theme.focusRing.withValues(alpha: .24),
+              onTap: _opening || _checkInstances
+                  ? null
+                  : () => setState(() {
+                      _expanded = !open;
+                      _selected = entry.id;
+                      _notice = null;
+                    }),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 12,
+                ),
+                child: Row(
+                  spacing: 10,
+                  children: [
+                    DistroEmblemBadge(
+                      distroId: entry.id,
+                      boxSize: 40,
+                      iconSize: 32,
+                      emphasized: picked,
+                    ),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        spacing: 3,
+                        children: [
+                          Text(
+                            '${entry.displayName} ${entry.version}',
+                            style: type.titleMedium?.copyWith(
+                              color: theme.text,
+                            ),
+                          ),
+                          Text(
+                            [
+                              entry.architecture,
+                              if (entry.localAssetReady) '镜像已缓存',
+                              if (!open && entry.umlCandidateVersion != null)
+                                'UML 测试版 ${entry.umlCandidateVersion}',
+                            ].join(' · '),
+                            style: type.bodySmall?.copyWith(color: ink),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (picked)
+                      Icon(Icons.check_circle_rounded, size: 21, color: accent),
+                    AnimatedRotation(
+                      turns: open ? .5 : 0,
+                      duration: duration,
+                      curve: Curves.easeOutCubic,
+                      child: Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 21,
+                        color: ink,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          if (duration == Duration.zero)
+            details
+          else
+            AnimatedSize(
+              duration: duration,
+              alignment: Alignment.topCenter,
+              curve: Curves.easeOutCubic,
+              child: details,
+            ),
         ],
       ),
     );

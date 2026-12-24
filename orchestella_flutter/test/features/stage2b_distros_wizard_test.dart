@@ -379,6 +379,67 @@ void main() {
     },
   );
 
+  for (final dimensions in [
+    (const Size(360, 800), 1.0),
+    (const Size(860, 390), 1.0),
+    (const Size(320, 640), 2.0),
+  ]) {
+    testWidgets(
+      'accordion keeps one selection and a reachable action at $dimensions',
+      (tester) async {
+        final (size, scale) = dimensions;
+        await tester.binding.setSurfaceSize(size);
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final bridge = _CommunityBridge();
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+        final tab = workspaceTarget('dock_item_distros');
+        await tester.ensureVisible(tab);
+        await tester.tap(tab);
+        await tester.pumpAndSettle();
+        final start = find.byKey(const ValueKey('distros_open_wizard_btn'));
+        await tester.ensureVisible(start);
+        await tester.pumpAndSettle();
+        await tester.tap(start);
+        await tester.pumpAndSettle();
+        final one = find.byKey(const ValueKey('wizard_distro_debian'));
+        final other = find.byKey(const ValueKey('wizard_distro_fedora'));
+        final summary = find.byKey(const ValueKey('wizard_selected_summary'));
+        final next = find.byKey(const ValueKey('wizard_native_install'));
+        expect(summary, findsOneWidget);
+        expect(tester.getSize(one).height, greaterThanOrEqualTo(48));
+        if (size.width > 740) {
+          expect(
+            tester.getCenter(other).dx,
+            greaterThan(tester.getCenter(one).dx),
+          );
+        } else {
+          expect(
+            tester.getTopLeft(other).dy,
+            greaterThan(tester.getTopLeft(one).dy),
+          );
+        }
+        await tester.ensureVisible(one);
+        await tester.tap(one);
+        await tester.pumpAndSettle();
+        expect(summary, findsNothing);
+        expect(next.hitTestable(), findsOneWidget);
+        await tester.ensureVisible(other);
+        await tester.pumpAndSettle();
+        await tester.tap(other);
+        await tester.pumpAndSettle();
+        expect(summary, findsOneWidget);
+        expect(find.textContaining('UML 45 仅供隔离测试'), findsOneWidget);
+        expect(find.textContaining('QEMU 43 已停止维护'), findsOneWidget);
+        expect(next.hitTestable(), findsOneWidget);
+        expect(bridge.nativeInstallRequests, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
     'wizard describes only engines actually available for the selected distro',
     (tester) async {
