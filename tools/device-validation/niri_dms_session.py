@@ -9,6 +9,9 @@ Use --driver for Niri on the managed UML Vulkan bridge. The optional vulkaninfo
 tool also checks the physical device before launch. Keep niri_gles_probe.py
 beside this script. --driver checks 32 texture frames before starting Niri.
 Use --driver --probe to stop after checking pixels.
+Use --driver --fallback-software to try llvmpipe once if GPU startup fails.
+This waits up to 20 seconds for the first window frame before starting clients.
+There is no retry after clients are released, or during --check or --probe.
 Add --qt-gl to try Zink in DMS too. Use --qt-gl alone for CPU rendering.
 For black Mesa wl_shm windows, --driver --readback ./libniri_shm.so uses
 full-frame GLES readback for the single Winit window. It adds a CPU copy.
@@ -208,7 +211,7 @@ def failure_stage(trace):
     return "Niri startup"
 
 
-def driver_status(trace, folder, qt_gl, require_device=False):
+def driver_status(trace, folder, qt_gl, require_device=False, *, first_frame=False):
     if "[uml-vk] descriptors=failed" in trace:
         raise ValueError("The host rejected a descriptor update")
     renderer = niri_renderer(trace)
@@ -221,12 +224,15 @@ def driver_status(trace, folder, qt_gl, require_device=False):
         raise ValueError("Vulkan present failed")
     if renderer == "software":
         raise ValueError("Niri selected software rendering")
-    if not (folder / "ready").exists():
+    clients_ready = (folder / "ready").exists()
+    if not (clients_ready or first_frame):
         return None
     if require_device and not re.search(r"^\[uml-vk\] device=(integrated|discrete)$", trace, re.M):
         raise ValueError("No physical device receipt from Niri's UML Vulkan driver")
     if renderer != "zink":
         raise ValueError("Missing Smithay Wayland GLES 3 Zink evidence")
+    if not clients_ready:
+        return None
     dms = "software requested"
     if qt_gl:
         try:
@@ -348,12 +354,21 @@ def clients(folder):
     os.environ.pop("ORCHESTELLA_VK_DEBUG", None)
     os.environ.pop("ORCHESTELLA_VK_WAYLAND_TRACE", None)
     os.environ["XDG_CURRENT_DESKTOP"] = "niri"
+    request = folder / "check-ipc" if os.environ.get("GALLIUM_DRIVER") == "zink" else None
+    # Only the parent grants permission. A failed attempt must never open a
+    # terminal, even if the helper outlives the compositor during cleanup.
+    deadline = time.monotonic() + 75
+    while not (folder / "start-clients").exists():
+        if not folder.is_dir() or time.monotonic() >= deadline:
+            return 2
+        if request is not None:
+            acknowledge(request)
+        time.sleep(0.1)
     term = sp.Popen(["foot", "--app-id=" + APP, "--title=Debian · Orchestella",
                      "--override=main.font=monospace:size=13"])
     try:
         shell = sp.Popen(["dms", "run"], env=dms_environment(os.environ))
         try:
-            request = folder / "check-ipc" if os.environ.get("GALLIUM_DRIVER") == "zink" else None
             if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None, request):
                 (folder / "clients-failed").touch(exist_ok=False)
                 return 2
@@ -397,7 +412,7 @@ def configured(env, prefix, native, qt_gl=False):
         env.pop(key, None)
     # Winit needs a buffer committed to the parent wl_surface to get its frame
     # callback. An independent Android overlay cannot present that surface.
-    env.update(OE_PARENT=env["WAYLAND_DISPLAY"], QT_QPA_PLATFORM="wayland",
+    env.update(OE_PARENT=env["WAYLAND_DISPLAY"], QT_QPA_PLATFORM="wayland", WINIT_UNIX_BACKEND="wayland",
                XDG_SESSION_TYPE="wayland", QT_QUICK_BACKEND="software",
                ORCHESTELLA_VK_HOST_COMPOSITE="0")
     if qt_gl:
@@ -485,12 +500,18 @@ def compositor_command(folder, env, readback):
     return [loader, "--library-path", search, binary]
 
 
+class DriverStartupError(Exception):
+    """The hardware attempt failed before any desktop clients could start."""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, help="trusted usr tree containing bin/niri and bin/dms")
     parser.add_argument("--fit", action="store_true", help="request a full-screen nested window")
     parser.add_argument("--qt-gl", action="store_true", help="try Qt Quick GL for DMS effects")
     parser.add_argument("--driver", action="store_true", help="try Niri on UML Zink with Wayland presentation")
+    parser.add_argument("--fallback-software", action="store_true",
+                        help="retry --driver once on the CPU before launching foot and DMS")
     parser.add_argument("--icd", type=Path, help="trusted local libvulkan_orchestella.so for --driver only")
     parser.add_argument("--readback", type=Path, help="trusted single-window libniri_shm.so for --driver only")
     parser.add_argument("--probe", action="store_true", help="verify hardware texture output without starting a desktop")
@@ -500,6 +521,8 @@ def main():
         parser.error("--icd and --readback require --driver")
     if args.probe and (args.check or not args.driver):
         parser.error("--probe requires --driver and cannot be combined with --check")
+    if args.fallback_software and (not args.driver or args.check or args.probe):
+        parser.error("--fallback-software requires --driver without --check or --probe")
     if not sys.platform.startswith("linux"):
         parser.error("Run this utility in a Linux Wayland session.")
     if os.geteuid() == 0:
@@ -513,6 +536,19 @@ def main():
         parser.error("A private runtime directory and live parent Wayland socket are required.")
     if os.environ.get("OE_NIRI_CLIENT") == "1":
         return clients(Path(os.environ["OE_SESSION"]))
+    try:
+        return run_session(parser, args, runtime)
+    except DriverStartupError as exc:
+        if not args.fallback_software:
+            parser.error(f"{exc}. Retry with --qt-gl alone for software rendering.")
+        print(f"Hardware startup failed ({exc}). Retrying once with llvmpipe.", file=sys.stderr, flush=True)
+    # Rebuild from the original parent environment in a fresh private profile.
+    args.driver = args.fallback_software = False
+    args.icd = args.readback = None
+    return run_session(parser, args, runtime)
+
+
+def run_session(parser, args, runtime):
     env = configured(os.environ, args.prefix, args.driver, args.qt_gl)
     for name in ("niri", "dms", "foot", "dbus-run-session"):
         if not shutil.which(name, path=env["PATH"]):
@@ -529,7 +565,7 @@ def main():
             try:
                 gpu = check_driver(env, Path("/proc/cmdline").read_bytes())
             except (OSError, ValueError) as exc:
-                parser.error(f"{exc}. Retry with --qt-gl alone for software rendering.")
+                raise DriverStartupError(str(exc)) from exc
             if gpu:
                 print(f"UML Vulkan device: {gpu}. Niri renderer still unverified.", flush=True)
             else:
@@ -541,7 +577,7 @@ def main():
             try:
                 check_pixels(env, Path(__file__).resolve().with_name("niri_gles_probe.py"))
             except ValueError as exc:
-                parser.error(f"{exc}. Use --qt-gl alone for a software session.")
+                raise DriverStartupError(str(exc)) from exc
             if args.probe:
                 return 0
         fit = shutil.which("wlrctl", path=env["PATH"]) if args.fit else None
@@ -553,6 +589,14 @@ def main():
         fault = Future()
         deadline = None
         request = folder / "check-ipc"
+        permit = folder / "start-clients"
+        waiting = args.fallback_software
+        # An empty Niri window can be flat. With readback the roleless EGL
+        # surface is not the user's Winit window.
+        frames = ({"[uml-vk] presenter=readback"} if args.readback else
+                  {"[uml-vk] wayland=flat", "[uml-vk] wayland=mixed"})
+        if not waiting:
+            permit.touch(exist_ok=False)
         if args.driver:
             print("GPU test: unresponsive nested sessions will close automatically.", flush=True)
         proc = sp.Popen(["dbus-run-session", "--", *compositor, "-c", str(cfg), "--",
@@ -563,21 +607,33 @@ def main():
             if args.driver:
                 reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed, fault), daemon=True)
                 reader.start()
-            for _ in range(150):
+            for tick in range(150):
                 if proc.poll() is not None:
                     if args.driver:
                         reader.join(timeout=1)
                         check_fault(fault)
                         stage = failure_stage("\n".join(evidence))
+                        # dbus-run-session maps signal exits to 128 + signum.
+                        if proc.returncode == 0 or any(proc.returncode in (-sig, 128 + sig)
+                                                       for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)):
+                            waiting = False
                         raise ValueError(f"Niri exited during {stage}")
-                    return 2
+                    raise ValueError("Software desktop exited before the terminal and DMS panel were ready")
                 if (folder / "clients-failed").exists():
                     raise ValueError("Nested clients exited or Niri IPC did not respond")
                 if args.driver:
                     check_fault(fault)
                     deadline = check_stall(request, delayed, deadline)
+                    first_frame = waiting and not frames.isdisjoint(evidence)
                     trace = "\n".join(evidence)
-                    status = driver_status(trace, folder, args.qt_gl, require_device=gpu is None)
+                    status = driver_status(trace, folder, args.qt_gl, require_device=gpu is None,
+                                           first_frame=first_frame)
+                    if first_frame:
+                        check_fault(fault)
+                        waiting = False  # Irrevocable, even before both clients report ready.
+                        permit.touch(exist_ok=False)
+                    elif waiting and tick >= 40:  # Leave 55 seconds for the client checks.
+                        raise ValueError("Timed out waiting for the first Wayland frame")
                     if args.readback and "[uml-vk] presenter=readback" not in trace:
                         status = None
                 else:
@@ -594,6 +650,8 @@ def main():
             stage = failure_stage("\n".join(evidence)) if args.driver else "nested terminal and DMS panel"
             raise ValueError(f"Timed out waiting for {stage}")
         except ValueError as exc:
+            if waiting:
+                raise DriverStartupError(str(exc)) from exc
             hint = " Retry with --qt-gl alone for software rendering." if args.driver else ""
             print(f"{exc}.{hint}", file=sys.stderr)
             return 2

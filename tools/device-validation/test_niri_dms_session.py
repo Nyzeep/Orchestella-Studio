@@ -2,7 +2,9 @@
 import io
 import json
 import os
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,7 +16,163 @@ from unittest.mock import Mock, patch
 import niri_dms_session as session
 
 
+@unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() != 0,
+                     "launch as a normal Linux user")
+class DesktopLaunchTest(unittest.TestCase):
+    """Exercise the real launcher and client helper against local stand-ins."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.script = self.root / "niri_dms_session.py"
+        shutil.copyfile(session.__file__, self.script)
+        (self.root / "niri_gles_probe.py").write_text(
+            'import sys\nprint("[uml-vk] device=integrated", file=sys.stderr)\n'
+            'print("probe renderer=bridge\\nprobe clear=ok\\nprobe texture=32\\nprobe exit=ok")\n',
+            encoding="utf-8")
+        for name in ("parent", "nested"):
+            sock = socket.socket(socket.AF_UNIX)
+            self.addCleanup(sock.close)
+            sock.bind(str(self.root / name))
+        (self.root / "bin").mkdir()
+        self.tool("vulkaninfo", 'echo "deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n'
+                                f'deviceName = {session.BRIDGE}"')
+        # Skip the glibc wrapper when simulating readback. Never load a library.
+        self.tool("dbus-run-session", """
+shift
+if test "$2" = --library-path; then test "$GALLIUM_DRIVER" = zink; shift 3; fi
+exec "$@"
+""")
+        # End the synthetic session only once the launcher has seen both surfaces.
+        self.tool("wlrctl", """
+if test "$2" = fullscreen; then touch "$OE_SESSION/fitted"
+elif test -f "$OE_SESSION/ready"; then echo "niri: one"; fi
+""")
+        for name in ("foot", "dms"):
+            self.tool(name, f'echo {name} >> "$XDG_RUNTIME_DIR/events"; exec sleep 15')
+        self.tool("niri", """
+case "$1" in
+  validate) exit 0 ;;
+  msg) case "$3" in
+    windows) echo '[{"app_id":"orchestella-nested"}]' ;;
+    layers) if test "$SCENE" = partial; then echo '[]'; else echo '[{"namespace":"dms:bar"}]'; fi ;;
+  esac; exit 0 ;;
+esac
+echo "$GALLIUM_DRIVER" >> "$XDG_RUNTIME_DIR/events"
+test -z "$DISPLAY$WAYLAND_SOCKET" && test "$QT_QPA_PLATFORM" = wayland || exit 5
+if test "$GALLIUM_DRIVER" = llvmpipe; then
+  test -z "$VK_DRIVER_FILES$VK_ICD_FILENAMES$MESA_LOADER_DRIVER_OVERRIDE" || exit 6
+  if test "$SCENE" = both-fail; then exit 8; fi
+fi
+shift 3
+NIRI_SOCKET=private WAYLAND_DISPLAY=nested "$@" &
+helper=$!
+if test "$GALLIUM_DRIVER" = zink; then
+  echo 'smithay::backend::winit: Winit backend: Wayland' >&2
+  echo 'smithay::backend::renderer::gles: GL Version: "OpenGL ES 3.2 Mesa"' >&2
+  echo 'smithay::backend::renderer::gles: GL Renderer: "zink Orchestella Virtual Vulkan GPU (Host NDK)"' >&2
+  case "$SCENE" in
+    close) exit 0 ;;
+    cancel) exit 130 ;;
+    early|both-fail) sleep 0.2; echo '[uml-vk] submit=legacy timeline=1 result=-4' >&2; exit 1 ;;
+  esac
+  echo '[uml-vk] wayland=flat' >&2
+  if test "$SCENE" = readback; then sleep 1; echo '[uml-vk] presenter=failed' >&2; exit 1; fi
+  if test "$SCENE" = partial; then
+    for i in $(seq 1 100); do grep -q dms "$XDG_RUNTIME_DIR/events" && break; sleep 0.05; done
+    echo '[uml-vk] wayland=failed' >&2
+    exit 1
+  fi
+fi
+for i in $(seq 1 100); do
+  kill -0 "$helper" && ! test -e "$OE_SESSION/fitted" || break
+  sleep 0.05
+done
+test -e "$OE_SESSION/fitted" || exit 7
+if test "$SCENE" = late; then echo '[uml-vk] wayland=failed' >&2; fi
+""")
+
+    def tool(self, name, body):
+        path = self.root / "bin" / name
+        path.write_text("#!/bin/sh\nset -e\n" + body + "\n", encoding="utf-8")
+        path.chmod(0o700)
+
+    def launch(self, *args, **env):
+        return subprocess.run([sys.executable, "-I", str(self.script), "--prefix", str(self.root), "--fit", *args],
+                              env=dict(env, XDG_RUNTIME_DIR=str(self.root), WAYLAND_DISPLAY="parent",
+                                       DISPLAY=":0", WAYLAND_SOCKET="4", VK_DRIVER_FILES="stale"),
+                              capture_output=True, text=True, timeout=12)
+
+    def test_disabled_gpu_can_start_one_software_desktop_only_on_request(self):
+        result = self.launch("--driver", ORCHESTELLA_GPU_DISABLED="1")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("GPU disabled", result.stderr)
+        events = self.root / "events"
+        self.assertFalse(events.exists())
+        result = self.launch("--driver", "--fallback-software", ORCHESTELLA_GPU_DISABLED="1")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("GPU disabled", result.stderr)
+        self.assertIn("Software mode", result.stdout)
+        self.assertCountEqual(["llvmpipe", "foot", "dms"], events.read_text().splitlines())
+
+    def test_first_present_failure_opens_clients_once_even_with_a_roleless_egl_frame(self):
+        library = self.root / "libniri_shm.so"
+        icd = self.root / "libvulkan_orchestella.so"
+        library.touch()
+        icd.touch()
+        for scene, flags, reason in (("early", [], "VK_ERROR_DEVICE_LOST"),
+                                     ("readback", ["--readback", library, "--icd", icd], "presentation failed")):
+            with self.subTest(scene=scene):
+                result = self.launch("--driver", "--fallback-software", *flags, SCENE=scene)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("Software mode", result.stdout)
+                events = self.root / "events"
+                order = events.read_text().splitlines()
+                self.assertEqual(["zink", "llvmpipe"], order[:2])
+                self.assertCountEqual(["foot", "dms"], order[2:])
+                self.assertFalse(list(self.root.glob("oe-niri-*")))
+                events.unlink()
+
+    def test_no_restart_after_client_launch_even_before_the_bar_appears(self):
+        for scene in ("normal", "partial", "late"):
+            with self.subTest(scene=scene):
+                result = self.launch("--driver", "--fallback-software", SCENE=scene)
+                self.assertEqual(0 if scene == "normal" else 2, result.returncode, result.stderr)
+                self.assertEqual(scene != "partial", "Niri=Zink" in result.stdout)
+                if scene != "normal":
+                    self.assertIn("presentation failed", result.stderr)
+                events = self.root / "events"
+                self.assertCountEqual(["zink", "foot", "dms"], events.read_text().splitlines())
+                events.unlink()
+
+    def test_close_before_first_frame_does_not_reopen_window(self):
+        for scene in ("close", "cancel"):
+            with self.subTest(scene=scene):
+                result = self.launch("--driver", "--fallback-software", SCENE=scene)
+                self.assertNotEqual(0, result.returncode)
+                events = self.root / "events"
+                self.assertEqual(["zink"], events.read_text().splitlines())
+                events.unlink()
+
+    def test_both_attempts_fail_without_a_third_launch(self):
+        result = self.launch("--driver", "--fallback-software", SCENE="both-fail")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("VK_ERROR_DEVICE_LOST", result.stderr)
+        self.assertIn("Software desktop exited", result.stderr)
+        self.assertEqual(["zink", "llvmpipe"], (self.root / "events").read_text().splitlines())
+
+
 class NestedDesktopTest(unittest.TestCase):
+    def test_fallback_requires_a_full_driver_session(self):
+        for flags in ([], ["--driver", "--check"], ["--driver", "--probe"]):
+            with self.subTest(flags=flags), patch.object(sys, "argv", ["niri", "--fallback-software", *flags]), \
+                    patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                session.main()
+            self.assertEqual(2, exc.exception.code)
+            self.assertIn("--fallback-software requires --driver", err.getvalue())
+
     def test_driver_requires_completed_pixels_and_a_real_device(self):
         ok = "probe renderer=bridge\nprobe clear=ok\nprobe texture=32\nprobe exit=ok"
         gpu = "[uml-vk] device=integrated"
@@ -114,9 +272,11 @@ class NestedDesktopTest(unittest.TestCase):
     def test_private_wayland_environment(self):
         parent = dict(WAYLAND_DISPLAY="wayland-0", PATH="/usr/bin", WAYLAND_SOCKET="4",
                       GALLIUM_DRIVER="zink", MESA_LOADER_DRIVER_OVERRIDE="zink", VK_ICD_FILENAMES="host",
-                      NIRI_SOCKET="old", DISPLAY=":0", XAUTHORITY="old", WAYLAND_DEBUG="1")
+                      NIRI_SOCKET="old", DISPLAY=":0", XAUTHORITY="old", WAYLAND_DEBUG="1",
+                      WINIT_UNIX_BACKEND="x11")
         env = session.configured(parent, None, False)
         self.assertEqual(env["OE_PARENT"], "wayland-0")
+        self.assertEqual(env["WINIT_UNIX_BACKEND"], "wayland")
         self.assertEqual(env["QT_QPA_PLATFORM"], "wayland")
         self.assertEqual(env["QT_QUICK_BACKEND"], "software")
         self.assertEqual(env["LIBGL_ALWAYS_SOFTWARE"], "1")
