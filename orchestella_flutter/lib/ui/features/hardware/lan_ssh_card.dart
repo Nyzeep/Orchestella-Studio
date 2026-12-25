@@ -400,8 +400,8 @@ class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
   String _formatBytes(Object? raw) {
     final bytes = (raw is int ? raw : (raw as num?)?.toInt()) ?? 0;
     if (bytes < 1024) return '$bytes B';
-    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
   }
 
   String _formatDuration(Object? connectedAtRaw) {

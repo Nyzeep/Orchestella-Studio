@@ -297,7 +297,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
     await _loadData();
   }
 
-  String _capacity(num amount) => '${amount.toStringAsFixed(1)} GB';
+  String _capacity(num amount) => '${amount.toStringAsFixed(1)} GiB';
   String _hostPageSizeLabel(int bytes) {
     if (bytes <= 0) return '页大小未知';
     if (bytes % 1024 != 0) return '$bytes B 页';
@@ -1225,7 +1225,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                                   ?.copyWith(color: theme.text),
                             ),
                             Text(
-                              '${inst.cpuCores} 核 · ${inst.ramMb} MB · ${inst.diskGb} GB · ${instanceStatusLabel(inst.status)}',
+                              '${inst.cpuCores} 核 · ${inst.ramMb} MiB · ${inst.diskGb} GiB · ${instanceStatusLabel(inst.status)}',
                               style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(color: theme.textDim),
                             ),

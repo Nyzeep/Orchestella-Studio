@@ -105,9 +105,9 @@ class _DistrosScreenState extends State<DistrosScreen> {
 
   String _formatSize(int bytes) {
     if (bytes <= 0) return '—';
-    final mb = bytes / (1024 * 1024);
-    if (mb >= 1024) return '${(mb / 1024).toStringAsFixed(2)} GB';
-    return '${mb.toStringAsFixed(0)} MB';
+    final mib = bytes / (1024 * 1024);
+    if (mib >= 1024) return '${(mib / 1024).toStringAsFixed(2)} GiB';
+    return '${mib.toStringAsFixed(0)} MiB';
   }
 
   @override
