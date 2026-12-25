@@ -28,7 +28,9 @@ static int test_userspace(void) {
         "case \"$ID\" in "
         "ubuntu) dpkg-query --version ;; void) xbps-query -V ;; "
         "chimera) apk --version ;; gentoo) emerge --version ;; "
-        "nixos) nix --version ;; *) exit 1 ;; esac";
+        "nixos) nix --version ;; fedora) dnf5 --version ;; "
+        "almalinux|rocky) dnf --version ;; opensuse-leap) zypper --version ;; "
+        "*) exit 1 ;; esac";
     pid_t pid = fork();
     if (pid < 0) return 0;
     if (!pid) {
