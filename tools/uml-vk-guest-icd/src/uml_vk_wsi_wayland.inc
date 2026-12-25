@@ -301,7 +301,22 @@ typedef struct IcdSwapchainImage {
     bool              gpu_busy;
 } IcdSwapchainImage;
 
+typedef struct IcdRetiredWsi {
+    IcdSwapchainImage     images[ICD_SWAPCHAIN_MAX_IMGS];
+    uint32_t              image_count;
+    WsiWlState            wl;
+    bool                  wl_active;
+    VkCommandPool         cmd_pool;
+    VkCommandBuffer       readback_cb;
+    VkFence               readback_fence;
+    uint32_t              readback_img_idx;
+    bool                  readback_in_flight;
+    struct IcdRetiredWsi *next;
+} IcdRetiredWsi;
+
 #define WSI_PERF_SAMPLES 128u
+#define WSI_DEFAULT_DESTROY_WAIT_NS 2000000000ull
+#define WSI_DEVICE_TEARDOWN_BUDGET_NS 1000000000ull
 
 typedef struct IcdSwapchain {
     IcdDevice          *dev;
@@ -321,6 +336,10 @@ typedef struct IcdSwapchain {
     uint32_t            comp_frame_flags;
     uint32_t            comp_direct_frames;
     uint32_t            comp_readback_frames;
+    uint32_t            perf_win_direct_frames;
+    uint32_t            perf_win_readback_frames;
+    uint64_t            perf_win_start_rpcs;
+    uint64_t            perf_win_start_bytes;
     uint32_t            perf_flat_frames;
     uint32_t            perf_same_frames;
     uint64_t            perf_last_hash;
@@ -347,15 +366,37 @@ typedef struct IcdSwapchain {
     pthread_mutex_t     lock;
 } IcdSwapchain;
 
+static uint64_t wsi_destroy_wait_timeout(const IcdDevice *dev) {
+    return (dev && dev->wsi_destroy_wait_ns > 0u)
+               ? dev->wsi_destroy_wait_ns : WSI_DEFAULT_DESTROY_WAIT_NS;
+}
+
+static void wsi_perf_reset_window(IcdSwapchain *sc) {
+    if (!sc || !sc->dev) return;
+    sc->perf_win_direct_frames = 0u;
+    sc->perf_win_readback_frames = 0u;
+    sc->perf_flat_frames = 0u;
+    sc->perf_same_frames = 0u;
+    sc->perf_lat_count = 0u;
+    sc->perf_lat_idx = 0u;
+    sc->perf_win_start_rpcs = atomic_load(&sc->dev->perf_rpc_count);
+    sc->perf_win_start_bytes = atomic_load(&sc->dev->perf_mem_write_bytes) +
+                               atomic_load(&sc->dev->perf_mem_read_bytes);
+}
+
 static int wsi_cmp_u32(const void *a, const void *b) {
     uint32_t va = *(const uint32_t *)a, vb = *(const uint32_t *)b;
     return (va > vb) - (va < vb);
 }
 
 static void wsi_emit_perf(IcdSwapchain *sc) {
-    if (!sc || !sc->dev || (!sc->dev->trace_wayland && !sc->dev->perf_trace)) return;
-    uint32_t frames = sc->comp_direct_frames + sc->comp_readback_frames;
-    if (frames == 0u) return;
+    if (!sc || !sc->dev) return;
+    uint32_t win_frames = sc->perf_win_direct_frames + sc->perf_win_readback_frames;
+    if (win_frames == 0u) return;
+    if (!sc->dev->trace_wayland && !sc->dev->perf_trace) {
+        wsi_perf_reset_window(sc);
+        return;
+    }
     uint32_t sorted[WSI_PERF_SAMPLES];
     uint32_t n = sc->perf_lat_count;
     uint32_t p50 = 0u, p95 = 0u, max_v = 0u;
@@ -366,18 +407,35 @@ static void wsi_emit_perf(IcdSwapchain *sc) {
         p95 = sorted[((n - 1u) * 95u) / 100u];
         max_v = sorted[n - 1u];
     }
-    uint64_t rpcs = atomic_load(&sc->dev->perf_rpc_count);
-    uint64_t bytes = atomic_load(&sc->dev->perf_mem_write_bytes) +
-                     atomic_load(&sc->dev->perf_mem_read_bytes);
+    uint64_t cum_rpcs = atomic_load(&sc->dev->perf_rpc_count);
+    uint64_t cum_bytes = atomic_load(&sc->dev->perf_mem_write_bytes) +
+                         atomic_load(&sc->dev->perf_mem_read_bytes);
+    uint64_t win_rpcs = (cum_rpcs >= sc->perf_win_start_rpcs)
+                            ? (cum_rpcs - sc->perf_win_start_rpcs) : 0ull;
+    uint64_t win_bytes = (cum_bytes >= sc->perf_win_start_bytes)
+                             ? (cum_bytes - sc->perf_win_start_bytes) : 0ull;
+    uint32_t direct_sampled = (sc->comp_present || sc->comp_direct_frames > 0u) ? 1u : 0u;
     uint32_t resizes = atomic_load(&sc->dev->perf_resize_rebuilds);
+    /* perf2 strictly separates same-window RPC/byte deltas from device cumulative
+     * counters, marks unsampled direct-composite explicitly, and reports internal
+     * QueuePresent latency (qp_*) separately from unsampled display scanout (disp_n=0). */
     fprintf(stderr,
-            "[uml-vk] perf frames=%u direct=%u readback=%u copies=%u rpcs=%llu bytes=%llu p50=%u p95=%u max=%u flat=%u same=%u resizes=%u\n",
-            frames, sc->comp_direct_frames, sc->comp_readback_frames, sc->comp_readback_frames,
-            (unsigned long long)rpcs, (unsigned long long)bytes,
-            p50, p95, max_v, sc->perf_flat_frames, sc->perf_same_frames, resizes);
+            "[uml-vk] perf2 win_frames=%u win_rpcs=%llu win_bytes=%llu cum_rpcs=%llu cum_bytes=%llu "
+            "direct_sampled=%u direct=%u readback=%u copies=%u "
+            "qp_n=%u qp_p50=%u qp_p95=%u qp_max=%u disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 "
+            "flat=%u same=%u resizes=%u\n",
+            win_frames, (unsigned long long)win_rpcs, (unsigned long long)win_bytes,
+            (unsigned long long)cum_rpcs, (unsigned long long)cum_bytes,
+            direct_sampled, sc->perf_win_direct_frames, sc->perf_win_readback_frames,
+            sc->perf_win_readback_frames, n, p50, p95, max_v,
+            sc->perf_flat_frames, sc->perf_same_frames, resizes);
+    wsi_perf_reset_window(sc);
 }
 
-static void wsi_record_frame_perf(IcdSwapchain *sc, const IcdSwapchainImage *im, uint64_t start_ns) {
+static void wsi_record_frame_perf(IcdSwapchain *sc, const IcdSwapchainImage *im,
+                                  uint64_t start_ns, bool is_direct) {
+    if (is_direct) sc->perf_win_direct_frames++;
+    else sc->perf_win_readback_frames++;
     uint64_t end_ns = wait_now_ns();
     if (end_ns >= start_ns && start_ns > 0u) {
         uint64_t us = (end_ns - start_ns) / 1000ull;
@@ -402,22 +460,23 @@ static void wsi_record_frame_perf(IcdSwapchain *sc, const IcdSwapchainImage *im,
         sc->perf_last_hash = h;
         sc->perf_has_hash = true;
     }
-    uint32_t total = sc->comp_direct_frames + sc->comp_readback_frames;
-    if (total > 0u && (total % 300u) == 0u) wsi_emit_perf(sc);
+    uint32_t win_total = sc->perf_win_direct_frames + sc->perf_win_readback_frames;
+    if (win_total >= 300u) wsi_emit_perf(sc);
 }
 
 static VkResult wsi_wait_readback_fence_bounded(IcdSwapchain *sc, uint64_t timeout_ns) {
     if (!sc || !sc->readback_in_flight || sc->readback_fence == VK_NULL_HANDLE) return VK_SUCCESS;
     IcdDevice *dev = sc->dev;
     if (!dev || !dev->inst || dev->inst->lost) {
-        sc->readback_in_flight = false;
-        if (sc->readback_img_idx < sc->image_count) sc->images[sc->readback_img_idx].gpu_busy = false;
         return VK_ERROR_DEVICE_LOST;
     }
     VkResult vr = wait_fences_rpc(dev, 1u, &sc->readback_fence, VK_TRUE, timeout_ns);
     if (vr == VK_SUCCESS) {
         sc->readback_in_flight = false;
         if (sc->readback_img_idx < sc->image_count) sc->images[sc->readback_img_idx].gpu_busy = false;
+    } else if (vr == VK_ERROR_DEVICE_LOST) {
+        dev->inst->lost = true;
+        icd_record_first_fail(dev, "wsi_wait", "device_lost", 0u, vr);
     } else {
         icd_record_first_fail(dev, "wsi_wait", "fence", 0u, vr);
     }
@@ -520,7 +579,7 @@ static IcdQueue *wsi_get_device_queue(IcdDevice *dev) {
 static VkResult wsi_ensure_readback_cmd(IcdSwapchain *sc, uint32_t qf) {
     IcdDevice *dev = sc->dev;
     if (sc->readback_in_flight) {
-        VkResult wvr = wsi_wait_readback_fence_bounded(sc, 2000000000ull);
+        VkResult wvr = wsi_wait_readback_fence_bounded(sc, wsi_destroy_wait_timeout(dev));
         if (wvr != VK_SUCCESS) return wvr;
     }
     if (sc->cmd_pool != VK_NULL_HANDLE && sc->cmd_pool_qf == qf && sc->readback_cb != VK_NULL_HANDLE) {
@@ -741,30 +800,32 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetDeviceGroupSurfacePresentModesKHR(
 /* -------------------------------------------------------------------------
  * VK_KHR_swapchain entrypoints
  * ------------------------------------------------------------------------- */
-static void wsi_destroy_swapchain_resources(IcdSwapchain *sc) {
-    if (!sc) return;
-    IcdDevice *dev = sc->dev;
-    wsi_emit_perf(sc);
-    if (sc->readback_in_flight) {
-        VkResult wvr = wsi_wait_readback_fence_bounded(sc, 2000000000ull);
-        if (wvr != VK_SUCCESS && dev && dev->inst && !dev->inst->lost) {
-            icd_record_first_fail(dev, "wsi_destroy", "fence_busy", 0u, wvr);
+static void wsi_free_resource_bundle(IcdDevice *dev,
+                                     IcdSwapchainImage *images, uint32_t image_count,
+                                     WsiWlState *wl, bool *wl_active,
+                                     VkCommandPool *cmd_pool, VkCommandBuffer *readback_cb,
+                                     VkFence *readback_fence, bool send_vk_destroy) {
+    /* Destroy in strict Vulkan valid-usage order when device is healthy and idle:
+     * fence -> command buffers -> command pool -> wl_buffer/shm -> staging -> image.
+     * When send_vk_destroy is false (device lost or bounded teardown cap expired with
+     * GPU work still pending), skip vkDestroyFence/vkFreeCommandBuffers RPCs and only
+     * reclaim guest-side Wayland proxies and host heap/mmap storage. */
+    if (send_vk_destroy && dev && (!dev->inst || !dev->inst->lost)) {
+        if (*readback_fence != VK_NULL_HANDLE) {
+            icd_DestroyFence((VkDevice)dev, *readback_fence, NULL);
+        }
+        if (*readback_cb != VK_NULL_HANDLE && *cmd_pool != VK_NULL_HANDLE) {
+            icd_FreeCommandBuffers((VkDevice)dev, *cmd_pool, 1u, readback_cb);
+        }
+        if (*cmd_pool != VK_NULL_HANDLE) {
+            icd_DestroyCommandPool((VkDevice)dev, *cmd_pool, NULL);
         }
     }
-    if (sc->readback_fence != VK_NULL_HANDLE) {
-        icd_DestroyFence((VkDevice)dev, sc->readback_fence, NULL);
-        sc->readback_fence = VK_NULL_HANDLE;
-    }
-    if (sc->readback_cb != VK_NULL_HANDLE && sc->cmd_pool != VK_NULL_HANDLE) {
-        icd_FreeCommandBuffers((VkDevice)dev, sc->cmd_pool, 1u, &sc->readback_cb);
-        sc->readback_cb = VK_NULL_HANDLE;
-    }
-    if (sc->cmd_pool != VK_NULL_HANDLE) {
-        icd_DestroyCommandPool((VkDevice)dev, sc->cmd_pool, NULL);
-        sc->cmd_pool = VK_NULL_HANDLE;
-    }
-    for (uint32_t i = 0u; i < sc->image_count; ++i) {
-        IcdSwapchainImage *im = &sc->images[i];
+    *readback_fence = VK_NULL_HANDLE;
+    *readback_cb = VK_NULL_HANDLE;
+    *cmd_pool = VK_NULL_HANDLE;
+    for (uint32_t i = 0u; i < image_count; ++i) {
+        IcdSwapchainImage *im = &images[i];
         if (im->wl_buffer && g_wl.loaded) {
             g_wl.proxy_marshal((struct wl_proxy *)im->wl_buffer, WL_BUFFER_DESTROY_OP);
             g_wl.proxy_destroy((struct wl_proxy *)im->wl_buffer);
@@ -778,27 +839,165 @@ static void wsi_destroy_swapchain_resources(IcdSwapchain *sc) {
             }
             im->shm_pixels = NULL;
         }
-        if (im->staging_buf != VK_NULL_HANDLE) {
-            icd_DestroyBuffer((VkDevice)dev, im->staging_buf, NULL);
-            im->staging_buf = VK_NULL_HANDLE;
+        if (send_vk_destroy && dev && (!dev->inst || !dev->inst->lost)) {
+            if (im->staging_buf != VK_NULL_HANDLE) icd_DestroyBuffer((VkDevice)dev, im->staging_buf, NULL);
+            if (im->staging_mem != VK_NULL_HANDLE) icd_FreeMemory((VkDevice)dev, im->staging_mem, NULL);
+            if (im->image != VK_NULL_HANDLE) icd_DestroyImage((VkDevice)dev, im->image, NULL);
+            if (im->image_mem != VK_NULL_HANDLE) icd_FreeMemory((VkDevice)dev, im->image_mem, NULL);
         }
-        if (im->staging_mem != VK_NULL_HANDLE) {
-            icd_FreeMemory((VkDevice)dev, im->staging_mem, NULL);
-            im->staging_mem = VK_NULL_HANDLE;
+        im->staging_buf = VK_NULL_HANDLE;
+        im->staging_mem = VK_NULL_HANDLE;
+        im->image = VK_NULL_HANDLE;
+        im->image_mem = VK_NULL_HANDLE;
+        im->gpu_busy = false;
+    }
+    if (*wl_active) {
+        wsi_wl_state_destroy(wl);
+        *wl_active = false;
+    }
+}
+
+static void wsi_reap_retired_resources_ex(IcdDevice *dev, bool wait_bounded,
+                                          bool force_local_teardown) {
+    if (!dev) return;
+    pthread_mutex_lock(&dev->mem_lock);
+    IcdRetiredWsi *list = dev->retired_wsi;
+    dev->retired_wsi = NULL;
+    dev->retired_wsi_count = 0u;
+    pthread_mutex_unlock(&dev->mem_lock);
+    if (!list) return;
+
+    IcdRetiredWsi *still_pending = NULL;
+    uint32_t pending_count = 0u;
+    uint64_t deadline = wait_bounded ? (wait_now_ns() + WSI_DEVICE_TEARDOWN_BUDGET_NS) : 0u;
+
+    while (list) {
+        IcdRetiredWsi *node = list;
+        list = node->next;
+        node->next = NULL;
+
+        bool dev_lost = (!dev->inst || dev->inst->lost);
+        bool signaled = false;
+        if (!dev_lost && node->readback_in_flight && node->readback_fence != VK_NULL_HANDLE) {
+            uint64_t timeout = 0ull;
+            if (wait_bounded) {
+                uint64_t now = wait_now_ns();
+                uint64_t rem = (now < deadline) ? (deadline - now) : 0ull;
+                uint64_t per = wsi_destroy_wait_timeout(dev);
+                timeout = rem < per ? rem : per;
+            }
+            VkResult vr = wait_fences_rpc(dev, 1u, &node->readback_fence, VK_TRUE, timeout);
+            if (vr == VK_SUCCESS) {
+                node->readback_in_flight = false;
+                signaled = true;
+            } else if (vr == VK_ERROR_DEVICE_LOST) {
+                dev->inst->lost = true;
+                dev_lost = true;
+            }
+        } else if (!node->readback_in_flight) {
+            signaled = true;
         }
-        if (im->image != VK_NULL_HANDLE) {
-            icd_DestroyImage((VkDevice)dev, im->image, NULL);
-            im->image = VK_NULL_HANDLE;
-        }
-        if (im->image_mem != VK_NULL_HANDLE) {
-            icd_FreeMemory((VkDevice)dev, im->image_mem, NULL);
-            im->image_mem = VK_NULL_HANDLE;
+
+        if (signaled && !dev_lost) {
+            wsi_free_resource_bundle(dev, node->images, node->image_count,
+                                     &node->wl, &node->wl_active,
+                                     &node->cmd_pool, &node->readback_cb,
+                                     &node->readback_fence, true);
+            free(node);
+        } else if (dev_lost || force_local_teardown) {
+            wsi_free_resource_bundle(dev, node->images, node->image_count,
+                                     &node->wl, &node->wl_active,
+                                     &node->cmd_pool, &node->readback_cb,
+                                     &node->readback_fence, false);
+            free(node);
+        } else {
+            node->next = still_pending;
+            still_pending = node;
+            pending_count++;
         }
     }
-    if (sc->wl_active) {
-        wsi_wl_state_destroy(&sc->wl);
-        sc->wl_active = false;
+
+    if (still_pending) {
+        pthread_mutex_lock(&dev->mem_lock);
+        IcdRetiredWsi *tail = still_pending;
+        while (tail->next) tail = tail->next;
+        tail->next = dev->retired_wsi;
+        dev->retired_wsi = still_pending;
+        dev->retired_wsi_count += pending_count;
+        pthread_mutex_unlock(&dev->mem_lock);
     }
+}
+
+static void wsi_reap_retired_resources(IcdDevice *dev, bool wait_bounded) {
+    wsi_reap_retired_resources_ex(dev, wait_bounded, false);
+}
+
+static void wsi_teardown_device_retired_wsi(IcdDevice *dev) {
+    if (!dev) return;
+    /* Wait briefly for any still-in-flight retired swapchains, then reclaim
+     * guest-side memory locally without issuing illegal vkDestroyFence or
+     * vkFreeCommandBuffers calls against pending work; OP_DESTROY_DEVICE
+     * handles full host VkDevice teardown atomically right afterward. */
+    wsi_reap_retired_resources_ex(dev, true, true);
+}
+
+static void wsi_destroy_swapchain_resources(IcdSwapchain *sc) {
+    if (!sc) return;
+    IcdDevice *dev = sc->dev;
+    wsi_emit_perf(sc);
+    bool dev_lost = (!dev || !dev->inst || dev->inst->lost);
+    bool retain_busy = false;
+    if (sc->readback_in_flight && !dev_lost) {
+        VkResult wvr = wsi_wait_readback_fence_bounded(sc, wsi_destroy_wait_timeout(dev));
+        if (wvr == VK_ERROR_DEVICE_LOST) {
+            dev_lost = true;
+        } else if (wvr != VK_SUCCESS) {
+            retain_busy = true;
+            icd_record_first_fail(dev, "wsi_destroy", "fence_busy_retained", 0u, wvr);
+        }
+    }
+    if (retain_busy) {
+        /* Never destroy fence, command buffer/pool, staging buffer, image, or
+         * mapped shm pixels while GPU work referencing them is still in flight.
+         * Defer cleanup to dev->retired_wsi and reap once signaled or torn down. */
+        IcdRetiredWsi *node = (IcdRetiredWsi *)calloc(1u, sizeof(*node));
+        if (node) {
+            memcpy(node->images, sc->images, sizeof(node->images));
+            node->image_count = sc->image_count;
+            node->wl = sc->wl;
+            node->wl_active = sc->wl_active;
+            node->cmd_pool = sc->cmd_pool;
+            node->readback_cb = sc->readback_cb;
+            node->readback_fence = sc->readback_fence;
+            node->readback_img_idx = sc->readback_img_idx;
+            node->readback_in_flight = sc->readback_in_flight;
+            pthread_mutex_lock(&dev->mem_lock);
+            node->next = dev->retired_wsi;
+            dev->retired_wsi = node;
+            dev->retired_wsi_count++;
+            pthread_mutex_unlock(&dev->mem_lock);
+            memset(sc->images, 0, sizeof(sc->images));
+            memset(&sc->wl, 0, sizeof(sc->wl));
+            sc->image_count = 0u;
+            sc->wl_active = false;
+            sc->cmd_pool = VK_NULL_HANDLE;
+            sc->readback_cb = VK_NULL_HANDLE;
+            sc->readback_fence = VK_NULL_HANDLE;
+            sc->readback_in_flight = false;
+            return;
+        }
+        /* OOM while allocating tracking node: leak remote handles intentionally
+         * rather than causing GPU UAF with premature vkDestroyFence/vkFreeCommandBuffers. */
+        wsi_free_resource_bundle(dev, sc->images, sc->image_count,
+                                 &sc->wl, &sc->wl_active,
+                                 &sc->cmd_pool, &sc->readback_cb,
+                                 &sc->readback_fence, false);
+        return;
+    }
+    wsi_free_resource_bundle(dev, sc->images, sc->image_count,
+                             &sc->wl, &sc->wl_active,
+                             &sc->cmd_pool, &sc->readback_cb,
+                             &sc->readback_fence, !dev_lost);
 }
 
 static VkResult wsi_init_readback_buffers(IcdSwapchain *sc) {
@@ -923,6 +1122,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
     IcdDevice *dev = (IcdDevice *)device;
     if (!dev || !pCreateInfo || !pSwapchain) return VK_ERROR_INITIALIZATION_FAILED;
     if (dev->inst->lost) return VK_ERROR_DEVICE_LOST;
+    wsi_reap_retired_resources(dev, false);
 
     /* Only formats whose readback layout fits the 4-byte wl_shm stride
      * are safe here. Kopper may request a packed ten-bit EGL visual. */
@@ -947,6 +1147,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
     IcdSwapchain *sc = (IcdSwapchain *)calloc(1u, sizeof(IcdSwapchain));
     if (!sc) return VK_ERROR_OUT_OF_HOST_MEMORY;
     sc->dev = dev;
+    wsi_perf_reset_window(sc);
     /* Khronos Loader ICD interface v3+ allocates VkIcdSurfaceWayland directly and never calls
      * icd_CreateWaylandSurfaceKHR. Read VkIcdSurfaceBase->platform and bind wl_shm on our own
      * private wl_event_queue directly from the Loader-owned VkIcdSurfaceWayland struct. */
@@ -1076,7 +1277,9 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroySwapchainKHR(
     if (sc->surface_id != 0u && sc->dev && !sc->dev->inst->lost) {
         (void)wsi_comp_surface_ctrl(sc, VKREM_COMP_CTRL_DESTROY);
     }
+    IcdDevice *dev = sc->dev;
     wsi_destroy_swapchain_resources(sc);
+    wsi_reap_retired_resources(dev, false);
     pthread_mutex_destroy(&sc->lock);
     free(sc);
 }
@@ -1282,6 +1485,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
     IcdDevice *dev = q->dev;
     if (dev->inst->lost) return VK_ERROR_DEVICE_LOST;
     if (pPresentInfo->swapchainCount == 0u) return VK_SUCCESS;
+    wsi_reap_retired_resources(dev, false);
     if (pPresentInfo->waitSemaphoreCount > VKREM_MAX_SEMAPHORES ||
         (pPresentInfo->waitSemaphoreCount && !pPresentInfo->pWaitSemaphores) ||
         !pPresentInfo->pSwapchains || !pPresentInfo->pImageIndices) {
@@ -1400,7 +1604,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                 if (g_wl.display_flush(sc->wl.display) < 0 && errno != EAGAIN)
                     cvr = VK_ERROR_SURFACE_LOST_KHR;
 #endif
-                wsi_record_frame_perf(sc, NULL, present_start_ns);
+                wsi_record_frame_perf(sc, NULL, present_start_ns, true);
                 pthread_mutex_unlock(&sc->lock);
                 if (pPresentInfo->pResults) pPresentInfo->pResults[i] = cvr;
                 if (overall == VK_SUCCESS) overall = cvr;
@@ -1594,7 +1798,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
 #endif
         }
         if (vr == VK_SUCCESS) {
-            wsi_record_frame_perf(sc, im, present_start_ns);
+            wsi_record_frame_perf(sc, im, present_start_ns, false);
         }
         if (vr != VK_SUCCESS && g_icd_debug) {
             fprintf(stderr, "[orchestella-vk-icd] QueuePresent failed vr=%d wl_active=%d img=%u\n",

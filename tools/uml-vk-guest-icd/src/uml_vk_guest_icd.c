@@ -48,6 +48,7 @@ typedef struct IcdPhysDev  IcdPhysDev;
 typedef struct IcdDevice   IcdDevice;
 typedef struct IcdQueue    IcdQueue;
 typedef struct IcdCmdBuf   IcdCmdBuf;
+typedef struct IcdRetiredWsi IcdRetiredWsi;
 
 typedef struct IcdMem {
     uint64_t       remote_id;
@@ -152,6 +153,9 @@ struct IcdDevice {
     atomic_ullong    perf_mem_write_calls;
     atomic_ullong    perf_mem_read_calls;
     atomic_uint      perf_resize_rebuilds;
+    uint64_t         wsi_destroy_wait_ns;
+    uint32_t         retired_wsi_count;
+    IcdRetiredWsi   *retired_wsi;
     pthread_mutex_t  diag_lock;
     uint32_t         last_ok_seq;
     uint8_t          last_ok_kind;
@@ -1749,11 +1753,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     return vr;
 }
 
+static void wsi_teardown_device_retired_wsi(IcdDevice *dev);
+
 static VKAPI_ATTR void VKAPI_CALL icd_DestroyDevice(
         VkDevice device, const VkAllocationCallbacks *pAllocator) {
     (void)pAllocator;
     IcdDevice *dev = (IcdDevice *)device;
     if (!dev) return;
+    wsi_teardown_device_retired_wsi(dev);
     if (dev->inst && !dev->inst->lost && dev->inst->fd >= 0) {
         RemBuf req;
         rb_init(&req, 32u);

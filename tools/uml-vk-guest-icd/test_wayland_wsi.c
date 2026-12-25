@@ -19,8 +19,210 @@ static void release_buffer(int fd, const IcdSwapchainImage *image) {
     assert(write(fd, event, sizeof(event)) == (ssize_t)sizeof(event));
 }
 
+static void reset_mock_destroy_counters(MockHostState *mock) {
+    atomic_store(&mock->seen_destroy_fence, 0u);
+    atomic_store(&mock->seen_free_cmd_bufs, 0u);
+    atomic_store(&mock->seen_destroy_cmd_pool, 0u);
+    atomic_store(&mock->seen_destroy_buf, 0u);
+    atomic_store(&mock->seen_destroy_img, 0u);
+    mock->seen_destroy_order_len = 0u;
+}
+
+static void init_busy_swapchain(IcdSwapchain *sc, IcdDevice *dev, uint64_t seed) {
+    memset(sc, 0, sizeof(*sc));
+    sc->dev = dev;
+    sc->image_count = 1u;
+    sc->width = 16u;
+    sc->height = 16u;
+    sc->cmd_pool = (VkCommandPool)(seed + 1u);
+    IcdCmdBuf *cb = (IcdCmdBuf *)calloc(1u, sizeof(IcdCmdBuf));
+    assert(cb);
+    cb->dev = dev;
+    cb->remote_id = seed + 2u;
+    cb->pool = sc->cmd_pool;
+    rb_init(&cb->stream, 64u);
+    pthread_mutex_lock(&dev->mem_lock);
+    cb->next = dev->cmd_bufs;
+    dev->cmd_bufs = cb;
+    pthread_mutex_unlock(&dev->mem_lock);
+    sc->readback_cb = (VkCommandBuffer)cb;
+    sc->readback_fence = (VkFence)(seed + 3u);
+    sc->readback_in_flight = true;
+    sc->readback_img_idx = 0u;
+    sc->images[0].image = (VkImage)(seed + 4u);
+    sc->images[0].image_mem = (VkDeviceMemory)(seed + 5u);
+    sc->images[0].staging_buf = (VkBuffer)(seed + 6u);
+    sc->images[0].staging_mem = (VkDeviceMemory)(seed + 7u);
+    sc->images[0].shm_size = 64u;
+    sc->images[0].shm_pixels = (uint8_t *)calloc(1u, 64u);
+    assert(sc->images[0].shm_pixels);
+    sc->images[0].shm_is_mmap = false;
+    sc->images[0].gpu_busy = true;
+    pthread_mutex_init(&sc->lock, NULL);
+}
+
+static void flush_batch(IcdDevice *dev) {
+    (void)dev_batch_flush_and_call(dev, 0u, 0u, NULL, NULL, NULL, NULL);
+}
+
+static void test_wsi_fence_busy_lifecycle_and_perf2(void) {
+    MockHostState mock;
+    mock_host_start(&mock, false, NULL);
+    mock.enable_batch_rpc = true;
+    char port[16];
+    snprintf(port, sizeof(port), "%d", mock.port);
+    clear_vk_env();
+    setenv("ORCHESTELLA_VK_HOST", "127.0.0.1", 1);
+    setenv("ORCHESTELLA_VK_PORT", port, 1);
+    setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
+    IcdInstance inst = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+    assert(icd_connect(&inst));
+    IcdDevice dev = {
+        .inst = &inst,
+        .remote_id = 1u,
+        .batch_rpc_enabled = true,
+        .trace_wayland = true,
+        .perf_trace = true,
+        .wsi_destroy_wait_ns = 15000000ull, /* 15ms bounded test wait */
+        .batch_lock = PTHREAD_MUTEX_INITIALIZER,
+        .mem_lock = PTHREAD_MUTEX_INITIALIZER,
+        .diag_lock = PTHREAD_MUTEX_INITIALIZER,
+    };
+    rb_init(&dev.batch_buf, 256u);
+
+    /* 1. Delayed completion: busy fence MUST retain all resources until signaled. */
+    reset_mock_destroy_counters(&mock);
+    atomic_store(&mock.fence_wait_timeout, true);
+    IcdSwapchain sc1;
+    init_busy_swapchain(&sc1, &dev, 100u);
+    wsi_destroy_swapchain_resources(&sc1);
+    flush_batch(&dev);
+    assert(dev.retired_wsi_count == 1u);
+    assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+    assert(atomic_load(&mock.seen_free_cmd_bufs) == 0u);
+    assert(atomic_load(&mock.seen_destroy_cmd_pool) == 0u);
+    assert(atomic_load(&mock.seen_destroy_buf) == 0u);
+    assert(atomic_load(&mock.seen_destroy_img) == 0u);
+    pthread_mutex_destroy(&sc1.lock);
+
+    /* Fence still busy on non-blocking poll -> still retained. */
+    wsi_reap_retired_resources(&dev, false);
+    assert(dev.retired_wsi_count == 1u);
+    assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+
+    /* Fence now completes -> reap frees in strict Vulkan valid-usage order. */
+    atomic_store(&mock.fence_wait_timeout, false);
+    wsi_reap_retired_resources(&dev, false);
+    flush_batch(&dev);
+    assert(dev.retired_wsi_count == 0u);
+    assert(atomic_load(&mock.seen_destroy_fence) == 1u);
+    assert(atomic_load(&mock.seen_free_cmd_bufs) == 1u);
+    assert(atomic_load(&mock.seen_destroy_cmd_pool) == 1u);
+    assert(atomic_load(&mock.seen_destroy_buf) == 1u);
+    assert(atomic_load(&mock.seen_destroy_img) == 1u);
+    assert(mock.seen_destroy_order_len >= 5u);
+    assert(mock.seen_destroy_order[0] == OP_DESTROY_FENCE);
+    assert(mock.seen_destroy_order[1] == OP_FREE_COMMAND_BUFFERS);
+    assert(mock.seen_destroy_order[2] == OP_DESTROY_COMMAND_POOL);
+    assert(mock.seen_destroy_order[3] == OP_DESTROY_BUFFER);
+    assert(mock.seen_destroy_order[4] == OP_DESTROY_IMAGE);
+
+    /* 2. Repeated resize x3 with delayed completion -> queue all 3, then reap all 3. */
+    reset_mock_destroy_counters(&mock);
+    atomic_store(&mock.fence_wait_timeout, true);
+    for (uint64_t r = 0u; r < 3u; ++r) {
+        IcdSwapchain sc;
+        init_busy_swapchain(&sc, &dev, 200u + r * 20u);
+        wsi_destroy_swapchain_resources(&sc);
+        pthread_mutex_destroy(&sc.lock);
+    }
+    flush_batch(&dev);
+    assert(dev.retired_wsi_count == 3u);
+    assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+    atomic_store(&mock.fence_wait_timeout, false);
+    wsi_reap_retired_resources(&dev, false);
+    flush_batch(&dev);
+    assert(dev.retired_wsi_count == 0u);
+    assert(atomic_load(&mock.seen_destroy_fence) == 3u);
+    assert(atomic_load(&mock.seen_destroy_img) == 3u);
+
+    /* 3. Exit while retired fence is still busy: bounded wait, no illegal destroy RPCs. */
+    reset_mock_destroy_counters(&mock);
+    atomic_store(&mock.fence_wait_timeout, true);
+    IcdSwapchain sc_exit;
+    init_busy_swapchain(&sc_exit, &dev, 400u);
+    wsi_destroy_swapchain_resources(&sc_exit);
+    pthread_mutex_destroy(&sc_exit.lock);
+    assert(dev.retired_wsi_count == 1u);
+    wsi_teardown_device_retired_wsi(&dev);
+    flush_batch(&dev);
+    assert(dev.retired_wsi_count == 0u);
+    assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+    assert(atomic_load(&mock.seen_free_cmd_bufs) == 0u);
+    assert(atomic_load(&mock.seen_destroy_img) == 0u);
+    assert(!inst.lost);
+
+    /* 4. Windowed perf2 counters: delta only across swapchain 2, direct_sampled=0. */
+    atomic_store(&dev.perf_rpc_count, 500ull);
+    atomic_store(&dev.perf_mem_write_bytes, 100000ull);
+    atomic_store(&dev.perf_mem_read_bytes, 50000ull);
+    IcdSwapchain sc_perf = { .dev = &dev, .comp_present = false };
+    wsi_perf_reset_window(&sc_perf);
+    atomic_fetch_add(&dev.perf_rpc_count, 6ull);
+    atomic_fetch_add(&dev.perf_mem_read_bytes, 4096ull);
+    wsi_record_frame_perf(&sc_perf, NULL, wait_now_ns() - 1000000ull, false);
+    wsi_record_frame_perf(&sc_perf, NULL, wait_now_ns() - 2000000ull, false);
+    int saved_stderr = dup(STDERR_FILENO);
+    int cap_pipe[2];
+    assert(pipe(cap_pipe) == 0);
+    fflush(stderr);
+    assert(dup2(cap_pipe[1], STDERR_FILENO) >= 0);
+    close(cap_pipe[1]);
+    wsi_emit_perf(&sc_perf);
+    fflush(stderr);
+    assert(dup2(saved_stderr, STDERR_FILENO) >= 0);
+    close(saved_stderr);
+    char perf_buf[512];
+    ssize_t pn = read(cap_pipe[0], perf_buf, sizeof(perf_buf) - 1u);
+    close(cap_pipe[0]);
+    assert(pn > 0);
+    perf_buf[pn] = '\0';
+    assert(strstr(perf_buf, "[uml-vk] perf2 win_frames=2 win_rpcs=6 win_bytes=4096 cum_rpcs=506 cum_bytes=154096 direct_sampled=0 ") != NULL);
+    assert(strstr(perf_buf, "qp_n=2 ") != NULL);
+    assert(strstr(perf_buf, "disp_n=0 ") != NULL);
+
+    /* 5. Device-lost during wait: mark lost, skip illegal destroy RPCs, free local memory. */
+    reset_mock_destroy_counters(&mock);
+    atomic_store(&mock.fence_wait_timeout, false);
+    atomic_store(&mock.fence_wait_device_lost, true);
+    IcdSwapchain sc_lost;
+    init_busy_swapchain(&sc_lost, &dev, 600u);
+    wsi_destroy_swapchain_resources(&sc_lost);
+    pthread_mutex_destroy(&sc_lost.lock);
+    assert(inst.lost);
+    assert(dev.retired_wsi_count == 0u);
+    assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+    assert(atomic_load(&mock.seen_free_cmd_bufs) == 0u);
+
+    /* Cleanup any remaining local cmd_buf nodes created by skipped-destroy tests 3 & 5. */
+    while (dev.cmd_bufs) {
+        IcdCmdBuf *cb = dev.cmd_bufs;
+        dev.cmd_bufs = cb->next;
+        rb_free(&cb->stream);
+        free(cb);
+    }
+    rb_free(&dev.batch_buf);
+    pthread_mutex_destroy(&dev.batch_lock);
+    pthread_mutex_destroy(&dev.mem_lock);
+    pthread_mutex_destroy(&dev.diag_lock);
+    close(inst.fd);
+    pthread_mutex_destroy(&inst.lock);
+    mock_host_stop(&mock);
+    puts("PASS test_wsi_fence_busy_lifecycle_and_perf2");
+}
+
 int main(void) {
-    alarm(5);
+    alarm(10);
     assert(wl_api_ensure_loaded());
     int pair[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
@@ -112,6 +314,7 @@ int main(void) {
     close(inst.fd);
     pthread_mutex_destroy(&inst.lock);
     mock_host_stop(&mock);
+    test_wsi_fence_busy_lifecycle_and_perf2();
     puts("PASS test_wayland_wsi");
     return 0;
 }
