@@ -38,7 +38,8 @@ int main(void) {
     IcdInstance inst = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
     assert(icd_connect(&inst));
     IcdDevice dev = {.inst = &inst, .batch_rpc_enabled = true,
-                     .batch_lock = PTHREAD_MUTEX_INITIALIZER, .mem_lock = PTHREAD_MUTEX_INITIALIZER};
+                     .batch_lock = PTHREAD_MUTEX_INITIALIZER, .mem_lock = PTHREAD_MUTEX_INITIALIZER,
+                     .diag_lock = PTHREAD_MUTEX_INITIALIZER};
     IcdQueue queue = {.dev = &dev, .remote_id = 1};
     dev.queues = &queue;
     rb_init(&dev.batch_buf, 256);
@@ -107,6 +108,7 @@ int main(void) {
     pthread_mutex_destroy(&chain.lock);
     pthread_mutex_destroy(&dev.batch_lock);
     pthread_mutex_destroy(&dev.mem_lock);
+    pthread_mutex_destroy(&dev.diag_lock);
     close(inst.fd);
     pthread_mutex_destroy(&inst.lock);
     mock_host_stop(&mock);
