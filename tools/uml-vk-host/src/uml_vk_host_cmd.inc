@@ -138,6 +138,9 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
     RemReader r;
     rr_init(&r, stream, stream_len);
     HostDevFns *df = &hd->fn;
+    uint32_t draws_seen = 0u;
+    HostPipeMeta bound_pipe;
+    memset(&bound_pipe, 0, sizeof(bound_pipe));
     if (out_fail_op) *out_fail_op = 0u;
     if (out_fail_offset) *out_fail_offset = 0u;
 
@@ -191,6 +194,22 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .pClearValues = cv_cnt ? cvs : NULL,
             };
             if (!r.err && df->vkCmdBeginRenderPass) {
+                if (out_stats && hd->trace_sync && out_stats->detail.rp_att_count == 0u) {
+                    HostRpMeta rpm;
+                    HostFbMeta fbm;
+                    if (host_meta_lookup_rp(hd, rp_id, &rpm)) {
+                        out_stats->detail.rp_att_count = rpm.att_count;
+                        out_stats->detail.rp_fmt = rpm.fmt0;
+                        out_stats->detail.rp_load_op = rpm.load_op0;
+                        out_stats->detail.rp_store_op = rpm.store_op0;
+                        out_stats->detail.rp_init_lay = rpm.init_lay0;
+                        out_stats->detail.rp_final_lay = rpm.final_lay0;
+                    }
+                    if (host_meta_lookup_fb(hd, fb_id, &fbm)) {
+                        out_stats->detail.fb_width = fbm.width;
+                        out_stats->detail.fb_height = fbm.height;
+                    }
+                }
                 df->vkCmdBeginRenderPass(cmd, &rpbi, (VkSubpassContents)contents);
             }
             break;
@@ -349,8 +368,12 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
         }
         case CMD_BIND_PIPELINE: {
             uint32_t bp = rr_u32(&r);
+            uint64_t pipe_id = rr_u64(&r);
             uint64_t pipe_raw = 0u;
-            if (!cmd_lookup_handle(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE, &pipe_raw)) return VK_ERROR_UNKNOWN;
+            if (!cmd_lookup_handle(s, hd->id, pipe_id, UML_VK_HT_PIPELINE, &pipe_raw)) return VK_ERROR_UNKNOWN;
+            if (hd->trace_sync && !host_meta_lookup_pipe(hd, pipe_id, &bound_pipe)) {
+                memset(&bound_pipe, 0, sizeof(bound_pipe));
+            }
             if (!r.err && df->vkCmdBindPipeline) {
                 df->vkCmdBindPipeline(cmd, (VkPipelineBindPoint)bp, (VkPipeline)pipe_raw);
             }
@@ -652,14 +675,45 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
         }
         case CMD_DRAW: {
             uint32_t vc = rr_u32(&r), ic = rr_u32(&r), fv = rr_u32(&r), fi = rr_u32(&r);
-            if (!r.err && df->vkCmdDraw) df->vkCmdDraw(cmd, vc, ic, fv, fi);
+            if (out_stats && hd->trace_sync && out_stats->detail.draw_detail_count < 16u) {
+                uint32_t di = out_stats->detail.draw_detail_count++;
+                out_stats->detail.draw_cnt[di] = vc;
+                out_stats->detail.draw_inst[di] = ic;
+                out_stats->detail.draw_vs_hash[di] = bound_pipe.vs_hash;
+                out_stats->detail.draw_fs_hash[di] = bound_pipe.fs_hash;
+                if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
+                if (bound_pipe.depth_test) out_stats->detail.draw_depth_mask |= (1u << di);
+            }
+            bool skip_draw = (hd->diag_max_draws > 0u && draws_seen >= hd->diag_max_draws);
+            draws_seen++;
+            if (skip_draw) {
+                if (out_stats) out_stats->detail.draws_skipped++;
+            } else if (!r.err && df->vkCmdDraw) {
+                df->vkCmdDraw(cmd, vc, ic, fv, fi);
+            }
             break;
         }
         case CMD_DRAW_INDEXED: {
             uint32_t ic = rr_u32(&r), inst = rr_u32(&r), fi = rr_u32(&r);
             int32_t vo = rr_i32(&r);
             uint32_t finst = rr_u32(&r);
-            if (!r.err && df->vkCmdDrawIndexed) df->vkCmdDrawIndexed(cmd, ic, inst, fi, vo, finst);
+            if (out_stats && hd->trace_sync && out_stats->detail.draw_detail_count < 16u) {
+                uint32_t di = out_stats->detail.draw_detail_count++;
+                out_stats->detail.draw_cnt[di] = ic;
+                out_stats->detail.draw_inst[di] = inst;
+                out_stats->detail.draw_vs_hash[di] = bound_pipe.vs_hash;
+                out_stats->detail.draw_fs_hash[di] = bound_pipe.fs_hash;
+                out_stats->detail.draw_indexed_mask |= (1u << di);
+                if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
+                if (bound_pipe.depth_test) out_stats->detail.draw_depth_mask |= (1u << di);
+            }
+            bool skip_draw = (hd->diag_max_draws > 0u && draws_seen >= hd->diag_max_draws);
+            draws_seen++;
+            if (skip_draw) {
+                if (out_stats) out_stats->detail.draws_skipped++;
+            } else if (!r.err && df->vkCmdDrawIndexed) {
+                df->vkCmdDrawIndexed(cmd, ic, inst, fi, vo, finst);
+            }
             break;
         }
         case CMD_DRAW_INDIRECT: {
@@ -1139,6 +1193,23 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 rr_read(&r, &ibs[i].subresourceRange, sizeof(VkImageSubresourceRange));
             }
             if (!r.err && df->vkCmdPipelineBarrier) {
+                if (out_stats && hd->trace_sync && !out_stats->detail.has_bar) {
+                    out_stats->detail.has_bar = 1u;
+                    out_stats->detail.bar_src_stage = src_st;
+                    out_stats->detail.bar_dst_stage = dst_st;
+                    if (ic > 0u) {
+                        out_stats->detail.bar_src_acc = ibs[0].srcAccessMask;
+                        out_stats->detail.bar_dst_acc = ibs[0].dstAccessMask;
+                        out_stats->detail.bar_old_lay = (uint32_t)ibs[0].oldLayout;
+                        out_stats->detail.bar_new_lay = (uint32_t)ibs[0].newLayout;
+                    } else if (bc > 0u) {
+                        out_stats->detail.bar_src_acc = bbs[0].srcAccessMask;
+                        out_stats->detail.bar_dst_acc = bbs[0].dstAccessMask;
+                    } else if (mc > 0u) {
+                        out_stats->detail.bar_src_acc = mbs[0].srcAccessMask;
+                        out_stats->detail.bar_dst_acc = mbs[0].dstAccessMask;
+                    }
+                }
                 df->vkCmdPipelineBarrier(cmd, src_st, dst_st, dep,
                                          mc, mc ? mbs : NULL,
                                          bc, bc ? bbs : NULL,

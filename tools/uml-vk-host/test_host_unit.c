@@ -1540,6 +1540,80 @@ static void test_host_wait_stall_and_cmd_stats(void) {
     printf("PASS test_host_wait_stall_and_cmd_stats\n");
 }
 
+static uint32_t g_mock_draw_calls = 0u;
+static void mock_cmd_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    (void)cb; (void)vc; (void)ic; (void)fv; (void)fi;
+    g_mock_draw_calls++;
+}
+
+static void test_host_diag_push_desc_draw_cap_and_sha256(void) {
+    /* 1. Self binary SHA-256 must produce 64 lowercase hex chars + nonzero size. */
+    char sha[65];
+    uint64_t sz = 0u;
+    CHECK(host_sha256_self_exe(sha, &sz));
+    CHECK(strlen(sha) == 64u && sz > 0u);
+    for (int i = 0; i < 64; ++i) {
+        CHECK((sha[i] >= '0' && sha[i] <= '9') || (sha[i] >= 'a' && sha[i] <= 'f'));
+    }
+
+    /* 2. ORCHESTELLA_VK_DISABLE_PUSH_DESC=1 honestly filters VK_KHR_push_descriptor. */
+    unsetenv("ORCHESTELLA_VK_DISABLE_PUSH_DESC");
+    CHECK(is_supported_host_device_ext("VK_KHR_push_descriptor"));
+    setenv("ORCHESTELLA_VK_DISABLE_PUSH_DESC", "1", 1);
+    CHECK(!is_supported_host_device_ext("VK_KHR_push_descriptor"));
+    unsetenv("ORCHESTELLA_VK_DISABLE_PUSH_DESC");
+    CHECK(is_supported_host_device_ext("VK_KHR_push_descriptor"));
+
+    /* 3. Draw bisection cap skips draws past cap while full mode executes all. */
+    HostSession s;
+    memset(&s, 0, sizeof(s));
+    HostDevice hd;
+    memset(&hd, 0, sizeof(hd));
+    hd.id = 1u;
+    hd.trace_sync = true;
+    hd.fn.vkCmdDraw = mock_cmd_draw;
+    pthread_mutex_init(&hd.diag_lock, NULL);
+
+    RemBuf stream;
+    rb_init(&stream, 256u);
+    for (uint32_t i = 0u; i < 12u; ++i) {
+        rb_u32(&stream, CMD_DRAW);
+        rb_u32(&stream, 4u); rb_u32(&stream, 1u); rb_u32(&stream, 0u); rb_u32(&stream, 0u);
+    }
+
+    HostCmdStats st;
+    memset(&st, 0, sizeof(st));
+    g_mock_draw_calls = 0u;
+    hd.diag_max_draws = 0u;
+    CHECK(host_replay_cmd_stream(&s, &hd, (VkCommandBuffer)0x1, stream.data, stream.len, NULL, NULL, &st) == VK_SUCCESS);
+    CHECK(g_mock_draw_calls == 12u && st.draws == 12u && st.detail.draws_skipped == 0u);
+
+    memset(&st, 0, sizeof(st));
+    g_mock_draw_calls = 0u;
+    hd.diag_max_draws = 5u;
+    CHECK(host_replay_cmd_stream(&s, &hd, (VkCommandBuffer)0x1, stream.data, stream.len, NULL, NULL, &st) == VK_SUCCESS);
+    CHECK(g_mock_draw_calls == 5u && st.draws == 12u && st.detail.draws_skipped == 7u);
+    CHECK(st.detail.draw_detail_count == 12u);
+
+    /* 4. Timeline pair dump reports last_completed and first_incomplete seq cleanly. */
+    host_meta_record_sm(&hd, 10u, 128u, 0x1111ull);
+    host_meta_record_sm(&hd, 11u, 256u, 0x2222ull);
+    host_meta_record_pipe(&hd, 20u, 0x1111ull, 0x2222ull, true, false);
+    host_meta_record_rp(&hd, 30u, 1u, VK_FORMAT_B8G8R8A8_UNORM, 1u, 0u, 0u, 2u);
+    host_meta_record_fb(&hd, 40u, 512u, 384u, 1u);
+    HostRpMeta rpm; HostFbMeta fbm; HostPipeMeta pm;
+    CHECK(host_meta_lookup_rp(&hd, 30u, &rpm) && rpm.fmt0 == VK_FORMAT_B8G8R8A8_UNORM);
+    CHECK(host_meta_lookup_fb(&hd, 40u, &fbm) && fbm.width == 512u && fbm.height == 384u);
+    CHECK(host_meta_lookup_pipe(&hd, 20u, &pm) && pm.vs_hash == 0x1111ull && pm.blend_enable == 1u);
+    (void)host_record_submit(&hd, 1u, 0u, 16u, 1u, VK_SUCCESS, NULL);
+    (void)host_record_submit(&hd, 1u, 0u, 17u, 1u, VK_SUCCESS, &st);
+    host_dump_recent_submits_sig(&hd, "unit_sig", VK_TIMEOUT, 17u, 16u);
+
+    rb_free(&stream);
+    pthread_mutex_destroy(&hd.diag_lock);
+    printf("PASS test_host_diag_push_desc_draw_cap_and_sha256\n");
+}
+
 int main(void) {
     test_quota_basic_and_boundaries();
     test_quota_overflow_single_count_handles_and_clamp();
@@ -1549,6 +1623,7 @@ int main(void) {
     test_probe_classification();
     test_spirv_pack_fragment_inputs();
     test_host_wait_stall_and_cmd_stats();
+    test_host_diag_push_desc_draw_cap_and_sha256();
     test_concurrent_icd_connections();
     test_host_batch_rpc_dispatch();
     test_host_composite_table_and_retire_state_machine();
