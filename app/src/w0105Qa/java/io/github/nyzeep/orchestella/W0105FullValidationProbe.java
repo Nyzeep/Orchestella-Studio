@@ -1756,10 +1756,18 @@ public final class W0105FullValidationProbe extends Instrumentation {
         field.click();
         W0204UiDriver.requireNode(ui.device,
                 By.clazz("android.widget.EditText").text(previous).focused(true), 10_000L);
-        sendKeySync(new KeyEvent(0, 0, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A, 0,
-                KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON));
-        sendKeySync(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A));
-        sendStringSync(value);
+        // Some input methods consume Ctrl+A. Erase the known ASCII default
+        // from the end, allowing each edit to reach the platform channel.
+        ui.device.waitForIdle(1_000L);
+        sendKeyDownUpSync(KeyEvent.KEYCODE_MOVE_END);
+        for (int i = 0; i < previous.length(); i++) {
+            sendKeyDownUpSync(KeyEvent.KEYCODE_DEL);
+            SystemClock.sleep(120L);
+        }
+        for (int i = 0; i < value.length(); i++) {
+            sendStringSync(value.substring(i, i + 1));
+            SystemClock.sleep(120L);
+        }
         W0204UiDriver.requireNode(ui.device,
                 By.clazz("android.widget.EditText").text(value), 10_000L);
         if (getUiAutomation().getWindows().stream().anyMatch(window ->
