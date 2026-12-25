@@ -11,6 +11,7 @@
 #define FRAME_MAGIC 0x4f435331u  // OCS1
 #define TOOL_COMMAND 0x4f435431u // OCT1: caller can service bounded tool requests
 #define APP_REQUEST 0x4f434131u  // OCA1
+#define CLI_REQUEST 0x4f434331u  // OCC1: bounded upstream elf-cli-v1 invocation
 #define FILE_REQUEST 0x4f434631u // OCF1
 #define BINARY_REQUEST 0x4f434231u // OCB1
 #define TRANSFER_REQUEST 0x4f435831u // OCX1
@@ -348,6 +349,55 @@ static int is_app(const char *cmd) {
     return 0;
 }
 
+// Closed allowlist matching UpstreamCliApp (zero GOT/DT_RELA relocations).
+static int is_cli_app(const char *cmd) {
+    return equal(cmd, "lua54") || equal(cmd, "minigzip") || equal(cmd, "md2html");
+}
+
+static int broker_cli_app(int n, char **args, const char *input, int piped) {
+    if (!tool_channel) return -EPERM;
+    if (n < 1 || n - 1 > 16) return -EINVAL;
+    if (input) {
+        char path[PATH_CAP];
+        int rc = normalize(input, path);
+        if (rc) return rc;
+        if (!writable(path)) return -EPERM;
+        rc = read_named(path);
+        if (rc) return rc;
+    } else if (!piped) {
+        used = 0;
+    }
+    char argv_buf[COMMAND_CAP];
+    unsigned argv_len = 0;
+    unsigned argc = (unsigned)(n - 1);
+    for (int i = 1; i < n; ++i) {
+        unsigned alen = length(args[i]);
+        if (alen > 512 || alen + 1 > sizeof(argv_buf) - argv_len) return -EINVAL;
+        for (unsigned j = 0; j <= alen; ++j) argv_buf[argv_len++] = args[i][j];
+    }
+    const char *name = args[0];
+    unsigned id = length(name);
+    uint32_t header[] = {
+        __builtin_bswap32(CLI_REQUEST),
+        __builtin_bswap32(id),
+        __builtin_bswap32(argc),
+        __builtin_bswap32(argv_len),
+        __builtin_bswap32(used),
+    };
+    uint32_t reply[2];
+    if (sys(flock, root_fd, LOCK_UN, 0, 0) ||
+        write_all(1, (const char *)header, sizeof header) ||
+        write_all(1, name, id) ||
+        write_all(1, argv_buf, argv_len) ||
+        write_all(1, output, used) ||
+        !read_all((char *)reply, sizeof reply)) finish(1);
+    unsigned status = __builtin_bswap32(reply[0]);
+    used = __builtin_bswap32(reply[1]);
+    if (status > 255 || used > sizeof output || !read_all(output, used) ||
+        sys(flock, root_fd, LOCK_SH, 0, 0)) finish(1);
+    return (int)status;
+}
+
 static int broker_app(int n, char **args, const char *input, int piped) {
     if (!tool_channel) return -EPERM;
     const char *name = args[0], *argument = "";
@@ -391,6 +441,7 @@ static int broker_app(int n, char **args, const char *input, int piped) {
 static int broker_builtin(int n, char **args, const char *input, int piped) {
     const char *cmd = args[0];
     if (is_app(cmd)) return broker_app(n, args, input, piped);
+    if (is_cli_app(cmd)) return broker_cli_app(n, args, input, piped);
     if (equal(cmd, "lua")) return run_lua(n, args, input, piped);
     if (equal(cmd, "wc")) {
         if (!piped && !input) {
@@ -667,7 +718,7 @@ static int stage(struct Pipeline *p, int i) {
     char **args = p->args + p->start[i];
     int n = p->start[i + 1] - p->start[i];
     const char *cmd = args[0], *input = i ? NULL : p->input;
-    if (equal(cmd, "lua") || equal(cmd, "wc") || is_app(cmd)) {
+    if (equal(cmd, "lua") || equal(cmd, "wc") || is_app(cmd) || is_cli_app(cmd)) {
         if (equal(cmd, "wc") && i && i + 1 != p->stages) return -EINVAL;
         return workspace(i ? OP_PIPE : input ? OP_INPUT : OP_BUILTIN, n, args, input);
     }
@@ -690,10 +741,20 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
     int app = 0;
     for (int i = 0; i < p->stages; ++i) {
         const char *cmd = p->args[p->start[i]];
-        if (is_app(cmd)) {
+        if (is_app(cmd) || is_cli_app(cmd)) {
             app = 1;
-            if (p->append || (equal(cmd, "gzip") && i + 1 == p->stages && !p->redirect))
-                return -EINVAL;
+            if (p->append) return -EINVAL;
+            if (equal(cmd, "gzip") && i + 1 == p->stages && !p->redirect) return -EINVAL;
+            if (equal(cmd, "minigzip") && i + 1 == p->stages && !p->redirect) {
+                int text_flag = 0;
+                for (int k = p->start[i] + 1; k < p->start[i + 1]; ++k) {
+                    if (equal(p->args[k], "-d") || equal(p->args[k], "-h") || equal(p->args[k], "-V")) {
+                        text_flag = 1;
+                        break;
+                    }
+                }
+                if (!text_flag) return -EINVAL;
+            }
         }
         if (script && (equal(cmd, "bench") || equal(cmd, "isolation") || equal(cmd, "writehex")))
             return -EINVAL;
@@ -707,7 +768,7 @@ static int execute_pipeline(struct Pipeline *p, struct Script *script) {
             rc = run_script(p->start[1], p->args, &app);
             if (!rc && app && p->append) return -EINVAL;
         } else {
-            if (equal(cmd, "wc") || equal(cmd, "lua") || is_app(cmd)) {
+            if (equal(cmd, "wc") || equal(cmd, "lua") || is_app(cmd) || is_cli_app(cmd)) {
                 rc = within_deadline();
                 if (rc) return rc;
             }

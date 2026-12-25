@@ -16,7 +16,9 @@ internal data class CompatCheckEntry(
     val dependencies: List<String>,
     val dependencyStatus: CheckPhaseStatus,
     val executionStatus: CheckPhaseStatus,
+    val outputStatus: CheckPhaseStatus,
     val interactiveStatus: CheckPhaseStatus,
+    val reapStatus: CheckPhaseStatus,
     val roundtripCompressStatus: CheckPhaseStatus = CheckPhaseStatus.NOT_APPLICABLE,
     val roundtripDecompressStatus: CheckPhaseStatus = CheckPhaseStatus.NOT_APPLICABLE,
     val passed: Boolean,
@@ -24,7 +26,8 @@ internal data class CompatCheckEntry(
 ) {
     fun formatTextLine(): String =
         "$command [$kind] · $statusText · dep=${dependencyStatus.wire} exec=${executionStatus.wire} " +
-            "interactive=${interactiveStatus.wire} · ${dependencies.joinToString(" + ")}"
+            "out=${outputStatus.wire} interactive=${interactiveStatus.wire} reap=${reapStatus.wire} · " +
+            dependencies.joinToString(" + ")
 }
 
 internal data class CompatCheckReport(val entries: List<CompatCheckEntry>) {
@@ -33,11 +36,13 @@ internal data class CompatCheckReport(val entries: List<CompatCheckEntry>) {
     fun formatText(): String {
         val depPassed = entries.count { it.dependencyStatus == CheckPhaseStatus.PASS }
         val execPassed = entries.count { it.executionStatus == CheckPhaseStatus.PASS }
+        val outPassed = entries.count { it.outputStatus == CheckPhaseStatus.PASS }
+        val reapPassed = entries.count { it.reapStatus == CheckPhaseStatus.PASS }
         val interactivePending = entries.count { it.interactiveStatus == CheckPhaseStatus.PENDING_RUNTIME }
         val failed = entries.count { !it.passed }
         return buildString {
-            appendLine("ARM64 Linux · manifest/v1、16KB 对齐、PT_INTERP、动态库、seccomp 与输出")
-            appendLine("摘要: 总计 ${entries.size} · 失败 $failed · 依赖通过 $depPassed · 执行通过 $execPassed · 待交互验收 $interactivePending")
+            appendLine("ARM64 Linux · manifest/v1、16KB 对齐、PT_INTERP、动态库、seccomp、输出与回收")
+            appendLine("摘要: 总计 ${entries.size} · 失败 $failed · 依赖通过 $depPassed · 执行通过 $execPassed · 输出通过 $outPassed · 回收通过 $reapPassed · 待交互验收 $interactivePending")
             for (entry in entries) appendLine(entry.formatTextLine())
         }.trimEnd()
     }
@@ -47,6 +52,8 @@ internal data class CompatCheckReport(val entries: List<CompatCheckEntry>) {
         val failed = entries.size - passed
         val depPassed = entries.count { it.dependencyStatus == CheckPhaseStatus.PASS }
         val execPassed = entries.count { it.executionStatus == CheckPhaseStatus.PASS }
+        val outPassed = entries.count { it.outputStatus == CheckPhaseStatus.PASS }
+        val reapPassed = entries.count { it.reapStatus == CheckPhaseStatus.PASS }
         val interactivePending = entries.count { it.interactiveStatus == CheckPhaseStatus.PENDING_RUNTIME }
         append("{\"schema\":\"orchestella.compat.check/v1\",\"exit_code\":").append(exitCode)
         append(",\"summary\":{\"total\":").append(entries.size)
@@ -54,6 +61,8 @@ internal data class CompatCheckReport(val entries: List<CompatCheckEntry>) {
         append(",\"failed\":").append(failed)
         append(",\"dependency_passed\":").append(depPassed)
         append(",\"execution_passed\":").append(execPassed)
+        append(",\"output_passed\":").append(outPassed)
+        append(",\"reap_passed\":").append(reapPassed)
         append(",\"interactive_pending\":").append(interactivePending)
         append("},\"entries\":[")
         entries.forEachIndexed { index, e ->
@@ -65,7 +74,9 @@ internal data class CompatCheckReport(val entries: List<CompatCheckEntry>) {
             append(",\"status\":").append(jsonString(e.statusText))
             append(",\"dependency\":").append(jsonString(e.dependencyStatus.wire))
             append(",\"execution\":").append(jsonString(e.executionStatus.wire))
+            append(",\"output\":").append(jsonString(e.outputStatus.wire))
             append(",\"interactive\":").append(jsonString(e.interactiveStatus.wire))
+            append(",\"reap\":").append(jsonString(e.reapStatus.wire))
             append(",\"roundtrip_compress\":").append(jsonString(e.roundtripCompressStatus.wire))
             append(",\"roundtrip_decompress\":").append(jsonString(e.roundtripDecompressStatus.wire))
             append(",\"dependencies\":[")
@@ -87,11 +98,20 @@ internal object CompatCheckEvaluator {
         responseExitCode: Int,
         responseMessage: String,
         outputMatched: Boolean,
+        childReaped: Boolean = true,
     ): CompatCheckEntry {
-        val ok = responseExitCode == 0 && outputMatched
+        val execOk = responseExitCode == 0
+        val outStatus = when {
+            !execOk -> CheckPhaseStatus.NOT_RUN
+            outputMatched -> CheckPhaseStatus.PASS
+            else -> CheckPhaseStatus.FAIL
+        }
+        val reapStatus = if (childReaped) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL
+        val ok = execOk && outputMatched && childReaped
         val status = when {
-            responseExitCode != 0 -> "运行失败($responseExitCode): ${responseMessage.ifEmpty { "无输出" }}"
+            !execOk -> "运行失败($responseExitCode): ${responseMessage.ifEmpty { "无输出" }}"
             !outputMatched -> "结果不符"
+            !childReaped -> "回收失败（子进程未退出）"
             else -> "通过"
         }
         return CompatCheckEntry(
@@ -100,8 +120,10 @@ internal object CompatCheckEvaluator {
             kind = LinuxAppKind.FRAMED_V1.wireName,
             dependencies = dependencies,
             dependencyStatus = CheckPhaseStatus.PASS,
-            executionStatus = if (ok) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL,
+            executionStatus = if (execOk) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL,
+            outputStatus = outStatus,
             interactiveStatus = CheckPhaseStatus.NOT_APPLICABLE,
+            reapStatus = reapStatus,
             passed = ok,
             statusText = status,
         )
@@ -119,11 +141,13 @@ internal object CompatCheckEvaluator {
         dependencies = emptyList(),
         dependencyStatus = CheckPhaseStatus.FAIL,
         executionStatus = CheckPhaseStatus.NOT_RUN,
+        outputStatus = CheckPhaseStatus.NOT_RUN,
         interactiveStatus = if (kind == LinuxAppKind.WAYLAND_CLIENT_V1) {
             CheckPhaseStatus.PENDING_RUNTIME
         } else {
             CheckPhaseStatus.NOT_APPLICABLE
         },
+        reapStatus = CheckPhaseStatus.NOT_RUN,
         passed = false,
         statusText = "依赖校验失败: $message",
     )
@@ -142,6 +166,7 @@ internal object CompatCheckEvaluator {
         compressValidGzip: Boolean = false,
         decompressCode: Int? = null,
         decompressMatched: Boolean = false,
+        allReaped: Boolean = true,
     ): CompatCheckEntry {
         val depOk = ldCheckCode == 0
         val compressStatus = when {
@@ -158,7 +183,27 @@ internal object CompatCheckEvaluator {
         }
         val roundtripOk = !roundtripRequired ||
             (compressStatus == CheckPhaseStatus.PASS && decompressStatus == CheckPhaseStatus.PASS)
-        val ok = depOk && runCode == 0 && runMatched && deniedOk && roundtripOk
+        val execStatus = when {
+            !depOk -> CheckPhaseStatus.NOT_RUN
+            runCode != 0 -> CheckPhaseStatus.FAIL
+            runMatched && !deniedOk -> CheckPhaseStatus.FAIL
+            roundtripRequired && runMatched && deniedOk && compressCode != 0 -> CheckPhaseStatus.FAIL
+            roundtripRequired && compressStatus == CheckPhaseStatus.PASS && decompressCode != 0 -> CheckPhaseStatus.FAIL
+            else -> CheckPhaseStatus.PASS
+        }
+        val outputStatus = when {
+            !depOk || runCode != 0 -> CheckPhaseStatus.NOT_RUN
+            !runMatched -> CheckPhaseStatus.FAIL
+            !deniedOk -> CheckPhaseStatus.PASS
+            !roundtripRequired -> CheckPhaseStatus.PASS
+            compressCode != 0 -> CheckPhaseStatus.NOT_RUN
+            !compressValidGzip -> CheckPhaseStatus.FAIL
+            decompressCode != 0 -> CheckPhaseStatus.NOT_RUN
+            !decompressMatched -> CheckPhaseStatus.FAIL
+            else -> CheckPhaseStatus.PASS
+        }
+        val reapStatus = if (allReaped) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL
+        val ok = depOk && runCode == 0 && runMatched && deniedOk && roundtripOk && allReaped
         val status = when {
             !depOk -> "加载器自检失败($ldCheckCode)"
             runCode != 0 -> "运行失败($runCode): ${runMessage.ifEmpty { "无输出" }}"
@@ -168,12 +213,8 @@ internal object CompatCheckEvaluator {
             roundtripRequired && !compressValidGzip -> "往返压缩输出非有效 gzip"
             roundtripRequired && decompressCode != 0 -> "往返解压失败(${decompressCode ?: -1})"
             roundtripRequired && !decompressMatched -> "往返解压结果不符"
+            !allReaped -> "子进程回收失败"
             else -> "通过 (PT_INTERP + seccomp)"
-        }
-        val execStatus = when {
-            !depOk -> CheckPhaseStatus.NOT_RUN
-            runCode == 0 && runMatched && deniedOk && roundtripOk -> CheckPhaseStatus.PASS
-            else -> CheckPhaseStatus.FAIL
         }
         return CompatCheckEntry(
             id = id,
@@ -182,7 +223,9 @@ internal object CompatCheckEvaluator {
             dependencies = dependencies,
             dependencyStatus = if (depOk) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL,
             executionStatus = execStatus,
+            outputStatus = outputStatus,
             interactiveStatus = CheckPhaseStatus.NOT_APPLICABLE,
+            reapStatus = reapStatus,
             roundtripCompressStatus = compressStatus,
             roundtripDecompressStatus = decompressStatus,
             passed = ok,
@@ -195,8 +238,15 @@ internal object CompatCheckEvaluator {
         command: String,
         dependencies: List<String>,
         ldCheckCode: Int,
+        childReaped: Boolean = true,
     ): CompatCheckEntry {
         val depOk = ldCheckCode == 0
+        val ok = depOk && childReaped
+        val status = when {
+            !depOk -> "加载器自检失败($ldCheckCode)"
+            !childReaped -> "加载器自检子进程回收失败"
+            else -> "依赖与加载器通过（运行时需启动 $command 验收交互）"
+        }
         return CompatCheckEntry(
             id = id,
             command = command,
@@ -204,13 +254,11 @@ internal object CompatCheckEvaluator {
             dependencies = dependencies,
             dependencyStatus = if (depOk) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL,
             executionStatus = CheckPhaseStatus.NOT_RUN,
+            outputStatus = CheckPhaseStatus.NOT_RUN,
             interactiveStatus = CheckPhaseStatus.PENDING_RUNTIME,
-            passed = depOk,
-            statusText = if (depOk) {
-                "依赖与加载器通过（运行时需启动 $command 验收交互）"
-            } else {
-                "加载器自检失败($ldCheckCode)"
-            },
+            reapStatus = if (childReaped) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL,
+            passed = ok,
+            statusText = status,
         )
     }
 }
