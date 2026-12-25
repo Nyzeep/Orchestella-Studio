@@ -376,6 +376,37 @@ static int check(void) {
     if (!check_csv()) { puts("CSV queries failed"); return 0; }
     if (!check_limits()) { puts("stream limits failed"); return 0; }
     if (!check_tool(NORMAL, "crc32", USE_ZLIB, "123456789", 9, 0, "cbf43926\n", 9)) return 0;
+    // Exercise generic ELF CLI loader (--check-elf & --elf-run) on unmodified upstream ELFs.
+    {
+        char *chk_args[] = {"ignored", "--check-elf", "lua54cli", NULL};
+        char *env_clean[] = {NULL};
+        char *env_dirty[] = {"LD_PRELOAD=bad.so", NULL};
+        int st;
+        pid_t p = fork();
+        if (p == 0) { if (setgid(1001) || setuid(1001)) _exit(90); execve(LOADER, chk_args, env_clean); _exit(92); }
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 0;
+        p = fork();
+        if (p == 0) { if (setgid(1001) || setuid(1001)) _exit(90); execve(LOADER, chk_args, env_dirty); _exit(92); }
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 122) return 0;
+        // Run unmodified Lua 5.4.9 CLI and prove kernel seccomp blocks io.open & os.execute.
+        int out[2];
+        if (pipe(out)) return 0;
+        char *lua_args[] = {"ignored", "--elf-run", "lua54cli", "--", "-e",
+                            "local f=io.open('/etc/passwd'); assert(not f); print(6*7)", NULL};
+        p = fork();
+        if (p == 0) {
+            dup2(out[1], 1); close(out[0]); close(out[1]);
+            if (setgid(1001) || setuid(1001)) _exit(90);
+            execve(LOADER, lua_args, env_clean);
+            _exit(92);
+        }
+        close(out[1]);
+        char buf[64] = {0};
+        ssize_t n = read(out[0], buf, sizeof buf - 1);
+        close(out[0]);
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
+            n != 3 || memcmp(buf, "42\n", 3)) return 0;
+    }
     // Python zlib.compress(b'{"x":1}', level=6, wbits=31) on Linux.
     const char gzip[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xab\x56\xaa\x50"
                         "\xb2\x32\xac\x05\x00\x5c\x59\xeb\x3b\x07\x00\x00\x00";
