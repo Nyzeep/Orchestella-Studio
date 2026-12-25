@@ -268,18 +268,23 @@ def require_lifecycle(receipt: dict, lock: dict) -> None:
                 raise ValueError(f"Unexpected cache ownership for {operation}")
 
     expected = dict(RUN_TOKEN=token, W0207_RC="0", DOWNLOAD_USER="alpm", SIGNATURE_POLICY=POLICY, SUDO_PRESENT="0",
-                    SYSTEM_CONFIG_UNCHANGED="1", PACKAGE_SIGNATURE_VERIFIED="1", PENDING_UPGRADES="0",
+                    PACKAGE_SIGNATURE_VERIFIED="1", PENDING_UPGRADES="0",
                     PERSIST_SHA256=hashlib.sha256(f"orchestella w0207 arch {token}\n".encode()).hexdigest())
+    if upgraded.get("MIRRORLIST_REFRESH") == "signed_comments":
+        expected.update(SYSTEM_CONFIG_UNCHANGED="0", MIRRORLIST_REFRESH="signed_comments",
+                        MIRRORLIST_SHA256="f6b8e8a22e6cb5008fe86455c3ae24b2965f210162819dfc663dcf42c5433344")
+    else:
+        expected.update(SYSTEM_CONFIG_UNCHANGED="1", MIRRORLIST_REFRESH="unchanged")
     if count(upgraded, "INSTANCE_UID") < 1000:
         raise ValueError("Unexpected guest UID")
     for key in ("INSTANCE_UID", "SYSTEMD_VERSION", "GUEST_KERNEL", "PACMAN_VERSION", "PACKAGE_VERSION",
                 "SIGNED_PLAN_COUNT", "MACHINE_ID_SHA256", "PACKAGE_SET_SHA256", "PLAN_SHA256",
-                "SYNC_DB_SHA256", "SYNC_CORE_DB_SHA256", "TREE_SHA256"):
+                "SYNC_DB_SHA256", "SYNC_CORE_DB_SHA256", "TREE_SHA256", "MIRRORLIST_SHA256"):
         value = upgraded.get(key)
         if (not isinstance(value, str) or not value.strip() or value == "absent"
                 or (key.endswith("_SHA256") and not HEX.fullmatch(value))):
             raise ValueError(f"Missing Arch guest state: {key}")
-        expected[key] = value
+        expected.setdefault(key, value)
     if upgraded["PACKAGE_SET_SHA256"] == upgraded["BEFORE_MANIFEST_SHA256"]:
         raise ValueError("Guest package set unchanged")
     boots = set()

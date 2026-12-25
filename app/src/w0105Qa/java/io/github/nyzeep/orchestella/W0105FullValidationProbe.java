@@ -2725,7 +2725,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
             "RUN_TOKEN", "MACHINE_ID_SHA256", "GUEST_KERNEL", "SYSTEMD_VERSION", "INSTANCE_UID", "SUDO_PRESENT",
             "DOWNLOAD_USER", "SIGNATURE_POLICY", "PACKAGE_VERSION", "PACMAN_VERSION", "PERSIST_SHA256",
             "TREE_SHA256", "PACKAGE_SET_SHA256", "PLAN_SHA256", "SIGNED_PLAN_COUNT", "SYNC_CORE_DB_SHA256",
-            "SYNC_DB_SHA256", "PACKAGE_SIGNATURE_VERIFIED", "PENDING_UPGRADES", "SYSTEM_CONFIG_UNCHANGED");
+            "SYNC_DB_SHA256", "PACKAGE_SIGNATURE_VERIFIED", "PENDING_UPGRADES", "SYSTEM_CONFIG_UNCHANGED",
+            "MIRRORLIST_SHA256", "MIRRORLIST_REFRESH");
 
     private static final String W0208_PROBE_DIR = "/var/tmp/orchestella-w0208";
     private static final String W0208_EVIDENCE_DIR = "w0208-evidence";
@@ -6768,7 +6769,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
             }
         });
         try {
-            String full = command + "\nprintf '\\n%s%s\\n' '" + halfA + "' '" + halfB + "'\n";
+            // A package hook can flush the TTY input queue. Keep the trailer
+            // in the same parsed command as this long-running transaction.
+            String separator = "__W0207_PACKAGES__".equals(sentinel) ? "; " : "\n";
+            String full = command + separator + "printf '\\n%s%s\\n' '" + halfA + "' '" + halfB + "'\n";
             live.sendBytes(full.getBytes(StandardCharsets.UTF_8));
             if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) {
                 synchronized (captured) {

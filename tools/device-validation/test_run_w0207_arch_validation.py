@@ -237,6 +237,7 @@ class ArchEvidenceTest(unittest.TestCase):
                             package_cache=dict(mode="offline", sha256="3" * 64, sync_db_sha256="4" * 64))
         self.state = dict(RUN_TOKEN=token, W0207_RC="0", DOWNLOAD_USER="alpm", SIGNATURE_POLICY=validation.POLICY,
                           SUDO_PRESENT="0", PACKAGE_SIGNATURE_VERIFIED="1", SYSTEM_CONFIG_UNCHANGED="1",
+                          MIRRORLIST_REFRESH="unchanged", MIRRORLIST_SHA256="9" * 64,
                           PENDING_UPGRADES="0", INSTANCE_UID="1000", SYSTEMD_VERSION="261", GUEST_KERNEL="uml",
                           PACKAGE_VERSION="2.1-1", PACMAN_VERSION="7.1", SIGNED_PLAN_COUNT="5",
                           MACHINE_ID_SHA256="5" * 64, PACKAGE_SET_SHA256="6" * 64, PLAN_SHA256="7" * 64,
@@ -286,6 +287,17 @@ class ArchEvidenceTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validation.require_lifecycle(self.receipt | {"lifecycle": self.life | {key: value}}, self.lock)
 
+    def test_signed_comment_refresh_requires_one_known_file_and_stable_configuration(self):
+        for stage in ("packages", "seedless_reboot", "saf_seedless_restore"):
+            self.life[stage].update(SYSTEM_CONFIG_UNCHANGED="0", MIRRORLIST_REFRESH="signed_comments",
+                                    MIRRORLIST_SHA256="f6b8e8a22e6cb5008fe86455c3ae24b2965f210162819dfc663dcf42c5433344")
+        validation.require_lifecycle(self.receipt, self.lock)
+        self.reject_changes("seedless_reboot", MIRRORLIST_SHA256="f" * 64, MIRRORLIST_REFRESH="unchanged")
+        for stage in ("packages", "seedless_reboot", "saf_seedless_restore"):
+            self.life[stage]["MIRRORLIST_SHA256"] = "f" * 64
+        with self.assertRaises(ValueError):
+            validation.require_lifecycle(self.receipt, self.lock)
+
     def test_no_partial_upgrade_sandbox_bypass_or_unbound_cache(self):
         self.reject_changes("kernel", LANDLOCK_ABI="0", SECCOMP_DENY_ERRNO="0", W0207_RC="1")
         self.reject_changes("packages", UPGRADE_COUNT="0", SIGNED_PLAN_COUNT="3", PACMAN_INSTALL_UPGRADE_ATTEMPTS="2",
@@ -318,6 +330,16 @@ class ArchShellTest(unittest.TestCase):
     def shell(self, command, interpreter="sh"):
         return subprocess.run([interpreter, "-c", self.functions + "\nprobe_dir=$PWD\n" + command], cwd=self.root,
                               text=True, capture_output=True, timeout=5)
+
+    def test_mirror_change_does_not_accept_other_comments_or_active_servers(self):
+        (self.root / "old").write_text("Server = https://example.invalid\n")
+        (self.root / "plan").write_text("pacman-mirrorlist=20261124-2\n")
+        for new, ok in (("Server = https://example.invalid\n", True),
+                        ("Server = https://other.invalid\n", False),
+                        ("# unrecognized\nServer = https://example.invalid\n", False)):
+            (self.root / "new").write_text(new)
+            result = self.shell("check_mirrorlist old new")
+            self.assertEqual(ok, result.returncode == 0, result.stderr)
 
     def test_policy_checks_global_and_per_repo_settings(self):
         # Bash allows a shell function with the same hyphenated name as the real pacman-conf.
