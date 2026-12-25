@@ -18,7 +18,7 @@ enum OrchestellaMode {
 static int orchestella_mode;
 
 static int orchestella_env_allowed(const char *entry);
-static void orchestella_check_dso(const char *name, const char *rpath_orig, size_t dyn_mask);
+static void orchestella_check_dso(const char *rpath_orig, size_t dyn_mask);
 static void orchestella_check_interp(const void *phdr, size_t phnum, size_t phent, const void *base);
 static void orchestella_pre_entry(size_t entry, char **sp_after_argc);
 
@@ -52,17 +52,29 @@ static int orchestella_env_allowed(const char *entry)
     return 0;
 }
 
-static void orchestella_check_dso(const char *name, const char *rpath_orig, size_t dyn_mask)
+static void __attribute__((noreturn)) orchestella_fail_isolation(void)
 {
-    if (name && (strchr(name, '/') || strstr(name, "..")))
-        _exit(ISOLATION_FAILURE);
+    register long x8 __asm__("x8") = 94; /* __NR_exit_group on aarch64 */
+    register long x0 __asm__("x0") = 122; /* ISOLATION_FAILURE */
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    for (;;) {}
+}
+
+// Called from decode_dyn(), including on ldso itself BEFORE reloc_all().
+// Must never invoke PLT/GOT library functions (strchr/strstr/_exit).
+// Raw DT_NEEDED traversal ('/' and "..") is rejected in load_library().
+static void orchestella_check_dso(const char *rpath_orig, size_t dyn_mask)
+{
     if (dyn_mask & (1UL << DT_TEXTREL))
-        _exit(ISOLATION_FAILURE);
+        orchestella_fail_isolation();
     if (rpath_orig) {
         // Legacy framed tools forbid RPATH/RUNPATH entirely.
         // Generic ELF modes allow only literal "$ORIGIN" mapped to sys_path.
-        if (orchestella_mode == MODE_FRAMED || strcmp(rpath_orig, "$ORIGIN"))
-            _exit(ISOLATION_FAILURE);
+        if (orchestella_mode == MODE_FRAMED ||
+            rpath_orig[0] != '$' || rpath_orig[1] != 'O' || rpath_orig[2] != 'R' ||
+            rpath_orig[3] != 'I' || rpath_orig[4] != 'G' || rpath_orig[5] != 'I' ||
+            rpath_orig[6] != 'N' || rpath_orig[7] != '\0')
+            orchestella_fail_isolation();
     }
 }
 
@@ -77,6 +89,7 @@ static void orchestella_check_interp(const void *phdr_ptr, size_t phnum, size_t 
                 _exit(ISOLATION_FAILURE);
         } else if (seg->p_type == PT_INTERP) {
             if (orchestella_mode == MODE_FRAMED) _exit(ISOLATION_FAILURE);
+            if (seg->p_filesz != sizeof(ORCHESTELLA_MUSL_INTERP)) _exit(ISOLATION_FAILURE);
             const char *interp = (const char *)base + seg->p_vaddr;
             if (strcmp(interp, ORCHESTELLA_MUSL_INTERP)) _exit(ISOLATION_FAILURE);
             has_interp = 1;
