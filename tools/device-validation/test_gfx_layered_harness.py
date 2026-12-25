@@ -556,12 +556,15 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertEqual(live.status, "pass")
         self.assertTrue(live.raw_probe_lines)
         replayed = harness.parse_layer_log(
-            "L1", json.dumps(harness.asdict(live)), require_hw=True, min_frames=300, run_id="l1_rt_1",
+            "L1", json.dumps(harness.asdict(live), indent=2),
+            host_text=host_log, require_hw=True, min_frames=300, run_id="l1_rt_1",
         )
         self.assertEqual(replayed.status, "pass")
         self.assertEqual(replayed.run_id, "l1_rt_1")
+        self.assertEqual(replayed.device_kind, "integrated")
         self.assertEqual(replayed.frames_verified, 300)
         self.assertEqual(replayed.elapsed_ms, 12345)
+        self.assertEqual(replayed.host_binary_sha256, fake_sha)
 
     # --- Perf windowing ---
     def test_perf_legacy_cumulative_not_divided_and_direct_unsampled_is_none(self):
