@@ -599,4 +599,44 @@ void main() {
       expect(host.calls, hasLength(3));
     },
   );
+
+  testWidgets(
+    'status guidance maps auth-unverified, port-conflict, port-in-use, and service-not-active honestly',
+    (tester) async {
+      final host = _Host()..attach(tester);
+      host.responses.addAll([
+        {
+          'state': 'failed',
+          'reason': 'auth-unverified',
+          'actions': ['STATUS'],
+        },
+        {
+          'state': 'failed',
+          'reason': 'port-conflict',
+          'actions': ['STATUS'],
+        },
+        {
+          'state': 'failed',
+          'reason': 'port-in-use',
+          'actions': ['STATUS'],
+        },
+        {
+          'state': 'failed',
+          'reason': 'service-not-active',
+          'actions': ['STATUS'],
+        },
+      ]);
+      await _mount(tester);
+      expect(find.textContaining('认证配置未通过检查'), findsOneWidget);
+
+      await _tap(tester, 'guest_feature_STATUS');
+      expect(find.textContaining('监听端口已被占用'), findsOneWidget);
+
+      await _tap(tester, 'guest_feature_STATUS');
+      expect(find.textContaining('监听端口已被占用'), findsOneWidget);
+
+      await _tap(tester, 'guest_feature_STATUS');
+      expect(find.textContaining('服务已停止，请重新启动'), findsOneWidget);
+    },
+  );
 }
