@@ -371,6 +371,25 @@ class NestedDesktopTest(unittest.TestCase):
         self.assertIn(history, captured.getvalue())
         self.assertNotIn("private", captured.getvalue())
 
+    def test_r13_diagnostic_and_perf_receipts_are_allowlisted_and_sanitized(self):
+        samples = [
+            "[uml-vk] last_ok seq=12 kind=legacy sig=12 cmds=2",
+            "[uml-vk] first_fail op=queue_present stage=wayland seq=13 vr=-4",
+            "[uml-vk] qdetail seq=12 kind=sync2 tl=1 wait=11 sig=12 same=1 cmds=1 vr=0",
+            "[uml-vk] sync seq=13 ok=12 fail_vr=-4 op=queue_present",
+            "[uml-vk] wsi img=0 w=800 h=600 acq=0 wl_busy=1 gpu_busy=1 direct=0 readback=5 vr=-4",
+            "[uml-vk] perf frames=300 direct=0 readback=300 copies=300 rpcs=600 bytes=1048576 p50=1200 p95=2400 max=4800 flat=1 same=0 resizes=2",
+        ]
+        for line in samples:
+            self.assertTrue(session.RECEIPT.fullmatch(line), line)
+            self.assertFalse(session.RECEIPT.fullmatch(line + " extra_private"), line)
+        fault = session.Future()
+        captured = io.StringIO()
+        with patch.object(sys, "stdout", captured):
+            session.monitor(io.BytesIO((samples[1] + "\n").encode()), [], fault=fault)
+        self.assertEqual(fault.result(), "Vulkan device lost (VK_ERROR_DEVICE_LOST)")
+        self.assertIn(samples[1], captured.getvalue())
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "private glibc search path")
     def test_readback_is_scoped_to_the_selected_niri_binary(self):
         with tempfile.TemporaryDirectory() as temp:
