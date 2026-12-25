@@ -27,8 +27,30 @@ class LocalEditorReentryTest {
         assertTrue(LocalEditorReadiness.guidance(installed, true).contains("切换组件 → code-server"))
         assertTrue(LocalEditorReadiness.guidance(missing, true).contains("尚未安装"))
         assertTrue(LocalEditorReadiness.guidance(missing, true).contains("切换组件 → code-server"))
+        val authUnverified = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"failed","reason":"auth-unverified"}""")
+        assertFalse(LocalEditorReadiness.ready(authUnverified))
+        assertTrue(LocalEditorReadiness.guidance(authUnverified, true).contains("认证配置未通过"))
+        assertTrue(LocalEditorReadiness.guidance(authUnverified, false).contains("不支持原生编辑器转发"))
+        assertFalse(LocalEditorReadiness.guidance(authUnverified, false).contains("「功能」"))
+
+        val serviceNotActive = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"failed","reason":"service-not-active"}""")
+        assertFalse(LocalEditorReadiness.ready(serviceNotActive))
+        assertTrue(LocalEditorReadiness.guidance(serviceNotActive, true).contains("服务尚未运行"))
+        assertTrue(LocalEditorReadiness.guidance(serviceNotActive, false).contains("不支持原生编辑器转发"))
+
+        val portConflict = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"failed","reason":"port-conflict"}""")
+        assertFalse(LocalEditorReadiness.ready(portConflict))
+        assertTrue(LocalEditorReadiness.guidance(portConflict, true).contains("端口已被占用"))
+        assertTrue(LocalEditorReadiness.guidance(portConflict, false).contains("不支持原生编辑器转发"))
+        assertFalse(LocalEditorReadiness.guidance(portConflict, false).contains("「功能」"))
+
         val portInUse = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"failed","reason":"port-in-use"}""")
         assertTrue(LocalEditorReadiness.guidance(portInUse, true).contains("端口已被占用"))
+
+        val ready = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"ready","installed":true,"generation":"${"a".repeat(32)}","health":"authenticated-http","authenticationConfigured":true,"exposed":true}""")
+        assertTrue(LocalEditorReadiness.ready(ready))
+        assertTrue(LocalEditorReadiness.guidance(ready, true).contains("已通过认证检查"))
+        assertTrue(LocalEditorReadiness.guidance(ready, false).contains("不支持原生编辑器转发"))
         assertTrue(LocalEditorReadiness.guidance(installed, false).contains("不支持原生编辑器转发"))
         assertFalse(LocalEditorReadiness.guidance(installed, false).contains("「功能」"))
     }

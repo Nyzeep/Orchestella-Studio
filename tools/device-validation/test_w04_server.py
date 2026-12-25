@@ -280,3 +280,13 @@ class ServiceReceiptTest(unittest.TestCase):
     def test_malformed_result_fails_closed(self):
         for bad in (None, [], {"stop": None}, dict(self.phases, service=None)):
             self.assertFalse(valid_receipt(bad, True, False, False))
+
+    def test_resolve_adb_refuses_legacy_windows_stub(self):
+        import run_w04_server
+        with patch.object(run_w04_server.os, "name", "nt"), patch.dict(run_w04_server.os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "Legacy Windows adb.exe"):
+                run_w04_server.resolve_adb(r"C:\WINDOWS\adb.exe")
+            self.assertEqual(
+                r"C:\Sdk\platform-tools\adb.exe",
+                run_w04_server.resolve_adb(r"C:\Sdk\platform-tools\adb.exe"),
+            )

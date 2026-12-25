@@ -776,7 +776,7 @@ class _InstanceListCard extends StatelessWidget {
                 ),
               ),
               Text(
-                '${instance.cpuCores} vCPU  ·  ${(instance.ramMb / 1024).toStringAsFixed(1)}\u00A0GB  ·  ${instance.diskGb}\u00A0GB',
+                '${instance.cpuCores} vCPU  ·  ${(instance.ramMb / 1024).toStringAsFixed(1)}\u00A0GiB  ·  ${instance.diskGb}\u00A0GiB',
                 style: Theme.of(context).textTheme.bodySmall?.copyWith(
                   color: ink(theme.textDim),
                   fontFeatures: const [FontFeature.tabularFigures()],
