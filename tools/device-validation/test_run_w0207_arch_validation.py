@@ -246,6 +246,8 @@ class ArchEvidenceTest(unittest.TestCase):
         snapshot = self.lock["rootfs_inspection"]
         self.packages = dict(self.state, BOOT_ID_SHA256="a" * 64, CACHE_MODE="offline", CACHE_SHA256="3" * 64,
                              UPGRADE_COUNT="4", PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
+                             UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="1", BACKUP_READY="1",
+                             VERIFIED_PACKAGES="5",
                              BEFORE_MANIFEST_SHA256=snapshot["installed_package_manifest_sha256"],
                              PACMAN_BEFORE=snapshot["package_versions"]["pacman"])
         for op in ("SYNC", "DOWNLOAD", "INSTALL_UPGRADE", "INSTALL"):
@@ -298,13 +300,46 @@ class ArchEvidenceTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validation.require_lifecycle(self.receipt, self.lock)
 
+    def test_online_and_offline_verdicts_are_distinct(self):
+        self.assertEqual(validation.expected_verdict_for_mode("https"), "PASS_4K_ARCH_ONLINE")
+        self.assertEqual(validation.expected_verdict_for_mode("packages"), "PASS_4K_ARCH_HYBRID_CACHE")
+        self.assertEqual(validation.expected_verdict_for_mode("offline"), "PASS_4K_ARCH_OFFLINE_CACHE")
+        with self.assertRaises(ValueError):
+            validation.expected_verdict_for_mode("http")
+        # Online mode must not accept a local package cache digest.
+        online_receipt = self.receipt | {"package_cache": {"mode": "https", "sha256": "3" * 64}}
+        online_life = self.life | {"packages": self.packages | {"CACHE_MODE": "https", "CACHE_SHA256": "3" * 64}}
+        with self.assertRaises(ValueError):
+            validation.require_lifecycle(online_receipt | {"lifecycle": online_life}, self.lock)
+        # Offline mode must not accept signed_comments_online.
+        self.life["packages"]["MIRRORLIST_REFRESH"] = "signed_comments_online"
+        with self.assertRaises(ValueError):
+            validation.require_lifecycle(self.receipt, self.lock)
+        self.life["packages"]["MIRRORLIST_REFRESH"] = "unchanged"
+        # Clean online mode accepts signed_comments_online with sha256="none".
+        online_receipt = self.receipt | {"package_cache": {"mode": "https", "sha256": "none"}}
+        online_life = self.life | {
+            "packages": self.packages | {
+                "CACHE_MODE": "https", "CACHE_SHA256": "none",
+                "SYSTEM_CONFIG_UNCHANGED": "0", "MIRRORLIST_REFRESH": "signed_comments_online",
+            },
+            "seedless_reboot": self.life["seedless_reboot"] | {
+                "SYSTEM_CONFIG_UNCHANGED": "0", "MIRRORLIST_REFRESH": "signed_comments_online",
+            },
+            "saf_seedless_restore": self.life["saf_seedless_restore"] | {
+                "SYSTEM_CONFIG_UNCHANGED": "0", "MIRRORLIST_REFRESH": "signed_comments_online",
+            },
+        }
+        validation.require_lifecycle(online_receipt | {"lifecycle": online_life}, self.lock)
+
     def test_no_partial_upgrade_sandbox_bypass_or_unbound_cache(self):
         self.reject_changes("kernel", LANDLOCK_ABI="0", SECCOMP_DENY_ERRNO="0", W0207_RC="1")
         self.reject_changes("packages", UPGRADE_COUNT="0", SIGNED_PLAN_COUNT="3", PACMAN_INSTALL_UPGRADE_ATTEMPTS="2",
                             PACMAN_INSTALL_UPGRADE_RC_1="124", PACMAN_DOWNLOAD_SECCOMP_COUNT="0",
                             PACMAN_DOWNLOAD_CACHE_ROOT_OWNED="4", PACMAN_INSTALL_LANDLOCK_COUNT=None,
                             PACMAN_INSTALL_CACHE_ROOT_OWNED=None, PACMAN_DOWNLOAD_TEMP_OWNER="root",
-                            PACMAN_CACHE_OWNER="alpm",
+                            PACMAN_CACHE_OWNER="alpm", UPGRADE_FINAL_STAGE="DOWNLOAD", INSTALL_STARTED="0",
+                            BACKUP_READY="0", VERIFIED_PACKAGES="4",
                             CACHE_SHA256="0" * 64, SYNC_DB_SHA256="f" * 64, BEFORE_MANIFEST_SHA256=None,
                             SIGNATURE_POLICY="Optional", PACKAGE_SIGNATURE_VERIFIED=True, PENDING_UPGRADES="1")
 
@@ -353,14 +388,44 @@ pacman-conf() {
         SigLevel) echo 'PackageRequired PackageTrustedOnly DatabaseOptional DatabaseTrustedOnly' ;;
         --repo-list) printf '%s\\n' core extra alarm aur ;;
         '--repo extra SigLevel') echo "$override" ;;
+        '--repo '*' Server') printf '%s\\n' "${server:-https://ca.us.mirror.archlinuxarm.org/aarch64/core}" ;;
     esac
 }
 """
         for option, override, ok in (("", "", True), ("DisableSandboxSyscalls", "", False),
                                      ("IgnorePkg = linux", "", False), ("XferCommand = custom", "", False),
                                      ("", "PackageOptional", False)):
-            result = self.shell(query + f"option='{option}'; override='{override}'; check_policy /etc/pacman.conf", "bash")
+            result = self.shell(query + f"mode=https; config=/tmp/test.conf; option='{option}'; override='{override}'; check_policy /etc/pacman.conf", "bash")
             self.assertEqual(ok, result.returncode == 0, result.stderr)
+        # Verify vetted HTTPS allowlist vs HTTP / broken-TLS mirror.archlinuxarm.org.
+        for server, ok in (
+            ("https://ca.us.mirror.archlinuxarm.org/aarch64/core", True),
+            ("https://fl.us.mirror.archlinuxarm.org/aarch64/core", True),
+            ("https://de3.mirror.archlinuxarm.org/aarch64/core", True),
+            ("http://mirror.archlinuxarm.org/aarch64/core", False),
+            ("https://mirror.archlinuxarm.org/aarch64/core", False),
+            ("file:///run/w0207-cache/core", False),
+        ):
+            repo_query = query.replace("https://ca.us.mirror.archlinuxarm.org/aarch64/core", server)
+            repo_query = repo_query.replace("--repo '*' Server", "--repo core Server")
+            # Emit matching repo path for every repo in the loop.
+            dyn_query = """
+id() { echo 970; }
+pacman-conf() {
+    shift 2
+    case "$*" in
+        '') echo "" ;;
+        DownloadUser) echo alpm ;;
+        SigLevel) echo 'PackageRequired PackageTrustedOnly DatabaseOptional DatabaseTrustedOnly' ;;
+        --repo-list) printf '%s\\n' core extra alarm aur ;;
+        '--repo '*' SigLevel') echo "" ;;
+        '--repo '*' Server') r="$2"; printf '%s/%s\\n' "$base_url" "$r" ;;
+    esac
+}
+"""
+            base = server.rsplit("/", 1)[0]
+            result = self.shell(dyn_query + f"mode=https; config=/tmp/test.conf; base_url='{base}'; check_policy /tmp/test.conf", "bash")
+            self.assertEqual(ok, result.returncode == 0, f"{server}: {result.stderr}")
 
     def test_repeat_or_unrelated_guest_cannot_start_upgrade(self):
         wrong_target = self.shell('uname() { echo other; }; run_token=' + 'a' * 32 + '; check_target')
