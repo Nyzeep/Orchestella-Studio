@@ -113,6 +113,82 @@ class TrialTest(unittest.TestCase):
         self.assertFalse(verified(standalone))
         self.assertTrue(runner.check_output(standalone, self.ubuntu, self.nonce, 2, True))
 
+    def test_parse_timing_splits_boot_probe_sync_and_shutdown(self):
+        chimera = prepare.profiles()["chimera"]
+        line = ("OE_TRIAL_TIMING id=chimera init=dinit mode=native pass=1 "
+                "start_ms=4200 tools_ms=4550 disk_ms=4610 sync_ms=4750")
+        parsed = runner.parse_timing("boot\r\n" + line + "\r\n", chimera, 1, False, 76.891)
+        self.assertEqual(parsed, {
+            "start_ms": 4200,
+            "tools_ms": 4550,
+            "disk_ms": 4610,
+            "sync_ms": 4750,
+            "userspace_check_ms": 350,
+            "persistence_ms": 60,
+            "sync_wait_ms": 140,
+            "estimated_shutdown_s": 72.141,
+        })
+        # Reject duplicate, mismatched mode/pass, negative or non-monotonic timestamps.
+        self.assertIsNone(runner.parse_timing(line + "\n" + line, chimera, 1, False, 76.891))
+        self.assertIsNone(runner.parse_timing(line, chimera, 2, False, 76.891))
+        self.assertIsNone(runner.parse_timing(line, chimera, 1, True, 76.891))
+        self.assertIsNone(runner.parse_timing(
+            line.replace("start_ms=4200", "start_ms=-1"), chimera, 1, False, 76.891))
+        self.assertIsNone(runner.parse_timing(
+            line.replace("disk_ms=4610", "disk_ms=4500"), chimera, 1, False, 76.891))
+        # Do not fabricate 0.0 when host elapsed time is shorter than guest monotonic sync_ms.
+        self.assertIsNone(runner.parse_timing(line, chimera, 1, False, 2.0)["estimated_shutdown_s"])
+        # Missing timing line stays backward-compatible (returns None).
+        self.assertIsNone(runner.parse_timing("OE_TRIAL_RESULT ...", chimera, 1, False, 10.0))
+
+    def test_extract_diagnostics_and_boot_carries_timing(self):
+        chimera = prepare.profiles()["chimera"]
+        output = (
+            "stage-2-init: line 114: /dev/fd/63: No such file or directory\n"
+            "sysctl: cannot stat /proc/sys/kernel/kexec_load_disabled: No such file\n"
+            "sysctl: cannot stat /proc/sys/kernel/yama/ptrace_scope: No such file\n"
+            "sysctl: cannot stat /proc/sys/kernel/perf_event_paranoid: No such file\n"
+            "dinit: service chrony timed out\n"
+            "OE_TRIAL_START id=chimera init=dinit pass=1\n"
+            f"OE_TRIAL_RESULT id=chimera init=dinit mode=native pass=1 tools=1 disk=1 nonce={self.nonce}\n"
+            "OE_TRIAL_TIMING id=chimera init=dinit mode=native pass=1 "
+            "start_ms=100 tools_ms=200 disk_ms=250 sync_ms=300\n"
+        )
+        self.assertEqual(runner.extract_diagnostics(output), [
+            "missing_dev_fd",
+            "missing_kexec_sysctl",
+            "missing_yama_sysctl",
+            "missing_perf_sysctl",
+            "service_timed_out",
+            "stage2_init",
+        ])
+        phone = runner.Phone("adb", "w04")
+        with patch.object(phone, "idle"), patch.object(phone, "private", return_value=output):
+            obs = phone.boot("/qa/", chimera, self.nonce, 1, False)
+        self.assertTrue(obs["passed"])
+        self.assertEqual(obs["timing"]["userspace_check_ms"], 100)
+        self.assertEqual(obs["timing"]["persistence_ms"], 50)
+        self.assertEqual(obs["timing"]["sync_wait_ms"], 50)
+        self.assertIn("missing_dev_fd", obs["diagnostics"])
+        self.assertIn("service_timed_out", obs["diagnostics"])
+
+    def test_nixos_commands_validates_store_init_closure_path(self):
+        root = self.path / "nixos"
+        (root / "sbin").mkdir(parents=True)
+        store_init = "/nix/store/" + ("a" * 32) + "-nixos-system-nixos-lxc-26.11/init"
+        try:
+            (root / "sbin/init").symlink_to(store_init)
+        except OSError:
+            self.skipTest("no permission to create a test symlink")
+        search, release = prepare.commands(root, "nixos")
+        base = store_init.rsplit("/", 1)[0]
+        self.assertEqual(search, base + "/sw/bin:/run/current-system/sw/bin:/bin")
+        self.assertEqual(release, base + "/etc/os-release")
+        (root / "sbin/init").unlink()
+        (root / "sbin/init").symlink_to("/bin/sh")
+        with self.assertRaises(ValueError):
+            prepare.commands(root, "nixos")
+
 
 if __name__ == "__main__":
     unittest.main()
