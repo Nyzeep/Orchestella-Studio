@@ -428,6 +428,23 @@ bool render(int x, int y, Word *output) {
 }
 } // namespace
 
+namespace wlhost {
+// Accept Android PackageManager nativeLibraryDir files (system:system 0755)
+// while rejecting symlinks, group/world write bits, self-owned writable copies,
+// and any path writable by the current process.
+bool validLoaderPath(const char *path) {
+    if (!path || path[0] != '/' || strlen(path) >= 512) return false;
+    const char *leaf = strrchr(path, '/');
+    if (!leaf || strcmp(leaf, "/liborchestella_musl.so")) return false;
+    struct stat st{};
+    if (lstat(path, &st) || !S_ISREG(st.st_mode)) return false;
+    if (st.st_mode & 0022) return false;
+    if (st.st_uid == geteuid() && (st.st_mode & 0200)) return false;
+    if (access(path, W_OK) == 0 || access(path, R_OK | X_OK) != 0) return false;
+    return true;
+}
+} // namespace wlhost
+
 #ifdef __ANDROID__
 namespace wlhost {
 #ifndef F_GET_SEALS
@@ -649,15 +666,6 @@ pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 HostSession *gSession = nullptr;
 Word gNextToken = 1;
 
-bool validLoaderPath(const char *path) {
-    if (!path || path[0] != '/' || strlen(path) >= 512) return false;
-    const char *leaf = strrchr(path, '/');
-    if (!leaf || strcmp(leaf, "/liborchestella_musl.so")) return false;
-    struct stat st{};
-    if (lstat(path, &st) || !S_ISREG(st.st_mode) || (st.st_mode & 0222)) return false;
-    return true;
-}
-
 } // namespace wlhost
 
 extern "C" JNIEXPORT jintArray JNICALL
@@ -798,4 +806,5 @@ Java_io_github_nyzeep_orchestella_compat_CompatWayland_closeClientNative(
 #else
 extern "C" bool render_sample(int x, int y, Word *output) { return render(x, y, output); }
 extern "C" bool run_sample_client(int fd) { return Client(fd).run(); }
+extern "C" bool validate_loader_path(const char *path) { return wlhost::validLoaderPath(path); }
 #endif

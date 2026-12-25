@@ -308,8 +308,13 @@ class CompatDynamicElfTest(unittest.TestCase):
         src = (Path(__file__).resolve().parents[2] / "app/src/debug/cpp/compat_seccomp.c").read_text(encoding="utf-8")
         broker = src.split("int restrict_broker(void)", 1)[1].split("int check_worker(void)", 1)[0]
         self.assertNotIn("ACCEPT(prlimit64)", broker)
+        self.assertNotIn("ACCEPT(readv)", broker)
         self.assertIn("sys(prlimit64, 1, COMPAT_RLIMIT_CORE, 0, 0) != -EPERM", src)
         self.assertIn("sys(prlimit64, 0, COMPAT_RLIMIT_AS, 0, 0) != -EPERM", src)
+        elf_cli = src.split("int restrict_elf_cli(void)", 1)[1].split("int restrict_wayland_client(void)", 1)[0]
+        self.assertIn("ONLY(readv, 0)", elf_cli)
+        self.assertNotIn("ACCEPT(readv)", elf_cli)
+        self.assertIn("sys(readv, 3, 0, 0, 0) != -EPERM", elf_cli)
         wl = src.split("int restrict_wayland_client(void)", 1)[1]
         self.assertIn("set_rlimit_cap(COMPAT_RLIMIT_FSIZE, 2ULL * 1024 * 1024)", wl)
         self.assertNotIn("set_rlimit_cap(COMPAT_RLIMIT_FSIZE, 0)", wl)
