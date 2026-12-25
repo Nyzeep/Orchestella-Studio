@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -35,6 +37,58 @@ REPOS = ("core", "extra", "alarm", "aur")
 HEX = re.compile(r"[0-9a-f]{64}")
 PACKAGE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._+:-]*\.pkg\.tar\.(?:xz|gz|zst)(?:\.sig)?")
 POLICY = "PackageRequired,PackageTrustedOnly,DatabaseOptional,DatabaseTrustedOnly"
+VETTED_HTTPS_MIRRORS = (
+    "https://ca.us.mirror.archlinuxarm.org/aarch64",
+    "https://fl.us.mirror.archlinuxarm.org/aarch64",
+    "https://de3.mirror.archlinuxarm.org/aarch64",
+)
+MODE_VERDICTS = {
+    "https": "PASS_4K_ARCH_ONLINE",
+    "packages": "PASS_4K_ARCH_HYBRID_CACHE",
+    "offline": "PASS_4K_ARCH_OFFLINE_CACHE",
+}
+
+
+def expected_verdict_for_mode(mode: str) -> str:
+    if mode not in MODE_VERDICTS:
+        raise ValueError(f"Unknown Arch package cache mode: {mode}")
+    return MODE_VERDICTS[mode]
+
+
+def probe_online_mirrors(timeout: int = 12) -> list[dict]:
+    """Metadata-only HTTPS HEAD check against vetted Arch Linux ARM mirrors."""
+    results = []
+    for base in VETTED_HTTPS_MIRRORS:
+        repo_results = {}
+        ok = True
+        for repo in REPOS:
+            url = f"{base}/{repo}/{repo}.db"
+            req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Orchestella-Arch-Probe/1.0"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    repo_results[repo] = {
+                        "status": resp.status,
+                        "content_length": resp.headers.get("Content-Length"),
+                        "last_modified": resp.headers.get("Last-Modified"),
+                    }
+                    if resp.status != 200:
+                        ok = False
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                repo_results[repo] = {"error": type(exc).__name__}
+                ok = False
+        results.append({"mirror": base, "ok": ok, "repos": repo_results})
+    return results
+
+
+def verify_cold_backup_rollback(before_digest: str, restored_digest: str, user_marker_before: str, user_marker_after: str) -> dict:
+    """Confirm a host-side cold backup rollback restored exact volume bytes and user files."""
+    if not HEX.fullmatch(before_digest) or not HEX.fullmatch(restored_digest):
+        raise ValueError("Invalid SHA-256 digest for cold backup rollback check")
+    if before_digest != restored_digest:
+        raise ValueError("Restored cold backup volume digest mismatch")
+    if not HEX.fullmatch(user_marker_before) or user_marker_before != user_marker_after:
+        raise ValueError("User file marker changed after cold backup rollback")
+    return {"rollback_verified": True, "volume_sha256": restored_digest, "user_marker_sha256": user_marker_after}
 
 
 def require_physical_4k_arm64(profile: dict) -> None:
@@ -249,12 +303,17 @@ def require_lifecycle(receipt: dict, lock: dict) -> None:
     upgraded = lifecycle.get("packages")
     expect(upgraded, CACHE_MODE=cache["mode"], CACHE_SHA256=cache["sha256"],
            PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
+           UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="1", BACKUP_READY="1",
            BEFORE_MANIFEST_SHA256=lock["rootfs_inspection"]["installed_package_manifest_sha256"],
            PACMAN_BEFORE=lock["rootfs_inspection"]["package_versions"]["pacman"])
     if cache["mode"] == "offline":
         expect(upgraded, SYNC_DB_SHA256=cache["sync_db_sha256"])
+    elif cache["mode"] == "https" and cache["sha256"] != "none":
+        raise ValueError("Online HTTPS mode must not bind a local package cache")
     if count(upgraded, "UPGRADE_COUNT") > count(upgraded, "SIGNED_PLAN_COUNT"):
         raise ValueError("Too few signed packages in the upgrade plan")
+    if count(upgraded, "VERIFIED_PACKAGES") < count(upgraded, "SIGNED_PLAN_COUNT"):
+        raise ValueError("Not all planned packages were pre-verified before install")
     for operation, limit in (("SYNC", 3), ("DOWNLOAD", 3), ("INSTALL_UPGRADE", 1), ("INSTALL", 1)):
         prefix = "PACMAN_" + operation
         attempts = count(upgraded, prefix + "_ATTEMPTS")
@@ -270,9 +329,14 @@ def require_lifecycle(receipt: dict, lock: dict) -> None:
     expected = dict(RUN_TOKEN=token, W0207_RC="0", DOWNLOAD_USER="alpm", SIGNATURE_POLICY=POLICY, SUDO_PRESENT="0",
                     PACKAGE_SIGNATURE_VERIFIED="1", PENDING_UPGRADES="0",
                     PERSIST_SHA256=hashlib.sha256(f"orchestella w0207 arch {token}\n".encode()).hexdigest())
-    if upgraded.get("MIRRORLIST_REFRESH") == "signed_comments":
+    refresh_mode = upgraded.get("MIRRORLIST_REFRESH")
+    if refresh_mode == "signed_comments":
         expected.update(SYSTEM_CONFIG_UNCHANGED="0", MIRRORLIST_REFRESH="signed_comments",
                         MIRRORLIST_SHA256="f6b8e8a22e6cb5008fe86455c3ae24b2965f210162819dfc663dcf42c5433344")
+    elif refresh_mode == "signed_comments_online":
+        if cache["mode"] != "https":
+            raise ValueError("Online comment refresh mode is only valid for HTTPS upgrades")
+        expected.update(SYSTEM_CONFIG_UNCHANGED="0", MIRRORLIST_REFRESH="signed_comments_online")
     else:
         expected.update(SYSTEM_CONFIG_UNCHANGED="1", MIRRORLIST_REFRESH="unchanged")
     if count(upgraded, "INSTANCE_UID") < 1000:
@@ -446,14 +510,17 @@ def run(args: argparse.Namespace) -> int:
         if receipt["residual_process_count"]:
             raise ValueError("UML processes remain after validation")
         require_lifecycle(receipt, lock)
-        receipt["verdict"] = "PASS_4K_ARCH"
+        verdict = expected_verdict_for_mode(cache_info["mode"])
+        receipt["verdict"] = verdict
+        receipt["online_verified"] = cache_info["mode"] == "https"
     except (OSError, ValueError, qa.QaGuardError, subprocess.SubprocessError, SystemExit) as exc:
         receipt["verdict"] = "FAIL"
+        receipt["online_verified"] = False
         receipt["error"] = previous.sanitize_text(str(exc), max_len=900)
     finally:
         provenance.atomic_write_json(report, receipt)
     print(receipt["verdict"])
-    return 0 if receipt["verdict"] == "PASS_4K_ARCH" else 1
+    return 0 if receipt["verdict"] in MODE_VERDICTS.values() else 1
 
 
 def main() -> int:
@@ -467,13 +534,21 @@ def main() -> int:
     parser.add_argument("--skip-install", action="store_true", help="require the exact verified APK pair already installed")
     parser.add_argument("--manual-create", action="store_true", help="configure a new instance by hand up to the deployment dialog")
     parser.add_argument("--prepare-w04-console", action="store_true", help="generate three manual W04 inputs only")
+    parser.add_argument("--check-mirrors-only", action="store_true", help="metadata-only HTTPS HEAD check for Arch ARM mirrors")
     parser.add_argument("--package-cache", type=Path, help="external official package cache, organized as REPO/FILENAME")
     parser.add_argument("--sync-db-sha256", nargs=4, metavar=("CORE", "EXTRA", "ALARM", "AUR"),
                         help="offline only: independent official HTTPS SHA-256 values for REPO/REPO.db")
     for argument in ("arch-tar", "sandbox-probe", "evidence-dir"):
-        parser.add_argument("--" + argument, type=Path, required=True)
+        parser.add_argument("--" + argument, type=Path, required=False)
     try:
-        return run(parser.parse_args())
+        args = parser.parse_args()
+        if args.check_mirrors_only:
+            results = probe_online_mirrors()
+            print(json.dumps(results, indent=2))
+            return 0 if any(item["ok"] for item in results) else 1
+        if not args.arch_tar or not args.sandbox_probe or not args.evidence_dir:
+            raise ValueError("Missing required arguments: --arch-tar, --sandbox-probe, --evidence-dir")
+        return run(args)
     except (OSError, ValueError, qa.QaGuardError, subprocess.SubprocessError) as exc:
         print(previous.sanitize_text(str(exc), max_len=300), file=sys.stderr)
         return 1
