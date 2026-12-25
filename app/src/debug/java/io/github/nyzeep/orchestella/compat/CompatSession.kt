@@ -170,85 +170,126 @@ class CompatSession(context: Context) : Closeable {
                 CompatAppManifest.formatInfo(target))
         }
         val directory = CompatLaunchPolicy.shell(app)?.parentFile
-            ?: return result(122, "无法确认随包应用的安装目录。")
-        if (line == "apps --check") {
-            var failed = false
-            val checks = mutableListOf<String>()
+            ?: return if (line == "apps --check --json") {
+                result(122, "{\"schema\":\"orchestella.compat.check/v1\",\"exit_code\":122,\"error\":\"无法确认随包应用的安装目录\"}")
+            } else {
+                result(122, "无法确认随包应用的安装目录。")
+            }
+        if (line == "apps --check" || line == "apps --check --json") {
+            val jsonMode = line.endsWith("--json")
+            val entries = mutableListOf<CompatCheckEntry>()
             for (tool in LinuxApp.entries) {
                 if (closed.get()) throw IOException("Session closed")
                 val install = try {
                     CompatLinuxImages.inspect(directory, tool)
                 } catch (error: IOException) {
-                    failed = true
-                    checks.add("${tool.command} [framed-v1] · ${error.message}")
+                    entries.add(CompatCheckEvaluator.evaluateDependencyFailure(
+                        id = tool.command,
+                        command = tool.command,
+                        kind = LinuxAppKind.FRAMED_V1,
+                        message = error.message ?: "依赖不可用",
+                    ))
                     continue
                 }
                 val (sample, expected) = tool.probe()
                 val response = runTool(install.loader, tool, sample)
-                val matched = response.exitCode == 0 && response.data.contentEquals(expected)
-                val status = when {
-                    response.exitCode != 0 -> response.text().output
-                    !matched -> "结果不符"
-                    else -> "通过"
-                }
-                if (!matched) failed = true
-                checks.add("${tool.command} [framed-v1] · $status · ${install.dependencies.joinToString(" + ")}")
+                entries.add(CompatCheckEvaluator.evaluateFramed(
+                    id = tool.command,
+                    command = tool.command,
+                    dependencies = install.dependencies,
+                    responseExitCode = response.exitCode,
+                    responseMessage = response.text().output,
+                    outputMatched = response.data.contentEquals(expected),
+                ))
             }
             for (cli in UpstreamCliApp.entries) {
                 if (closed.get()) throw IOException("Session closed")
                 val install = try {
                     CompatLinuxImages.inspect(directory, cli)
                 } catch (error: IOException) {
-                    failed = true
-                    checks.add("${cli.command} [elf-cli-v1] · ${error.message}")
+                    entries.add(CompatCheckEvaluator.evaluateDependencyFailure(
+                        id = cli.manifestId,
+                        command = cli.command,
+                        kind = LinuxAppKind.ELF_CLI_V1,
+                        message = error.message ?: "依赖不可用",
+                    ))
                     continue
                 }
                 val ldCheck = runLoaderCheck(install.loader, cli.manifestId)
                 val (args, input, expected) = cli.probe()
-                val run = runCliTool(install.loader, cli.manifestId, args, input)
+                val run = if (ldCheck.exitCode == 0) {
+                    runCliTool(install.loader, cli.manifestId, args, input)
+                } else {
+                    CompatProtocol.Reply(-1, ByteArray(0), 0, cwd)
+                }
                 val (denyArgs, denyExpected) = cli.securityDenialProbe()
-                val deny = runCliTool(install.loader, cli.manifestId, denyArgs, ByteArray(0))
-                val deniedOk = if (cli == UpstreamCliApp.LUA54) {
+                val deny = if (ldCheck.exitCode == 0 && run.exitCode == 0 && run.data.contentEquals(expected)) {
+                    runCliTool(install.loader, cli.manifestId, denyArgs, ByteArray(0))
+                } else {
+                    null
+                }
+                val deniedOk = if (deny == null) false else if (cli == UpstreamCliApp.LUA54) {
                     deny.exitCode == 0 && deny.data.contentEquals(denyExpected.toByteArray())
                 } else {
                     deny.exitCode != 0
                 }
-                val ok = ldCheck.exitCode == 0 && run.exitCode == 0 &&
-                    run.data.contentEquals(expected) && deniedOk &&
-                    if (cli == UpstreamCliApp.MINIGZIP) {
-                        val enc = runCliTool(install.loader, cli.manifestId, emptyList(), expected)
-                        val dec = if (enc.exitCode == 0 && enc.data.size >= 2 &&
-                            enc.data[0] == 0x1f.toByte() && enc.data[1] == 0x8b.toByte()
-                        ) runCliTool(install.loader, cli.manifestId, listOf("-d"), enc.data) else null
-                        dec != null && dec.exitCode == 0 && dec.data.contentEquals(expected)
-                    } else true
-                if (!ok) failed = true
-                val status = when {
-                    ldCheck.exitCode != 0 -> "加载器自检失败(${ldCheck.exitCode})"
-                    run.exitCode != 0 -> "运行失败(${run.exitCode}): ${run.text().output}"
-                    !run.data.contentEquals(expected) -> "结果不符"
-                    !deniedOk -> "seccomp 拒绝校验失败"
-                    else -> "通过 (PT_INTERP + seccomp)"
+                val roundtripRequired = cli == UpstreamCliApp.MINIGZIP
+                var compressCode: Int? = null
+                var compressValidGzip = false
+                var decompressCode: Int? = null
+                var decompressMatched = false
+                if (roundtripRequired && ldCheck.exitCode == 0 && run.exitCode == 0 &&
+                    run.data.contentEquals(expected) && deniedOk
+                ) {
+                    val enc = runCliTool(install.loader, cli.manifestId, emptyList(), expected)
+                    compressCode = enc.exitCode
+                    compressValidGzip = enc.exitCode == 0 && enc.data.size >= 2 &&
+                        enc.data[0] == 0x1f.toByte() && enc.data[1] == 0x8b.toByte()
+                    if (compressValidGzip) {
+                        val dec = runCliTool(install.loader, cli.manifestId, listOf("-d"), enc.data)
+                        decompressCode = dec.exitCode
+                        decompressMatched = dec.exitCode == 0 && dec.data.contentEquals(expected)
+                    }
                 }
-                checks.add("${cli.command} [elf-cli-v1] · $status · ${install.dependencies.joinToString(" + ")}")
+                entries.add(CompatCheckEvaluator.evaluateCli(
+                    id = cli.manifestId,
+                    command = cli.command,
+                    dependencies = install.dependencies,
+                    ldCheckCode = ldCheck.exitCode,
+                    runCode = run.exitCode,
+                    runMessage = run.text().output,
+                    runMatched = run.data.contentEquals(expected),
+                    deniedOk = deniedOk,
+                    roundtripRequired = roundtripRequired,
+                    compressCode = compressCode,
+                    compressValidGzip = compressValidGzip,
+                    decompressCode = decompressCode,
+                    decompressMatched = decompressMatched,
+                ))
             }
             for (wl in CompatAppManifest.wlEntries) {
                 if (closed.get()) throw IOException("Session closed")
                 val install = try {
                     CompatLinuxImages.inspectEntry(directory, wl.id)
                 } catch (error: IOException) {
-                    failed = true
-                    checks.add("${wl.command ?: wl.id} [wl-client-v1] · ${error.message}")
+                    entries.add(CompatCheckEvaluator.evaluateDependencyFailure(
+                        id = wl.id,
+                        command = wl.command ?: wl.id,
+                        kind = LinuxAppKind.WAYLAND_CLIENT_V1,
+                        message = error.message ?: "依赖不可用",
+                    ))
                     continue
                 }
                 val ldCheck = runLoaderCheck(install.loader, wl.id)
-                val ok = ldCheck.exitCode == 0
-                if (!ok) failed = true
-                val status = if (ok) "依赖与加载器通过 (运行时需启动 ${wl.command ?: wl.id})" else "加载器自检失败(${ldCheck.exitCode})"
-                checks.add("${wl.command ?: wl.id} [wl-client-v1] · $status · ${install.dependencies.joinToString(" + ")}")
+                entries.add(CompatCheckEvaluator.evaluateWayland(
+                    id = wl.id,
+                    command = wl.command ?: wl.id,
+                    dependencies = install.dependencies,
+                    ldCheckCode = ldCheck.exitCode,
+                ))
             }
-            return result(if (failed) 1 else 0,
-                "ARM64 Linux · manifest/v1、16KB 对齐、PT_INTERP、动态库、seccomp 与输出\n" + checks.joinToString("\n"))
+            val report = CompatCheckReport(entries)
+            return result(report.exitCode, if (jsonMode) report.formatJson() else report.formatText())
         }
         if (request == null) return result(2, LinuxApp.help)
         val installs = try {

@@ -91,7 +91,8 @@ internal object CompatAppManifest {
     fun sampleProjectGuide(): String = """
 示例工作区流程（不会自动写入文件，可逐行复制执行）：
 1. 创建示例数据与目录：
-   mkdir -p demo && printf 'item,qty\n"tea,hot",14\n"tea,hot",28\n' > demo/sales.csv
+   mkdir -p demo
+   printf 'item,qty\n"tea,hot",14\n"tea,hot",28\n' > demo/sales.csv
 2. 使用 framed-v1 查询与校验：
    csvsql 'select item, sum(qty) from data group by item' < demo/sales.csv
 3. 使用未修改上游 minigzip (3 级动态库依赖) 压缩与解压：
@@ -188,7 +189,7 @@ internal enum class LinuxApp(val command: String, val usage: String) {
             "wlclient 打开独立 Linux 进程 Wayland 窗口 · wlview 打开宿主内私有示例" +
             "\n\n可与 Lua、文本筛选和 wc 串联，也可将 framed-v1 写进可信的 .sh 脚本。" +
             "\n文件限 /home、/tmp，每步输入和输出各 64 KiB，只能新建文件，不覆盖已有文件。" +
-            "\napps --check 自检依赖、PT_INTERP、RPATH、seccomp 与输出" +
+            "\napps --check [--json] 自检依赖、PT_INTERP、RPATH、seccomp、往返与输出" +
             "\napps --manifest 查看清单 · apps --info <名称> 查看详情 · apps --sample 示例 · apps --license 许可"
     }
 }

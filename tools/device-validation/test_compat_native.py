@@ -52,6 +52,8 @@ class CompatSourceTest(unittest.TestCase):
                               (cpp / name).read_text(encoding="utf-8").splitlines()[0])
 
     def test_manifest_v1_stays_consistent_across_cmake_kotlin_and_release_gates(self):
+        import ast
+
         root = Path(__file__).resolve().parents[2]
         manifest = json.loads((root / "app/src/debug/cpp/compat_manifest_v1.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema"], "orchestella.compat.manifest/v1")
@@ -61,34 +63,157 @@ class CompatSourceTest(unittest.TestCase):
         self.assertEqual(manifest["lifecycle"], "bundled-immutable")
 
         cmake = (root / "app/src/debug/cpp/sql.cmake").read_text(encoding="utf-8")
+        userland = (root / "app/src/debug/cpp/userland.cmake").read_text(encoding="utf-8")
         kt_apps = (root / "app/src/debug/java/io/github/nyzeep/orchestella/compat/CompatLinuxApps.kt").read_text(encoding="utf-8")
         release_gate = (root / "tools/release/check_compat_release.py").read_text(encoding="utf-8")
         preview_gate = (root / "tools/release/check_preview_apk.py").read_text(encoding="utf-8")
 
+        # Verify top-level constants in Kotlin match JSON manifest.
+        self.assertIn(f'const val SCHEMA = "{manifest["schema"]}"', kt_apps)
+        self.assertIn(f'const val ABI = "{manifest["abi"]}"', kt_apps)
+        self.assertIn(f'const val MIN_PAGE_ALIGN = {manifest["minPageAlign"]}L', kt_apps)
+        self.assertIn('const val MUSL_INTERP = "/lib/ld-musl-aarch64.so.1"', kt_apps)
+        self.assertIn(f'const val LIFECYCLE = "{manifest["lifecycle"]}"', kt_apps)
+
+        # Strictly parse every CompatManifestEntry(...) row in Kotlin and compare all fields.
+        kind_map = {
+            "LinuxAppKind.LIBRARY": "library",
+            "LinuxAppKind.FRAMED_V1": "framed-v1",
+            "LinuxAppKind.ELF_CLI_V1": "elf-cli-v1",
+            "LinuxAppKind.WAYLAND_CLIENT_V1": "wl-client-v1",
+        }
+        entry_re = re.compile(
+            r'CompatManifestEntry\(\s*'
+            r'"([^"]+)",\s*'                                  # id
+            r'(null|"[^"]*"),\s*'                             # command
+            r'(LinuxAppKind\.[A-Z0-9_]+),\s*'                 # kind
+            r'"([^"]+)",\s*'                                  # version
+            r'"([^"]+)",\s*'                                  # soname
+            r'"([^"]+)",\s*'                                  # file
+            r'(true|false),\s*'                               # executable
+            r'(null|MUSL_INTERP|"[^"]*"),\s*'                 # ptInterp
+            r'"([^"]+)",\s*'                                  # rpathPolicy
+            r'(emptyList\(\)|listOf\([^)]*\)),\s*'            # dtNeeded
+            r'"([^"]+)",\s*'                                  # sandboxProfile
+            r'"([^"]+)",\s*'                                  # entrySource
+            r'"([^"]+)"\s*,?\s*\)',                           # license
+            re.DOTALL,
+        )
+        kt_entries = []
+        for m in entry_re.finditer(kt_apps):
+            (eid, cmd, kind, ver, soname, file_name, exe, interp, rpath, deps_expr, sandbox, src, lic) = m.groups()
+            deps = [] if deps_expr == "emptyList()" else re.findall(r'"([^"]+)"', deps_expr)
+            kt_entries.append({
+                "id": eid,
+                "command": None if cmd == "null" else cmd[1:-1],
+                "kind": kind_map[kind],
+                "version": ver,
+                "soname": soname,
+                "file": file_name,
+                "executable": exe == "true",
+                "ptInterp": None if interp == "null" else ("/lib/ld-musl-aarch64.so.1" if interp == "MUSL_INTERP" else interp[1:-1]),
+                "rpathPolicy": rpath,
+                "dtNeeded": deps,
+                "sandboxProfile": sandbox,
+                "entrySource": src,
+                "license": lic,
+            })
+
+        json_entries = []
+        for item in manifest["entries"]:
+            # Note: framed-v1 entries omit "command" in JSON while Kotlin uses command == id.
+            cmd = item.get("command")
+            if cmd is None and item["kind"] == "framed-v1":
+                cmd = item["id"]
+            json_entries.append({
+                "id": item["id"],
+                "command": cmd,
+                "kind": item["kind"],
+                "version": item["version"],
+                "soname": item["soname"],
+                "file": item["file"],
+                "executable": item["executable"],
+                "ptInterp": item["ptInterp"],
+                "rpathPolicy": item["rpathPolicy"],
+                "dtNeeded": item["dtNeeded"],
+                "sandboxProfile": item["sandboxProfile"],
+                "entrySource": item["entrySource"],
+                "license": item["license"],
+            })
+
+        self.assertEqual(len(kt_entries), len(manifest["entries"]),
+                         f"Kotlin entry count {len(kt_entries)} != JSON {len(manifest['entries'])}")
+        self.assertEqual(kt_entries, json_entries)
+
+        # Verify release gate INTERNAL_LIBS covers every manifest entry (exact compat subset).
+        release_tree = ast.parse(release_gate)
+        release_tools = None
+        for node in ast.walk(release_tree):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "INTERNAL_LIBS" for t in node.targets):
+                for sub in ast.walk(node.value):
+                    if isinstance(sub, ast.Tuple) and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in sub.elts):
+                        release_tools = {e.value for e in sub.elts}
+                        break
+        self.assertIsNotNone(release_tools)
+        manifest_ids = {e["id"] for e in manifest["entries"]}
+        non_manifest_libs = {"compat", "wc", "lua", "vkplot", "wlshm"}
+        self.assertEqual(release_tools - non_manifest_libs, manifest_ids)
+
+        # Verify bidirectional parity with sql.cmake registrations and pinned archives.
+        cmake_framed = set(re.findall(r"compat_linux_app\(([a-z0-9]+)\s", cmake))
+        for loop_items in re.findall(r"foreach\(\w+\s+IN\s+ITEMS\s+([^)]+)\)\s*compat_linux_app\(", cmake):
+            cmake_framed.update(loop_items.split())
+        cmake_cli = set(re.findall(r"compat_upstream_cli_app\(([a-z0-9]+)\s", cmake))
+        cmake_wl = set(re.findall(r"compat_wl_client_app\(([a-z0-9]+)\s", cmake))
+        cmake_libs_match = re.search(r"set\(linux_targets\s+([^)]+)\)", cmake)
+        self.assertIsNotNone(cmake_libs_match)
+        cmake_libs = {tok.removeprefix("orchestella_") for tok in cmake_libs_match.group(1).split()}
+
+        self.assertEqual(cmake_framed, {e["id"] for e in manifest["entries"] if e["kind"] == "framed-v1"})
+        self.assertEqual(cmake_cli, {e["id"] for e in manifest["entries"] if e["kind"] == "elf-cli-v1"})
+        self.assertEqual(cmake_wl, {e["id"] for e in manifest["entries"] if e["kind"] == "wl-client-v1"})
+        self.assertEqual(cmake_libs, {e["id"] for e in manifest["entries"] if e["kind"] == "library"})
+
         for item in manifest["entries"]:
             item_id = item["id"]
             with self.subTest(entry=item_id):
-                self.assertIn(f'"{item_id}"', kt_apps)
-                self.assertIn(f'"{item["soname"]}"', kt_apps)
-                self.assertIn(f'"{item_id}"', release_gate)
                 if item["kind"] == "elf-cli-v1":
                     self.assertEqual(item["ptInterp"], "/lib/ld-musl-aarch64.so.1")
                     self.assertEqual(item["rpathPolicy"], "origin-only")
-                    self.assertIn(f"compat_upstream_cli_app({item_id} ", cmake)
                     self.assertIn(f'"{item_id}"', preview_gate)
                 elif item["kind"] == "wl-client-v1":
                     self.assertEqual(item["ptInterp"], "/lib/ld-musl-aarch64.so.1")
-                    self.assertIn(f"compat_wl_client_app({item_id} ", cmake)
                     self.assertIn(f'"{item_id}"', preview_gate)
                 elif item["kind"] == "framed-v1":
                     self.assertIsNone(item["ptInterp"])
                     self.assertEqual(item["rpathPolicy"], "none")
-        # Ensure every registered CMake app name appears in manifest.
-        manifest_ids = {e["id"] for e in manifest["entries"]}
-        for cli in re.findall(r"compat_upstream_cli_app\(([a-z0-9]+)\s", cmake):
-            self.assertIn(cli, manifest_ids)
-        for wl in re.findall(r"compat_wl_client_app\(([a-z0-9]+)\s", cmake):
-            self.assertIn(wl, manifest_ids)
+                sha = item.get("upstreamSha")
+                if sha:
+                    algo, digest = sha.split(":", 1)
+                    if algo == "sha256":
+                        self.assertIn(digest, userland + "\n" + cmake)
+                    elif algo == "sha3-256":
+                        self.assertIn(digest, cmake)
+
+    def test_apps_sample_commands_avoid_unsupported_compound_operators(self):
+        root = Path(__file__).resolve().parents[2]
+        kt_apps = (root / "app/src/debug/java/io/github/nyzeep/orchestella/compat/CompatLinuxApps.kt").read_text(encoding="utf-8")
+        block = kt_apps.split("fun sampleProjectGuide(): String =", 1)[1].split('""".trim()', 1)[0]
+        commands = [line.strip() for line in block.splitlines() if line.startswith("   ")]
+        self.assertTrue(commands)
+        for cmd in commands:
+            quote = None
+            for idx, ch in enumerate(cmd):
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                    continue
+                if ch in ("'", '"'):
+                    quote = ch
+                    continue
+                self.assertNotIn(ch, ("&", ";", "`"), f"unsupported unquoted operator in sample: {cmd}")
+                self.assertFalse(ch == "$" and idx + 1 < len(cmd) and cmd[idx + 1] == "(", cmd)
+            self.assertIsNone(quote, f"unclosed quote in sample: {cmd}")
 
     def test_sqlite_amalgamation_matches_upstream_release_and_license(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
