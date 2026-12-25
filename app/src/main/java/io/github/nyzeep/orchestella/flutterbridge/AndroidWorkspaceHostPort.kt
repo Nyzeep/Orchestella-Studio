@@ -27,6 +27,7 @@ import io.github.nyzeep.orchestella.DesktopLaunchIntent
 import io.github.nyzeep.orchestella.DistroCreatabilityProjection
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.ExecutionStrategyPresentation
+import io.github.nyzeep.orchestella.RootVolumeUsage
 import io.github.nyzeep.orchestella.GuestConsoleLogWriter
 import io.github.nyzeep.orchestella.HostHardwareDetector
 import io.github.nyzeep.orchestella.InstanceActionSafety
@@ -487,11 +488,7 @@ class AndroidWorkspaceHostPort(
             },
         )
 
-        val physicalBytes = try {
-            if (Files.exists(instance.rootVolume())) Files.size(instance.rootVolume()) else 0L
-        } catch (_: Exception) {
-            0L
-        }
+        val physicalBytes = RootVolumeUsage.physicalBytes(instance)
         val pfManager = try {
             PortForwardingManager.forInstance(instance.id(), appContext.filesDir.toPath().resolve("network"))
         } catch (_: Exception) {
