@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import evidence_provenance as provenance
@@ -393,13 +394,21 @@ def run(args: argparse.Namespace) -> int:
             f"files/distro-inputs/{artifact['file_name']}": (args.arch_tar, artifact["sha256"]),
             f"{directory}/sandbox-probe": (args.sandbox_probe, receipt["sandbox_probe_sha256"]),
             f"{directory}/arch-guest.sh": (PROBE_SCRIPT, receipt["guest_script_sha256"]),
-            **{f"{directory}/cache/{name}": data for name, data in cache_files.items()},
         }
         receipt["staging_seconds"] = {
             destination: upload_app_file(adb_path, serial, target.app_package, source, destination, digest)
             for destination, (source, digest) in inputs.items()
         }
         if cache_files:
+            # A snapshot contains hundreds of tiny detached signatures. Each
+            # upload owns a separate ADB client, nonce and verified destination.
+            def stage(entry):
+                name, (source, digest) = entry
+                dest = f"{directory}/cache/{name}"
+                return dest, upload_app_file(adb_path, serial, target.app_package, source, dest, digest)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                receipt["staging_seconds"].update(pool.map(stage, cache_files.items()))
             # Only the mounted subtree is accessible to the guest's alpm UID.
             adb.run("shell", f"run-as {target.app_package} sh -c 'cd {directory}/cache && "
                              "chmod 0444 */* && chmod 0555 . *'", timeout=60)
