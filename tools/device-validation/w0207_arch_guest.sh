@@ -970,11 +970,33 @@ prepare_source() {
     check_policy "$config"
 }
 
+# Sum already-cached regular non-symlink package files that belong to the saved
+# upgrade plan so download resume does not double-count them against free space.
+cached_planned_kib() {
+    if [ ! -s "$probe_dir/payloads" ]; then
+        printf '0\n'
+        return
+    fi
+    bytes=0
+    while IFS= read -r filename; do
+        case "$filename" in */* | '') continue ;; esac
+        pkg="$cache/$filename"
+        if [ -f "$pkg" ] && [ ! -L "$pkg" ] && [ -s "$pkg" ]; then
+            sz=$(wc -c < "$pkg" | tr -d ' ')
+            case "$sz" in '' | *[!0-9]*) ;; *) bytes=$((bytes + sz)) ;; esac
+        fi
+    done < "$probe_dir/payloads"
+    printf '%d\n' $((bytes / 1024))
+}
+
 cleanup_partial_downloads() {
     cleaned_parts=0
     remaining_parts=0
     cleanup_failed=0
     part_list="$probe_dir/.part-list.$$"
+    # Scan depth 2 intentionally: top-level "$cache/*.part" files are removed,
+    # while nested files such as "download-*/*.part" fail closed without
+    # recursively deleting unknown subdirectories.
     if ! find "$cache" -maxdepth 2 -type f -name '*.part' > "$part_list"; then
         rm -f -- "$part_list"
         printf 'PART_CLEANUP_FAILED=1\nCLEANED_PART_FILES=0\nREMAINING_PART_FILES=unknown\n'
@@ -1060,7 +1082,20 @@ complete_upgrade_pipeline() {
         test -s "$probe_dir/payloads" || fail_with POLICY_VIOLATION 'saved upgrade payloads list is missing'
     fi
     dl_kib=$(planned_download_kib)
-    check_free_space "$((dl_kib + free_margin_kib))" /
+    cached_dl_kib=0
+    if [ "$resume_mode" = 1 ]; then
+        cached_dl_kib=$(cached_planned_kib)
+    fi
+    if [ "$cached_dl_kib" -ge "$dl_kib" ]; then
+        remaining_dl_kib=0
+    else
+        remaining_dl_kib=$((dl_kib - cached_dl_kib))
+    fi
+    if [ "$resume_mode" = 1 ]; then
+        printf 'PLANNED_DOWNLOAD_KIB=%s\nCACHED_PLANNED_KIB=%s\nREMAINING_DOWNLOAD_KIB=%s\n' \
+            "$dl_kib" "$cached_dl_kib" "$remaining_dl_kib"
+    fi
+    check_free_space "$((remaining_dl_kib + free_margin_kib))" /
     cache_before_list="$probe_dir/.cache-before.$$"
     find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' ! -name '*.sig' -printf '%f\n' | sort > "$cache_before_list"
     write_state DOWNLOAD download NONE
@@ -1154,6 +1189,7 @@ upgrade_and_install() {
     write_state KEYRING download NONE
     pacman-key --init > "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'pacman keyring initialization failed'
     pacman-key --populate archlinuxarm >> "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'official keyring population failed'
+    : > "$probe_dir/keyring.ready"
     printf 'PACMAN_BEFORE=%s\n' "$(pacman -Q pacman | cut -d ' ' -f 2)"
     df -Pk / | awk 'NR == 2 {print "GUEST_PRE_UPGRADE_USED_KIB=" $3 "\nGUEST_PRE_UPGRADE_AVAILABLE_KIB=" $4}'
     complete_upgrade_pipeline 1
@@ -1266,6 +1302,14 @@ recover_upgrade() {
         "$resumed_from_failure" "$resumed_from_stage" "$preserved_before"
     check_free_space "$min_free_kib" /
     prepare_source
+    if [ "$resumed_from_stage" = INIT ] || [ "$resumed_from_stage" = PREFLIGHT ] || [ "$resumed_from_stage" = KEYRING ] || \
+       { [ "$sync_db_sha256" = none ] && [ ! -f "$probe_dir/keyring.ready" ]; }; then
+        write_state KEYRING download NONE
+        pacman-key --init > "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'pacman keyring initialization failed'
+        pacman-key --populate archlinuxarm >> "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'official keyring population failed'
+        : > "$probe_dir/keyring.ready"
+        printf 'PACMAN_KEYRING_REINITIALIZED=1\n'
+    fi
     need_resync=0
     if [ "$resumed_from_failure" = REPOSITORY_DRIFT ] || [ "$sync_db_sha256" = none ] || [ "$plan_sha256" = none ] || \
        [ ! -s "$probe_dir/plan" ] || [ ! -s "$probe_dir/payloads" ] || [ ! -s "$probe_dir/database-hashes" ]; then
