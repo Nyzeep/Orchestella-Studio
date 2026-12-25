@@ -7,6 +7,7 @@ pixels, including on a software reference driver.
 """
 import ctypes as c
 import sys
+import time
 
 
 def run():
@@ -122,17 +123,20 @@ def run():
             frames = max(1, min(int(sys.argv[i + 2]), 2000))
         elif arg.startswith("--frames="):
             frames = max(1, min(int(arg.split("=", 1)[1]), 2000))
+    started = time.monotonic()
     for frame in range(frames):
         row = b"".join(bytes((x, (frame * 7) & 0xFF, 255 - x, 255)) for x in range(128))
         panel = row * 64 + row[::-1] * 64
         upload(tex, 0, 0, 0, 128, height, rgba, byte, panel)
         draw(5, 0, 4, 2)
         verify(f"texture frame={frame + 1}", row * 128 + row[::-1] * 128)
-        if frame in (0, 7, 31, frames - 1) or (frame + 1) % 100 == 0:
+        if frame in (0, 7, 31, frames - 1) or (frame + 1) % 20 == 0:
             print(f"probe texture={frame + 1}", flush=True)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
     check(current(display, None, None, None), "unbind")
     check(proc("eglDestroyContext", uint, ptr, ptr)(display, context), "destroy")
     check(proc("eglTerminate", uint, ptr)(display), "terminate")
+    print(f"probe elapsed_ms={elapsed_ms}", flush=True)
     print("probe exit=ok", flush=True)
 
 
