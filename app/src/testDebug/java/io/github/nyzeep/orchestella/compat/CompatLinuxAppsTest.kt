@@ -68,8 +68,14 @@ class CompatLinuxAppsTest {
         assertEquals(LinuxApp.SHA3SUM, (mdPipe.stages[1] as RequestStage.Framed).app)
         assertEquals("$home/note.md", mdPipe.input)
         assertEquals("$home/note.sum", mdPipe.output)
-        assertEquals(Triple(emptyList<String>(), "# Hi\n".toList(), "<h1>Hi</h1>\n".toList()),
-            UpstreamCliApp.MD2HTML.probe().let { Triple(it.first, it.second.toList(), it.third.toList()) })
+        assertEquals(
+            Triple(
+                emptyList<String>(),
+                "# Hi\n".toByteArray(Charsets.UTF_8).toList(),
+                "<h1>Hi</h1>\n".toByteArray(Charsets.UTF_8).toList(),
+            ),
+            UpstreamCliApp.MD2HTML.probe().let { Triple(it.first, it.second.toList(), it.third.toList()) },
+        )
 
         for (bad in listOf(
             "minigzip < a.txt",
