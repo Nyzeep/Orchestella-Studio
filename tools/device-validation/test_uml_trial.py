@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -9,9 +8,7 @@ from unittest.mock import patch
 
 import run_uml_trial as runner
 
-spec = importlib.util.spec_from_file_location("prepare", runner.SOURCE / "prepare_uml_trial.py")
-prepare = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(prepare)
+prepare = runner.preparation
 
 
 class TrialTest(unittest.TestCase):
@@ -24,14 +21,21 @@ class TrialTest(unittest.TestCase):
 
     def test_separate_pinned_full_profile_matrix(self):
         profiles = prepare.profiles()
-        self.assertEqual(set(profiles), {"ubuntu26", "nixos", "gentoo", "void", "chimera"})
+        existing = {"fedora", "almalinux", "opensuse", "rocky"}
+        self.assertEqual(set(profiles), existing | {"ubuntu26", "nixos", "gentoo", "void", "chimera"})
         for key, row in profiles.items():
             with self.subTest(key=key):
                 self.assertRegex(row["sha256"], "^[0-9a-f]{64}$")
                 self.assertGreater(row["size"], 0)
-                self.assertTrue(row["url"].startswith("https://"))
                 self.assertIn(row["init"], {"systemd", "runit", "dinit"})
-                self.assertTrue(row["verification"] and row["trust"])
+                if key in existing:
+                    lock = json.loads((runner.SOURCE / row["lock"]).read_text(encoding="utf8"))
+                    self.assertEqual(row["sha256"], lock["artifact"]["sha256"])
+                    self.assertEqual(row["size"], lock["artifact"]["size_bytes"])
+                    self.assertEqual(row["os"], "opensuse-leap" if key == "opensuse" else key)
+                else:
+                    self.assertTrue(row["url"].startswith("https://"))
+                    self.assertTrue(row["verification"] and row["trust"])
         for unsupported in ("", "w04.debug", "public", "w04;echo"):
             with self.assertRaises(ValueError):
                 runner.Phone("adb", unsupported)
