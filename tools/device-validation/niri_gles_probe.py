@@ -116,13 +116,19 @@ def run():
     image(tex, 0, 0x8058, 128, height, 0, rgba, byte, None)
     upload = proc("glTexSubImage2D", None, *([integer] * 8), ptr)
     draw = proc("glDrawArraysInstanced", None, uint, integer, integer, integer)
-    for frame in range(32):
-        row = b"".join(bytes((x, frame * 7, 255 - x, 255)) for x in range(128))
+    frames = 32
+    for i, arg in enumerate(sys.argv[1:]):
+        if arg == "--frames" and i + 2 < len(sys.argv):
+            frames = max(1, min(int(sys.argv[i + 2]), 2000))
+        elif arg.startswith("--frames="):
+            frames = max(1, min(int(arg.split("=", 1)[1]), 2000))
+    for frame in range(frames):
+        row = b"".join(bytes((x, (frame * 7) & 0xFF, 255 - x, 255)) for x in range(128))
         panel = row * 64 + row[::-1] * 64
         upload(tex, 0, 0, 0, 128, height, rgba, byte, panel)
         draw(5, 0, 4, 2)
         verify(f"texture frame={frame + 1}", row * 128 + row[::-1] * 128)
-        if frame in (0, 7, 31):
+        if frame in (0, 7, 31, frames - 1) or (frame + 1) % 100 == 0:
             print(f"probe texture={frame + 1}", flush=True)
     check(current(display, None, None, None), "unbind")
     check(proc("eglDestroyContext", uint, ptr, ptr)(display, context), "destroy")
