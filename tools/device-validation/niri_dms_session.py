@@ -60,6 +60,11 @@ RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"qp_n=[0-9]{1,10} qp_p50=[0-9]{1,10} qp_p95=[0-9]{1,10} qp_max=[0-9]{1,10} "
                      r"disp_n=[0-9]{1,10} disp_p50=[0-9]{1,10} disp_p95=[0-9]{1,10} disp_max=[0-9]{1,10} "
                      r"flat=[0-9]{1,10} same=[0-9]{1,10} resizes=[0-9]{1,10}|"
+                     r"wsi_stats submitted=[0-9]{1,10} wl_released=[0-9]{1,10} readback=[0-9]{1,10} "
+                     r"slow_presents=[0-9]{1,10} max_submit_us=[0-9]{1,10} max_fence_us=[0-9]{1,10} "
+                     r"max_read_us=[0-9]{1,10} max_wl_us=[0-9]{1,10}|"
+                     r"wsi_slow img=[0-9]{1,3} total_us=[0-9]{1,10} submit_us=[0-9]{1,10} "
+                     r"fence_us=[0-9]{1,10} read_us=[0-9]{1,10} wl_us=[0-9]{1,10}|"
                      r"descriptors=failed|wayland=(?:flat|mixed|failed))")
 MODES = ("full", "niri-only", "foot-only", "dms-only", "dms-diag")
 ZINK_DESC_MODES = ("auto", "lazy", "db")
@@ -139,25 +144,41 @@ def check_fault(fault):
         raise ValueError(fault.result())
 
 
-def _read_duration_done(marker):
+def _read_duration_done_detail(marker):
+    """Read atomic duration-done marker strictly; never treat missing/corrupt files as 0."""
     try:
-        return int(marker.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        return 0
+        raw = marker.read_text(encoding="utf-8").strip()
+    except OSError:
+        return (2, "duration_marker_unreadable")
+    if not raw:
+        return (2, "duration_marker_invalid")
+    try:
+        rc = int(raw)
+    except ValueError:
+        return (2, "duration_marker_invalid")
+    if rc == 0:
+        return (0, "duration_completed")
+    return (rc, f"duration_client_exit_{rc}")
+
+
+def _read_duration_done(marker):
+    rc, _reason = _read_duration_done_detail(marker)
+    return rc
 
 
 def _write_duration_done(folder, rc):
     target = folder / "duration-done"
     tmp = folder / "duration-done.tmp"
     try:
-        tmp.write_text(f"{int(rc) if rc is not None else 0}\n", encoding="utf-8")
+        val = int(rc) if rc is not None else 2
+        tmp.write_text(f"{val}\n", encoding="utf-8")
         tmp.replace(target)
     except OSError:
         pass
 
 
 def _group_gone(pid):
-    if not hasattr(os, "killpg"):
+    if not hasattr(os, "killpg") or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return True
     try:
         os.killpg(pid, 0)
@@ -168,49 +189,129 @@ def _group_gone(pid):
         return False
 
 
-def finish_bounded_session(proc, folder, reader=None, fault=None, grace=3):
-    """Terminate nested compositor cleanly after --duration expires."""
+def finish_bounded_session_detail(proc, folder, reader=None, fault=None, grace=3, *, backstop=False):
+    """Terminate nested compositor cleanly after --duration expires, keeping exact exit reasons."""
     marker = folder / "duration-done"
-    client_rc = _read_duration_done(marker) if marker.exists() else 2
+    if marker.exists():
+        client_rc, reason = _read_duration_done_detail(marker)
+    elif backstop:
+        client_rc, reason = (124, "duration_backstop_timeout")
+    else:
+        client_rc, reason = (2, "duration_marker_missing")
     stop_session(proc, grace=grace)
     if reader is not None:
         reader.join(timeout=1)
     if fault is not None:
         check_fault(fault)
-    cleanup_ok = (proc.poll() is not None) and _group_gone(proc.pid) and (client_rc == 0)
-    return (client_rc, cleanup_ok)
+    proc_rc = proc.poll()
+    group_gone = _group_gone(proc.pid)
+    if proc_rc is None or not group_gone:
+        if client_rc == 0:
+            client_rc = 2
+        reason = "process_group_leftover"
+    cleanup_ok = (proc_rc is not None) and group_gone and (client_rc == 0)
+    return {
+        "rc": client_rc,
+        "client_rc": client_rc,
+        "proc_rc": proc_rc,
+        "reason": reason,
+        "group_gone": group_gone,
+        "cleanup_ok": cleanup_ok,
+    }
 
 
-def wait_for_software_desktop(proc, folder, duration_s=0, grace=3):
+def finish_bounded_session(proc, folder, reader=None, fault=None, grace=3):
+    """Terminate nested compositor cleanly after --duration expires."""
+    detail = finish_bounded_session_detail(proc, folder, reader=reader, fault=fault, grace=grace)
+    return (detail["rc"], detail["cleanup_ok"])
+
+
+def _stop_session_if_real(proc, grace=3):
+    pid = getattr(proc, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        stop_session(proc, grace=grace)
+
+
+def wait_for_software_desktop_detail(proc, folder, duration_s=0, grace=3):
     """Wait for software desktop exit, or terminate cleanly once --duration completes."""
     if not duration_s or duration_s <= 0:
         rc = proc.wait()
-        return (rc, rc == 0 and _group_gone(proc.pid))
+        _stop_session_if_real(proc, grace=grace)
+        group_gone = _group_gone(proc.pid)
+        cleanup_ok = (rc == 0) and group_gone
+        reason = "normal_exit" if cleanup_ok else ("process_group_leftover" if rc == 0 else f"compositor_exit_{rc}")
+        return {
+            "rc": rc if cleanup_ok or rc != 0 else 2,
+            "client_rc": None,
+            "proc_rc": rc,
+            "reason": reason,
+            "group_gone": group_gone,
+            "cleanup_ok": cleanup_ok,
+        }
     marker = folder / "duration-done"
     # Backstop deadline in case the client helper stalls past its own duration.
     deadline = time.monotonic() + duration_s + 10
     while proc.poll() is None:
-        if marker.exists() or time.monotonic() >= deadline:
-            return finish_bounded_session(proc, folder, grace=grace)
+        if marker.exists():
+            return finish_bounded_session_detail(proc, folder, grace=grace, backstop=False)
+        if time.monotonic() >= deadline:
+            return finish_bounded_session_detail(proc, folder, grace=grace, backstop=True)
         time.sleep(0.2)
+    proc_rc = proc.returncode
+    _stop_session_if_real(proc, grace=grace)
+    group_gone = _group_gone(proc.pid)
     if marker.exists():
-        client_rc = _read_duration_done(marker)
-        return (client_rc, client_rc == 0 and _group_gone(proc.pid))
-    rc = proc.returncode
-    return (rc, rc == 0 and _group_gone(proc.pid))
+        client_rc, reason = _read_duration_done_detail(marker)
+        if not group_gone:
+            reason = "process_group_leftover"
+            if client_rc == 0:
+                client_rc = 2
+        cleanup_ok = (client_rc == 0) and group_gone
+        return {
+            "rc": client_rc,
+            "client_rc": client_rc,
+            "proc_rc": proc_rc,
+            "reason": reason,
+            "group_gone": group_gone,
+            "cleanup_ok": cleanup_ok,
+        }
+    cleanup_ok = (proc_rc == 0) and group_gone
+    reason = "compositor_exited_before_duration" if proc_rc == 0 else f"compositor_exit_{proc_rc}"
+    if not group_gone:
+        reason = "process_group_leftover"
+    return {
+        "rc": proc_rc if proc_rc != 0 else (0 if cleanup_ok else 2),
+        "client_rc": None,
+        "proc_rc": proc_rc,
+        "reason": reason,
+        "group_gone": group_gone,
+        "cleanup_ok": cleanup_ok,
+    }
 
 
-def wait_for_desktop(proc, reader, fault, request, delayed, deadline,
-                     folder=None, duration_s=0, grace=3):
-    """Monitor late device errors even after the nested shell has rendered."""
+def wait_for_software_desktop(proc, folder, duration_s=0, grace=3):
+    """Wait for software desktop exit, or terminate cleanly once --duration completes."""
+    detail = wait_for_software_desktop_detail(proc, folder, duration_s=duration_s, grace=grace)
+    return (detail["rc"], detail["cleanup_ok"])
+
+
+def wait_for_desktop_detail(proc, reader, fault, request, delayed, deadline,
+                            folder=None, duration_s=0, grace=3):
+    """Monitor late device errors and return full exit details without overwriting failures."""
     marker = (folder / "duration-done") if (folder is not None and duration_s > 0) else None
     end_deadline = (time.monotonic() + duration_s + 10) if marker is not None else None
     while proc.poll() is None:
         check_fault(fault)
         deadline = check_stall(request, delayed, deadline)
-        if marker is not None and (marker.exists() or time.monotonic() >= end_deadline):
-            rc, _cleanup_ok = finish_bounded_session(proc, folder, reader=reader, fault=fault, grace=grace)
-            return rc
+        if marker is not None:
+            if marker.exists():
+                return finish_bounded_session_detail(
+                    proc, folder, reader=reader, fault=fault, grace=grace, backstop=False,
+                )
+            if time.monotonic() >= end_deadline:
+                return finish_bounded_session_detail(
+                    proc, folder, reader=reader, fault=fault, grace=grace, backstop=True,
+                )
         try:
             proc.wait(timeout=0.2 if marker is not None else 1)
         except sp.TimeoutExpired:
@@ -218,9 +319,44 @@ def wait_for_desktop(proc, reader, fault, request, delayed, deadline,
     # A final receipt can arrive concurrently with a clean process exit.
     reader.join(timeout=1)
     check_fault(fault)
+    proc_rc = proc.returncode
+    _stop_session_if_real(proc, grace=grace)
+    group_gone = _group_gone(proc.pid)
     if marker is not None and marker.exists():
-        return _read_duration_done(marker)
-    return proc.returncode
+        client_rc, reason = _read_duration_done_detail(marker)
+        if not group_gone:
+            reason = "process_group_leftover"
+            if client_rc == 0:
+                client_rc = 2
+        cleanup_ok = (client_rc == 0) and group_gone
+        return {
+            "rc": client_rc,
+            "client_rc": client_rc,
+            "proc_rc": proc_rc,
+            "reason": reason,
+            "group_gone": group_gone,
+            "cleanup_ok": cleanup_ok,
+        }
+    cleanup_ok = (proc_rc == 0) and group_gone
+    reason = "normal_exit" if cleanup_ok else ("process_group_leftover" if proc_rc == 0 else f"compositor_exit_{proc_rc}")
+    return {
+        "rc": proc_rc if proc_rc != 0 else (0 if cleanup_ok else 2),
+        "client_rc": None,
+        "proc_rc": proc_rc,
+        "reason": reason,
+        "group_gone": group_gone,
+        "cleanup_ok": cleanup_ok,
+    }
+
+
+def wait_for_desktop(proc, reader, fault, request, delayed, deadline,
+                     folder=None, duration_s=0, grace=3):
+    """Monitor late device errors even after the nested shell has rendered."""
+    detail = wait_for_desktop_detail(
+        proc, reader, fault, request, delayed, deadline,
+        folder=folder, duration_s=duration_s, grace=grace,
+    )
+    return detail["rc"]
 
 
 def sanitize_log_line(raw_line):
@@ -229,7 +365,7 @@ def sanitize_log_line(raw_line):
         return None
     line = HOME_PATH_RE.sub("/home/<user>", line)
     line = IPV4_RE.sub("<ip>", line)
-    return line[:256]
+    return line[:512]
 
 
 def read_client_log_tail(folder, max_bytes=32768, max_lines=40):
@@ -355,18 +491,26 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
                     clipped = line[:256]
                     if clipped not in diag_tail:
                         diag_tail.append(clipped)
+            if any(marker in line for marker in ("Winit backend:", "GL Version:", "GL Renderer:",
+                                                 "Window created", "IPC listening on:",
+                                                 "QueuePresent failed", "CreateSwapchain", "eglInitialize",
+                                                 "EGL_BAD_", "eglCreate", "failed to choose pdev",
+                                                 "failed to create dri2 screen")):
+                cleaned = sanitize_log_line(line)
+                if cleaned is not None:
+                    clipped = cleaned[:512]
+                    if clipped not in evidence and len(evidence) < 64:
+                        evidence.append(clipped)
+                        if any(m in cleaned for m in ("Winit backend:", "GL Version:", "GL Renderer:",
+                                                      "Window created", "IPC listening on:")):
+                            print(f"Niri {cleaned}", flush=True)
+                continue
             if len(evidence) >= 48:
                 continue
             if RECEIPT.fullmatch(line) and line not in evidence:
                 evidence.append(line)
                 print(f"Niri {line}", flush=True)
                 continue
-            if any(marker in line for marker in ("Winit backend:", "GL Version:", "GL Renderer:",
-                                                 "QueuePresent failed", "CreateSwapchain", "eglInitialize",
-                                                 "EGL_BAD_", "eglCreate", "failed to choose pdev",
-                                                 "failed to create dri2 screen")):
-                if line[:512] not in evidence:
-                    evidence.append(line[:512])
 
 
 def check_pixels(env, probe):
@@ -513,21 +657,33 @@ def wait_for_clients(alive, request=None, mode="full"):
             acknowledge(request)
         try:
             if mode == "niri-only":
-                if isinstance(query("outputs"), dict):
-                    print("[session-ipc] outputs_ok=1", flush=True)
+                outputs = query("outputs")
+                if isinstance(outputs, dict):
+                    print(f"[session-ipc] request=outputs outputs_ok=1 count={len(outputs)}", flush=True)
                     return True
             elif mode == "foot-only":
-                if ready(query("windows"), [], mode=mode):
-                    if isinstance(query("outputs"), dict):
-                        print("[session-ipc] outputs_ok=1", flush=True)
+                windows = query("windows")
+                if ready(windows, [], mode=mode):
+                    outputs = query("outputs")
+                    if isinstance(outputs, dict):
+                        print(f"[session-ipc] request=outputs outputs_ok=1 count={len(outputs)}", flush=True)
+                    print(f"[session-ipc] request=windows app_id={APP} ok=1 count={len(windows)}", flush=True)
                     return True
             elif mode in ("dms-only", "dms-diag"):
-                if ready([], query("layers"), mode=mode):
-                    if isinstance(query("outputs"), dict):
-                        print("[session-ipc] outputs_ok=1", flush=True)
+                layers = query("layers")
+                if ready([], layers, mode=mode):
+                    outputs = query("outputs")
+                    if isinstance(outputs, dict):
+                        print(f"[session-ipc] request=outputs outputs_ok=1 count={len(outputs)}", flush=True)
+                    print(f"[session-ipc] request=layers namespace=dms:bar ok=1 count={len(layers)}", flush=True)
                     return True
-            elif ready(query("windows"), query("layers"), mode=mode):
-                return True
+            else:
+                windows = query("windows")
+                layers = query("layers")
+                if ready(windows, layers, mode=mode):
+                    print(f"[session-ipc] request=windows app_id={APP} ok=1 count={len(windows)}", flush=True)
+                    print(f"[session-ipc] request=layers namespace=dms:bar ok=1 count={len(layers)}", flush=True)
+                    return True
         except (sp.TimeoutExpired, sp.CalledProcessError):
             pass
         time.sleep(0.5)
@@ -580,6 +736,11 @@ def clients(folder):
     mode = os.environ.get("OE_NIRI_MODE", "full")
     if mode not in MODES:
         return 2
+    run_id = os.environ.get("OE_RUN_ID", "")
+    if run_id and RUN_ID_RE.fullmatch(run_id):
+        print(f"[session-meta] run_id={run_id} mode={mode} driver={1 if os.environ.get('GALLIUM_DRIVER') == 'zink' else 0} "
+              f"qt_gl={1 if os.environ.get('QSG_RHI_BACKEND') == 'opengl' else 0} "
+              f"zink_descriptors={os.environ.get('ZINK_DESCRIPTORS', 'unset')}", flush=True)
     try:
         duration_s = max(0, min(int(os.environ.get("OE_NIRI_DURATION", "0")), 600))
     except ValueError:
@@ -606,6 +767,14 @@ def clients(folder):
         hold = duration_s if duration_s > 0 else 10
         print(f"[session-client] mode=niri-only ready=1 hold_s={hold}", flush=True)
         rc = _wait_bounded_or_exit(lambda: None, hold, request)
+        try:
+            outputs = query("outputs")
+            if isinstance(outputs, dict):
+                print(f"[session-ipc] request=outputs phase=end outputs_ok=1 count={len(outputs)}", flush=True)
+        except (sp.TimeoutExpired, sp.CalledProcessError, ValueError, OSError):
+            print("[session-ipc] request=outputs phase=end outputs_ok=0", flush=True)
+            if rc == 0:
+                rc = 2
         _write_duration_done(folder, rc)
         return rc
     if mode == "foot-only":
@@ -880,6 +1049,30 @@ def main():
     return run_session(parser, args, runtime)
 
 
+def emit_session_client_evidence(folder, mode, *, max_lines=30):
+    """Persist sanitized IPC/client/DMS evidence from TemporaryDirectory before cleanup."""
+    entries = read_client_log_tail(folder, max_lines=max_lines)
+    for entry in entries:
+        if entry.startswith(("[session-ipc]", "[session-client]", "[session-meta]")):
+            print(entry, flush=True)
+        elif mode in ("dms-only", "dms-diag"):
+            print(f"ClientLog: {entry}", flush=True)
+
+
+def _format_session_exit(mode, detail, run_id=""):
+    parts = [f"[session-exit] mode={mode}", f"rc={detail['rc']}"]
+    if run_id:
+        parts.append(f"run_id={run_id}")
+    if detail.get("client_rc") is not None:
+        parts.append(f"client_rc={detail['client_rc']}")
+    if detail.get("proc_rc") is not None:
+        parts.append(f"proc_rc={detail['proc_rc']}")
+    parts.append(f"reason={detail.get('reason') or 'unknown'}")
+    parts.append(f"group_gone={1 if detail.get('group_gone', False) else 0}")
+    parts.append(f"exit_cleanup_ok={1 if detail.get('cleanup_ok', False) else 0}")
+    return " ".join(parts)
+
+
 def required_tools_for_mode(mode):
     if mode == "niri-only":
         return ("niri", "dbus-run-session")
@@ -898,6 +1091,10 @@ def run_session(parser, args, runtime):
     env = configured(os.environ, args.prefix, args.driver, args.qt_gl, zink_descriptors=zink_desc)
     env["OE_NIRI_MODE"] = mode
     env["OE_NIRI_DURATION"] = str(duration_s)
+    if run_id:
+        env["OE_RUN_ID"] = run_id
+    else:
+        env.pop("OE_RUN_ID", None)
     for name in required_tools_for_mode(mode):
         if not shutil.which(name, path=env["PATH"]):
             parser.error(f"Missing {name}. Install trusted packages before starting.")
@@ -1005,25 +1202,26 @@ def run_session(parser, args, runtime):
                     print(status, flush=True)
                     effective_dur = duration_s if duration_s > 0 else (10 if mode == "niri-only" else 0)
                     if not args.driver:
-                        rc, cleanup_ok = wait_for_software_desktop(proc, folder, duration_s=effective_dur)
+                        detail = wait_for_software_desktop_detail(proc, folder, duration_s=effective_dur)
+                        rc = detail["rc"]
                         if mode == "dms-diag":
                             crashed = emit_dms_diag_report(folder, rc)
-                            print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={0 if (crashed or not cleanup_ok) else 1}", flush=True)
+                            if crashed:
+                                detail["rc"] = 2
+                                detail["cleanup_ok"] = False
+                                detail["reason"] = "dms_crash"
+                            print(_format_session_exit(mode, detail, run_id=run_id), flush=True)
                             return 2 if crashed else rc
-                        if mode == "dms-only":
-                            for entry in read_client_log_tail(folder, max_lines=30):
-                                print(f"ClientLog: {entry}", flush=True)
-                        print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if cleanup_ok else 0}", flush=True)
+                        emit_session_client_evidence(folder, mode, max_lines=30)
+                        print(_format_session_exit(mode, detail, run_id=run_id), flush=True)
                         return rc
-                    rc = wait_for_desktop(
+                    detail = wait_for_desktop_detail(
                         proc, reader, fault, request, delayed, deadline,
                         folder=folder, duration_s=effective_dur,
                     )
-                    if mode == "dms-only":
-                        for entry in read_client_log_tail(folder, max_lines=30):
-                            print(f"ClientLog: {entry}", flush=True)
-                    cleanup_ok = (rc == 0) and _group_gone(proc.pid)
-                    print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if cleanup_ok else 0}", flush=True)
+                    rc = detail["rc"]
+                    emit_session_client_evidence(folder, mode, max_lines=30)
+                    print(_format_session_exit(mode, detail, run_id=run_id), flush=True)
                     return rc
                 time.sleep(0.5)
             stage = failure_stage("\n".join(evidence)) if args.driver else "nested terminal and DMS panel"
@@ -1039,7 +1237,15 @@ def run_session(parser, args, runtime):
                 raise DriverStartupError(str(exc)) from exc
             hint = " Retry with --qt-gl alone for software rendering." if args.driver else ""
             print(f"{exc}.{hint}", file=sys.stderr)
-            print(f"[session-exit] mode={mode} rc=2 exit_cleanup_ok=0", flush=True)
+            err_detail = {
+                "rc": 2,
+                "client_rc": None,
+                "proc_rc": proc.poll(),
+                "reason": "session_error",
+                "group_gone": _group_gone(proc.pid),
+                "cleanup_ok": False,
+            }
+            print(_format_session_exit(mode, err_detail, run_id=run_id), flush=True)
             return 2
         finally:
             stop_session(proc)

@@ -131,6 +131,44 @@ static void host_cmd_stats_add(HostCmdStats *st, uint32_t op) {
     }
 }
 
+static void host_cmd_emit_full_barrier(const HostDevFns *df, VkCommandBuffer cmd) {
+    if (!df || !df->vkCmdPipelineBarrier) return;
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT,
+    };
+    df->vkCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0u, 1u, &mb, 0u, NULL, 0u, NULL);
+}
+
+static void host_cmd_record_rp_fb(HostDevice *hd, HostCmdStats *out_stats,
+                                  uint8_t rp_kind, uint64_t rp_id, uint64_t fb_id) {
+    if (!out_stats || !hd || !hd->trace_sync || out_stats->detail.rp_att_count != 0u) return;
+    HostRpMeta rpm;
+    HostFbMeta fbm;
+    out_stats->detail.rp_kind = rp_kind;
+    out_stats->detail.rp_id = rp_id;
+    out_stats->detail.fb_id = fb_id;
+    if (host_meta_lookup_rp(hd, rp_id, &rpm)) {
+        out_stats->detail.rp_att_count = rpm.att_count;
+        out_stats->detail.rp_fmt = rpm.fmt0;
+        out_stats->detail.rp_load_op = rpm.load_op0;
+        out_stats->detail.rp_store_op = rpm.store_op0;
+        out_stats->detail.rp_init_lay = rpm.init_lay0;
+        out_stats->detail.rp_final_lay = rpm.final_lay0;
+    }
+    if (host_meta_lookup_fb(hd, fb_id, &fbm)) {
+        out_stats->detail.fb_width = fbm.width;
+        out_stats->detail.fb_height = fbm.height;
+        out_stats->detail.fb_att_count = fbm.att_count;
+        memcpy(out_stats->detail.att_img_id, fbm.att_img_id, sizeof(out_stats->detail.att_img_id));
+        memcpy(out_stats->detail.att_img_gen, fbm.att_img_gen, sizeof(out_stats->detail.att_img_gen));
+    }
+}
+
 static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommandBuffer cmd,
                                        const uint8_t *stream, size_t stream_len,
                                        uint32_t *out_fail_op, size_t *out_fail_offset,
@@ -139,6 +177,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
     rr_init(&r, stream, stream_len);
     HostDevFns *df = &hd->fn;
     uint32_t draws_seen = 0u;
+    uint32_t bound_desc_ver = 0u;
     HostPipeMeta bound_pipe;
     memset(&bound_pipe, 0, sizeof(bound_pipe));
     if (out_fail_op) *out_fail_op = 0u;
@@ -194,22 +233,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .pClearValues = cv_cnt ? cvs : NULL,
             };
             if (!r.err && df->vkCmdBeginRenderPass) {
-                if (out_stats && hd->trace_sync && out_stats->detail.rp_att_count == 0u) {
-                    HostRpMeta rpm;
-                    HostFbMeta fbm;
-                    if (host_meta_lookup_rp(hd, rp_id, &rpm)) {
-                        out_stats->detail.rp_att_count = rpm.att_count;
-                        out_stats->detail.rp_fmt = rpm.fmt0;
-                        out_stats->detail.rp_load_op = rpm.load_op0;
-                        out_stats->detail.rp_store_op = rpm.store_op0;
-                        out_stats->detail.rp_init_lay = rpm.init_lay0;
-                        out_stats->detail.rp_final_lay = rpm.final_lay0;
-                    }
-                    if (host_meta_lookup_fb(hd, fb_id, &fbm)) {
-                        out_stats->detail.fb_width = fbm.width;
-                        out_stats->detail.fb_height = fbm.height;
-                    }
-                }
+                host_cmd_record_rp_fb(hd, out_stats, 1u, rp_id, fb_id);
+                if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
                 df->vkCmdBeginRenderPass(cmd, &rpbi, (VkSubpassContents)contents);
             }
             break;
@@ -260,6 +285,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .contents = (VkSubpassContents)contents,
             };
             if (!r.err) {
+                host_cmd_record_rp_fb(hd, out_stats, 2u, rp_id, fb_id);
+                if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
                 if (df->vkCmdBeginRenderPass2KHR) {
                     df->vkCmdBeginRenderPass2KHR(cmd, &rpbi, &sbi);
                 } else if (df->vkCmdBeginRenderPass) {
@@ -291,6 +318,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
         }
         case CMD_END_RENDER_PASS: {
             if (df->vkCmdEndRenderPass) df->vkCmdEndRenderPass(cmd);
+            if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
             break;
         }
         case CMD_END_RENDER_PASS2: {
@@ -300,6 +328,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             } else if (df->vkCmdEndRenderPass) {
                 df->vkCmdEndRenderPass(cmd);
             }
+            if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
             break;
         }
         case CMD_BEGIN_RENDERING: {
@@ -315,14 +344,18 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             uint32_t has_stencil = rr_u32(&r);
             if (color_cnt > VKREM_MAX_ATTACHMENTS) return VK_ERROR_OUT_OF_HOST_MEMORY;
             VkRenderingAttachmentInfo color_atts[VKREM_MAX_ATTACHMENTS];
+            uint64_t color_view_ids[VKREM_MAX_ATTACHMENTS];
             VkRenderingAttachmentInfo depth_att;
             VkRenderingAttachmentInfo stencil_att;
             memset(color_atts, 0, sizeof(color_atts));
+            memset(color_view_ids, 0, sizeof(color_view_ids));
             memset(&depth_att, 0, sizeof(depth_att));
             memset(&stencil_att, 0, sizeof(stencil_att));
             for (uint32_t i = 0u; i < color_cnt; ++i) {
                 color_atts[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-                if (!cmd_lookup_img_view(s, hd->id, rr_u64(&r), &color_atts[i].imageView)) return VK_ERROR_UNKNOWN;
+                uint64_t cvid = rr_u64(&r);
+                color_view_ids[i] = cvid;
+                if (!cmd_lookup_img_view(s, hd->id, cvid, &color_atts[i].imageView)) return VK_ERROR_UNKNOWN;
                 color_atts[i].imageLayout = (VkImageLayout)rr_u32(&r);
                 color_atts[i].resolveMode = (VkResolveModeFlagBits)rr_u32(&r);
                 if (!cmd_lookup_img_view(s, hd->id, rr_u64(&r), &color_atts[i].resolveImageView)) return VK_ERROR_UNKNOWN;
@@ -358,12 +391,36 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             ri.colorAttachmentCount = color_cnt;
             ri.pColorAttachments = color_cnt ? color_atts : NULL;
             if (!r.err && df->vkCmdBeginRenderingKHR) {
+                if (out_stats && hd->trace_sync && out_stats->detail.rp_att_count == 0u) {
+                    out_stats->detail.rp_kind = 3u;
+                    out_stats->detail.rp_att_count = color_cnt + (has_depth ? 1u : 0u);
+                    out_stats->detail.fb_width = ri.renderArea.extent.width;
+                    out_stats->detail.fb_height = ri.renderArea.extent.height;
+                    if (color_cnt > 0u) {
+                        out_stats->detail.rp_load_op = (uint32_t)color_atts[0].loadOp;
+                        out_stats->detail.rp_store_op = (uint32_t)color_atts[0].storeOp;
+                        out_stats->detail.rp_init_lay = (uint32_t)color_atts[0].imageLayout;
+                        out_stats->detail.rp_final_lay = (uint32_t)color_atts[0].imageLayout;
+                        uint32_t cap = color_cnt > 4u ? 4u : color_cnt;
+                        out_stats->detail.fb_att_count = cap;
+                        for (uint32_t i = 0u; i < cap; ++i) {
+                            HostViewMeta vm;
+                            if (host_meta_lookup_view(hd, color_view_ids[i], &vm)) {
+                                if (i == 0u) out_stats->detail.rp_fmt = vm.fmt;
+                                out_stats->detail.att_img_id[i] = vm.img_id;
+                                out_stats->detail.att_img_gen[i] = vm.img_gen;
+                            }
+                        }
+                    }
+                }
+                if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
                 df->vkCmdBeginRenderingKHR(cmd, &ri);
             }
             break;
         }
         case CMD_END_RENDERING: {
             if (df->vkCmdEndRenderingKHR) df->vkCmdEndRenderingKHR(cmd);
+            if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
             break;
         }
         case CMD_BIND_PIPELINE: {
@@ -371,7 +428,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             uint64_t pipe_id = rr_u64(&r);
             uint64_t pipe_raw = 0u;
             if (!cmd_lookup_handle(s, hd->id, pipe_id, UML_VK_HT_PIPELINE, &pipe_raw)) return VK_ERROR_UNKNOWN;
-            if (hd->trace_sync && !host_meta_lookup_pipe(hd, pipe_id, &bound_pipe)) {
+            if ((hd->trace_sync || hd->diag_skip_fs_hash != 0u) &&
+                !host_meta_lookup_pipe(hd, pipe_id, &bound_pipe)) {
                 memset(&bound_pipe, 0, sizeof(bound_pipe));
             }
             if (!r.err && df->vkCmdBindPipeline) {
@@ -444,11 +502,23 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             VkDescriptorSet sets[32];
             uint32_t dyns[128];
             for (uint32_t i = 0u; i < set_cnt; ++i) {
+                uint64_t ds_id = rr_u64(&r);
                 uint64_t ds_raw = 0u;
-                if (!cmd_lookup_handle(s, hd->id, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET, &ds_raw)) {
+                if (!cmd_lookup_handle(s, hd->id, ds_id, UML_VK_HT_DESCRIPTOR_SET, &ds_raw)) {
                     return VK_ERROR_UNKNOWN;
                 }
                 sets[i] = (VkDescriptorSet)ds_raw;
+                if (out_stats && hd->trace_sync) {
+                    HostDescMeta dm;
+                    out_stats->detail.desc_bind_count++;
+                    if (host_meta_lookup_desc(hd, ds_id, &dm)) {
+                        bound_desc_ver = dm.update_ver;
+                        out_stats->detail.desc_last_ver = dm.update_ver;
+                        out_stats->detail.desc_ver_hash = host_fnv1a64_mix_u64(
+                            out_stats->detail.desc_ver_hash,
+                            dm.content_hash ^ ((uint64_t)dm.gen << 32) ^ dm.update_ver);
+                    }
+                }
             }
             for (uint32_t i = 0u; i < dyn_cnt; ++i) dyns[i] = rr_u32(&r);
             if (!r.err && df->vkCmdBindDescriptorSets) {
@@ -526,6 +596,14 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 }
             }
             if (!r.err && df->vkCmdPushDescriptorSetKHR) {
+                if (out_stats && hd->trace_sync) {
+                    out_stats->detail.desc_push_count++;
+                    bound_desc_ver++;
+                    out_stats->detail.desc_last_ver = bound_desc_ver;
+                    out_stats->detail.desc_ver_hash = host_fnv1a64_mix_u64(
+                        out_stats->detail.desc_ver_hash,
+                        ((uint64_t)set_idx << 32) | ((uint64_t)wcnt << 16) | img_used | (buf_used << 8));
+                }
                 df->vkCmdPushDescriptorSetKHR(cmd, (VkPipelineBindPoint)bp,
                                               (VkPipelineLayout)layout_raw,
                                               set_idx, wcnt, wcnt ? writes : NULL);
@@ -681,10 +759,14 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 out_stats->detail.draw_inst[di] = ic;
                 out_stats->detail.draw_vs_hash[di] = bound_pipe.vs_hash;
                 out_stats->detail.draw_fs_hash[di] = bound_pipe.fs_hash;
+                out_stats->detail.draw_pipe_id[di] = bound_pipe.id;
+                out_stats->detail.draw_pipe_gen[di] = bound_pipe.gen;
+                out_stats->detail.draw_desc_ver[di] = bound_desc_ver;
                 if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
                 if (bound_pipe.depth_test) out_stats->detail.draw_depth_mask |= (1u << di);
             }
-            bool skip_draw = (hd->diag_max_draws > 0u && draws_seen >= hd->diag_max_draws);
+            bool skip_fs = (hd->diag_skip_fs_hash != 0u && bound_pipe.fs_hash == hd->diag_skip_fs_hash);
+            bool skip_draw = skip_fs || (hd->diag_max_draws > 0u && draws_seen >= hd->diag_max_draws);
             draws_seen++;
             if (skip_draw) {
                 if (out_stats) out_stats->detail.draws_skipped++;
@@ -703,11 +785,15 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 out_stats->detail.draw_inst[di] = inst;
                 out_stats->detail.draw_vs_hash[di] = bound_pipe.vs_hash;
                 out_stats->detail.draw_fs_hash[di] = bound_pipe.fs_hash;
+                out_stats->detail.draw_pipe_id[di] = bound_pipe.id;
+                out_stats->detail.draw_pipe_gen[di] = bound_pipe.gen;
+                out_stats->detail.draw_desc_ver[di] = bound_desc_ver;
                 out_stats->detail.draw_indexed_mask |= (1u << di);
                 if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
                 if (bound_pipe.depth_test) out_stats->detail.draw_depth_mask |= (1u << di);
             }
-            bool skip_draw = (hd->diag_max_draws > 0u && draws_seen >= hd->diag_max_draws);
+            bool skip_fs = (hd->diag_skip_fs_hash != 0u && bound_pipe.fs_hash == hd->diag_skip_fs_hash);
+            bool skip_draw = skip_fs || (hd->diag_max_draws > 0u && draws_seen >= hd->diag_max_draws);
             draws_seen++;
             if (skip_draw) {
                 if (out_stats) out_stats->detail.draws_skipped++;
@@ -1163,6 +1249,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             VkMemoryBarrier mbs[VKREM_MAX_BARRIERS];
             VkBufferMemoryBarrier bbs[VKREM_MAX_BARRIERS];
             VkImageMemoryBarrier ibs[VKREM_MAX_BARRIERS];
+            uint64_t b_ids[VKREM_MAX_BARRIERS];
+            uint64_t i_ids[VKREM_MAX_BARRIERS];
             for (uint32_t i = 0u; i < mc; ++i) {
                 memset(&mbs[i], 0, sizeof(VkMemoryBarrier));
                 mbs[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -1176,7 +1264,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 bbs[i].dstAccessMask = rr_u32(&r);
                 bbs[i].srcQueueFamilyIndex = rr_u32(&r);
                 bbs[i].dstQueueFamilyIndex = rr_u32(&r);
-                if (!cmd_lookup_buf(s, hd->id, rr_u64(&r), &bbs[i].buffer)) return VK_ERROR_UNKNOWN;
+                b_ids[i] = rr_u64(&r);
+                if (!cmd_lookup_buf(s, hd->id, b_ids[i], &bbs[i].buffer)) return VK_ERROR_UNKNOWN;
                 bbs[i].offset = rr_u64(&r);
                 bbs[i].size = rr_u64(&r);
             }
@@ -1189,25 +1278,51 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 ibs[i].newLayout = (VkImageLayout)rr_u32(&r);
                 ibs[i].srcQueueFamilyIndex = rr_u32(&r);
                 ibs[i].dstQueueFamilyIndex = rr_u32(&r);
-                if (!cmd_lookup_img(s, hd->id, rr_u64(&r), &ibs[i].image)) return VK_ERROR_UNKNOWN;
+                i_ids[i] = rr_u64(&r);
+                if (!cmd_lookup_img(s, hd->id, i_ids[i], &ibs[i].image)) return VK_ERROR_UNKNOWN;
                 rr_read(&r, &ibs[i].subresourceRange, sizeof(VkImageSubresourceRange));
             }
             if (!r.err && df->vkCmdPipelineBarrier) {
-                if (out_stats && hd->trace_sync && !out_stats->detail.has_bar) {
-                    out_stats->detail.has_bar = 1u;
-                    out_stats->detail.bar_src_stage = src_st;
-                    out_stats->detail.bar_dst_stage = dst_st;
+                if (out_stats && hd->trace_sync) {
                     if (ic > 0u) {
-                        out_stats->detail.bar_src_acc = ibs[0].srcAccessMask;
-                        out_stats->detail.bar_dst_acc = ibs[0].dstAccessMask;
-                        out_stats->detail.bar_old_lay = (uint32_t)ibs[0].oldLayout;
-                        out_stats->detail.bar_new_lay = (uint32_t)ibs[0].newLayout;
+                        for (uint32_t i = 0u; i < ic; ++i) {
+                            HostImgMeta im;
+                            uint32_t igen = host_meta_lookup_img(hd, i_ids[i], &im) ? im.gen : 0u;
+                            HostBarrierDetail bd = {
+                                .version = 1u, .kind = 2u,
+                                .res_gen = (uint16_t)(igen & 0xFFFFu),
+                                .res_id = (uint32_t)(i_ids[i] & 0xFFFFFFFFu),
+                                .src_stage = src_st, .dst_stage = dst_st,
+                                .src_acc = ibs[i].srcAccessMask, .dst_acc = ibs[i].dstAccessMask,
+                                .old_lay = (uint32_t)ibs[i].oldLayout, .new_lay = (uint32_t)ibs[i].newLayout,
+                            };
+                            host_cmd_detail_append_bar(&out_stats->detail, &bd);
+                        }
                     } else if (bc > 0u) {
-                        out_stats->detail.bar_src_acc = bbs[0].srcAccessMask;
-                        out_stats->detail.bar_dst_acc = bbs[0].dstAccessMask;
+                        for (uint32_t i = 0u; i < bc; ++i) {
+                            HostBarrierDetail bd = {
+                                .version = 1u, .kind = 1u,
+                                .res_gen = 0u,
+                                .res_id = (uint32_t)(b_ids[i] & 0xFFFFFFFFu),
+                                .src_stage = src_st, .dst_stage = dst_st,
+                                .src_acc = bbs[i].srcAccessMask, .dst_acc = bbs[i].dstAccessMask,
+                                .old_lay = 0u, .new_lay = 0u,
+                            };
+                            host_cmd_detail_append_bar(&out_stats->detail, &bd);
+                        }
                     } else if (mc > 0u) {
-                        out_stats->detail.bar_src_acc = mbs[0].srcAccessMask;
-                        out_stats->detail.bar_dst_acc = mbs[0].dstAccessMask;
+                        HostBarrierDetail bd = {
+                            .version = 1u, .kind = 0u,
+                            .src_stage = src_st, .dst_stage = dst_st,
+                            .src_acc = mbs[0].srcAccessMask, .dst_acc = mbs[0].dstAccessMask,
+                        };
+                        host_cmd_detail_append_bar(&out_stats->detail, &bd);
+                    } else {
+                        HostBarrierDetail bd = {
+                            .version = 1u, .kind = 0u,
+                            .src_stage = src_st, .dst_stage = dst_st,
+                        };
+                        host_cmd_detail_append_bar(&out_stats->detail, &bd);
                     }
                 }
                 df->vkCmdPipelineBarrier(cmd, src_st, dst_st, dep,
@@ -1226,6 +1341,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             VkMemoryBarrier2 mbs[VKREM_MAX_BARRIERS];
             VkBufferMemoryBarrier2 bbs[VKREM_MAX_BARRIERS];
             VkImageMemoryBarrier2 ibs[VKREM_MAX_BARRIERS];
+            uint64_t b_ids[VKREM_MAX_BARRIERS];
+            uint64_t i_ids[VKREM_MAX_BARRIERS];
             for (uint32_t i = 0u; i < mc; ++i) {
                 memset(&mbs[i], 0, sizeof(VkMemoryBarrier2));
                 mbs[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -1238,7 +1355,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 bbs[i].srcStageMask = rr_u64(&r); bbs[i].srcAccessMask = rr_u64(&r);
                 bbs[i].dstStageMask = rr_u64(&r); bbs[i].dstAccessMask = rr_u64(&r);
                 bbs[i].srcQueueFamilyIndex = rr_u32(&r); bbs[i].dstQueueFamilyIndex = rr_u32(&r);
-                if (!cmd_lookup_buf(s, hd->id, rr_u64(&r), &bbs[i].buffer)) return VK_ERROR_UNKNOWN;
+                b_ids[i] = rr_u64(&r);
+                if (!cmd_lookup_buf(s, hd->id, b_ids[i], &bbs[i].buffer)) return VK_ERROR_UNKNOWN;
                 bbs[i].offset = rr_u64(&r); bbs[i].size = rr_u64(&r);
             }
             for (uint32_t i = 0u; i < ic; ++i) {
@@ -1249,7 +1367,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 ibs[i].oldLayout = (VkImageLayout)rr_u32(&r);
                 ibs[i].newLayout = (VkImageLayout)rr_u32(&r);
                 ibs[i].srcQueueFamilyIndex = rr_u32(&r); ibs[i].dstQueueFamilyIndex = rr_u32(&r);
-                if (!cmd_lookup_img(s, hd->id, rr_u64(&r), &ibs[i].image)) return VK_ERROR_UNKNOWN;
+                i_ids[i] = rr_u64(&r);
+                if (!cmd_lookup_img(s, hd->id, i_ids[i], &ibs[i].image)) return VK_ERROR_UNKNOWN;
                 rr_read(&r, &ibs[i].subresourceRange, sizeof(VkImageSubresourceRange));
             }
             VkDependencyInfo di = {
@@ -1259,7 +1378,44 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .bufferMemoryBarrierCount = bc, .pBufferMemoryBarriers = bc ? bbs : NULL,
                 .imageMemoryBarrierCount = ic, .pImageMemoryBarriers = ic ? ibs : NULL,
             };
-            if (!r.err && df->vkCmdPipelineBarrier2KHR) df->vkCmdPipelineBarrier2KHR(cmd, &di);
+            if (!r.err && df->vkCmdPipelineBarrier2KHR) {
+                if (out_stats && hd->trace_sync) {
+                    if (ic > 0u) {
+                        for (uint32_t i = 0u; i < ic; ++i) {
+                            HostImgMeta im;
+                            uint32_t igen = host_meta_lookup_img(hd, i_ids[i], &im) ? im.gen : 0u;
+                            HostBarrierDetail bd = {
+                                .version = 2u, .kind = 2u,
+                                .res_gen = (uint16_t)(igen & 0xFFFFu),
+                                .res_id = (uint32_t)(i_ids[i] & 0xFFFFFFFFu),
+                                .src_stage = ibs[i].srcStageMask, .dst_stage = ibs[i].dstStageMask,
+                                .src_acc = ibs[i].srcAccessMask, .dst_acc = ibs[i].dstAccessMask,
+                                .old_lay = (uint32_t)ibs[i].oldLayout, .new_lay = (uint32_t)ibs[i].newLayout,
+                            };
+                            host_cmd_detail_append_bar(&out_stats->detail, &bd);
+                        }
+                    } else if (bc > 0u) {
+                        for (uint32_t i = 0u; i < bc; ++i) {
+                            HostBarrierDetail bd = {
+                                .version = 2u, .kind = 1u,
+                                .res_gen = 0u,
+                                .res_id = (uint32_t)(b_ids[i] & 0xFFFFFFFFu),
+                                .src_stage = bbs[i].srcStageMask, .dst_stage = bbs[i].dstStageMask,
+                                .src_acc = bbs[i].srcAccessMask, .dst_acc = bbs[i].dstAccessMask,
+                            };
+                            host_cmd_detail_append_bar(&out_stats->detail, &bd);
+                        }
+                    } else if (mc > 0u) {
+                        HostBarrierDetail bd = {
+                            .version = 2u, .kind = 0u,
+                            .src_stage = mbs[0].srcStageMask, .dst_stage = mbs[0].dstStageMask,
+                            .src_acc = mbs[0].srcAccessMask, .dst_acc = mbs[0].dstAccessMask,
+                        };
+                        host_cmd_detail_append_bar(&out_stats->detail, &bd);
+                    }
+                }
+                df->vkCmdPipelineBarrier2KHR(cmd, &di);
+            }
             break;
         }
         case CMD_SET_EVENT: {

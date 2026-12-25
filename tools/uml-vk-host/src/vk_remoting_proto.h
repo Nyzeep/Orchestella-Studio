@@ -4,12 +4,14 @@
 #define UML_VK_REMOTING_PROTO_H
 
 #include <errno.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../generated/vk_remoting_proto_limits_gen.h"
@@ -544,6 +546,85 @@ static inline bool sock_recv_all(int fd, void *buf, size_t len) {
         }
         if (n == 0) return false;
         got += (size_t)n;
+    }
+    return true;
+}
+
+static inline uint64_t proto_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ull;
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* Bounded-timeout TCP send/recv using poll() + MSG_DONTWAIT so an unresponsive
+ * host peer can never wedge guest teardown or UI threads indefinitely. */
+static inline bool sock_send_all_timeout(int fd, const void *buf, size_t len, uint32_t timeout_ms) {
+    if (timeout_ms == 0u) return sock_send_all(fd, buf, len);
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0u;
+    uint64_t deadline = proto_monotonic_ms() + (uint64_t)timeout_ms;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        uint64_t now = proto_monotonic_ms();
+        if (now >= deadline) {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        int rem = (int)((deadline - now) > 60000ull ? 60000ull : (deadline - now));
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&pfd, 1u, rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+    }
+    return true;
+}
+
+static inline bool sock_recv_all_timeout(int fd, void *buf, size_t len, uint32_t timeout_ms) {
+    if (timeout_ms == 0u) return sock_recv_all(fd, buf, len);
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0u;
+    uint64_t deadline = proto_monotonic_ms() + (uint64_t)timeout_ms;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, MSG_DONTWAIT);
+        if (n > 0) {
+            got += (size_t)n;
+            continue;
+        }
+        if (n == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        uint64_t now = proto_monotonic_ms();
+        if (now >= deadline) {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        int rem = (int)((deadline - now) > 60000ull ? 60000ull : (deadline - now));
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1u, rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) {
+            errno = ETIMEDOUT;
+            return false;
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) return false;
+        if ((pfd.revents & POLLHUP) && !(pfd.revents & POLLIN)) return false;
     }
     return true;
 }

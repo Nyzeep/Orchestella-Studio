@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 headers="${ORCHESTELLA_VK_INCLUDE:-../参考项目/engineering/Vulkan-Headers/include}"
 if [[ ! -f "$headers/vulkan/vulkan.h" ]]; then
+    headers="../../参考项目/engineering/Vulkan-Headers/include"
+fi
+if [[ ! -f "$headers/vulkan/vulkan.h" ]]; then
     headers="${ANDROID_NDK_ROOT:-$HOME/android-ndk-r29}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
 fi
 if [[ ! -f "$headers/vulkan/vulkan.h" ]]; then
