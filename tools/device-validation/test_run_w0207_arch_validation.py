@@ -68,13 +68,15 @@ class ArchValidationTest(unittest.TestCase):
                 validation.check_guest_script(script)
 
     def test_resolve_adb_refuses_legacy_windows_stub(self) -> None:
+        legacy_adb = "\\".join(("C:", "Windows", "adb.exe"))
+        sdk_adb = "\\".join(("C:", "Sdk", "platform-tools", "adb.exe"))
         with unittest.mock.patch.object(validation.os, "name", "nt"), \
              unittest.mock.patch.dict(validation.os.environ, {}, clear=True):
             with self.assertRaisesRegex(ValueError, "Legacy Windows adb.exe"):
-                validation.resolve_adb_path(r"C:\Windows\adb.exe")
+                validation.resolve_adb_path(legacy_adb)
             self.assertEqual(
-                r"C:\Sdk\platform-tools\adb.exe",
-                validation.resolve_adb_path(r"C:\Sdk\platform-tools\adb.exe"),
+                sdk_adb,
+                validation.resolve_adb_path(sdk_adb),
             )
 
     def test_staging_pushes_then_publishes_only_after_both_digests(self) -> None:

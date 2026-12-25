@@ -283,10 +283,12 @@ class ServiceReceiptTest(unittest.TestCase):
 
     def test_resolve_adb_refuses_legacy_windows_stub(self):
         import run_w04_server
+        legacy_adb = "\\".join(("C:", "WINDOWS", "adb.exe"))
+        sdk_adb = "\\".join(("C:", "Sdk", "platform-tools", "adb.exe"))
         with patch.object(run_w04_server.os, "name", "nt"), patch.dict(run_w04_server.os.environ, {}, clear=True):
             with self.assertRaisesRegex(RuntimeError, "Legacy Windows adb.exe"):
-                run_w04_server.resolve_adb(r"C:\WINDOWS\adb.exe")
+                run_w04_server.resolve_adb(legacy_adb)
             self.assertEqual(
-                r"C:\Sdk\platform-tools\adb.exe",
-                run_w04_server.resolve_adb(r"C:\Sdk\platform-tools\adb.exe"),
+                sdk_adb,
+                run_w04_server.resolve_adb(sdk_adb),
             )

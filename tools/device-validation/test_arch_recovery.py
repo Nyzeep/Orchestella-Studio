@@ -650,6 +650,111 @@ recover_upgrade execute
         self.assertTrue(resync_flag.exists(), "REPOSITORY_DRIFT recovery must re-sync and re-plan")
         self.assertIn("ORC_W0207_PACKAGES_OK", drift_ok.stdout)
 
+    def test_14_resume_from_preflight_or_keyring_reinitializes_keyring(self):
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        keyring_log = self.probe_dir / "keyring-calls"
+        for stage in ("PREFLIGHT", "KEYRING", "FAILED"):
+            with self.subTest(stage=stage):
+                for stale_file in (
+                    keyring_log,
+                    self.probe_dir / "keyring.ready",
+                    self.probe_dir / "after",
+                    self.probe_dir / "persist",
+                    self.persist,
+                ):
+                    if stale_file.exists():
+                        stale_file.unlink()
+                self.sh(
+                    f"sync_db_sha256=none; plan_sha256=none; write_state {stage} download PROCESS_KILLED",
+                    before_manifest=before_hash,
+                )
+                stubs = self._full_resume_stubs() + f"""
+pacman-key() {{
+    echo "$*" >> '{keyring_log}'
+    return 0
+}}
+"""
+                res = self.sh(stubs + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+                self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+                self.assertIn("PACMAN_KEYRING_REINITIALIZED=1", res.stdout)
+                self.assertIn("RESUME_REPLAN=1", res.stdout)
+                self.assertTrue((self.probe_dir / "keyring.ready").is_file())
+                calls = keyring_log.read_text(encoding="utf-8")
+                self.assertIn("--init", calls)
+                self.assertIn("--populate archlinuxarm", calls)
+
+    def test_15_real_run_pacman_download_all_cached_resume_and_remaining_space(self):
+        # Write a real cached package > 2 KiB so cached_planned_kib returns >= 2 KiB.
+        self.verified_pkg.write_bytes(b"p" * 4096)
+        fake_pacman = self.bin_dir / "pacman"
+        fake_pacman.write_text(
+            "#!/bin/sh\n"
+            "echo 'debug: filesystem access has been restricted to /, Landlock ABI is 10'\n"
+            "echo 'debug: successfully restricted 12 syscalls via seccomp'\n"
+            "echo ' there is nothing to do'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_pacman, 0o755)
+        fake_pacman_script = f"""
+export PATH='{self.bin_dir}':"$PATH"
+stat() {{
+    if [ "$1" = -c ] && [ "$2" = %U ]; then echo root; return 0; fi
+    command stat "$@"
+}}
+find() {{
+    if [ "$*" = "{self.cache} -maxdepth 1 -type f -name *.pkg.tar.* -printf %u\\n" ]; then
+        echo root
+        return 0
+    fi
+    command find "$@"
+}}
+"""
+        # With resume_mode=1 and all-cached output (no downloading/retrieving lines),
+        # real run_pacman DOWNLOAD succeeds with not_required_all_cached and still checks Landlock/seccomp/owners.
+        resumed = self.sh(
+            fake_pacman_script + "\nresume_mode=1\nrun_pacman DOWNLOAD 1 12 -Suw\n",
+            interpreter="bash",
+        )
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + "\n" + resumed.stderr)
+        self.assertIn("PACMAN_DOWNLOAD_TEMP_OWNER=not_required_all_cached", resumed.stdout)
+        self.assertIn("PACMAN_DOWNLOAD_LANDLOCK_COUNT=1", resumed.stdout)
+        self.assertIn("PACMAN_DOWNLOAD_SECCOMP_COUNT=1", resumed.stdout)
+        self.assertIn("PACMAN_DOWNLOAD_CACHE_ROOT_OWNED=1", resumed.stdout)
+
+        # With resume_mode=0 (fresh run), missing alpm temp-owner MUST still fail closed.
+        fresh = self.sh(
+            fake_pacman_script + "\nresume_mode=0\nrun_pacman DOWNLOAD 1 12 -Suw\n",
+            interpreter="bash",
+        )
+        self.assertNotEqual(fresh.returncode, 0)
+        self.assertIn("no alpm-owned temporary download observed", fresh.stderr)
+        self.assertIn("FAILURE_REASON=POLICY_VIOLATION", fresh.stdout)
+
+        # Remaining download KiB subtracts already-cached planned package bytes on resume.
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        (self.probe_dir / "keyring.ready").write_text("", encoding="utf-8")
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download DOWNLOAD_INTERRUPTED",
+            before_manifest=before_hash,
+        )
+        # Set df available = 264000 KiB, min_free_kib = 262144, free_margin_kib = 262144,
+        # planned_download_kib = 10 KiB, cached_planned_kib = 4 KiB -> remaining = 6 KiB.
+        # Full planned (10 + 262144 = 262154) and remaining (6 + 262144 = 262150); test exact accounting
+        # with planned_download_kib=4 and cached_planned_kib=4 -> remaining=0.
+        space_stubs = self._full_resume_stubs() + """
+min_free_kib=262144
+free_margin_kib=262144
+planned_download_kib() { echo 4; }
+df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/ubda 1000000 737856 262144 74%% /\\n'; }
+"""
+        space_res = self.sh(space_stubs + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertEqual(space_res.returncode, 0, space_res.stdout + "\n" + space_res.stderr)
+        self.assertIn("PLANNED_DOWNLOAD_KIB=4", space_res.stdout)
+        self.assertIn("CACHED_PLANNED_KIB=4", space_res.stdout)
+        self.assertIn("REMAINING_DOWNLOAD_KIB=0", space_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
