@@ -2574,13 +2574,16 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private final BooleanSupplier qaDesktopSwitchProvider;
 
         private final Object bridgeLock = new Object();
+        private final Object terminateLock = new Object();
         private final AtomicBoolean bridgeServing = new AtomicBoolean(false);
         private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final AtomicBoolean poweroffAttempted = new AtomicBoolean(false);
         private final AtomicBoolean terminalEofHandled = new AtomicBoolean(false);
         private final AtomicBoolean systemdReadyMarked = new AtomicBoolean(false);
         private final java.util.concurrent.CountDownLatch powerDownLatch =
                 new java.util.concurrent.CountDownLatch(1);
         private volatile boolean kernelPowerDownObserved;
+        private volatile ShutdownEvidence lastShutdownEvidence;
         private BridgeClient bridgeClient;
         private volatile BridgeControl.Clipboard clipboardBridge;
         private volatile AudioHostRelay audioRelay;
@@ -3013,7 +3016,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             }
             if (client != null) {
                 try {
-                    client.awaitDisconnectedReader(Math.min(500L, channelsCloseTimeoutMs));
+                    long readerWaitMs = Math.min(250L, Math.max(1L, channelsCloseTimeoutMs / 2L));
+                    client.awaitDisconnectedReader(readerWaitMs);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                 }
@@ -3326,30 +3330,126 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             return mapped;
         }
 
+        /** Outcome of the guest Bridge {@code POWER poweroff} phase inside {@link #terminate()}. */
+        enum GuestPoweroffOutcome {
+            ACCEPTED,
+            REJECTED,
+            TRANSPORT_FAILED,
+            SKIPPED_NOT_AUTHENTICATED,
+            SKIPPED_ALREADY_EXITED,
+            SKIPPED_CLOSED,
+            SKIPPED_DUPLICATE
+        }
+
+        /** Structured shutdown ordering record distinguishing guest poweroff from host fallback stop. */
+        static final class ShutdownEvidence {
+            private final GuestPoweroffOutcome guestPoweroffOutcome;
+            private final String failureDetail;
+            private final boolean guestExitedBeforeHostStop;
+            private final boolean hostFallbackStopUsed;
+            private final RuntimeProcessSupervisor.StopResult stopResult;
+            private final boolean rootReleased;
+
+            ShutdownEvidence(
+                    GuestPoweroffOutcome guestPoweroffOutcome,
+                    String failureDetail,
+                    boolean guestExitedBeforeHostStop,
+                    boolean hostFallbackStopUsed,
+                    RuntimeProcessSupervisor.StopResult stopResult,
+                    boolean rootReleased) {
+                this.guestPoweroffOutcome = Objects.requireNonNull(guestPoweroffOutcome, "guestPoweroffOutcome");
+                this.failureDetail = failureDetail;
+                this.guestExitedBeforeHostStop = guestExitedBeforeHostStop;
+                this.hostFallbackStopUsed = hostFallbackStopUsed;
+                this.stopResult = Objects.requireNonNull(stopResult, "stopResult");
+                this.rootReleased = rootReleased;
+            }
+
+            GuestPoweroffOutcome guestPoweroffOutcome() { return guestPoweroffOutcome; }
+            String failureDetail() { return failureDetail; }
+            boolean guestExitedBeforeHostStop() { return guestExitedBeforeHostStop; }
+            boolean hostFallbackStopUsed() { return hostFallbackStopUsed; }
+            RuntimeProcessSupervisor.StopResult stopResult() { return stopResult; }
+            boolean rootReleased() { return rootReleased; }
+        }
+
+        ShutdownEvidence lastShutdownEvidence() {
+            return lastShutdownEvidence;
+        }
+
         @Override
         public void terminate() throws IOException {
-            BridgeClient client;
-            synchronized (bridgeLock) {
-                client = this.bridgeClient;
-            }
-            if (client != null && client.isReady()) {
-                boolean sentPoweroff = false;
-                try {
-                    client.power(BridgeControl.PowerAction.POWEROFF);
-                    sentPoweroff = true;
-                } catch (IOException | RuntimeException ignored) {
-                    // Best-effort guest poweroff before host reap + release.
+            synchronized (terminateLock) {
+                GuestPoweroffOutcome poweroffOutcome;
+                String failureDetail = null;
+                boolean waitForGracefulExit = false;
+
+                BridgeClient client;
+                synchronized (bridgeLock) {
+                    client = this.bridgeClient;
                 }
-                if (sentPoweroff) {
+
+                if (closed.get()) {
+                    poweroffOutcome = GuestPoweroffOutcome.SKIPPED_CLOSED;
+                } else if (!handle.isAlive()) {
+                    poweroffOutcome = GuestPoweroffOutcome.SKIPPED_ALREADY_EXITED;
+                } else if (client == null || !client.isControlAuthenticated()) {
+                    poweroffOutcome = GuestPoweroffOutcome.SKIPPED_NOT_AUTHENTICATED;
+                } else if (!poweroffAttempted.compareAndSet(false, true)) {
+                    poweroffOutcome = GuestPoweroffOutcome.SKIPPED_DUPLICATE;
+                } else {
+                    try {
+                        BridgeClient.Result powerResult =
+                                client.power(BridgeControl.PowerAction.POWEROFF);
+                        if (powerResult != null && powerResult.accepted()) {
+                            poweroffOutcome = GuestPoweroffOutcome.ACCEPTED;
+                            waitForGracefulExit = true;
+                        } else {
+                            poweroffOutcome = GuestPoweroffOutcome.REJECTED;
+                            failureDetail = powerResult == null ? "null-result" : powerResult.responseKind();
+                        }
+                    } catch (IOException | RuntimeException failure) {
+                        poweroffOutcome = GuestPoweroffOutcome.TRANSPORT_FAILED;
+                        failureDetail = failure.getClass().getSimpleName();
+                    }
+                }
+
+                if (waitForGracefulExit) {
                     try {
                         awaitPowerDownOrExit(Math.max(terminateGraceMs, SYSTEMD_POWEROFF_WAIT_MS));
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                     }
                 }
-            }
-            if (stopRuntime(terminateGraceMs) == RuntimeProcessSupervisor.StopResult.UNCONFIRMED) {
-                throw new IOException("UML virtual machine stop was not confirmed");
+
+                boolean guestExitedBeforeHostStop = !handle.isAlive();
+                RuntimeProcessSupervisor.StopResult stopResult = stopRuntime(terminateGraceMs);
+                UmlRuntimeSupervisor.StopEvidence supervisorEvidence = supervisor.lastEvidence();
+                boolean hostFallbackStopUsed =
+                        supervisorEvidence != null
+                                && (supervisorEvidence.result() == UmlRuntimeSupervisor.StopResult.CONFIRMED
+                                        || supervisorEvidence.forced()
+                                        || !guestExitedBeforeHostStop);
+                boolean rootReleased = supervisorEvidence != null && supervisorEvidence.rootReleased();
+                ShutdownEvidence previous = this.lastShutdownEvidence;
+                boolean isRepeatNoOp =
+                        poweroffOutcome == GuestPoweroffOutcome.SKIPPED_CLOSED
+                                || poweroffOutcome == GuestPoweroffOutcome.SKIPPED_ALREADY_EXITED
+                                || poweroffOutcome == GuestPoweroffOutcome.SKIPPED_DUPLICATE;
+                if (previous == null
+                        || !isRepeatNoOp
+                        || previous.stopResult() == RuntimeProcessSupervisor.StopResult.UNCONFIRMED) {
+                    this.lastShutdownEvidence = new ShutdownEvidence(
+                            poweroffOutcome,
+                            failureDetail,
+                            guestExitedBeforeHostStop,
+                            hostFallbackStopUsed,
+                            stopResult,
+                            rootReleased);
+                }
+                if (stopResult == RuntimeProcessSupervisor.StopResult.UNCONFIRMED) {
+                    throw new IOException("UML virtual machine stop was not confirmed");
+                }
             }
         }
 
