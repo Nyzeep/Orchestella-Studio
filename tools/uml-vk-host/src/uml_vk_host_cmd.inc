@@ -49,9 +49,92 @@ static inline bool cmd_lookup_handle(const HostSession *s, uint64_t dev_id, uint
     return uml_vk_ht_lookup_owned(&s->ht, id, expected, dev_id, raw_out, NULL);
 }
 
+static void host_cmd_stats_add(HostCmdStats *st, uint32_t op) {
+    if (!st) return;
+    st->ops++;
+    st->last_op = op;
+    switch (op) {
+    case CMD_BEGIN_RENDER_PASS:
+    case CMD_BEGIN_RENDER_PASS2:
+        st->rps++;
+        break;
+    case CMD_BEGIN_RENDERING:
+        st->dyn_rend++;
+        break;
+    case CMD_PUSH_DESC_SET:
+        st->push_desc++;
+        break;
+    case CMD_DRAW:
+    case CMD_DRAW_INDEXED:
+    case CMD_DRAW_INDIRECT:
+    case CMD_DRAW_INDEXED_INDIRECT:
+    case CMD_DRAW_INDIRECT_COUNT:
+    case CMD_DRAW_INDEXED_INDIRECT_COUNT:
+    case CMD_DRAW_INDIRECT_BYTE_COUNT:
+        st->draws++;
+        break;
+    case CMD_DISPATCH:
+    case CMD_DISPATCH_BASE:
+    case CMD_DISPATCH_INDIRECT:
+        st->dispatches++;
+        break;
+    case CMD_COPY_BUFFER:
+    case CMD_COPY_BUFFER2:
+    case CMD_COPY_IMAGE:
+    case CMD_COPY_IMAGE2:
+    case CMD_COPY_BUFFER_TO_IMAGE:
+    case CMD_COPY_BUFFER_TO_IMAGE2:
+    case CMD_COPY_IMAGE_TO_BUFFER:
+    case CMD_COPY_IMAGE_TO_BUFFER2:
+    case CMD_RESOLVE_IMAGE:
+    case CMD_RESOLVE_IMAGE2:
+    case CMD_FILL_BUFFER:
+    case CMD_UPDATE_BUFFER:
+        st->copies++;
+        break;
+    case CMD_BLIT_IMAGE:
+    case CMD_BLIT_IMAGE2:
+        st->blits++;
+        break;
+    case CMD_CLEAR_COLOR_IMAGE:
+    case CMD_CLEAR_DEPTH_STENCIL_IMAGE:
+    case CMD_CLEAR_ATTACHMENTS:
+        st->clears++;
+        break;
+    case CMD_PIPELINE_BARRIER:
+    case CMD_PIPELINE_BARRIER2:
+        st->barriers++;
+        break;
+    case CMD_SET_EVENT:
+    case CMD_SET_EVENT2:
+    case CMD_RESET_EVENT:
+    case CMD_RESET_EVENT2:
+    case CMD_WAIT_EVENTS:
+    case CMD_WAIT_EVENTS2:
+        st->events++;
+        break;
+    case CMD_BEGIN_QUERY:
+    case CMD_END_QUERY:
+    case CMD_RESET_QUERY_POOL:
+    case CMD_WRITE_TIMESTAMP:
+    case CMD_WRITE_TIMESTAMP2:
+    case CMD_COPY_QUERY_POOL_RESULTS:
+    case CMD_BEGIN_QUERY_INDEXED:
+    case CMD_END_QUERY_INDEXED:
+        st->queries++;
+        break;
+    case CMD_EXECUTE_COMMANDS:
+        st->exec_sec++;
+        break;
+    default:
+        break;
+    }
+}
+
 static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommandBuffer cmd,
                                        const uint8_t *stream, size_t stream_len,
-                                       uint32_t *out_fail_op, size_t *out_fail_offset) {
+                                       uint32_t *out_fail_op, size_t *out_fail_offset,
+                                       HostCmdStats *out_stats) {
     RemReader r;
     rr_init(&r, stream, stream_len);
     HostDevFns *df = &hd->fn;
@@ -64,6 +147,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
         if (out_fail_op) *out_fail_op = op;
         if (out_fail_offset) *out_fail_offset = op_off;
         if (r.err) break;
+        if (out_stats) host_cmd_stats_add(out_stats, op);
         switch (op) {
         case CMD_BEGIN_RENDER_PASS: {
             uint64_t rp_id = rr_u64(&r);

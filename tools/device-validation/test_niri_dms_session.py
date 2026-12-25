@@ -481,16 +481,41 @@ class NestedDesktopTest(unittest.TestCase):
                 b"smithay::backend::winit: Winit backend: Wayland\n"
                 b"smithay::backend::renderer::gles: GL Version: \"OpenGL ES 3.2 Mesa 25\"\n"
                 b"smithay::backend::renderer::gles: GL Renderer: \"llvmpipe (LLVM)\"\n"
+                b"MESA: warning: synthetic shader warning\n"
+                b"ERROR hostfs=1 dir='secret'\n"
                 b"[orchestella-vk-icd] QueuePresent failed vr=-4 wl_active=1 img=0\n")
         evidence = []
-        session.monitor(io.BytesIO(data + b"x" * 65536 + b"\n" + data * 100), evidence)
+        diag_tail = []
+        session.monitor(io.BytesIO(data + b"x" * 65536 + b"\n" + data * 100), evidence, diag_tail=diag_tail)
         trace = "\n".join(evidence)
         self.assertNotIn("private", trace)
         self.assertLess(len(trace), 4096)
+        self.assertEqual(diag_tail, ["MESA: warning: synthetic shader warning"])
         self.assertEqual(session.niri_renderer(trace), "software")
         self.assertEqual(session.failure_stage(trace), "Vulkan present")
         self.assertEqual(session.failure_stage("libEGL warning: eglInitialize failed"), "EGL initialization")
         self.assertEqual(session.failure_stage(""), "Niri startup")
+
+    def test_emit_failure_diagnostics_prints_redacted_tails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "client.log").write_text(
+                "line1\nORCHESTELLA_VK_TOKEN=abc\ntoken=xyz\nfoot: Wayland exit\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            old_stderr = sys.stderr
+            try:
+                sys.stderr = buf
+                session.emit_failure_diagnostics(folder, ["MESA: warning: depth clip"])
+            finally:
+                sys.stderr = old_stderr
+            out = buf.getvalue()
+            self.assertIn("NiriDiag: MESA: warning: depth clip", out)
+            self.assertIn("ClientLog: line1", out)
+            self.assertIn("ClientLog: foot: Wayland exit", out)
+            self.assertNotIn("abc", out)
+            self.assertNotIn("xyz", out)
 
     def test_reject_ready_client_markers_after_renderer_fallback_or_failed_present(self):
         startup = ('smithay::backend::winit: Winit backend: Wayland\n'

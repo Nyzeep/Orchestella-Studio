@@ -135,7 +135,31 @@ def wait_for_desktop(proc, reader, fault, request, delayed, deadline):
     return proc.returncode
 
 
-def monitor(stream, evidence, delayed=None, fault=None):
+def emit_failure_diagnostics(folder, diag_tail=None):
+    """Print bounded, redacted failure cues before TemporaryDirectory cleans up."""
+    for entry in (diag_tail or ())[-12:]:
+        print(f"NiriDiag: {entry}", file=sys.stderr, flush=True)
+    client_log = folder / "client.log"
+    try:
+        if not client_log.is_file():
+            return
+        with client_log.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(size - 16384 if size > 16384 else 0)
+            tail = stream.read(16384).decode(errors="replace")
+    except OSError:
+        return
+    lines = []
+    for raw in tail.splitlines():
+        line = raw.strip()
+        if not line or "ORCHESTELLA_VK_TOKEN" in line or "token=" in line:
+            continue
+        lines.append(line[:256])
+    for entry in lines[-20:]:
+        print(f"ClientLog: {entry}", file=sys.stderr, flush=True)
+
+
+def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
     """Drain stderr throughout the session. Only keep bounded startup cues in memory."""
     queued = 0
     with stream:
@@ -173,6 +197,12 @@ def monitor(stream, evidence, delayed=None, fault=None):
                     if current < target <= queued:
                         delayed.set()
                 queued = 0
+            if diag_tail is not None and len(diag_tail) < 12:
+                if (any(marker in line for marker in ("MESA: warning:", "MESA: error:", "ERROR", "WARN"))
+                        and "hostfs=" not in line and "dir=" not in line and "token=" not in line):
+                    clipped = line[:256]
+                    if clipped not in diag_tail:
+                        diag_tail.append(clipped)
             if len(evidence) >= 48:
                 continue
             if RECEIPT.fullmatch(line) and line not in evidence:
@@ -602,6 +632,8 @@ def run_session(parser, args, runtime):
             fit = None
         print("Starting a nested Wayland desktop. Press Ctrl+C here to close.", flush=True)
         evidence = []
+        diag_tail = []
+        reader = None
         delayed = threading.Event()
         fault = Future()
         deadline = None
@@ -622,7 +654,7 @@ def run_session(parser, args, runtime):
                         stderr=sp.PIPE if args.driver else None, env=env, start_new_session=True)
         try:
             if args.driver:
-                reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed, fault), daemon=True)
+                reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed, fault, diag_tail), daemon=True)
                 reader.start()
             for tick in range(150):
                 if proc.poll() is not None:
@@ -667,6 +699,9 @@ def run_session(parser, args, runtime):
             stage = failure_stage("\n".join(evidence)) if args.driver else "nested terminal and DMS panel"
             raise ValueError(f"Timed out waiting for {stage}")
         except ValueError as exc:
+            if args.driver and reader is not None:
+                reader.join(timeout=1)
+            emit_failure_diagnostics(folder, diag_tail)
             if waiting:
                 raise DriverStartupError(str(exc)) from exc
             hint = " Retry with --qt-gl alone for software rendering." if args.driver else ""
