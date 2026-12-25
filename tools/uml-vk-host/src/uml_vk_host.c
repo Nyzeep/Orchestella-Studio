@@ -287,24 +287,86 @@ typedef struct HostQueue {
     uint32_t        family;
 } HostQueue;
 
+typedef struct HostCmdDetail {
+    uint32_t rp_att_count;
+    uint32_t rp_fmt;
+    uint32_t rp_load_op;
+    uint32_t rp_store_op;
+    uint32_t rp_init_lay;
+    uint32_t rp_final_lay;
+    uint32_t fb_width;
+    uint32_t fb_height;
+    uint32_t bar_src_stage;
+    uint32_t bar_dst_stage;
+    uint32_t bar_src_acc;
+    uint32_t bar_dst_acc;
+    uint32_t bar_old_lay;
+    uint32_t bar_new_lay;
+    uint32_t has_bar;
+    uint32_t draw_detail_count;
+    uint32_t draws_skipped;
+    uint32_t draw_cnt[16];
+    uint32_t draw_inst[16];
+    uint64_t draw_vs_hash[16];
+    uint64_t draw_fs_hash[16];
+    uint32_t draw_indexed_mask;
+    uint32_t draw_blend_mask;
+    uint32_t draw_depth_mask;
+} HostCmdDetail;
+
 typedef struct HostCmdStats {
-    uint64_t cb_id;
-    uint32_t stream_len;
-    uint32_t ops;
-    uint32_t draws;
-    uint32_t dispatches;
-    uint32_t copies;
-    uint32_t blits;
-    uint32_t clears;
-    uint32_t barriers;
-    uint32_t events;
-    uint32_t queries;
-    uint32_t rps;
-    uint32_t dyn_rend;
-    uint32_t push_desc;
-    uint32_t exec_sec;
-    uint32_t last_op;
+    uint64_t      cb_id;
+    uint32_t      stream_len;
+    uint32_t      ops;
+    uint32_t      draws;
+    uint32_t      dispatches;
+    uint32_t      copies;
+    uint32_t      blits;
+    uint32_t      clears;
+    uint32_t      barriers;
+    uint32_t      events;
+    uint32_t      queries;
+    uint32_t      rps;
+    uint32_t      dyn_rend;
+    uint32_t      push_desc;
+    uint32_t      exec_sec;
+    uint32_t      last_op;
+    HostCmdDetail detail;
 } HostCmdStats;
+
+typedef struct HostRpMeta {
+    uint64_t id;
+    uint32_t att_count;
+    uint32_t fmt0;
+    uint32_t load_op0;
+    uint32_t store_op0;
+    uint32_t init_lay0;
+    uint32_t final_lay0;
+} HostRpMeta;
+
+typedef struct HostFbMeta {
+    uint64_t id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+} HostFbMeta;
+
+typedef struct HostShaderMeta {
+    uint64_t id;
+    uint32_t code_size;
+    uint64_t fnv_hash;
+} HostShaderMeta;
+
+typedef struct HostPipeMeta {
+    uint64_t id;
+    uint64_t vs_hash;
+    uint64_t fs_hash;
+    uint8_t  blend_enable;
+    uint8_t  depth_test;
+} HostPipeMeta;
+
+#define HOST_META_RING      64u
+#define HOST_SHADER_RING   128u
 
 typedef struct HostSubmitTrace {
     uint64_t     wait_value;
@@ -329,9 +391,11 @@ typedef struct HostDevice {
     VkPhysicalDeviceMemoryProperties mem_props;
     uint64_t                         non_coherent_atom_size;
     bool                             pack_fragment_split_inputs;
+    bool                             push_desc_disabled;
     bool                             composite_enabled;
     bool                             has_external_fence_fd;
     bool                             trace_sync;
+    uint32_t                         diag_max_draws;
     uint32_t                         spirv_rewrites;
     pthread_mutex_t                  diag_lock;
     uint32_t                         submit_seq;
@@ -346,6 +410,14 @@ typedef struct HostDevice {
     HostSubmitTrace                  recent_submits[HOST_SUBMIT_HISTORY];
     HostCmdStats                     cb_stats[HOST_CB_STATS_CAP];
     uint32_t                         cb_stats_cursor;
+    HostRpMeta                       rp_meta[HOST_META_RING];
+    uint32_t                         rp_meta_cursor;
+    HostFbMeta                       fb_meta[HOST_META_RING];
+    uint32_t                         fb_meta_cursor;
+    HostShaderMeta                   sm_meta[HOST_SHADER_RING];
+    uint32_t                         sm_meta_cursor;
+    HostPipeMeta                     pipe_meta[HOST_SHADER_RING];
+    uint32_t                         pipe_meta_cursor;
     uint64_t                         wait_stall_sem_raw;
     uint64_t                         wait_stall_target;
     uint64_t                         wait_stall_start_ns;
@@ -360,6 +432,216 @@ typedef struct HostDevice {
     pthread_cond_t                   drain_cond;
     struct HostDevice               *next;
 } HostDevice;
+
+static uint64_t host_fnv1a64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = ((uint64_t)0xcbf29ce4u << 32) | 0x84222325u;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static bool host_diag_disable_push_desc(void) {
+    const char *env = getenv("ORCHESTELLA_VK_DISABLE_PUSH_DESC");
+    return env && strcmp(env, "1") == 0;
+}
+
+static uint32_t host_diag_max_draws_env(void) {
+    const char *env = getenv("ORCHESTELLA_VK_DIAG_MAX_DRAWS");
+    if (!env || env[0] == '\0') return 0u;
+    unsigned long v = strtoul(env, NULL, 10);
+    if (v == 0ul) return 0u;
+    if (v > 64ul) v = 64ul;
+    return (uint32_t)v;
+}
+
+static void host_meta_record_rp(HostDevice *hd, uint64_t id, uint32_t att_count,
+                                uint32_t fmt0, uint32_t load0, uint32_t store0,
+                                uint32_t init0, uint32_t final0) {
+    if (!hd || !hd->trace_sync || id == 0u) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    HostRpMeta *m = &hd->rp_meta[hd->rp_meta_cursor++ % HOST_META_RING];
+    m->id = id; m->att_count = att_count; m->fmt0 = fmt0;
+    m->load_op0 = load0; m->store_op0 = store0;
+    m->init_lay0 = init0; m->final_lay0 = final0;
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_meta_record_fb(HostDevice *hd, uint64_t id, uint32_t w, uint32_t h, uint32_t layers) {
+    if (!hd || !hd->trace_sync || id == 0u) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    HostFbMeta *m = &hd->fb_meta[hd->fb_meta_cursor++ % HOST_META_RING];
+    m->id = id; m->width = w; m->height = h; m->layers = layers;
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_meta_record_sm(HostDevice *hd, uint64_t id, uint32_t code_size, uint64_t fnv_hash) {
+    if (!hd || !hd->trace_sync || id == 0u) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    HostShaderMeta *m = &hd->sm_meta[hd->sm_meta_cursor++ % HOST_SHADER_RING];
+    m->id = id; m->code_size = code_size; m->fnv_hash = fnv_hash;
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static uint64_t host_meta_lookup_sm_hash(HostDevice *hd, uint64_t id) {
+    if (!hd || id == 0u) return 0u;
+    uint64_t h = 0u;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t i = 0u; i < HOST_SHADER_RING; ++i) {
+        if (hd->sm_meta[i].id == id) { h = hd->sm_meta[i].fnv_hash; break; }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+    return h;
+}
+
+static void host_meta_record_pipe(HostDevice *hd, uint64_t id, uint64_t vs_hash, uint64_t fs_hash,
+                                  bool blend_enable, bool depth_test) {
+    if (!hd || !hd->trace_sync || id == 0u) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    HostPipeMeta *m = &hd->pipe_meta[hd->pipe_meta_cursor++ % HOST_SHADER_RING];
+    m->id = id; m->vs_hash = vs_hash; m->fs_hash = fs_hash;
+    m->blend_enable = blend_enable ? 1u : 0u;
+    m->depth_test = depth_test ? 1u : 0u;
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static bool host_meta_lookup_rp(HostDevice *hd, uint64_t id, HostRpMeta *out) {
+    if (!hd || id == 0u) return false;
+    bool found = false;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t i = 0u; i < HOST_META_RING; ++i) {
+        if (hd->rp_meta[i].id == id) { *out = hd->rp_meta[i]; found = true; break; }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+    return found;
+}
+
+static bool host_meta_lookup_fb(HostDevice *hd, uint64_t id, HostFbMeta *out) {
+    if (!hd || id == 0u) return false;
+    bool found = false;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t i = 0u; i < HOST_META_RING; ++i) {
+        if (hd->fb_meta[i].id == id) { *out = hd->fb_meta[i]; found = true; break; }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+    return found;
+}
+
+static bool host_meta_lookup_pipe(HostDevice *hd, uint64_t id, HostPipeMeta *out) {
+    if (!hd || id == 0u) return false;
+    bool found = false;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t i = 0u; i < HOST_SHADER_RING; ++i) {
+        if (hd->pipe_meta[i].id == id) { *out = hd->pipe_meta[i]; found = true; break; }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+    return found;
+}
+
+/* Compact FIPS 180-4 SHA-256 of /proc/self/exe (bytes only; path is never logged). */
+static inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_compress(uint32_t s[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90beffafu,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u] << 24) | ((uint32_t)block[i * 4u + 1u] << 16) |
+               ((uint32_t)block[i * 4u + 2u] << 8) | (uint32_t)block[i * 4u + 3u];
+    }
+    for (uint32_t i = 16u; i < 64u; ++i) {
+        uint32_t s0 = sha256_rotr(w[i - 15u], 7u) ^ sha256_rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        uint32_t s1 = sha256_rotr(w[i - 2u], 17u) ^ sha256_rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = s[0], b = s[1], c = s[2], d = s[3], e = s[4], f = s[5], g = s[6], h = s[7];
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        uint32_t S1 = sha256_rotr(e, 6u) ^ sha256_rotr(e, 11u) ^ sha256_rotr(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = sha256_rotr(a, 2u) ^ sha256_rotr(a, 13u) ^ sha256_rotr(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    s[0] += a; s[1] += b; s[2] += c; s[3] += d;
+    s[4] += e; s[5] += f; s[6] += g; s[7] += h;
+}
+
+static bool host_sha256_self_exe(char out_hex[65], uint64_t *out_size) {
+    memcpy(out_hex, "unknown", 8u);
+    if (out_size) *out_size = 0u;
+    int fd = open("/proc/self/exe", O_RDONLY);
+    if (fd < 0) return false;
+    uint32_t st[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    uint8_t buf[4096], block[64];
+    size_t bpos = 0u;
+    uint64_t total = 0u;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) break;
+        total += (uint64_t)n;
+        size_t off = 0u;
+        while (off < (size_t)n) {
+            size_t take = 64u - bpos;
+            if (take > (size_t)n - off) take = (size_t)n - off;
+            memcpy(block + bpos, buf + off, take);
+            bpos += take;
+            off += take;
+            if (bpos == 64u) {
+                sha256_compress(st, block);
+                bpos = 0u;
+            }
+        }
+    }
+    close(fd);
+    block[bpos++] = 0x80u;
+    if (bpos > 56u) {
+        memset(block + bpos, 0, 64u - bpos);
+        sha256_compress(st, block);
+        bpos = 0u;
+    }
+    memset(block + bpos, 0, 56u - bpos);
+    uint64_t bits = total * 8ull;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        block[56u + i] = (uint8_t)((bits >> (56u - i * 8u)) & 0xFFu);
+    }
+    sha256_compress(st, block);
+    static const char hex[] = "0123456789abcdef";
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out_hex[i * 8u + 0u] = hex[(st[i] >> 28) & 0xFu];
+        out_hex[i * 8u + 1u] = hex[(st[i] >> 24) & 0xFu];
+        out_hex[i * 8u + 2u] = hex[(st[i] >> 20) & 0xFu];
+        out_hex[i * 8u + 3u] = hex[(st[i] >> 16) & 0xFu];
+        out_hex[i * 8u + 4u] = hex[(st[i] >> 12) & 0xFu];
+        out_hex[i * 8u + 5u] = hex[(st[i] >> 8) & 0xFu];
+        out_hex[i * 8u + 6u] = hex[(st[i] >> 4) & 0xFu];
+        out_hex[i * 8u + 7u] = hex[st[i] & 0xFu];
+    }
+    out_hex[64] = '\0';
+    if (out_size) *out_size = total;
+    return true;
+}
 
 static uint64_t host_monotonic_ns(void) {
     struct timespec ts;
@@ -421,6 +703,11 @@ static void host_cmd_stats_aggregate(HostDevice *hd, const uint64_t *cb_ids,
             out->push_desc += src->push_desc;
             out->exec_sec += src->exec_sec;
             out->last_op = src->last_op;
+            if (out->detail.rp_att_count == 0u && src->detail.rp_att_count > 0u) {
+                out->detail = src->detail;
+            } else {
+                out->detail.draws_skipped += src->detail.draws_skipped;
+            }
             break;
         }
     }
@@ -523,6 +810,9 @@ static bool host_wait_stall_should_log_fence(HostDevice *hd, uint64_t timeout,
 
 static bool is_supported_host_device_ext(const char *name) {
     if (!name) return false;
+    if (host_diag_disable_push_desc() && strcmp(name, "VK_KHR_push_descriptor") == 0) {
+        return false;
+    }
     return vkrem_is_device_ext_allowed(name) &&
            strcmp(name, "VK_EXT_inline_uniform_block") != 0;
 }
@@ -577,7 +867,8 @@ static uint32_t host_record_submit(HostDevice *hd, uint8_t kind, uint64_t wait_v
     return seq;
 }
 
-static void host_dump_recent_submits(HostDevice *hd, const char *reason, VkResult vr) {
+static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkResult vr,
+                                         uint64_t target_sig, uint64_t current_sig) {
     if (!hd) return;
     HostSubmitTrace ring[HOST_SUBMIT_HISTORY];
     uint32_t total = 0u, last_ok = 0u, last_ok_cmds = 0u;
@@ -595,6 +886,19 @@ static void host_dump_recent_submits(HostDevice *hd, const char *reason, VkResul
             last_ok, (unsigned long long)last_ok_sig, last_ok_cmds,
             reason ? reason : "error", (int)vr, spirv_rw);
     uint32_t start = total > 8u ? total - 8u : 0u;
+    uint32_t last_done_seq = 0u, first_pend_seq = 0u;
+    if (target_sig > 0u) {
+        for (uint32_t i = start; i < total; ++i) {
+            const HostSubmitTrace *st = &ring[i % HOST_SUBMIT_HISTORY];
+            if (st->seq != i + 1u || st->signal_value == 0u) continue;
+            if (st->signal_value <= current_sig) last_done_seq = st->seq;
+            else if (first_pend_seq == 0u) first_pend_seq = st->seq;
+        }
+        fprintf(stderr,
+                "[uml-vk-host] timeline_pair target=%llu current=%llu last_completed_seq=%u first_incomplete_seq=%u\n",
+                (unsigned long long)target_sig, (unsigned long long)current_sig,
+                last_done_seq, first_pend_seq);
+    }
     for (uint32_t i = start; i < total; ++i) {
         const HostSubmitTrace *st = &ring[i % HOST_SUBMIT_HISTORY];
         if (st->seq != i + 1u) continue;
@@ -610,8 +914,35 @@ static void host_dump_recent_submits(HostDevice *hd, const char *reason, VkResul
                     st->seq, cs->stream_len, cs->ops, cs->draws, cs->dispatches, cs->copies,
                     cs->blits, cs->clears, cs->barriers, cs->events, cs->queries, cs->rps,
                     cs->dyn_rend, cs->push_desc, cs->exec_sec, cs->last_op);
+            const HostCmdDetail *dt = &cs->detail;
+            if (hd->trace_sync && (st->seq == last_done_seq || st->seq == first_pend_seq ||
+                                   (target_sig == 0u && i + 1u == total))) {
+                fprintf(stderr,
+                        "[uml-vk-host] submit_sig seq=%u rp_att=%u rp_fmt=%u load=%u store=%u lay=%u->%u "
+                        "fb=%ux%u bar=%u bar_stage=0x%x->0x%x bar_acc=0x%x->0x%x bar_lay=%u->%u skipped=%u\n",
+                        st->seq, dt->rp_att_count, dt->rp_fmt, dt->rp_load_op, dt->rp_store_op,
+                        dt->rp_init_lay, dt->rp_final_lay, dt->fb_width, dt->fb_height,
+                        dt->has_bar, dt->bar_src_stage, dt->bar_dst_stage,
+                        dt->bar_src_acc, dt->bar_dst_acc, dt->bar_old_lay, dt->bar_new_lay,
+                        dt->draws_skipped);
+                for (uint32_t d = 0u; d < dt->draw_detail_count && d < 16u; ++d) {
+                    fprintf(stderr,
+                            "[uml-vk-host] submit_draw seq=%u idx=%u kind=%s cnt=%u inst=%u blend=%u depth=%u "
+                            "vs=%016llx fs=%016llx\n",
+                            st->seq, d, (dt->draw_indexed_mask & (1u << d)) ? "draw_idx" : "draw",
+                            dt->draw_cnt[d], dt->draw_inst[d],
+                            (dt->draw_blend_mask & (1u << d)) ? 1u : 0u,
+                            (dt->draw_depth_mask & (1u << d)) ? 1u : 0u,
+                            (unsigned long long)dt->draw_vs_hash[d],
+                            (unsigned long long)dt->draw_fs_hash[d]);
+                }
+            }
         }
     }
+}
+
+static void host_dump_recent_submits(HostDevice *hd, const char *reason, VkResult vr) {
+    host_dump_recent_submits_sig(hd, reason, vr, 0u, 0u);
 }
 
 typedef struct HostMem {
@@ -2007,6 +2338,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             hd->has_external_fence_fd = comp_fence_fd_ok;
             const char *ts_env = getenv("ORCHESTELLA_VK_TRACE_SYNC");
             hd->trace_sync = (ts_env && strcmp(ts_env, "1") == 0);
+            hd->push_desc_disabled = host_diag_disable_push_desc();
+            hd->diag_max_draws = host_diag_max_draws_env();
             pthread_mutex_init(&hd->diag_lock, NULL);
             pthread_cond_init(&hd->drain_cond, NULL);
             if (s->ifn.vkGetPhysicalDeviceProperties) {
@@ -2024,8 +2357,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 hd->pack_fragment_split_inputs = (!disable_spirv_pack && props.vendorID == 0x5143u);
             }
             if (hd->trace_sync) {
-                fprintf(stderr, "[uml-vk-host] dev_trace trace_sync=1 spirv_pack_enabled=%u\n",
-                        hd->pack_fragment_split_inputs ? 1u : 0u);
+                fprintf(stderr,
+                        "[uml-vk-host] dev_trace trace_sync=1 spirv_pack_enabled=%u "
+                        "push_desc_enabled=%u diag_max_draws=%u\n",
+                        hd->pack_fragment_split_inputs ? 1u : 0u,
+                        hd->push_desc_disabled ? 0u : 1u,
+                        hd->diag_max_draws);
             }
             if (s->ifn.vkGetPhysicalDeviceMemoryProperties) {
                 s->ifn.vkGetPhysicalDeviceMemoryProperties(pd, &hd->mem_props);
@@ -2887,6 +3224,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 if (hd->fn.vkDestroyShaderModule) hd->fn.vkDestroyShaderModule(hd->dev, sm, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
+            host_meta_record_sm(hd, id, (uint32_t)final_code_size,
+                                host_fnv1a64(final_code, final_code_size));
             rb_u64(resp, id);
         }
         return vr;
@@ -3531,6 +3870,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 if (hd->fn.vkDestroyRenderPass) hd->fn.vkDestroyRenderPass(hd->dev, rp, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
+            host_meta_record_rp(hd, id, acnt,
+                                acnt ? (uint32_t)atts[0].format : 0u,
+                                acnt ? (uint32_t)atts[0].loadOp : 0u,
+                                acnt ? (uint32_t)atts[0].storeOp : 0u,
+                                acnt ? (uint32_t)atts[0].initialLayout : 0u,
+                                acnt ? (uint32_t)atts[0].finalLayout : 0u);
             rb_u64(resp, id);
         }
         return vr;
@@ -3635,6 +3980,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 if (hd->fn.vkDestroyRenderPass) hd->fn.vkDestroyRenderPass(hd->dev, rp, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
+            host_meta_record_rp(hd, id, acnt,
+                                acnt ? (uint32_t)atts[0].format : 0u,
+                                acnt ? (uint32_t)atts[0].loadOp : 0u,
+                                acnt ? (uint32_t)atts[0].storeOp : 0u,
+                                acnt ? (uint32_t)atts[0].initialLayout : 0u,
+                                acnt ? (uint32_t)atts[0].finalLayout : 0u);
             rb_u64(resp, id);
         }
         return vr;
@@ -3717,6 +4068,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 if (hd->fn.vkDestroyFramebuffer) hd->fn.vkDestroyFramebuffer(hd->dev, fb, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
+            host_meta_record_fb(hd, id, w, h, layers);
             rb_u64(resp, id);
         }
         return vr;
@@ -3815,6 +4167,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkGraphicsPipelineCreateInfo gpcis[VKREM_MAX_PIPELINE_BATCH];
         VkPipelineRenderingCreateInfo rendering[VKREM_MAX_PIPELINE_BATCH] = {0};
         VkFormat colors[VKREM_MAX_PIPELINE_BATCH][VKREM_MAX_ATTACHMENTS];
+        uint64_t pipe_vs_hash[VKREM_MAX_PIPELINE_BATCH] = {0};
+        uint64_t pipe_fs_hash[VKREM_MAX_PIPELINE_BATCH] = {0};
+        bool pipe_blend[VKREM_MAX_PIPELINE_BATCH] = {false};
+        bool pipe_depth[VKREM_MAX_PIPELINE_BATCH] = {false};
         memset(gpcis, 0, sizeof(gpcis));
         TempArena ta = {0};
         bool ok = true;
@@ -3849,9 +4205,15 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 stages[j].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
                 stages[j].flags = rr_u32(&r);
                 stages[j].stage = (VkShaderStageFlagBits)rr_u32(&r);
+                uint64_t sm_id = rr_u64(&r);
                 uint64_t sm_raw = 0u;
-                if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_SHADER_MODULE, &sm_raw)) { ok = false; break; }
+                if (!lookup_typed_raw(s, hd->id, sm_id, UML_VK_HT_SHADER_MODULE, &sm_raw)) { ok = false; break; }
                 stages[j].module = (VkShaderModule)sm_raw;
+                if (hd->trace_sync) {
+                    uint64_t sh = host_meta_lookup_sm_hash(hd, sm_id);
+                    if (stages[j].stage == VK_SHADER_STAGE_VERTEX_BIT) pipe_vs_hash[i] = sh;
+                    else if (stages[j].stage == VK_SHADER_STAGE_FRAGMENT_BIT) pipe_fs_hash[i] = sh;
+                }
                 char *nm = rr_str_dup(&r);
                 if (nm && !ta_track(&ta, nm)) { ok = false; break; }
                 stages[j].pName = nm ? nm : "main";
@@ -4019,6 +4381,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 ds->sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
                 ds->pNext = NULL;
                 g->pDepthStencilState = ds;
+                pipe_depth[i] = (ds->depthTestEnable == VK_TRUE);
             }
             if (rr_u32(&r)) { /* ColorBlend */
                 VkPipelineColorBlendStateCreateInfo *cb =
@@ -4037,6 +4400,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     cb->pAttachments = ca;
                 }
                 g->pColorBlendState = cb;
+                pipe_blend[i] = (cb->attachmentCount > 0u && cb->pAttachments &&
+                                 cb->pAttachments[0].blendEnable == VK_TRUE);
             }
             if (rr_u32(&r)) { /* DynamicState */
                 VkPipelineDynamicStateCreateInfo *dy =
@@ -4089,6 +4454,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
                 ids[inserted++] = id;
+                host_meta_record_pipe(hd, id, pipe_vs_hash[i], pipe_fs_hash[i], pipe_blend[i], pipe_depth[i]);
                 rb_u64(resp, id);
             }
         }
@@ -4356,6 +4722,11 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         cmd_stats.stream_len = stream_len;
         vr = host_replay_cmd_stream(s, hd, cb, stream, stream_len, &fail_op, &fail_off, &cmd_stats);
         host_cmd_stats_store(hd, &cmd_stats);
+        if (cmd_stats.detail.draws_skipped > 0u) {
+            fprintf(stderr, "[uml-vk-host] draw_cap_applied cb=%llu cap=%u total_draws=%u skipped=%u\n",
+                    (unsigned long long)cb_id, hd->diag_max_draws,
+                    cmd_stats.draws, cmd_stats.detail.draws_skipped);
+        }
         if (vr != VK_SUCCESS) {
             host_record_first_fail(hd, "cmd_stream", "replay", fail_op, vr);
             fprintf(stderr, "[uml-vk-host] cmd_replay_fail cmd_op=%u off=%zu len=%u vr=%d\n",
@@ -4559,7 +4930,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                                 (unsigned long long)vals[0], (int)cvr, cnt,
                                 (unsigned long long)waited_ms);
                     }
-                    host_dump_recent_submits(hd, "timeline_timeout", VK_TIMEOUT);
+                    host_dump_recent_submits_sig(hd, "timeline_timeout", VK_TIMEOUT,
+                                                 vals[0], cvr == VK_SUCCESS ? cur : 0u);
                 }
             }
         }
@@ -5202,6 +5574,17 @@ int main(int argc, char **argv) {
     fprintf(stderr, "uml_vk_host: listening 127.0.0.1:%d quota=%llu max_clients=%u hostfs=%s pid=%ld\n",
             port, (unsigned long long)g_quota_cfg.quota_bytes, g_max_clients,
             g_hostfs_dir[0] ? "on" : "off", (long)getpid());
+    {
+        char self_sha[65];
+        uint64_t self_sz = 0u;
+        (void)host_sha256_self_exe(self_sha, &self_sz);
+        fprintf(stderr,
+                "[uml-vk-host] binary sha256=%s size=%llu transport=tcp hostfs=%s composite=%s push_desc=%s\n",
+                self_sha, (unsigned long long)self_sz,
+                g_hostfs_dir[0] ? "on" : "off",
+                g_comp_table.connected ? "on" : "off",
+                host_diag_disable_push_desc() ? "disabled" : "enabled");
+    }
 
     while (!g_shutdown_requested) {
         (void)reap_exited_clients();

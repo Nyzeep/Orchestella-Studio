@@ -207,8 +207,12 @@ def emit_dms_diag_report(folder, exit_rc):
         except ValueError:
             sig_name = f"SIG{sig_num}"
     tail = read_client_log_tail(folder, max_bytes=65536, max_lines=60)
+    crash_sigs = tuple(
+        getattr(signal, name) for name in ("SIGSEGV", "SIGABRT", "SIGBUS", "SIGILL")
+        if hasattr(signal, name)
+    )
     crashed = bool(
-        sig_num in (signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL)
+        sig_num in crash_sigs
         or any("segmentation fault" in ln.lower() or "ui exited: signal:" in ln.lower() for ln in tail)
     )
     bt_lines = []
