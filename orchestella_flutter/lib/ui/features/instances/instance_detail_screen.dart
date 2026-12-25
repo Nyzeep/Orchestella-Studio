@@ -1573,7 +1573,7 @@ class _KeyValueRow extends StatelessWidget {
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth < 292 * textScale) {
+        if (constraints.maxWidth < 304 * textScale) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 4),
             child: Column(
@@ -1600,7 +1600,7 @@ class _KeyValueRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               SizedBox(
-                width: (constraints.maxWidth * .30).clamp(88, 118),
+                width: (constraints.maxWidth * .36).clamp(112, 140),
                 child: Text(
                   label,
                   style: Theme.of(context).textTheme.bodySmall

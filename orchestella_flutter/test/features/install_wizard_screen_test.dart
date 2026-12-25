@@ -316,6 +316,14 @@ void main() {
         expect(count, 1, reason: 'frame $frame');
       }
       expect(target('cpu'), findsOneWidget);
+      final semanticsHandle = tester.ensureSemantics();
+      try {
+        final cpuSemantics = tester.getSemantics(find.bySemanticsLabel('2 vCPU'));
+        expect(cpuSemantics.identifier, 'install_cpu_value');
+        expect(cpuSemantics.label, '2 vCPU');
+      } finally {
+        semanticsHandle.dispose();
+      }
       expect(find.text(cpuNotice), findsOneWidget);
       expect(find.text(gpuNote), findsOneWidget);
       expect(target('back').hitTestable(), findsOneWidget);

@@ -41,6 +41,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -51,6 +52,28 @@ import uuid
 PACKAGE = "io.github.nyzeep.orchestella.qa.w04"
 RUNNER = PACKAGE + ".test/io.github.nyzeep.orchestella.W04DesktopAcceptanceProbe"
 MAX_SECONDS = 43200
+
+
+def resolve_adb(explicit):
+    """Prefer explicit/SDK adb and refuse Windows' legacy system adb.exe stub."""
+    if explicit:
+        candidate = explicit
+    elif os.name == "nt":
+        candidates = [
+            os.path.join(root, "platform-tools", "adb.exe")
+            for root in (os.environ.get("ANDROID_SDK_ROOT"), os.environ.get("ANDROID_HOME"))
+            if root
+        ]
+        candidate = next((p for p in candidates if os.path.isfile(p)), None) or shutil.which("adb") or "adb"
+    else:
+        candidate = shutil.which("adb") or "adb"
+    if os.name == "nt":
+        resolved = candidate if os.path.isabs(candidate) else (shutil.which(candidate) or candidate)
+        if resolved.replace("/", "\\").lower().endswith("\\windows\\adb.exe"):
+            raise RuntimeError(
+                "Legacy Windows adb.exe detected; pass --adb <SDK>/platform-tools/adb.exe or set ADB"
+            )
+    return candidate
 
 
 def verified_peer(adb):
@@ -241,7 +264,7 @@ def checkpoint(adb, instance_id, token=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--adb", default=os.environ.get("ADB", "adb"))
+    parser.add_argument("--adb", default=os.environ.get("ADB"))
     parser.add_argument("--instance-id", type=uuid.UUID, required=True)
     parser.add_argument("--verify-lan", action="store_true")
     scope = parser.add_mutually_exclusive_group()
@@ -264,7 +287,7 @@ def main():
     if args.verify_lan and (args.check_ssh or args.last_status):
         parser.error("LAN is unavailable for this local check")
     seconds = args.background_seconds or 15
-    adb = [args.adb, "-d"]
+    adb = [resolve_adb(args.adb), "-d"]
     if args.last_status:
         last = checkpoint(adb, args.instance_id)
         print(json.dumps({"observation_only": True, "last": last}, ensure_ascii=True))

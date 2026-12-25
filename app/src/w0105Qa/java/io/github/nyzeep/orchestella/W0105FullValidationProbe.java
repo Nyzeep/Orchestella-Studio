@@ -1684,13 +1684,19 @@ public final class W0105FullValidationProbe extends Instrumentation {
         // Debian and Ubuntu must project UML and the default SMP allocation without assistance.
         W0204UiDriver.requireNode(ui.device, By.descContains("（完整档 SMP）"), W0204_UI_TIMEOUT_MS);
         UiObject2 quota = W0204UiDriver.scrollTo(ui.device,
-                By.desc(Pattern.compile("[1-9]\\d* vCPU")), W0204_UI_TIMEOUT_MS);
-        int cores = Integer.parseInt(quota.getContentDescription().split(" ")[0]);
+                By.res("install_cpu_value"), W0204_UI_TIMEOUT_MS);
+        String quotaLabel = quota.getContentDescription();
+        if (quotaLabel == null || quotaLabel.isBlank()) quotaLabel = quota.getText();
+        require(quotaLabel != null && quotaLabel.matches("[1-9]\\d* vCPU"),
+                "unexpected vCPU quota semantics label: " + quotaLabel);
+        int cores = Integer.parseInt(quotaLabel.split(" ")[0]);
         if (candidate && cores < UmlLaunchSpec.MIN_SMP_VCPUS) {
             W0204UiDriver.click(ui.device, "增加 vCPU", W0204_UI_TIMEOUT_MS);
         }
         W0204UiDriver.requireNode(ui.device,
-                By.desc(Pattern.compile("([" + UmlLaunchSpec.MIN_SMP_VCPUS + "-9]|[1-9]\\d+) vCPU")), 15_000L);
+                By.res("install_cpu_value").desc(
+                        Pattern.compile("([" + UmlLaunchSpec.MIN_SMP_VCPUS + "-9]|[1-9]\\d+) vCPU")),
+                15_000L);
         if (candidate) {
             lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
         } else {
@@ -3729,6 +3735,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
         require(verified.contains("W0207_CHECKED"), "Arch guest input digest mismatch");
     }
 
+    private static final long MAX_GUEST_FIXTURE_BYTES = 131_072L;
+
     /**
      * Copies one bounded fixture to {@code probeDir} through the console and compares digests
      * guest-side. {@code tag} changes the console markers; {@code label} only shapes diagnostics.
@@ -3737,7 +3745,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
             ExecutionSessionRegistry.LiveSession live, Path source, String probeDir, String tag, String label)
             throws Exception {
         String path = probeDir + "/" + source.getFileName();
-        require(Files.isRegularFile(source) && Files.size(source) <= 65_536, "invalid " + label + " guest fixture");
+        long size = Files.isRegularFile(source) ? Files.size(source) : -1L;
+        require(size > 0 && size <= MAX_GUEST_FIXTURE_BYTES,
+                "invalid " + label + " guest fixture (" + size + " B, limit " + MAX_GUEST_FIXTURE_BYTES + " B)");
         byte[] bytes = Files.readAllBytes(source);
         String expectedDigest = sha256Bytes(bytes);
         String base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);

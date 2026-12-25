@@ -12,8 +12,10 @@ import base64
 import gzip
 import hashlib
 import json
+import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +51,31 @@ MODE_VERDICTS = {
 }
 
 
+def resolve_adb_path(explicit: str | None) -> str:
+    """Resolve explicit or SDK adb path, refusing Windows' legacy system adb stub."""
+    if explicit:
+        candidate = explicit
+    elif os.environ.get("ADB"):
+        candidate = os.environ["ADB"]
+    elif os.name == "nt":
+        candidates = [
+            Path(root) / "platform-tools" / "adb.exe"
+            for root in (os.environ.get("ANDROID_SDK_ROOT"), os.environ.get("ANDROID_HOME"))
+            if root
+        ]
+        found = next((str(p) for p in candidates if p.is_file()), None)
+        candidate = found or shutil.which("adb") or "adb"
+    else:
+        candidate = shutil.which("adb") or "adb"
+    if os.name == "nt":
+        resolved = candidate if Path(candidate).is_absolute() else (shutil.which(candidate) or candidate)
+        if resolved.replace("/", "\\").lower().endswith("\\windows\\adb.exe"):
+            raise ValueError(
+                "Legacy Windows adb.exe detected; pass --adb <SDK>/platform-tools/adb.exe or set ADB"
+            )
+    return candidate
+
+
 def expected_verdict_for_mode(mode: str) -> str:
     if mode not in MODE_VERDICTS:
         raise ValueError(f"Unknown Arch package cache mode: {mode}")
@@ -80,15 +107,41 @@ def probe_online_mirrors(timeout: int = 12) -> list[dict]:
     return results
 
 
-def verify_cold_backup_rollback(before_digest: str, restored_digest: str, user_marker_before: str, user_marker_after: str) -> dict:
-    """Confirm a host-side cold backup rollback restored exact volume bytes and user files."""
+def verify_cold_backup_rollback(
+    before_digest: str,
+    restored_digest: str,
+    user_marker_before: str,
+    user_marker_after: str,
+    *,
+    backup_kind: str = "full_cold_backup",
+    backup_digest: str | None = None,
+    dirty_digest: str | None = None,
+) -> dict:
+    """Confirm a host-side full cold backup rollback restored exact volume bytes and user files."""
+    if backup_kind != "full_cold_backup":
+        raise ValueError(f"Only full_cold_backup can certify volume rollback, got {backup_kind}")
     if not HEX.fullmatch(before_digest) or not HEX.fullmatch(restored_digest):
         raise ValueError("Invalid SHA-256 digest for cold backup rollback check")
+    if backup_digest is not None:
+        if not HEX.fullmatch(backup_digest):
+            raise ValueError("Invalid backup SHA-256 digest for cold backup rollback check")
+        if backup_digest != before_digest:
+            raise ValueError("Cold backup volume digest does not match pre-upgrade volume")
+    if dirty_digest is not None:
+        if not HEX.fullmatch(dirty_digest):
+            raise ValueError("Invalid dirty SHA-256 digest for cold backup rollback check")
+        if dirty_digest == restored_digest:
+            raise ValueError("Dirty volume digest unexpectedly matches restored cold backup")
     if before_digest != restored_digest:
         raise ValueError("Restored cold backup volume digest mismatch")
     if not HEX.fullmatch(user_marker_before) or user_marker_before != user_marker_after:
         raise ValueError("User file marker changed after cold backup rollback")
-    return {"rollback_verified": True, "volume_sha256": restored_digest, "user_marker_sha256": user_marker_after}
+    return {
+        "rollback_verified": True,
+        "backup_kind": "full_cold_backup",
+        "volume_sha256": restored_digest,
+        "user_marker_sha256": user_marker_after,
+    }
 
 
 def require_physical_4k_arm64(profile: dict) -> None:
@@ -303,7 +356,9 @@ def require_lifecycle(receipt: dict, lock: dict) -> None:
     upgraded = lifecycle.get("packages")
     expect(upgraded, CACHE_MODE=cache["mode"], CACHE_SHA256=cache["sha256"],
            PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
-           UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="1", BACKUP_READY="1",
+           UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="0",
+           INSTALL_EVER_STARTED="1", INSTALL_COMPLETED="1",
+           BACKUP_READY="1", BACKUP_KIND="config_and_metadata",
            BEFORE_MANIFEST_SHA256=lock["rootfs_inspection"]["installed_package_manifest_sha256"],
            PACMAN_BEFORE=lock["rootfs_inspection"]["package_versions"]["pacman"])
     if cache["mode"] == "offline":
@@ -418,7 +473,7 @@ def run(args: argparse.Namespace) -> int:
     apk_proof = qa.verify_qa_apk_pair(args.app_apk, args.test_apk, target)
     payload_gate = verify_profile_payload(args.app_apk)
     cache_files, cache_info = package_cache(args.package_cache, args.sync_db_sha256)
-    adb_path = args.adb or "adb"
+    adb_path = resolve_adb_path(args.adb)
     serial = qa.resolve_unique_device(adb_path, args.serial)
     adb = previous._AdbClient(serial, adb_path=adb_path)
     facts = previous._collect_device_facts(adb, alias)

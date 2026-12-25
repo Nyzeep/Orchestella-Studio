@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import run_w0207_arch_validation as validation
@@ -65,6 +66,35 @@ class ArchValidationTest(unittest.TestCase):
             script.write_bytes(b"#!/bin/sh\r\nset -eu\r\n")
             with self.assertRaisesRegex(ValueError, "LF line endings"):
                 validation.check_guest_script(script)
+
+    def test_guest_script_fits_within_probe_fixture_cap(self) -> None:
+        probe_java = (
+            validation.ROOT
+            / "app/src/w0105Qa/java/io/github/nyzeep/orchestella/W0105FullValidationProbe.java"
+        ).read_text(encoding="utf-8")
+        match = re.search(r"MAX_GUEST_FIXTURE_BYTES\s*=\s*([0-9_]+)L?", probe_java)
+        self.assertIsNotNone(match, "Missing MAX_GUEST_FIXTURE_BYTES constant in W0105FullValidationProbe.java")
+        cap = int(match.group(1).replace("_", ""))
+        validation.check_guest_script(validation.PROBE_SCRIPT)
+        script_size = validation.PROBE_SCRIPT.stat().st_size
+        self.assertGreater(script_size, 0)
+        self.assertLessEqual(
+            script_size,
+            cap,
+            f"w0207_arch_guest.sh ({script_size} B) exceeds probe cap ({cap} B)",
+        )
+
+    def test_resolve_adb_refuses_legacy_windows_stub(self) -> None:
+        legacy_adb = "\\".join(("C:", "Windows", "adb.exe"))
+        sdk_adb = "\\".join(("C:", "Sdk", "platform-tools", "adb.exe"))
+        with unittest.mock.patch.object(validation.os, "name", "nt"), \
+             unittest.mock.patch.dict(validation.os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "Legacy Windows adb.exe"):
+                validation.resolve_adb_path(legacy_adb)
+            self.assertEqual(
+                sdk_adb,
+                validation.resolve_adb_path(sdk_adb),
+            )
 
     def test_staging_pushes_then_publishes_only_after_both_digests(self) -> None:
         digest = hashlib.sha256(b"probe-bytes").hexdigest()
@@ -246,7 +276,9 @@ class ArchEvidenceTest(unittest.TestCase):
         snapshot = self.lock["rootfs_inspection"]
         self.packages = dict(self.state, BOOT_ID_SHA256="a" * 64, CACHE_MODE="offline", CACHE_SHA256="3" * 64,
                              UPGRADE_COUNT="4", PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
-                             UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="1", BACKUP_READY="1",
+                             UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="0",
+                             INSTALL_EVER_STARTED="1", INSTALL_COMPLETED="1",
+                             BACKUP_READY="1", BACKUP_KIND="config_and_metadata",
                              VERIFIED_PACKAGES="5",
                              BEFORE_MANIFEST_SHA256=snapshot["installed_package_manifest_sha256"],
                              PACMAN_BEFORE=snapshot["package_versions"]["pacman"])
@@ -338,8 +370,8 @@ class ArchEvidenceTest(unittest.TestCase):
                             PACMAN_INSTALL_UPGRADE_RC_1="124", PACMAN_DOWNLOAD_SECCOMP_COUNT="0",
                             PACMAN_DOWNLOAD_CACHE_ROOT_OWNED="4", PACMAN_INSTALL_LANDLOCK_COUNT=None,
                             PACMAN_INSTALL_CACHE_ROOT_OWNED=None, PACMAN_DOWNLOAD_TEMP_OWNER="root",
-                            PACMAN_CACHE_OWNER="alpm", UPGRADE_FINAL_STAGE="DOWNLOAD", INSTALL_STARTED="0",
-                            BACKUP_READY="0", VERIFIED_PACKAGES="4",
+                            PACMAN_CACHE_OWNER="alpm", UPGRADE_FINAL_STAGE="DOWNLOAD", INSTALL_STARTED="1",
+                            INSTALL_COMPLETED="0", BACKUP_READY="0", BACKUP_KIND="none", VERIFIED_PACKAGES="4",
                             CACHE_SHA256="0" * 64, SYNC_DB_SHA256="f" * 64, BEFORE_MANIFEST_SHA256=None,
                             SIGNATURE_POLICY="Optional", PACKAGE_SIGNATURE_VERIFIED=True, PENDING_UPGRADES="1")
 
