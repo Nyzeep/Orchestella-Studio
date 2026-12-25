@@ -473,6 +473,8 @@ class _Status {
       'disk-full' => '请先清理实例的磁盘空间。',
       'package-index-failed' || 'package-install-failed' => '请检查实例网络和软件源。',
       'service-not-active' => '服务已停止，请重新启动。',
+      'auth-unverified' => '认证配置未通过检查，请恢复密码认证后重试。',
+      'port-conflict' || 'port-in-use' => '监听端口已被占用，请先停止冲突进程后重试。',
       _ => recovery ? '上次任务未完成，请检查后重试。' : null,
     };
     final disabled =
