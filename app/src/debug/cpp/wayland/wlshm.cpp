@@ -18,8 +18,15 @@
 #include <unistd.h>
 
 #ifdef __ANDROID__
+#include <android/bitmap.h>
 #include <android/sharedmem.h>
+#include <fcntl.h>
 #include <jni.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <vector>
 #endif
 
 namespace {
@@ -422,6 +429,237 @@ bool render(int x, int y, Word *output) {
 } // namespace
 
 #ifdef __ANDROID__
+namespace wlhost {
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+
+enum : Word {
+    ObjDisplay = 1, ObjRegistry = 2, ObjDiscovery = 3, ObjCompositor = 4, ObjShm = 5,
+    ObjWm = 6, ObjSurface = 7, ObjXdgSurface = 8, ObjToplevel = 9, ObjShmPool = 10,
+    ObjBuffer0 = 11, ObjBuffer1 = 12, ObjSeat = 13, ObjSeatSync = 14,
+    ObjPointer = 15, ObjKeyboard = 16
+};
+
+struct HostSession {
+    Wire wire;
+    pid_t pid = -1;
+    File shm;
+    void *pool = MAP_FAILED;
+    bool argbSent = false;
+    bool xdgConfigured = false;
+    bool poolReady = false;
+    bool hasPointer = false;
+    bool hasKeyboard = false;
+    bool pointerEntered = false;
+    bool kbdEntered = false;
+    bool buffers[2] = {false, false};
+    Word pendingAttach = 0;
+    bool hasDamage = false;
+    Word pendingCb = 0;
+    Word serial = 1;
+    Word token = 0;
+
+    explicit HostSession(int fd) : wire(fd) {}
+    ~HostSession() {
+        if (pool != MAP_FAILED) munmap(pool, PoolBytes);
+        if (wire.fd >= 0) close(wire.fd);
+        if (pid > 0) {
+            kill(pid, SIGTERM);
+            int status = 0;
+            for (int i = 0; i < 20; ++i) {
+                pid_t r = waitpid(pid, &status, WNOHANG);
+                if (r == pid || (r < 0 && errno != EINTR)) break;
+                timespec ts{0, 10000000};
+                nanosleep(&ts, nullptr);
+            }
+            if (waitpid(pid, &status, WNOHANG) == 0) {
+                kill(pid, SIGKILL);
+                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+            }
+        }
+    }
+
+    bool done(Word callback) {
+        return wire.send({callback, 0, {millis()}}) && wire.send({ObjDisplay, 1, {callback}});
+    }
+
+    bool validHex(const char *s) {
+        if (!s || s[0] != '#' || strlen(s) != 7) return false;
+        for (int i = 1; i <= 6; ++i) {
+            char c = s[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return false;
+        }
+        return true;
+    }
+
+    bool sendGlobals() {
+        const Global globals[] = {
+            {ObjCompositor, "wl_compositor", 21}, {ObjShm, "wl_shm", 29},
+            {ObjWm, "xdg_wm_base", 46}, {ObjSeat, "wl_seat", 57}
+        };
+        for (const auto &g : globals) if (!wire.send(g.registry(false))) return false;
+        return true;
+    }
+
+    bool importPool() {
+        int fd = wire.received.fd;
+        if (fd < 0 || poolReady) return false;
+        struct stat st{};
+        if (fstat(fd, &st) || st.st_size != static_cast<off_t>(PoolBytes)) return false;
+        int seals = fcntl(fd, F_GET_SEALS);
+        if (seals < 0 || !(seals & F_SEAL_SHRINK)) return false;
+        void *mapped = mmap(nullptr, PoolBytes, PROT_READ, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) return false;
+        shm.fd = fd;
+        wire.received.fd = -1;
+        pool = mapped;
+        poolReady = true;
+        return true;
+    }
+
+    // Returns: 1 = frame copied into bitmap, 0 = idle/timeout, -1 = clean exit, -2 = error.
+    int step(JNIEnv *env, jobject bitmap, int timeoutMs) {
+        pollfd pfd{wire.fd, POLLIN, 0};
+        int ready = poll(&pfd, 1, timeoutMs < 0 ? 0 : timeoutMs);
+        if (ready < 0) return errno == EINTR ? 0 : -2;
+        if (ready == 0) return 0;
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            if (!(pfd.revents & POLLIN)) return -1;
+        }
+        for (int iter = 0; iter < 64; ++iter) {
+            pollfd check{wire.fd, POLLIN, 0};
+            if (iter > 0 && poll(&check, 1, 0) <= 0) return 0;
+            Message m;
+            if (!wire.receive(m)) return -1;
+            Word op = m.header & 0xffffu;
+            if (m.object == ObjDisplay && op == 1 && (m.header >> 16) == 12) {
+                if (!sendGlobals()) return -2;
+            } else if (m.object == ObjDisplay && op == 0 && (m.header >> 16) == 12) {
+                Word cb = m.args[0];
+                if (!done(cb)) return -2;
+            } else if (m.object == ObjRegistry && op == 0) {
+                if (!argbSent && m.args[0] == 29) {
+                    argbSent = true;
+                    if (!wire.send({ObjShm, 0, {Argb8888}}) || !wire.send({ObjShm, 0, {1}})) return -2;
+                }
+                if (m.args[0] == 57) {
+                    if (!wire.send({ObjSeat, 0, {3}})) return -2; // pointer + keyboard
+                }
+            } else if (m.object == ObjCompositor && op == 0) {
+                // create_surface
+            } else if (m.object == ObjWm && op == 2) {
+                // get_xdg_surface
+            } else if (m.object == ObjWm && op == 3) {
+                // pong
+            } else if (m.object == ObjXdgSurface && op == 1) {
+                // get_toplevel
+            } else if (m.object == ObjXdgSurface && op == 4) {
+                xdgConfigured = true;
+            } else if (m.object == ObjShm && op == 0 && (m.header >> 16) == 16) {
+                if (m.args[0] != ObjShmPool || m.args[1] != PoolBytes || !importPool()) return -2;
+            } else if (m.object == ObjShmPool && op == 0 && (m.header >> 16) == 32) {
+                Word id = m.args[0];
+                if ((id == ObjBuffer0 || id == ObjBuffer1) && m.args[2] == Width &&
+                    m.args[3] == Height && m.args[4] == Width * 4 && m.args[5] == Argb8888) {
+                    buffers[id - ObjBuffer0] = true;
+                } else return -2;
+            } else if (m.object == ObjSeat && op == 0 && (m.header >> 16) == 12 && m.args[0] == ObjPointer) {
+                hasPointer = true;
+            } else if (m.object == ObjSeat && op == 1 && (m.header >> 16) == 12 && m.args[0] == ObjKeyboard) {
+                hasKeyboard = true;
+            } else if (m.object == ObjSurface && op == Attach && (m.header >> 16) == 20) {
+                pendingAttach = m.args[0];
+            } else if (m.object == ObjSurface && op == Damage && (m.header >> 16) == 24) {
+                hasDamage = true;
+            } else if (m.object == ObjSurface && op == Frame && (m.header >> 16) == 12) {
+                pendingCb = m.args[0];
+            } else if (m.object == ObjSurface && op == Commit) {
+                if (!xdgConfigured) {
+                    if (!wire.send({ObjToplevel, 0, {Width, Height, 0}}) ||
+                        !wire.send({ObjXdgSurface, 0, {serial++}})) return -2;
+                } else if (poolReady && (pendingAttach == ObjBuffer0 || pendingAttach == ObjBuffer1) && hasDamage) {
+                    int slot = int(pendingAttach - ObjBuffer0);
+                    Word cb = pendingCb;
+                    pendingAttach = 0;
+                    hasDamage = false;
+                    pendingCb = 0;
+                    if (!buffers[slot]) return -2;
+                    AndroidBitmapInfo info{};
+                    void *dst = nullptr;
+                    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+                        info.width != Width || info.height != Height ||
+                        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+                        AndroidBitmap_lockPixels(env, bitmap, &dst) != ANDROID_BITMAP_RESULT_SUCCESS) {
+                        return -2;
+                    }
+                    auto *src = static_cast<const Word *>(pool) + size_t(slot) * Pixels;
+                    auto *out = static_cast<Word *>(dst);
+                    // Wayland ARGB8888 (little-endian BGRA) -> Android RGBA_8888 (swap R/B in one pass).
+                    for (Word i = 0; i < Pixels; ++i) {
+                        Word p = src[i];
+                        out[i] = (p & 0xff00ff00u) | ((p & 0x00ff0000u) >> 16) | ((p & 0x000000ffu) << 16);
+                    }
+                    AndroidBitmap_unlockPixels(env, bitmap);
+                    if (!wire.send({ObjBuffer0 + Word(slot), 0})) return -2;
+                    if (cb && !done(cb)) return -2;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    bool sendPointer(int type, int x, int y, int button, int state) {
+        if (!hasPointer || x < 0 || x >= int(Width) || y < 0 || y >= int(Height)) return false;
+        if (type == 0) {
+            if (!pointerEntered) {
+                pointerEntered = true;
+                return wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
+            }
+            return wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
+        }
+        if (type == 1) {
+            if (!pointerEntered) {
+                pointerEntered = true;
+                if (!wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}})) return false;
+            } else {
+                if (!wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}})) return false;
+            }
+            return wire.send({ObjPointer, 3, {serial++, millis(), Word(button), Word(state ? 1 : 0)}});
+        }
+        return false;
+    }
+
+    bool sendKey(int keycode, int state) {
+        if (!hasKeyboard) return false;
+        if (!kbdEntered) {
+            kbdEntered = true;
+            if (!wire.send({ObjKeyboard, 1, {serial++, ObjSurface, 0}})) return false;
+        }
+        return wire.send({ObjKeyboard, 3, {serial++, millis(), Word(keycode), Word(state ? 1 : 0)}});
+    }
+};
+
+pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+HostSession *gSession = nullptr;
+Word gNextToken = 1;
+
+bool validLoaderPath(const char *path) {
+    if (!path || path[0] != '/' || strlen(path) >= 512) return false;
+    const char *leaf = strrchr(path, '/');
+    if (!leaf || strcmp(leaf, "/liborchestella_musl.so")) return false;
+    struct stat st{};
+    if (lstat(path, &st) || !S_ISREG(st.st_mode) || (st.st_mode & 0222)) return false;
+    return true;
+}
+
+} // namespace wlhost
+
 extern "C" JNIEXPORT jintArray JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_renderNative(
         JNIEnv *env, jclass, jint x, jint y) {
@@ -433,6 +671,129 @@ Java_io_github_nyzeep_orchestella_compat_CompatWayland_renderNative(
     env->SetIntArrayRegion(pixels, 0, Pixels, reinterpret_cast<const jint *>(frame.get()));
     if (env->ExceptionCheck()) return nullptr;
     return pixels;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_startClientNative(
+        JNIEnv *env, jclass, jstring jLoader, jobjectArray jArgs) {
+    if (!jLoader) return 0;
+    const char *loader = env->GetStringUTFChars(jLoader, nullptr);
+    if (!loader || !wlhost::validLoaderPath(loader)) {
+        if (loader) env->ReleaseStringUTFChars(jLoader, loader);
+        return 0;
+    }
+    std::vector<std::string> storage;
+    storage.emplace_back(loader);
+    storage.emplace_back("--wayland-client");
+    storage.emplace_back("wlclient");
+    storage.emplace_back("--");
+    env->ReleaseStringUTFChars(jLoader, loader);
+
+    if (jArgs) {
+        jsize count = env->GetArrayLength(jArgs);
+        if (count > 16) return 0;
+        for (jsize i = 0; i < count; ++i) {
+            auto jArg = static_cast<jstring>(env->GetObjectArrayElement(jArgs, i));
+            if (!jArg) return 0;
+            const char *s = env->GetStringUTFChars(jArg, nullptr);
+            if (!s || strlen(s) > 32) {
+                if (s) env->ReleaseStringUTFChars(jArg, s);
+                env->DeleteLocalRef(jArg);
+                return 0;
+            }
+            storage.emplace_back(s);
+            env->ReleaseStringUTFChars(jArg, s);
+            env->DeleteLocalRef(jArg);
+        }
+    }
+
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets)) return 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sockets[0]);
+        close(sockets[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        if (dup2(sockets[1], 3) < 0) _exit(126);
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 3) close(devnull);
+        } else {
+            close(0); close(1); close(2);
+        }
+        int maxFd = int(sysconf(_SC_OPEN_MAX));
+        if (maxFd < 64 || maxFd > 4096) maxFd = 1024;
+        for (int fd = 4; fd < maxFd; ++fd) close(fd);
+        std::vector<char *> argv;
+        argv.reserve(storage.size() + 1);
+        for (auto &item : storage) argv.push_back(item.data());
+        argv.push_back(nullptr);
+        char *envp[] = {nullptr};
+        execve(argv[0], argv.data(), envp);
+        _exit(126);
+    }
+    close(sockets[1]);
+    timeval tv{2, 0};
+    setsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    auto *session = new wlhost::HostSession(sockets[0]);
+    session->pid = pid;
+    pthread_mutex_lock(&wlhost::gLock);
+    delete wlhost::gSession;
+    session->token = wlhost::gNextToken++;
+    if (!session->token) session->token = wlhost::gNextToken++;
+    wlhost::gSession = session;
+    jlong token = static_cast<jlong>(session->token);
+    pthread_mutex_unlock(&wlhost::gLock);
+    return token;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_stepClientNative(
+        JNIEnv *env, jclass, jlong token, jobject bitmap, jint timeoutMs) {
+    if (!token || !bitmap) return -2;
+    pthread_mutex_lock(&wlhost::gLock);
+    int rc = (wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token)
+        ? wlhost::gSession->step(env, bitmap, timeoutMs) : -1;
+    pthread_mutex_unlock(&wlhost::gLock);
+    return rc;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_pointerClientNative(
+        JNIEnv *, jclass, jlong token, jint type, jint x, jint y, jint button, jint state) {
+    pthread_mutex_lock(&wlhost::gLock);
+    bool ok = wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token &&
+        wlhost::gSession->sendPointer(type, x, y, button, state);
+    pthread_mutex_unlock(&wlhost::gLock);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_keyClientNative(
+        JNIEnv *, jclass, jlong token, jint keycode, jint state) {
+    pthread_mutex_lock(&wlhost::gLock);
+    bool ok = wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token &&
+        wlhost::gSession->sendKey(keycode, state);
+    pthread_mutex_unlock(&wlhost::gLock);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_closeClientNative(
+        JNIEnv *, jclass, jlong token) {
+    pthread_mutex_lock(&wlhost::gLock);
+    if (wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token) {
+        delete wlhost::gSession;
+        wlhost::gSession = nullptr;
+    }
+    pthread_mutex_unlock(&wlhost::gLock);
 }
 #else
 extern "C" bool render_sample(int x, int y, Word *output) { return render(x, y, output); }
