@@ -1171,7 +1171,7 @@ class AndroidWorkspaceHostPort(
             GuestFeatureItemData(
                 profileId = "code-server",
                 title = "实例内代码编辑器",
-                description = "用「本地编辑器」连接实例中的 code-server。请先启动服务并配置认证，打开时会检查连接。",
+                description = "用「本地编辑器」连接实例中的 code-server。打开时会检查认证与转发；当前页面暂未内置一键启停按钮，若未运行请按提示在实例终端启动后重试。",
                 statusLabel = if (running) "打开时检查" else "需启动实例",
                 available = running,
                 recommendedCommand = null,

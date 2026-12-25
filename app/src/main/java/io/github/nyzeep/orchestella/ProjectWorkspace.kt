@@ -88,14 +88,14 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         if (debian && target is TerminalProjectTarget) {
             actions.add("Debian 13 开发与服务器" to { setup.show(target) })
         }
-        if (link != null) actions.add("比较与同步" to { compare(target, link) })
+        if (link != null) actions.add("比较与同步（独立副本）" to { compare(target, link) })
         actions.add(phoneFolder.label() to { phoneFolder.show(target) })
-        actions.add("关联手机项目目录" to { pick(target, null) })
+        actions.add("关联手机项目目录（复制同步，非实时挂载）" to { pick(target, null) })
         actions.add("从开发模板新建" to { templates(target, debian) })
-        actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
+        actions.add("另存 Linux 项目到手机（单次导出）" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
         if (link != null) actions.add("解除目录关联" to { forget(target, link) })
-        val label = link?.let { "已关联 ${target.basePath}/${it.name}。点比较后选择同步方向。" }
-            ?: "按需浏览无需整目录导入。同步副本限单文件 4 MiB，总计 8 MiB，最多 192 项、6 层。"
+        val label = link?.let { "已关联独立副本 ${target.basePath}/${it.name}（非实时挂载）。点比较后选择同步方向。" }
+            ?: "「按需打开」为只读浏览（支持 FUSE 时可临时只读挂载）；「关联目录」创建独立副本并比较同步（单文件 4 MiB、总计 8 MiB、192 项、6 层，仅 ASCII 文件名）。"
         menu("项目目录", label, actions)
     }
 
