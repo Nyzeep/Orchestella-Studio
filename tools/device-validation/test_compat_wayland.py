@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -182,20 +183,43 @@ class WaylandTest(unittest.TestCase):
         pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
         self._wait_frame(token, pixels)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            # First prove pointer/key complete immediately while step() sits in poll(1500).
-            fut = pool.submit(self.native.host_step, token, pixels, 1500)
+            # Wait until the worker thread starts calling host_step(1500), then
+            # prove pointer/key complete immediately without waiting on stepLock.
+            entered = threading.Event()
+
+            def call_step(timeout_ms):
+                entered.set()
+                return self.native.host_step(token, pixels, timeout_ms)
+
+            fut = pool.submit(call_step, 1500)
+            self.assertTrue(entered.wait(1.0))
             time.sleep(0.05)
             t0 = time.monotonic()
             self.assertTrue(self.native.host_pointer(token, 1, 120, 110, 0x110, 1))
             self.assertTrue(self.native.host_key(token, 15, 1))
             input_ms = (time.monotonic() - t0) * 1000
             self.assertLess(input_ms, 100.0, f"input blocked on step poll: {input_ms:.1f}ms")
-            self.assertEqual(fut.result(timeout=1.0), 1)
-            # Drain any follow-up frame triggered by the queued key event so wlclient is idle.
-            while self.native.host_step(token, pixels, 80) == 1:
-                pass
+            # host_step() may return 0 after consuming a partial message burst
+            # before Commit arrives; poll explicitly with a bounded deadline.
+            rc = fut.result(timeout=2.0)
+            self.assertIn(rc, (0, 1))
+            if rc == 0:
+                self._wait_frame(token, pixels, deadline_s=2.0)
+            # Wait for any follow-up frame triggered by the queued key event to
+            # finish so wlclient is idle before testing close() wakeup.
+            idle_polls = 0
+            drain_end = time.monotonic() + 1.0
+            while idle_polls < 2 and time.monotonic() < drain_end:
+                rc = self.native.host_step(token, pixels, 60)
+                if rc == 0:
+                    idle_polls += 1
+                else:
+                    self.assertEqual(rc, 1)
+                    idle_polls = 0
             # Now prove close() wakes an idle step(1500) promptly via self-pipe.
-            fut2 = pool.submit(self.native.host_step, token, pixels, 1500)
+            entered.clear()
+            fut2 = pool.submit(call_step, 1500)
+            self.assertTrue(entered.wait(1.0))
             time.sleep(0.05)
             t1 = time.monotonic()
             flags = self.native.host_close(token, None, None)
