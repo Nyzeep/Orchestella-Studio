@@ -24,7 +24,9 @@ static int test_userspace(void) {
     // Resolve the shell, core utilities and package manager in the target root.
     static const char check[] =
         "set -e; . \"$1\"; test \"$ID\" = \"$2\"; test \"$(uname -m)\" = aarch64; "
-        "test \"$(printf '12\\n30\\n' | awk '{a+=$1} END {print a}')\" = 42; "
+        // Minimal Fedora WSL Base omits awk. Require only the POSIX shell
+        // for the pipe and arithmetic test, then the actual package manager.
+        "test \"$(printf '12\\n30\\n' | { read -r a; read -r b; echo $((a+b)); })\" = 42; "
         "case \"$ID\" in "
         "ubuntu) dpkg-query --version ;; void) xbps-query -V ;; "
         "chimera) apk --version ;; gentoo) emerge --version ;; "
