@@ -221,6 +221,9 @@ class DesktopActivityHudLayoutTest {
                     assertTrue(dock.height in 96..(h - ime))
                     val rail = (dock.getChildAt(3) as android.widget.ScrollView).getChildAt(0) as DesktopActionRail
                     assertTrue(rail.childCount >= 6)
+                    assertEquals("终端", (rail.getChildAt(0) as Button).text.toString())
+                    assertEquals("返回终端", (rail.getChildAt(0) as Button).contentDescription.toString())
+                    assertFalse((dock.getChildAt(3) as android.widget.ScrollView).isScrollbarFadingEnabled)
                     val expected = rail.getChildAt(0).height
                     val viewport = dock.getChildAt(3)
                     assertEquals(0, viewport.height % expected)
@@ -236,6 +239,23 @@ class DesktopActivityHudLayoutTest {
                     }
                     rail.focusItem(rail.getChildAt(2))
                 }
+                // Verify "返回终端" stays reachable at index 0 inside showMore() on singleTarget IME.
+                fit(800, 360, 280)
+                activity.hudControllerForQa().hudContainer().performClick()
+                shadowOf(Looper.getMainLooper()).idle()
+                val dialogHost = io.github.nyzeep.orchestella.ui.design.components.OeDialogHost.of(activity)
+                assertNotNull(dialogHost)
+                val currentField = io.github.nyzeep.orchestella.ui.design.components.OeDialogHost::class.java
+                    .getDeclaredField("current").apply { isAccessible = true }
+                @Suppress("UNCHECKED_CAST")
+                val state = currentField.get(dialogHost) as androidx.compose.runtime.State<
+                    io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec?>
+                assertEquals("返回终端", state.value?.items?.firstOrNull())
+                assertEquals("收起键盘", state.value?.items?.getOrNull(1))
+                dialogHost?.dismiss()
+                shadowOf(Looper.getMainLooper()).idle()
+                // Reset expanded state after singleTarget dialog check before key focus tests.
+                fit(800, 360, 0)
                 val toggle = activity.hudControllerForQa().hudContainer()
                 toggle.isFocusableInTouchMode = true
                 assertTrue(toggle.requestFocus())
