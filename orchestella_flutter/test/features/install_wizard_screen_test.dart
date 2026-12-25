@@ -162,7 +162,9 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('QA engine choice names the separate UML candidate', (tester) async {
+  testWidgets('QA engine choice names the separate UML candidate', (
+    tester,
+  ) async {
     host.data['umlCandidateVersion'] = '16.1';
     await open(tester, size: const Size(360, 800), scale: 1.3);
     expect(find.text('UML · 测试'), findsOneWidget);
@@ -353,6 +355,39 @@ void main() {
     await tap(tester, 'network');
     expect(host.calls.last, 'network');
     expect(target('next').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('identity keeps its input connection as the keyboard opens', (
+    tester,
+  ) async {
+    host.data['step'] = 3;
+    await open(tester, size: const Size(360, 800), reduceMotion: false);
+    addTearDown(tester.view.resetViewInsets);
+    for (final field in ['user', 'host']) {
+      await tester.ensureVisible(target(field));
+      final editor = find.descendant(
+        of: target(field),
+        matching: find.byType(EditableText),
+      );
+      await tester.showKeyboard(editor);
+      await tester.pumpAndSettle();
+      final initial = tester.state<EditableTextState>(editor);
+      tester.testTextInput.enterText('orch');
+      await tester.pump();
+      for (final inset in [80.0, 240.0, 320.0, 600.0]) {
+        tester.view.viewInsets = FakeViewPadding(
+          bottom: inset * tester.view.devicePixelRatio,
+        );
+        await tester.pump(const Duration(milliseconds: 32));
+        expect(tester.state<EditableTextState>(editor), same(initial));
+        expect(tester.testTextInput.hasAnyClients, isTrue);
+      }
+      tester.testTextInput.enterText('orchdev');
+      await tester.pumpAndSettle();
+      expect(host.data[field], 'orchdev');
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('four steps at double type, invalid input, IME and wide review', (

@@ -319,28 +319,40 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
         spacing: 12,
         children: [
           if (short) bar,
-          if (!auth && !_creating) _steps(labels),
-          if (_draft != null)
-            OpticalInfoBanner(
-              message: _draft!,
-              onDismiss: () => setState(() => _draft = null),
-            ),
-          if (_error != null)
-            OpticalErrorBanner(message: _error!, onRetry: () => _send('read')),
-          if (auth)
-            ..._authorization()
-          else ...[
-            if (_data['refusal'] != null && !_creating && !_yes('pending'))
-              OpticalErrorBanner(message: _text('refusal')),
-            if (_creating || _step == 3)
-              ..._confirmation(wide)
-            else if (_step == 0)
-              ..._distributions()
-            else if (_step == 1)
-              ..._hardware()
-            else
-              ..._storage(),
-          ],
+          // Moving both bars into this scroll view must not recreate the
+          // focused editor when the IME reduces the available height.
+          Column(
+            key: const ValueKey('install_step_content'),
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
+            children: [
+              if (!auth && !_creating) _steps(labels),
+              if (_draft != null)
+                OpticalInfoBanner(
+                  message: _draft!,
+                  onDismiss: () => setState(() => _draft = null),
+                ),
+              if (_error != null)
+                OpticalErrorBanner(
+                  message: _error!,
+                  onRetry: () => _send('read'),
+                ),
+              if (auth)
+                ..._authorization()
+              else ...[
+                if (_data['refusal'] != null && !_creating && !_yes('pending'))
+                  OpticalErrorBanner(message: _text('refusal')),
+                if (_creating || _step == 3)
+                  ..._confirmation(wide)
+                else if (_step == 0)
+                  ..._distributions()
+                else if (_step == 1)
+                  ..._hardware()
+                else
+                  ..._storage(),
+              ],
+            ],
+          ),
           if (short && footer != null) footer,
         ],
       ),
@@ -349,6 +361,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       children: [
         if (!short) bar,
         Expanded(
+          key: const ValueKey('install_scroll_region'),
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
