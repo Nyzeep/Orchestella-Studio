@@ -117,8 +117,10 @@ class CompatSession(context: Context) : Closeable {
             ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
         val line = command.trim()
         val request = LinuxRequest.parse(if (line == "apps --license") "sql --license" else line, cwd)
-        if (LinuxRequest.command(line) == "apps" || request != null) {
+        val cliRequest = if (request == null) UpstreamCliRequest.parse(line, cwd) else null
+        if (LinuxRequest.command(line) == "apps" || request != null || cliRequest != null) {
             if (closed.get() || !child.isAlive) throw IOException("No active session")
+            if (cliRequest != null) return executeCliPipeline(child, cliRequest, startNs)
             return executeApp(child, line, request, startNs)
         }
         // The restricted interpreter owns quoting, expansion, file access
@@ -160,17 +162,26 @@ class CompatSession(context: Context) : Closeable {
         fun file(path: String, data: ByteArray? = null) =
             exchange(broker, requireNotNull(LinuxRequest.frame(path, data)), started, framed = true)
         if (line == "apps" || line == "apps --help") return result(0, LinuxApp.help)
+        if (line == "apps --manifest") return result(0, CompatAppManifest.formatManifest())
+        if (line == "apps --sample") return result(0, CompatAppManifest.sampleProjectGuide())
+        if (line.startsWith("apps --info ")) {
+            val target = line.removePrefix("apps --info ").trim()
+            return result(if (CompatAppManifest.byCommand(target) != null || CompatAppManifest.entry(target) != null) 0 else 2,
+                CompatAppManifest.formatInfo(target))
+        }
         val directory = CompatLaunchPolicy.shell(app)?.parentFile
             ?: return result(122, "无法确认随包应用的安装目录。")
         if (line == "apps --check") {
             var failed = false
-            val checks = LinuxApp.entries.map { tool ->
+            val checks = mutableListOf<String>()
+            for (tool in LinuxApp.entries) {
                 if (closed.get()) throw IOException("Session closed")
                 val install = try {
                     CompatLinuxImages.inspect(directory, tool)
                 } catch (error: IOException) {
                     failed = true
-                    return@map "${tool.command} · ${error.message}"
+                    checks.add("${tool.command} [framed-v1] · ${error.message}")
+                    continue
                 }
                 val (sample, expected) = tool.probe()
                 val response = runTool(install.loader, tool, sample)
@@ -181,9 +192,56 @@ class CompatSession(context: Context) : Closeable {
                     else -> "通过"
                 }
                 if (!matched) failed = true
-                "${tool.command} · $status · ${install.dependencies.joinToString(" + ")}"
+                checks.add("${tool.command} [framed-v1] · $status · ${install.dependencies.joinToString(" + ")}")
             }
-            return result(if (failed) 1 else 0, "ARM64 Linux · 动态库、seccomp 与实际输出\n" + checks.joinToString("\n"))
+            for (cli in UpstreamCliApp.entries) {
+                if (closed.get()) throw IOException("Session closed")
+                val install = try {
+                    CompatLinuxImages.inspect(directory, cli)
+                } catch (error: IOException) {
+                    failed = true
+                    checks.add("${cli.command} [elf-cli-v1] · ${error.message}")
+                    continue
+                }
+                val ldCheck = runLoaderCheck(install.loader, cli.manifestId)
+                val (args, input, expected) = cli.probe()
+                val run = runCliTool(install.loader, cli.manifestId, args, input)
+                val (denyArgs, denyExpected) = cli.securityDenialProbe()
+                val deny = runCliTool(install.loader, cli.manifestId, denyArgs, ByteArray(0))
+                val deniedOk = if (cli == UpstreamCliApp.LUA54) {
+                    deny.exitCode == 0 && deny.data.contentEquals(denyExpected.toByteArray())
+                } else {
+                    deny.exitCode != 0
+                }
+                val ok = ldCheck.exitCode == 0 && run.exitCode == 0 &&
+                    run.data.contentEquals(expected) && deniedOk
+                if (!ok) failed = true
+                val status = when {
+                    ldCheck.exitCode != 0 -> "加载器自检失败(${ldCheck.exitCode})"
+                    run.exitCode != 0 -> "运行失败(${run.exitCode}): ${run.text().output}"
+                    !run.data.contentEquals(expected) -> "结果不符"
+                    !deniedOk -> "seccomp 拒绝校验失败"
+                    else -> "通过 (PT_INTERP + seccomp)"
+                }
+                checks.add("${cli.command} [elf-cli-v1] · $status · ${install.dependencies.joinToString(" + ")}")
+            }
+            for (wl in CompatAppManifest.wlEntries) {
+                if (closed.get()) throw IOException("Session closed")
+                val install = try {
+                    CompatLinuxImages.inspectEntry(directory, wl.id)
+                } catch (error: IOException) {
+                    failed = true
+                    checks.add("${wl.command ?: wl.id} [wl-client-v1] · ${error.message}")
+                    continue
+                }
+                val ldCheck = runLoaderCheck(install.loader, wl.id)
+                val ok = ldCheck.exitCode == 0
+                if (!ok) failed = true
+                val status = if (ok) "依赖与加载器通过 (运行时需启动 ${wl.command ?: wl.id})" else "加载器自检失败(${ldCheck.exitCode})"
+                checks.add("${wl.command ?: wl.id} [wl-client-v1] · $status · ${install.dependencies.joinToString(" + ")}")
+            }
+            return result(if (failed) 1 else 0,
+                "ARM64 Linux · manifest/v1、16KB 对齐、PT_INTERP、动态库、seccomp 与输出\n" + checks.joinToString("\n"))
         }
         if (request == null) return result(2, LinuxApp.help)
         val installs = try {
@@ -215,6 +273,155 @@ class CompatSession(context: Context) : Closeable {
         }
         if (!textData(data)) return result(1, "结果包含二进制数据。请用 > 新文件名 保存。")
         return result(0, data.toString(Charsets.UTF_8).removeSuffix("\n"))
+    }
+
+    private fun executeCliPipeline(broker: Process, request: UpstreamCliRequest, started: Long): CompatResult {
+        fun result(code: Int, text: String) = CompatResult(code, text, (System.nanoTime() - started) / 1000, cwd)
+        fun file(path: String, data: ByteArray? = null) =
+            exchange(broker, requireNotNull(LinuxRequest.frame(path, data)), started, framed = true)
+        val directory = CompatLaunchPolicy.shell(app)?.parentFile
+            ?: return result(122, "无法确认随包应用的安装目录。")
+        val installs = try {
+            request.stages.map { stage ->
+                when (stage) {
+                    is RequestStage.Cli -> CompatLinuxImages.inspect(directory, stage.app)
+                    is RequestStage.Framed -> CompatLinuxImages.inspect(directory, stage.app)
+                }
+            }
+        } catch (error: IOException) {
+            return result(122, "${error.message}。输入 apps --check 检查随包应用。")
+        }
+        var data = if (request.input != null) {
+            val read = file(request.input)
+            if (read.exitCode != 0) return result(read.exitCode, "读取失败 · ${read.text().output}")
+            read.data
+        } else ByteArray(0)
+        for ((index, stage) in request.stages.withIndex()) {
+            if (closed.get() || !broker.isAlive) throw IOException("Session closed")
+            val reply = when (stage) {
+                is RequestStage.Cli -> runCliTool(installs[index].loader, stage.app.manifestId, stage.args, data)
+                is RequestStage.Framed -> {
+                    if (stage.app == LinuxApp.SQL && (data.isEmpty() || !textData(data))) {
+                        return result(2, "SQL 需要非空的 UTF-8 文本。")
+                    }
+                    runTool(installs[index].loader, stage.app, data)
+                }
+            }
+            if (reply.exitCode != 0) return result(reply.exitCode, reply.text().output)
+            data = reply.data
+        }
+        if (request.output != null) {
+            if (closed.get()) throw IOException("Session closed")
+            val saved = file(request.output, data)
+            if (saved.exitCode != 0) return result(saved.exitCode, "未新建文件 · ${saved.text().output}")
+            return result(0, "已保存 ${request.output} · ${data.size} 字节")
+        }
+        if (!textData(data)) return result(1, "结果包含二进制数据。请用 > 新文件名 保存。")
+        return result(0, data.toString(Charsets.UTF_8).removeSuffix("\n"))
+    }
+
+    private fun runLoaderCheck(loader: File, manifestId: String): CompatProtocol.Reply {
+        val started = System.nanoTime()
+        fun reply(code: Int, bytes: ByteArray) =
+            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd)
+        val child = try {
+            ProcessBuilder(loader.absolutePath, "--check-elf", manifestId)
+                .directory(loader.parentFile)
+                .apply { environment().clear() }
+                .start()
+        } catch (_: IOException) {
+            return reply(122, "无法启动随包加载器".toByteArray())
+        } catch (_: SecurityException) {
+            return reply(122, "系统拒绝启动加载器".toByteArray())
+        }
+        toolProcess.set(child)
+        val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
+        try {
+            child.outputStream.close()
+            val out = readBounded(child.inputStream, 16384) ?: return reply(1, "依赖列表过长".toByteArray())
+            val code = child.waitFor()
+            return reply(code, out)
+        } catch (_: IOException) {
+            return reply(122, "加载器自检中断".toByteArray())
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return reply(124, "加载器自检中断".toByteArray())
+        } finally {
+            timeout.cancel(false)
+            toolProcess.compareAndSet(child, null)
+            child.destroyForcibly()
+            for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
+                try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
+            }
+        }
+    }
+
+    private fun runCliTool(
+        loader: File,
+        manifestId: String,
+        args: List<String>,
+        inputData: ByteArray,
+    ): CompatProtocol.Reply {
+        val started = System.nanoTime()
+        fun result(code: Int, bytes: ByteArray) =
+            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd)
+        fun error(code: Int, text: String) = result(code, "$manifestId · $text".toByteArray())
+        val cmd = listOf(loader.absolutePath, "--elf-run", manifestId, "--") + args
+        val child = try {
+            ProcessBuilder(cmd).directory(loader.parentFile)
+                .apply { environment().clear() }
+                .start()
+        } catch (_: IOException) {
+            return error(122, "无法启动随包加载器。")
+        } catch (_: SecurityException) {
+            return error(122, "系统拒绝启动加载器。")
+        }
+        toolProcess.set(child)
+        val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
+        var stderrBytes = ByteArray(0)
+        val stderrReader = Thread {
+            stderrBytes = readBounded(child.errorStream, 16384) ?: "stderr exceeds 16 KiB".toByteArray()
+        }.apply { isDaemon = true; start() }
+        try {
+            if (closed.get()) throw IOException("Session closed")
+            child.outputStream.use { if (inputData.isNotEmpty()) it.write(inputData) }
+            val out = readBounded(child.inputStream, CompatScript.MAX_BYTES)
+                ?: return error(1, "输出超过 64 KiB。")
+            val code = child.waitFor()
+            stderrReader.join(500)
+            if (code == 122) return error(122, "加载失败、ELF/环境校验拒绝或无法确认运行限制。")
+            if (code == 124 || code == 137 || code == 142 || code == 152) {
+                return error(124, "执行超出时间或资源限制。")
+            }
+            if (code != 0) {
+                val merged = if (stderrBytes.isNotEmpty()) stderrBytes else out
+                return if (merged.isEmpty()) error(code, "执行失败（退出码 $code）。") else result(code, merged)
+            }
+            return result(0, out)
+        } catch (_: IOException) {
+            return error(1, "执行中断。")
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return error(124, "执行中断。")
+        } finally {
+            timeout.cancel(false)
+            toolProcess.compareAndSet(child, null)
+            child.destroyForcibly()
+            for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
+                try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
+            }
+        }
+    }
+
+    private fun readBounded(stream: java.io.InputStream, limit: Int): ByteArray? {
+        val bytes = ByteArray(limit + 1)
+        var size = 0
+        while (size < bytes.size) {
+            val n = stream.read(bytes, size, bytes.size - size)
+            if (n < 0) break
+            size += n
+        }
+        return if (size == bytes.size) null else bytes.copyOf(size)
     }
 
     private fun textData(bytes: ByteArray): Boolean =
