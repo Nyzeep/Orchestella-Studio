@@ -299,6 +299,7 @@ typedef struct IcdSwapchainImage {
     bool              acquired;
     bool              wl_busy;
     bool              gpu_busy;
+    uint32_t          wl_release_count;
 } IcdSwapchainImage;
 
 typedef struct IcdRetiredWsi {
@@ -347,6 +348,12 @@ typedef struct IcdSwapchain {
     uint32_t            perf_lat_us[WSI_PERF_SAMPLES];
     uint32_t            perf_lat_count;
     uint32_t            perf_lat_idx;
+    uint32_t            perf_win_wl_releases_base;
+    uint32_t            perf_win_slow_presents;
+    uint32_t            perf_win_max_submit_us;
+    uint32_t            perf_win_max_fence_us;
+    uint32_t            perf_win_max_read_us;
+    uint32_t            perf_win_max_wl_us;
     bool                readback_in_flight;
     uint32_t            readback_img_idx;
     bool                reported_mixed;
@@ -371,6 +378,25 @@ static uint64_t wsi_destroy_wait_timeout(const IcdDevice *dev) {
                ? dev->wsi_destroy_wait_ns : WSI_DEFAULT_DESTROY_WAIT_NS;
 }
 
+static uint64_t wsi_teardown_budget_ns(const IcdDevice *dev) {
+    return (dev && dev->wsi_teardown_budget_ns > 0u)
+               ? dev->wsi_teardown_budget_ns : WSI_DEVICE_TEARDOWN_BUDGET_NS;
+}
+
+static uint64_t wsi_present_wait_timeout(const IcdDevice *dev) {
+    return (dev && dev->wsi_present_wait_ns > 0u)
+               ? dev->wsi_present_wait_ns : 10000000000ull;
+}
+
+static uint32_t wsi_total_wl_releases(const IcdSwapchain *sc) {
+    if (!sc) return 0u;
+    uint32_t sum = 0u;
+    for (uint32_t i = 0u; i < sc->image_count && i < ICD_SWAPCHAIN_MAX_IMGS; ++i) {
+        sum += sc->images[i].wl_release_count;
+    }
+    return sum;
+}
+
 static void wsi_perf_reset_window(IcdSwapchain *sc) {
     if (!sc || !sc->dev) return;
     sc->perf_win_direct_frames = 0u;
@@ -379,6 +405,12 @@ static void wsi_perf_reset_window(IcdSwapchain *sc) {
     sc->perf_same_frames = 0u;
     sc->perf_lat_count = 0u;
     sc->perf_lat_idx = 0u;
+    sc->perf_win_wl_releases_base = wsi_total_wl_releases(sc);
+    sc->perf_win_slow_presents = 0u;
+    sc->perf_win_max_submit_us = 0u;
+    sc->perf_win_max_fence_us = 0u;
+    sc->perf_win_max_read_us = 0u;
+    sc->perf_win_max_wl_us = 0u;
     sc->perf_win_start_rpcs = atomic_load(&sc->dev->perf_rpc_count);
     sc->perf_win_start_bytes = atomic_load(&sc->dev->perf_mem_write_bytes) +
                                atomic_load(&sc->dev->perf_mem_read_bytes);
@@ -429,6 +461,17 @@ static void wsi_emit_perf(IcdSwapchain *sc) {
             direct_sampled, sc->perf_win_direct_frames, sc->perf_win_readback_frames,
             sc->perf_win_readback_frames, n, p50, p95, max_v,
             sc->perf_flat_frames, sc->perf_same_frames, resizes);
+    {
+        uint32_t cur_rel = wsi_total_wl_releases(sc);
+        uint32_t win_rel = (cur_rel >= sc->perf_win_wl_releases_base)
+                               ? (cur_rel - sc->perf_win_wl_releases_base) : 0u;
+        fprintf(stderr,
+                "[uml-vk] wsi_stats submitted=%u wl_released=%u readback=%u slow_presents=%u "
+                "max_submit_us=%u max_fence_us=%u max_read_us=%u max_wl_us=%u\n",
+                win_frames, win_rel, sc->perf_win_readback_frames, sc->perf_win_slow_presents,
+                sc->perf_win_max_submit_us, sc->perf_win_max_fence_us,
+                sc->perf_win_max_read_us, sc->perf_win_max_wl_us);
+    }
     wsi_perf_reset_window(sc);
 }
 
@@ -502,7 +545,10 @@ static void wsi_trace_commit(IcdSwapchain *sc, const IcdSwapchainImage *im) {
 static void wsi_buffer_release_cb(void *data, struct wl_buffer *wl_buffer) {
     (void)wl_buffer;
     IcdSwapchainImage *im = (IcdSwapchainImage *)data;
-    if (im) im->wl_busy = false;
+    if (im) {
+        im->wl_busy = false;
+        im->wl_release_count++;
+    }
 }
 
 static const WlBufferListener g_wsi_buffer_listener = {
@@ -857,19 +903,20 @@ static void wsi_free_resource_bundle(IcdDevice *dev,
     }
 }
 
-static void wsi_reap_retired_resources_ex(IcdDevice *dev, bool wait_bounded,
+static bool wsi_reap_retired_resources_ex(IcdDevice *dev, bool wait_bounded,
                                           bool force_local_teardown) {
-    if (!dev) return;
+    if (!dev) return false;
     pthread_mutex_lock(&dev->mem_lock);
     IcdRetiredWsi *list = dev->retired_wsi;
     dev->retired_wsi = NULL;
     dev->retired_wsi_count = 0u;
     pthread_mutex_unlock(&dev->mem_lock);
-    if (!list) return;
+    if (!list) return false;
 
     IcdRetiredWsi *still_pending = NULL;
     uint32_t pending_count = 0u;
-    uint64_t deadline = wait_bounded ? (wait_now_ns() + WSI_DEVICE_TEARDOWN_BUDGET_NS) : 0u;
+    bool had_unreaped_busy = false;
+    uint64_t deadline = wait_bounded ? (wait_now_ns() + wsi_teardown_budget_ns(dev)) : 0u;
 
     while (list) {
         IcdRetiredWsi *node = list;
@@ -905,12 +952,14 @@ static void wsi_reap_retired_resources_ex(IcdDevice *dev, bool wait_bounded,
                                      &node->readback_fence, true);
             free(node);
         } else if (dev_lost || force_local_teardown) {
+            if (!signaled) had_unreaped_busy = true;
             wsi_free_resource_bundle(dev, node->images, node->image_count,
                                      &node->wl, &node->wl_active,
                                      &node->cmd_pool, &node->readback_cb,
                                      &node->readback_fence, false);
             free(node);
         } else {
+            had_unreaped_busy = true;
             node->next = still_pending;
             still_pending = node;
             pending_count++;
@@ -926,19 +975,20 @@ static void wsi_reap_retired_resources_ex(IcdDevice *dev, bool wait_bounded,
         dev->retired_wsi_count += pending_count;
         pthread_mutex_unlock(&dev->mem_lock);
     }
+    return had_unreaped_busy;
 }
 
 static void wsi_reap_retired_resources(IcdDevice *dev, bool wait_bounded) {
-    wsi_reap_retired_resources_ex(dev, wait_bounded, false);
+    (void)wsi_reap_retired_resources_ex(dev, wait_bounded, false);
 }
 
-static void wsi_teardown_device_retired_wsi(IcdDevice *dev) {
-    if (!dev) return;
+static bool wsi_teardown_device_retired_wsi(IcdDevice *dev) {
+    if (!dev) return false;
     /* Wait briefly for any still-in-flight retired swapchains, then reclaim
      * guest-side memory locally without issuing illegal vkDestroyFence or
-     * vkFreeCommandBuffers calls against pending work; OP_DESTROY_DEVICE
-     * handles full host VkDevice teardown atomically right afterward. */
-    wsi_reap_retired_resources_ex(dev, true, true);
+     * vkFreeCommandBuffers calls against pending work. Returns true if any
+     * retired GPU work was still busy when teardown cap expired. */
+    return wsi_reap_retired_resources_ex(dev, true, true);
 }
 
 static void wsi_destroy_swapchain_resources(IcdSwapchain *sc) {
@@ -1730,6 +1780,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
         if (vr == VK_SUCCESS) {
             vr = icd_ResetFences((VkDevice)dev, 1u, &sc->readback_fence);
         }
+        uint64_t t_submit_start = wait_now_ns();
+        uint64_t t_submit_done = t_submit_start;
+        uint64_t t_fence_done = t_submit_start;
+        uint64_t t_read_done = t_submit_start;
+        uint64_t t_wl_done = t_submit_start;
         if (vr == VK_SUCCESS) {
             VkPipelineStageFlags wstages[VKREM_MAX_SEMAPHORES];
             for (uint32_t w = 0u; w < wcnt; ++w) {
@@ -1747,15 +1802,17 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
              * thread could flush a failed submit and leave us waiting on
              * an unsignaled fence. A rejected enqueue keeps the acquisition. */
             vr = queue_submit_rpc_kind(q, 1u, &si, sc->readback_fence, true, 3u);
+            t_submit_done = wait_now_ns();
         }
         if (vr == VK_SUCCESS) {
             sc->readback_in_flight = true;
             sc->readback_img_idx = img_idx;
             im->gpu_busy = true;
             im->acquired = false;
-            /* Bounded wait (10s) so a real GPU hang returns an error cleanly
-             * instead of deadlocking forever, keeping gpu_busy set. */
-            vr = wsi_wait_readback_fence_bounded(sc, 10000000000ull);
+            /* Bounded wait (10s default, testable) so a real GPU hang returns cleanly
+             * instead of deadlocking forever, keeping gpu_busy & readback_in_flight set. */
+            vr = wsi_wait_readback_fence_bounded(sc, wsi_present_wait_timeout(dev));
+            t_fence_done = wait_now_ns();
         }
         if (vr == VK_SUCCESS && im->shm_pixels) {
             vr = mem_read_into_dst(dev, (uint64_t)im->staging_mem, 0u, im->staging_size, im->shm_pixels);
@@ -1770,6 +1827,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                 wsi_force_opaque_inplace(im->shm_pixels, sc->width, sc->height);
             }
         }
+        t_read_done = wait_now_ns();
         if (vr == VK_SUCCESS && im->wl_buffer && sc->wl_active && sc->wl.surface && g_wl.loaded) {
             im->wl_busy = true;
             struct wl_proxy *ws = (struct wl_proxy *)sc->wl.surface;
@@ -1797,7 +1855,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             }
 #endif
         }
+        t_wl_done = wait_now_ns();
         if (vr == VK_SUCCESS) {
+            uint32_t sub_us = (t_submit_done >= t_submit_start) ? (uint32_t)((t_submit_done - t_submit_start) / 1000ull) : 0u;
+            uint32_t fnc_us = (t_fence_done >= t_submit_done) ? (uint32_t)((t_fence_done - t_submit_done) / 1000ull) : 0u;
+            uint32_t rd_us  = (t_read_done >= t_fence_done) ? (uint32_t)((t_read_done - t_fence_done) / 1000ull) : 0u;
+            uint32_t wl_us  = (t_wl_done >= t_read_done) ? (uint32_t)((t_wl_done - t_read_done) / 1000ull) : 0u;
+            uint32_t tot_us = (t_wl_done >= present_start_ns) ? (uint32_t)((t_wl_done - present_start_ns) / 1000ull) : 0u;
+            if (sub_us > sc->perf_win_max_submit_us) sc->perf_win_max_submit_us = sub_us;
+            if (fnc_us > sc->perf_win_max_fence_us) sc->perf_win_max_fence_us = fnc_us;
+            if (rd_us > sc->perf_win_max_read_us) sc->perf_win_max_read_us = rd_us;
+            if (wl_us > sc->perf_win_max_wl_us) sc->perf_win_max_wl_us = wl_us;
+            if (tot_us >= 100000u) {
+                sc->perf_win_slow_presents++;
+                if (dev->trace_wayland && sc->perf_win_slow_presents <= 16u) {
+                    fprintf(stderr,
+                            "[uml-vk] wsi_slow frame=%u total_us=%u submit_us=%u fence_us=%u read_us=%u wl_us=%u\n",
+                            sc->comp_readback_frames, tot_us, sub_us, fnc_us, rd_us, wl_us);
+                }
+            }
             wsi_record_frame_perf(sc, im, present_start_ns, false);
         }
         if (vr != VK_SUCCESS && g_icd_debug) {

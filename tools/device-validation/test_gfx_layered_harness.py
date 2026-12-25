@@ -216,16 +216,27 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         l2 = "\n".join([
             "[uml-vk] device=integrated",
             "[uml-vk] swapchain=wayland",
-            "[gfx-scene] mode=single start width=256 height=192 target_frames=300",
-            "[gfx-scene] mode=single frame=1 distinct=1",
-            "[gfx-scene] mode=single frame=300 distinct=300",
+            "[gfx-scene] window role=xdg_toplevel app_id=orchestella-gfx-l2 window_id=31 run_id=l2_pos width=256 height=192 configures=1 acked=1 resizes=0 mapped=1 output_entered=1 visible=1 close_requested=0",
+            "[gfx-scene] denoms rendered=300 queue_accepted=300 gpu_completed=300 readback_verified=300 readback_distinct=300 readback_mismatch=0 present_submitted=300 frame_callbacks=60 display_samples=null",
+            "[gfx-scene] latency qp_n=128 qp_p50_us=12000 qp_p95_us=25000 qp_max_us=40000 acq_p95_us=2000 gpu_p95_us=4000 disp_cb_n=60 disp_cb_p50_us=16600 disp_cb_p95_us=33000 disp_cb_max_us=45000",
+            "[uml-vk] wsi_stats submitted=300 wl_released=299 readback=300 slow_presents=0 max_submit_us=500 max_fence_us=8000 max_read_us=3000 max_wl_us=200",
             "[gfx-scene] mode=single frames=300 distinct=300 width=256 height=192 pattern=moving_bars elapsed_ms=5000 exit=ok",
             "GFX_SINGLE_OK 300",
+            "[display-sample] run_id=l2_pos window_id=31 samples=3 distinct=3 screenshot_ok=1",
         ])
-        self.assertEqual(harness.parse_layer_log("L2", l2, require_hw=True, min_frames=300, exit_code=0).status, "pass")
+        l2_rep = harness.parse_layer_log("L2", l2, require_hw=True, min_frames=300, exit_code=0, run_id="l2_pos")
+        self.assertEqual(l2_rep.status, "pass")
+        self.assertEqual(l2_rep.window_id, "31")
+        self.assertEqual(l2_rep.window_role, "xdg_toplevel")
+        self.assertTrue(l2_rep.window_mapped)
+        self.assertTrue(l2_rep.window_visible)
+        self.assertEqual(l2_rep.perf.readback_verified_frames, 300)
+        self.assertEqual(l2_rep.perf.released_buffers, 299)
+        self.assertEqual(l2_rep.perf.display_pixel_samples, 3)
+        self.assertEqual(l2_rep.perf.submit_to_display_samples, 60)
 
-        common_hw = "\n".join([
-            "[session-meta] run_id=pos mode=full driver=1 qt_gl=0 zink_descriptors=unset",
+        l3_solo = "\n".join([
+            "[session-meta] run_id=pos_l3 mode=niri-only driver=1 qt_gl=0 zink_descriptors=unset",
             SMITHAY_ZINK_LOG,
             "[uml-vk] swapchain=wayland",
             "[uml-vk] wayland=mixed",
@@ -233,9 +244,26 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             "direct_sampled=0 direct=0 readback=20 copies=20 qp_n=20 qp_p50=1100 qp_p95=2000 qp_max=2800 "
             "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=2 resizes=1",
             "IPC listening on: /run/user/1000/niri.wayland-1.10.sock",
-            "[session-exit] mode=full rc=0 exit_cleanup_ok=1",
+            "[session-ipc] request=outputs outputs_ok=1 count=1",
+            "[session-exit] mode=niri-only rc=0 run_id=pos_l3 reason=duration_completed group_gone=1 exit_cleanup_ok=1",
         ])
-        self.assertEqual(harness.parse_layer_log("L3", common_hw, require_hw=True, run_id="pos").status, "pass")
+        l3_rep = harness.parse_layer_log("L3", l3_solo, require_hw=True, run_id="pos_l3", exit_code=0)
+        self.assertEqual(l3_rep.status, "pass")
+        self.assertTrue(l3_rep.ipc_listening)
+        self.assertTrue(l3_rep.ipc_response_ok)
+        self.assertEqual(l3_rep.session_mode, "niri-only")
+
+        common_hw = "\n".join([
+            "[session-meta] run_id=pos mode=foot-only driver=1 qt_gl=0 zink_descriptors=unset",
+            SMITHAY_ZINK_LOG,
+            "[uml-vk] swapchain=wayland",
+            "[uml-vk] wayland=mixed",
+            "[uml-vk] perf2 win_frames=20 win_rpcs=60 win_bytes=20000 cum_rpcs=100 cum_bytes=50000 "
+            "direct_sampled=0 direct=0 readback=20 copies=20 qp_n=20 qp_p50=1100 qp_p95=2000 qp_max=2800 "
+            "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=2 resizes=1",
+            "[session-ipc] request=outputs outputs_ok=1 count=1",
+            "[session-exit] mode=foot-only rc=0 run_id=pos exit_cleanup_ok=1",
+        ])
         l4_log = common_hw + '\napp_id="orchestella-nested"\n[input-check] keyboard=ok output=ok'
         self.assertEqual(harness.parse_layer_log("L4", l4_log, require_hw=True, run_id="pos").status, "pass")
         l5_log = l4_log + "\n[l5-check] dual_terminals=1 tiling=1 resize=1 fullscreen=1 overview=1 ime=1 rotate=1 return_term_count=3"
@@ -243,34 +271,297 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             harness.parse_layer_log("L5", l5_log, require_hw=True, run_id="pos", prereq_passed=True).status,
             "pass",
         )
-        l6_log = common_hw + '\nnamespace="dms:bar"\n[session-client] mode=dms-only dms_alive=1\n[input-check] keyboard=ok output=ok'
-        self.assertEqual(harness.parse_layer_log("L6", l6_log, dms_text=QT_SW_LOG, require_hw=True, run_id="pos").status, "pass")
+        l6_log = "\n".join([
+            "[session-meta] run_id=pos mode=dms-only driver=1 qt_gl=0 zink_descriptors=unset",
+            SMITHAY_ZINK_LOG,
+            "[uml-vk] swapchain=wayland",
+            "[uml-vk] wayland=mixed",
+            "[uml-vk] perf2 win_frames=20 win_rpcs=60 win_bytes=20000 cum_rpcs=100 cum_bytes=50000 "
+            "direct_sampled=0 direct=0 readback=20 copies=20 qp_n=20 qp_p50=1100 qp_p95=2000 qp_max=2800 "
+            "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=2 resizes=1",
+            'namespace="dms:bar"',
+            "[session-client] mode=dms-only dms_alive=1",
+            "[input-check] keyboard=ok output=ok",
+            "[session-exit] mode=dms-only rc=0 run_id=pos exit_cleanup_ok=1",
+        ])
+        dms_sw_bound = f"[dms-meta] run_id=pos window_id=1001\n{QT_SW_LOG}"
+        self.assertEqual(harness.parse_layer_log("L6", l6_log, dms_text=dms_sw_bound, require_hw=True, run_id="pos").status, "pass")
         l7_hw = harness.parse_layer_log(
             "L7",
-            "[uml-vk] device=integrated\n[session-exit] mode=dms-only rc=0 exit_cleanup_ok=1",
-            dms_text=QT_ZINK_LOG + "\n[input-check] keyboard=ok output=ok",
+            "[session-meta] run_id=pos_l7 mode=dms-only driver=1 qt_gl=1 zink_descriptors=unset\n"
+            "[uml-vk] device=integrated\n[session-exit] mode=dms-only rc=0 run_id=pos_l7 exit_cleanup_ok=1",
+            dms_text=f"[dms-meta] run_id=pos_l7\n{QT_ZINK_LOG}\n[input-check] keyboard=ok output=ok",
             require_hw=True,
-            interactive_evidence={"frames_verified": 4},
+            run_id="pos_l7",
+            interactive_evidence={"run_id": "pos_l7", "frames_verified": 4},
         )
         self.assertEqual(l7_hw.status, "pass")
         self.assertEqual(l7_hw.dms_backend, "gpu_hw")
         # Software L7 fails when hardware required, passes when software explicitly allowed.
         self.assertEqual(
             harness.parse_layer_log(
-                "L7", "[session-exit] mode=dms-only rc=0 exit_cleanup_ok=1",
-                dms_text=QT_SW_LOG + "\n[input-check] keyboard=ok output=ok",
-                require_hw=True, interactive_evidence={"frames_verified": 2},
+                "L7",
+                "[session-meta] run_id=sw_l7 mode=dms-only driver=0 qt_gl=0 zink_descriptors=unset\n"
+                "[session-exit] mode=dms-only rc=0 run_id=sw_l7 exit_cleanup_ok=1",
+                dms_text=f"[dms-meta] run_id=sw_l7\n{QT_SW_LOG}\n[input-check] keyboard=ok output=ok",
+                require_hw=True,
+                run_id="sw_l7",
+                interactive_evidence={"run_id": "sw_l7", "frames_verified": 2},
             ).status,
             "fail",
         )
         self.assertEqual(
             harness.parse_layer_log(
-                "L7", "[session-exit] mode=dms-only rc=0 exit_cleanup_ok=1",
-                dms_text=QT_SW_LOG + "\n[input-check] keyboard=ok output=ok",
-                require_hw=False, interactive_evidence={"frames_verified": 2},
+                "L7",
+                "[session-meta] run_id=sw_l7 mode=dms-only driver=0 qt_gl=0 zink_descriptors=unset\n"
+                "[session-exit] mode=dms-only rc=0 run_id=sw_l7 exit_cleanup_ok=1",
+                dms_text=f"[dms-meta] run_id=sw_l7\n{QT_SW_LOG}\n[input-check] keyboard=ok output=ok",
+                require_hw=False,
+                run_id="sw_l7",
+                interactive_evidence={"run_id": "sw_l7", "frames_verified": 2},
             ).status,
             "pass",
         )
+
+    # --- Mandatory R15 B0 four counterexamples + L1 unified replay ---
+    def test_r15_counterexample_a_outer_exit_code_conflict_never_overwritten_by_session_zero(self):
+        l3_positive = "\n".join([
+            "[session-meta] run_id=pos_a mode=niri-only driver=1 qt_gl=0 zink_descriptors=unset",
+            SMITHAY_ZINK_LOG,
+            "[uml-vk] swapchain=wayland",
+            "[uml-vk] wayland=mixed",
+            "[uml-vk] perf2 win_frames=20 win_rpcs=60 win_bytes=20000 cum_rpcs=100 cum_bytes=50000 "
+            "direct_sampled=0 direct=0 readback=20 copies=20 qp_n=20 qp_p50=1100 qp_p95=2000 qp_max=2800 "
+            "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=2 resizes=0",
+            "[session-ipc] request=outputs outputs_ok=1 count=1",
+            "[session-exit] mode=niri-only rc=0 run_id=pos_a exit_cleanup_ok=1",
+        ])
+        for outer_rc in (1, 124, 130):
+            with self.subTest(outer_rc=outer_rc):
+                rep = harness.parse_layer_log("L3", l3_positive, require_hw=True, run_id="pos_a", exit_code=outer_rc)
+                self.assertEqual(rep.status, "fail")
+                self.assertEqual(rep.exit_code, outer_rc)
+                self.assertEqual(rep.outer_exit_code, outer_rc)
+                self.assertEqual(rep.session_exit_code, 0)
+                self.assertEqual(rep.exit_code_sources["outer"], outer_rc)
+                self.assertEqual(rep.exit_code_sources["session_exit"], 0)
+                self.assertIn(f"exit_code_conflict_outer_{outer_rc}_session_0", rep.failure_reasons)
+                self.assertIn(f"exit_code_{outer_rc}", rep.failure_reasons)
+                self.assertEqual(rep.stages.exit_cleanup, "fail")
+                if outer_rc == 124:
+                    self.assertIn("outer_timeout_124", rep.failure_reasons)
+                    self.assertEqual(rep.exit_reason, "outer_timeout")
+
+    def test_r15_counterexample_b_l2_without_output_samples_must_be_unverified(self):
+        gen_only = "\n".join([
+            "[uml-vk] device=integrated",
+            "[uml-vk] swapchain=wayland",
+            "[gfx-scene] mode=single start width=256 height=192 target_frames=300",
+            "[gfx-scene] mode=single frame=1 distinct=1",
+            "[gfx-scene] mode=single frame=300 distinct=300",
+            "[gfx-scene] mode=single frames=300 distinct=300 width=256 height=192 pattern=moving_bars elapsed_ms=5000 exit=ok",
+            "GFX_SINGLE_OK 300",
+        ])
+        rep = harness.parse_layer_log("L2", gen_only, require_hw=True, min_frames=300, exit_code=0)
+        self.assertEqual(rep.status, "unverified")
+        self.assertEqual(rep.stages.process_start, "ok")
+        self.assertEqual(rep.stages.exit_cleanup, "ok")
+        self.assertEqual(rep.stages.actual_pixels, "unverified")
+        self.assertEqual(rep.perf.readback_frames, 0)
+        self.assertIsNone(rep.perf.display_pixel_samples)
+
+        # Even R14's 300-readback log with empty window_id and disp_n=0 must NOT pass L2.
+        r14_readback_only = "\n".join([
+            "[uml-vk] device=integrated",
+            "[uml-vk] swapchain=wayland",
+            "[uml-vk] wayland=mixed",
+            "[uml-vk] perf2 win_frames=300 win_rpcs=1534 win_bytes=117964800 cum_rpcs=1535 cum_bytes=117964800 "
+            "direct_sampled=0 direct=0 readback=300 copies=300 qp_n=128 qp_p50=13993 qp_p95=1015514 qp_max=1025150 "
+            "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=0 resizes=0",
+            "[gfx-scene] mode=single frames=300 distinct=300 width=256 height=192 pattern=moving_bars elapsed_ms=70365 exit=ok",
+            "GFX_SINGLE_OK 300",
+        ])
+        rep_r14 = harness.parse_layer_log("L2", r14_readback_only, require_hw=True, min_frames=300, exit_code=0)
+        self.assertEqual(rep_r14.status, "unverified")
+        self.assertEqual(rep_r14.stages.gpu_complete, "ok")
+        self.assertEqual(rep_r14.stages.actual_pixels, "unverified")
+        self.assertEqual(rep_r14.perf.readback_frames, 300)
+        self.assertIsNone(rep_r14.perf.display_pixel_samples)
+
+    def test_r15_counterexample_c_l6_l7_reject_cross_run_and_unbound_artifacts(self):
+        l6_main = "\n".join([
+            "[session-meta] run_id=pos mode=dms-only driver=1 qt_gl=0 zink_descriptors=unset",
+            SMITHAY_ZINK_LOG,
+            "[uml-vk] swapchain=wayland",
+            "[uml-vk] wayland=mixed",
+            "[session-client] mode=dms-only dms_alive=1",
+            "[input-check] keyboard=ok output=ok",
+            "[session-exit] mode=dms-only rc=0 run_id=pos exit_cleanup_ok=1",
+        ])
+        # 1. Cross-run DMS text (run_id=different) MUST fail closed.
+        dms_other_run = '[session-meta] run_id=different mode=dms-only driver=0 qt_gl=0 zink_descriptors=unset\nnamespace="dms:bar"\n' + QT_SW_LOG
+        rep_cross = harness.parse_layer_log("L6", l6_main, dms_text=dms_other_run, require_hw=True, run_id="pos")
+        self.assertEqual(rep_cross.status, "fail")
+        self.assertIn("dms_run_id_mismatch", rep_cross.failure_reasons)
+
+        # 2. Unbound DMS text without run_id MUST NOT satisfy L6 bar evidence.
+        rep_unbound = harness.parse_layer_log("L6", l6_main, dms_text='namespace="dms:bar"\n' + QT_SW_LOG, require_hw=True, run_id="pos")
+        self.assertEqual(rep_unbound.status, "unverified")
+
+        # 3. Cross-run host log MUST fail closed.
+        rep_host = harness.parse_layer_log(
+            "L6",
+            l6_main + '\nnamespace="dms:bar"',
+            dms_text=f"[dms-meta] run_id=pos window_id=1001\n{QT_SW_LOG}",
+            host_text="[host-meta] run_id=other_host\n",
+            require_hw=True,
+            run_id="pos",
+        )
+        self.assertEqual(rep_host.status, "fail")
+        self.assertIn("host_run_id_mismatch", rep_host.failure_reasons)
+
+        # 4. Cross-run / wrong-window screenshot and interactive JSON MUST fail closed.
+        rep_shot = harness.parse_layer_log(
+            "L6",
+            l6_main + '\nnamespace="dms:bar"',
+            dms_text=f"[dms-meta] run_id=pos window_id=1001\n{QT_SW_LOG}",
+            require_hw=True,
+            run_id="pos",
+            interactive_evidence={
+                "run_id": "pos",
+                "window_id": "1001",
+                "screenshots": [{"run_id": "wrong_run", "window_id": "1001", "verified": True}],
+            },
+        )
+        self.assertEqual(rep_shot.status, "fail")
+        self.assertIn("screenshot_run_id_mismatch", rep_shot.failure_reasons)
+
+        rep_win = harness.parse_layer_log(
+            "L7",
+            "[session-meta] run_id=l7_r1 mode=dms-only driver=1 qt_gl=1 zink_descriptors=unset\n"
+            + SMITHAY_ZINK_LOG
+            + "\n[session-exit] mode=dms-only rc=0 run_id=l7_r1 exit_cleanup_ok=1",
+            dms_text=f"[dms-meta] run_id=l7_r1 window_id=9999\n{QT_ZINK_LOG}\n[input-check] keyboard=ok output=ok",
+            require_hw=True,
+            run_id="l7_r1",
+            interactive_evidence={"run_id": "l7_r1", "frames_verified": 3},
+        )
+        self.assertEqual(rep_win.status, "fail")
+        self.assertIn("dms_window_id_mismatch", rep_win.failure_reasons)
+
+    def test_r15_counterexample_d_l3_ipc_listening_only_or_wrong_mode_or_no_window_must_not_pass(self):
+        base_lines = [
+            SMITHAY_ZINK_LOG,
+            "[uml-vk] swapchain=wayland",
+            "[uml-vk] wayland=mixed",
+            "[uml-vk] perf2 win_frames=20 win_rpcs=60 win_bytes=20000 cum_rpcs=100 cum_bytes=50000 "
+            "direct_sampled=0 direct=0 readback=20 copies=20 qp_n=20 qp_p50=1100 qp_p95=2000 qp_max=2800 "
+            "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=2 resizes=0",
+            "IPC listening on: /run/user/1000/niri.wayland-1.10.sock",
+        ]
+        # 1. IPC listening ONLY (no real IPC request/response) -> unverified!
+        listen_only = "\n".join([
+            "[session-meta] run_id=d1 mode=niri-only driver=1 qt_gl=0 zink_descriptors=unset",
+            *base_lines,
+            "[session-exit] mode=niri-only rc=0 run_id=d1 exit_cleanup_ok=1",
+        ])
+        rep_listen = harness.parse_layer_log("L3", listen_only, require_hw=True, run_id="d1", exit_code=0)
+        self.assertEqual(rep_listen.status, "unverified")
+        self.assertTrue(rep_listen.ipc_listening)
+        self.assertFalse(rep_listen.ipc_response_ok)
+
+        # 2. mode=full instead of solo mode=niri-only -> unverified!
+        wrong_mode = "\n".join([
+            "[session-meta] run_id=d2 mode=full driver=1 qt_gl=0 zink_descriptors=unset",
+            *base_lines,
+            "[session-ipc] request=outputs outputs_ok=1 count=1",
+            "[session-exit] mode=full rc=0 run_id=d2 exit_cleanup_ok=1",
+        ])
+        rep_mode = harness.parse_layer_log("L3", wrong_mode, require_hw=True, run_id="d2", exit_code=0)
+        self.assertEqual(rep_mode.status, "unverified")
+        self.assertEqual(rep_mode.session_mode, "full")
+
+        # 3. Missing window_id -> unverified!
+        no_win = "\n".join([
+            "[session-meta] run_id=d3 mode=niri-only driver=1 qt_gl=0 zink_descriptors=unset",
+            *[ln for ln in base_lines if "Window created" not in ln],
+            "[session-ipc] request=outputs outputs_ok=1 count=1",
+            "[session-exit] mode=niri-only rc=0 run_id=d3 exit_cleanup_ok=1",
+        ])
+        rep_nowin = harness.parse_layer_log("L3", no_win, require_hw=True, run_id="d3", exit_code=0)
+        self.assertEqual(rep_nowin.status, "unverified")
+        self.assertEqual(rep_nowin.window_id, "")
+
+    def test_l1_unified_live_json_and_archive_replay_with_host_binary_fields(self):
+        fake_sha = "a" * 64
+        host_log = (
+            f"[uml-vk-host] binary sha256={fake_sha} size=203416 transport=tcp "
+            "hostfs=off composite=off push_desc=enabled serialize_submit=0 full_barrier=0\n"
+            "[uml-vk-host] dev_trace trace_sync=1 spirv_pack_enabled=1 push_desc_enabled=1 diag_max_draws=0\n"
+        )
+        # 1. Legacy R14 archived L1 guest log containing embedded JSON report.
+        embedded = {
+            "layer": "L1",
+            "status": "pass",
+            "device_kind": "integrated",
+            "run_id": "",
+            "exit_code": 0,
+            "frames_verified": 300,
+            "submit_count": 4,
+            "failure_reasons": [],
+            "crash_cues": [],
+            "timeline_stalls": [],
+            "stages": {
+                "process_start": "ok",
+                "queue_accept": "ok",
+                "gpu_complete": "ok",
+                "present_submit": "unverified",
+                "actual_pixels": "ok",
+                "input_response": "unverified",
+                "exit_cleanup": "ok",
+            },
+            "notes": ["Offscreen elapsed_ms=271552 (not screen FPS)."],
+        }
+        archived = (
+            "=== l1_hw_START ===\n"
+            + json.dumps(embedded, indent=2)
+            + "\nl1_hw_RC=0\n=== l1_hw_END ===\n"
+        )
+        rep = harness.parse_layer_log("L1", archived, host_text=host_log, require_hw=True, min_frames=300, run_id="l1_hw")
+        self.assertEqual(rep.status, "pass")
+        self.assertEqual(rep.frames_verified, 300)
+        self.assertEqual(rep.elapsed_ms, 271552)
+        self.assertEqual(rep.device_kind, "integrated")
+        self.assertEqual(rep.host_binary_sha256, fake_sha)
+        self.assertIn("serialize_submit=0", rep.host_binary_meta)
+
+        # 2. Tampered embedded JSON with insufficient frames or outer conflict MUST NOT pass.
+        bad_emb = dict(embedded, frames_verified=10)
+        rep_short = harness.parse_layer_log(
+            "L1", json.dumps(bad_emb), require_hw=True, min_frames=300, exit_code=0,
+        )
+        self.assertNotEqual(rep_short.status, "pass")
+        rep_conflict = harness.parse_layer_log(
+            "L1", archived, host_text=host_log, require_hw=True, min_frames=300, run_id="l1_hw", exit_code=124,
+        )
+        self.assertEqual(rep_conflict.status, "fail")
+        self.assertIn("outer_timeout_124", rep_conflict.failure_reasons)
+
+        # 3. Round-trip new structured L1 output preserving raw_probe_lines & unique run_id.
+        raw_l1 = (
+            "[uml-vk] device=integrated\nprobe renderer=bridge\nprobe clear=ok\n"
+            "probe texture=300\nprobe elapsed_ms=12345\nprobe exit=ok\n"
+        )
+        live = harness.parse_layer_log("L1", raw_l1, require_hw=True, min_frames=300, exit_code=0, run_id="l1_rt_1")
+        self.assertEqual(live.status, "pass")
+        self.assertTrue(live.raw_probe_lines)
+        replayed = harness.parse_layer_log(
+            "L1", json.dumps(harness.asdict(live)), require_hw=True, min_frames=300, run_id="l1_rt_1",
+        )
+        self.assertEqual(replayed.status, "pass")
+        self.assertEqual(replayed.run_id, "l1_rt_1")
+        self.assertEqual(replayed.frames_verified, 300)
+        self.assertEqual(replayed.elapsed_ms, 12345)
 
     # --- Perf windowing ---
     def test_perf_legacy_cumulative_not_divided_and_direct_unsampled_is_none(self):
@@ -361,6 +652,92 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertIn("--mode foot-only", plan["L4"]["command"])
         self.assertIn("--mode dms-only", plan["L6"]["command"])
         self.assertIn("--mode dms-only --qt-gl", plan["L7"]["command"])
+
+    def test_r13_sanitized_log_replays_match_fail_closed_rules(self):
+        """Sanitized R13 replay fixtures (d1d-l1-full, d1d-l3-niri-raw, d1d-l46-hw,
+        d1d-l7-hw-clean, d1d-sw-niri-clean, stale mixed sections) must match strict gates."""
+        # 1. R13 d1d-l1-full: bridge probe with 300+ textures -> pass
+        l1 = harness.parse_layer_log(
+            "L1",
+            "[uml-vk] device=integrated\n"
+            "probe renderer=bridge\nprobe clear=ok\nprobe texture=300\n"
+            "probe elapsed_ms=145000\nprobe exit=ok\nL1_RC=0\n",
+            min_frames=300,
+        )
+        self.assertEqual(l1.status, "pass")
+        self.assertEqual(l1.device_kind, "integrated")
+        self.assertEqual(l1.niri_backend, "unverified")
+        self.assertEqual(l1.elapsed_ms, 145000)
+
+        # 2. R13 d1d-l3-niri-raw: GPU timeline wait hang with IPC listening only -> fail
+        l3_hang = harness.parse_layer_log(
+            "L3",
+            "2026-12-24 INFO niri: starting version 25.05\n"
+            "2026-12-24 INFO smithay::backend::winit: Winit backend: EGL\n"
+            "2026-12-24 INFO smithay::backend::winit: GL Renderer: zink Vulkan 1.1\n"
+            "2026-12-24 INFO smithay::backend::winit: Window created window=1\n"
+            "2026-12-24 INFO niri::ipc::server: IPC listening on: /tmp/niri.sock\n"
+            "[uml-vk] device=integrated\n"
+            "[uml-vk] presenter=reading\n"
+            "[uml-vk] timeline target=17 current=16 count=1\n"
+            "Vulkan wait and unresponsive Niri IPC\n"
+            "[session-exit] rc=124 reason=duration_backstop_timeout\n",
+            exit_code=124,
+        )
+        self.assertEqual(l3_hang.status, "fail")
+        self.assertTrue(l3_hang.ipc_listening)
+        self.assertFalse(l3_hang.ipc_response_ok)
+        self.assertIn("vulkan_wait_ipc_hang", l3_hang.failure_reasons)
+
+        # 3. R13 d1d-l46-hw: Niri + foot/dms where host stalls -> fail, never pass
+        l6_hang = harness.parse_layer_log(
+            "L6",
+            "[session-meta] run_id=r13_l6 mode=dms-only driver=1 qt_gl=0 zink_descriptors=auto\n"
+            "2026-12-24 INFO smithay::backend::winit: GL Renderer: zink Vulkan 1.1\n"
+            "2026-12-24 INFO smithay::backend::winit: Window created window=1\n"
+            "[uml-vk] device=integrated\n"
+            "[session-exit] rc=124 reason=duration_backstop_timeout\n",
+            host_text="[uml-vk-host] timeline_timeout target=17 current=16 count=1 waited_ms=1100\n",
+            dms_text="[dms-meta] run_id=r13_l6\nnamespace=dms:bar\n",
+            exit_code=124,
+        )
+        self.assertEqual(l6_hang.status, "fail")
+        self.assertIn("host_timeline_timeout_16_of_17", l6_hang.failure_reasons)
+
+        # 4. R13 d1d-l7-hw-clean: DMS Qt crash must fail L7 even with outer rc=0
+        l7_crash = harness.parse_layer_log(
+            "L7",
+            "[session-meta] run_id=r13_l7 mode=dms-only driver=1 qt_gl=1 zink_descriptors=auto\n"
+            "[session-exit] rc=0 reason=duration_completed\n",
+            dms_text="[dms-meta] run_id=r13_l7\n[dms-diag] exit_rc=-11 signal=SIGSEGV crashed=1\n",
+            exit_code=0,
+        )
+        self.assertEqual(l7_crash.status, "fail")
+        self.assertIn("dms_crash", l7_crash.failure_reasons)
+
+        # 5. R13 d1d-sw-niri-clean: software Niri cannot pass GPU L3 even if IPC & frames work
+        l3_sw = harness.parse_layer_log(
+            "L3",
+            "[session-meta] run_id=r13_sw mode=niri-only driver=0 qt_gl=0 zink_descriptors=auto\n"
+            "2026-12-24 INFO smithay::backend::winit: Winit backend: Wayland\n"
+            '2026-12-24 INFO smithay::backend::renderer::gles: GL Version: "OpenGL ES 3.2 Mesa 25.0.7"\n'
+            '2026-12-24 INFO smithay::backend::renderer::gles: GL Renderer: "llvmpipe (LLVM 19)"\n'
+            "2026-12-24 INFO smithay::backend::winit: Window created window=1\n"
+            "[session-ipc] run_id=r13_sw request=outputs outputs_ok=1 count=1\n"
+            "[session-exit] rc=0 reason=duration_completed group_gone=1\n",
+            exit_code=0,
+        )
+        self.assertNotEqual(l3_sw.status, "pass")
+        self.assertEqual(l3_sw.niri_backend, "cpu_sw")
+
+        # 6. Stale log with mixed sections must be rejected
+        mixed = harness.parse_layer_log(
+            "L3",
+            "=== RUN1_START ===\n=== RUN2_START ===\n[session-exit] rc=0\n",
+            exit_code=0,
+        )
+        self.assertEqual(mixed.status, "fail")
+        self.assertIn("stale_log_mixed_sections", mixed.failure_reasons)
 
     def test_cli_parse_log_writes_json_and_md(self):
         with tempfile.TemporaryDirectory() as tmp:

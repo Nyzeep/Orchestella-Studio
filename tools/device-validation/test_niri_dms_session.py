@@ -55,6 +55,7 @@ elif test -f "$OE_SESSION/ready"; then echo "niri: one"; fi
 case "$1" in
   validate) exit 0 ;;
   msg) case "$3" in
+    outputs) echo '{"winit":{"name":"winit"}}' ;;
     windows) echo '[{"app_id":"orchestella-nested"}]' ;;
     layers) if test "$SCENE" = partial; then echo '[]'; else echo '[{"namespace":"dms:bar"}]'; fi ;;
   esac; exit 0 ;;
@@ -69,14 +70,24 @@ shift 3
 NIRI_SOCKET=private WAYLAND_DISPLAY=nested "$@" &
 helper=$!
 if test "$GALLIUM_DRIVER" = zink; then
+  echo 'smithay::backend::winit: Window created window=77' >&2
   echo 'smithay::backend::winit: Winit backend: Wayland' >&2
   echo 'smithay::backend::renderer::gles: GL Version: "OpenGL ES 3.2 Mesa"' >&2
   echo 'smithay::backend::renderer::gles: GL Renderer: "zink Orchestella Virtual Vulkan GPU (Host NDK)"' >&2
+  echo 'INFO niri: IPC listening on: /run/user/1000/niri.wayland-1.77.sock' >&2
   case "$SCENE" in
     close) exit 0 ;;
     cancel) exit 130 ;;
     early|both-fail) sleep 0.2; echo '[uml-vk] submit=legacy timeline=1 result=-4' >&2; exit 1 ;;
   esac
+  if test "$SCENE" = solo-duration; then
+    echo '[uml-vk] device=integrated' >&2
+    echo '[uml-vk] swapchain=wayland' >&2
+    echo '[uml-vk] wayland=mixed' >&2
+    echo '[uml-vk] perf2 win_frames=12 win_rpcs=36 win_bytes=8192 cum_rpcs=36 cum_bytes=8192 direct_sampled=0 direct=0 readback=12 copies=12 qp_n=12 qp_p50=1000 qp_p95=1500 qp_max=2000 disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=0 resizes=0' >&2
+    sleep 30
+    exit 0
+  fi
   echo '[uml-vk] wayland=flat' >&2
   if test "$SCENE" = readback; then sleep 1; echo '[uml-vk] presenter=failed' >&2; exit 1; fi
   if test "$SCENE" = partial; then
@@ -162,6 +173,31 @@ if test "$SCENE" = late; then echo '[uml-vk] wayland=failed' >&2; fi
         self.assertIn("VK_ERROR_DEVICE_LOST", result.stderr)
         self.assertIn("Software desktop exited", result.stderr)
         self.assertEqual(["zink", "llvmpipe"], (self.root / "events").read_text().splitlines())
+
+    def test_l3_solo_duration_auto_exits_and_emits_persistent_evidence_for_harness(self):
+        import gfx_layered_harness as harness
+        result = self.launch(
+            "--driver", "--mode", "niri-only", "--duration", "1", "--run-id", "e2e_l3",
+            SCENE="solo-duration",
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("smithay::backend::renderer::gles: GL Renderer:", result.stdout)
+        self.assertIn("Window created window=77", result.stdout)
+        self.assertIn("[session-ipc] request=outputs outputs_ok=1", result.stdout)
+        self.assertIn("[session-exit] mode=niri-only rc=0 run_id=e2e_l3", result.stdout)
+        self.assertIn("reason=duration_completed", result.stdout)
+        self.assertIn("group_gone=1 exit_cleanup_ok=1", result.stdout)
+        rep = harness.parse_layer_log(
+            "L3", result.stdout, require_hw=True, exit_code=result.returncode, run_id="e2e_l3",
+        )
+        self.assertEqual(rep.status, "pass", rep.notes)
+        self.assertEqual(rep.niri_backend, "gpu_hw")
+        self.assertEqual(rep.session_mode, "niri-only")
+        self.assertEqual(rep.window_id, "77")
+        self.assertTrue(rep.ipc_listening)
+        self.assertTrue(rep.ipc_response_ok)
+        self.assertEqual(rep.frames_verified, 12)
+        self.assertEqual(rep.distinct_frames, 12)
 
 
 class NestedDesktopTest(unittest.TestCase):
@@ -713,6 +749,62 @@ class NestedDesktopTest(unittest.TestCase):
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+    def test_read_duration_done_returns_nonzero_on_missing_empty_or_corrupt_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            missing = root / "does-not-exist"
+            self.assertEqual(session._read_duration_done(missing), 2)
+            self.assertEqual(session._read_duration_done_detail(missing), (2, "duration_marker_unreadable"))
+
+            empty = root / "empty"
+            empty.write_text("   \n", encoding="utf-8")
+            self.assertEqual(session._read_duration_done(empty), 2)
+            self.assertEqual(session._read_duration_done_detail(empty), (2, "duration_marker_invalid"))
+
+            corrupt = root / "corrupt"
+            corrupt.write_text("not-an-int\n", encoding="utf-8")
+            self.assertEqual(session._read_duration_done(corrupt), 2)
+            self.assertEqual(session._read_duration_done_detail(corrupt), (2, "duration_marker_invalid"))
+
+            # Unreadable path (directory) must also return non-zero, never 0.
+            subdir = root / "dir_marker"
+            subdir.mkdir()
+            self.assertEqual(session._read_duration_done(subdir), 2)
+
+            ok = root / "ok"
+            ok.write_text("0\n", encoding="utf-8")
+            self.assertEqual(session._read_duration_done_detail(ok), (0, "duration_completed"))
+
+            nonzero = root / "nonzero"
+            nonzero.write_text("13\n", encoding="utf-8")
+            self.assertEqual(session._read_duration_done_detail(nonzero), (13, "duration_client_exit_13"))
+
+    def test_finish_bounded_session_detail_distinguishes_backstop_leftover_and_client_rc(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            proc = Mock()
+            proc.pid = 424242
+            proc.poll.return_value = 0
+
+            with patch.object(session, "stop_session"), patch.object(session, "_group_gone", return_value=True):
+                d_back = session.finish_bounded_session_detail(proc, folder, backstop=True)
+                self.assertEqual(d_back["rc"], 124)
+                self.assertEqual(d_back["reason"], "duration_backstop_timeout")
+                self.assertFalse(d_back["cleanup_ok"])
+
+                d_miss = session.finish_bounded_session_detail(proc, folder, backstop=False)
+                self.assertEqual(d_miss["rc"], 2)
+                self.assertEqual(d_miss["reason"], "duration_marker_missing")
+                self.assertFalse(d_miss["cleanup_ok"])
+
+            session._write_duration_done(folder, 0)
+            with patch.object(session, "stop_session"), patch.object(session, "_group_gone", return_value=False):
+                d_left = session.finish_bounded_session_detail(proc, folder, backstop=False)
+                self.assertEqual(d_left["rc"], 2)
+                self.assertEqual(d_left["reason"], "process_group_leftover")
+                self.assertFalse(d_left["group_gone"])
+                self.assertFalse(d_left["cleanup_ok"])
 
     @patch.object(session.sp, "check_output")
     def test_never_resize_an_ambiguous_window(self, listing):
