@@ -1547,9 +1547,35 @@ static void mock_cmd_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t
 }
 
 static void test_host_diag_push_desc_draw_cap_and_sha256(void) {
-    /* 1. Self binary SHA-256 must produce 64 lowercase hex chars + nonzero size. */
+    /* 1. FIPS 180-4 SHA-256 test vectors (empty, "abc", 56B boundary, 112B multi-block)
+     * plus file-based check matching byte-for-byte. */
     char sha[65];
     uint64_t sz = 0u;
+    host_sha256_bytes_hex((const uint8_t *)"", 0u, sha);
+    CHECK(strcmp(sha, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") == 0);
+    host_sha256_bytes_hex((const uint8_t *)"abc", 3u, sha);
+    CHECK(strcmp(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") == 0);
+    const char *v56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    host_sha256_bytes_hex((const uint8_t *)v56, strlen(v56), sha);
+    CHECK(strcmp(sha, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1") == 0);
+    const char *v112 =
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno"
+        "ijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    host_sha256_bytes_hex((const uint8_t *)v112, strlen(v112), sha);
+    CHECK(strcmp(sha, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1") == 0);
+    {
+        char tmp_path[] = "/tmp/uml-vk-sha-XXXXXX";
+        int fd = mkstemp(tmp_path);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            CHECK(write(fd, v112, strlen(v112)) == (ssize_t)strlen(v112));
+            close(fd);
+            CHECK(host_sha256_file_hex(tmp_path, sha, &sz));
+            CHECK(sz == strlen(v112));
+            CHECK(strcmp(sha, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1") == 0);
+            unlink(tmp_path);
+        }
+    }
     CHECK(host_sha256_self_exe(sha, &sz));
     CHECK(strlen(sha) == 64u && sz > 0u);
     for (int i = 0; i < 64; ++i) {

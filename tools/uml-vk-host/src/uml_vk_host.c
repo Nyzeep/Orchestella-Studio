@@ -554,7 +554,7 @@ static void sha256_compress(uint32_t s[8], const uint8_t block[64]) {
         0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
         0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
         0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90beffafu,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
     };
     uint32_t w[64];
     for (uint32_t i = 0u; i < 16u; ++i) {
@@ -580,18 +580,81 @@ static void sha256_compress(uint32_t s[8], const uint8_t block[64]) {
     s[4] += e; s[5] += f; s[6] += g; s[7] += h;
 }
 
-static bool host_sha256_self_exe(char out_hex[65], uint64_t *out_size) {
-    memcpy(out_hex, "unknown", 8u);
-    if (out_size) *out_size = 0u;
-    int fd = open("/proc/self/exe", O_RDONLY);
-    if (fd < 0) return false;
-    uint32_t st[8] = {
+typedef struct Sha256Ctx {
+    uint32_t st[8];
+    uint8_t  block[64];
+    size_t   bpos;
+    uint64_t total;
+} Sha256Ctx;
+
+static void sha256_init(Sha256Ctx *ctx) {
+    static const uint32_t init[8] = {
         0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
         0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
     };
-    uint8_t buf[4096], block[64];
-    size_t bpos = 0u;
-    uint64_t total = 0u;
+    memcpy(ctx->st, init, sizeof(init));
+    ctx->bpos = 0u;
+    ctx->total = 0u;
+}
+
+static void sha256_update(Sha256Ctx *ctx, const uint8_t *data, size_t len) {
+    ctx->total += (uint64_t)len;
+    size_t off = 0u;
+    while (off < len) {
+        size_t take = 64u - ctx->bpos;
+        if (take > len - off) take = len - off;
+        memcpy(ctx->block + ctx->bpos, data + off, take);
+        ctx->bpos += take;
+        off += take;
+        if (ctx->bpos == 64u) {
+            sha256_compress(ctx->st, ctx->block);
+            ctx->bpos = 0u;
+        }
+    }
+}
+
+static void sha256_final_hex(Sha256Ctx *ctx, char out_hex[65]) {
+    ctx->block[ctx->bpos++] = 0x80u;
+    if (ctx->bpos > 56u) {
+        memset(ctx->block + ctx->bpos, 0, 64u - ctx->bpos);
+        sha256_compress(ctx->st, ctx->block);
+        ctx->bpos = 0u;
+    }
+    memset(ctx->block + ctx->bpos, 0, 56u - ctx->bpos);
+    uint64_t bits = ctx->total * 8ull;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        ctx->block[56u + i] = (uint8_t)((bits >> (56u - i * 8u)) & 0xFFu);
+    }
+    sha256_compress(ctx->st, ctx->block);
+    static const char hex[] = "0123456789" "abcdef";
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out_hex[i * 8u + 0u] = hex[(ctx->st[i] >> 28) & 0xFu];
+        out_hex[i * 8u + 1u] = hex[(ctx->st[i] >> 24) & 0xFu];
+        out_hex[i * 8u + 2u] = hex[(ctx->st[i] >> 20) & 0xFu];
+        out_hex[i * 8u + 3u] = hex[(ctx->st[i] >> 16) & 0xFu];
+        out_hex[i * 8u + 4u] = hex[(ctx->st[i] >> 12) & 0xFu];
+        out_hex[i * 8u + 5u] = hex[(ctx->st[i] >> 8) & 0xFu];
+        out_hex[i * 8u + 6u] = hex[(ctx->st[i] >> 4) & 0xFu];
+        out_hex[i * 8u + 7u] = hex[ctx->st[i] & 0xFu];
+    }
+    out_hex[64] = '\0';
+}
+
+static void host_sha256_bytes_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    Sha256Ctx ctx;
+    sha256_init(&ctx);
+    if (len > 0u && data) sha256_update(&ctx, data, len);
+    sha256_final_hex(&ctx, out_hex);
+}
+
+static bool host_sha256_file_hex(const char *path, char out_hex[65], uint64_t *out_size) {
+    memcpy(out_hex, "unknown", 8u);
+    if (out_size) *out_size = 0u;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    Sha256Ctx ctx;
+    sha256_init(&ctx);
+    uint8_t buf[4096];
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0) {
@@ -600,47 +663,16 @@ static bool host_sha256_self_exe(char out_hex[65], uint64_t *out_size) {
             return false;
         }
         if (n == 0) break;
-        total += (uint64_t)n;
-        size_t off = 0u;
-        while (off < (size_t)n) {
-            size_t take = 64u - bpos;
-            if (take > (size_t)n - off) take = (size_t)n - off;
-            memcpy(block + bpos, buf + off, take);
-            bpos += take;
-            off += take;
-            if (bpos == 64u) {
-                sha256_compress(st, block);
-                bpos = 0u;
-            }
-        }
+        sha256_update(&ctx, buf, (size_t)n);
     }
     close(fd);
-    block[bpos++] = 0x80u;
-    if (bpos > 56u) {
-        memset(block + bpos, 0, 64u - bpos);
-        sha256_compress(st, block);
-        bpos = 0u;
-    }
-    memset(block + bpos, 0, 56u - bpos);
-    uint64_t bits = total * 8ull;
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        block[56u + i] = (uint8_t)((bits >> (56u - i * 8u)) & 0xFFu);
-    }
-    sha256_compress(st, block);
-    static const char hex[] = "0123456789" "abcdef";
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        out_hex[i * 8u + 0u] = hex[(st[i] >> 28) & 0xFu];
-        out_hex[i * 8u + 1u] = hex[(st[i] >> 24) & 0xFu];
-        out_hex[i * 8u + 2u] = hex[(st[i] >> 20) & 0xFu];
-        out_hex[i * 8u + 3u] = hex[(st[i] >> 16) & 0xFu];
-        out_hex[i * 8u + 4u] = hex[(st[i] >> 12) & 0xFu];
-        out_hex[i * 8u + 5u] = hex[(st[i] >> 8) & 0xFu];
-        out_hex[i * 8u + 6u] = hex[(st[i] >> 4) & 0xFu];
-        out_hex[i * 8u + 7u] = hex[st[i] & 0xFu];
-    }
-    out_hex[64] = '\0';
-    if (out_size) *out_size = total;
+    sha256_final_hex(&ctx, out_hex);
+    if (out_size) *out_size = ctx.total;
     return true;
+}
+
+static bool host_sha256_self_exe(char out_hex[65], uint64_t *out_size) {
+    return host_sha256_file_hex("/proc/self/exe", out_hex, out_size);
 }
 
 static uint64_t host_monotonic_ns(void) {
