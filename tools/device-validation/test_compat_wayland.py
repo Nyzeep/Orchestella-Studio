@@ -36,6 +36,174 @@ class WaylandTest(unittest.TestCase):
         cls.native.run_sample_client.restype = c.c_bool
         cls.native.validate_loader_path.argtypes = [c.c_char_p]
         cls.native.validate_loader_path.restype = c.c_bool
+        cls.native.host_start_exec.argtypes = [c.c_char_p, c.POINTER(c.c_char_p), c.POINTER(c.c_int)]
+        cls.native.host_start_exec.restype = c.c_uint64
+        cls.native.host_step.argtypes = [c.c_uint64, c.POINTER(c.c_uint32), c.c_int]
+        cls.native.host_step.restype = c.c_int
+        cls.native.host_pointer.argtypes = [c.c_uint64, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int]
+        cls.native.host_pointer.restype = c.c_bool
+        cls.native.host_key.argtypes = [c.c_uint64, c.c_int, c.c_int]
+        cls.native.host_key.restype = c.c_bool
+        cls.native.host_close.argtypes = [c.c_uint64, c.POINTER(c.c_int), c.POINTER(c.c_int)]
+        cls.native.host_close.restype = c.c_int
+        cls.native.host_has_active_session.argtypes = []
+        cls.native.host_has_active_session.restype = c.c_bool
+        if shutil.which("gcc"):
+            wlclient_bin = Path(directory.name) / "wlclient"
+            subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            WLCLIENT_SOURCE, "-o", wlclient_bin], check=True)
+            cls.wlclient_bin = wlclient_bin
+        else:
+            cls.wlclient_bin = None
+
+    def _start_wlclient(self):
+        self.assertIsNotNone(self.wlclient_bin, "needs gcc to build wlclient")
+        argv = (c.c_char_p * 2)(str(self.wlclient_bin).encode(), None)
+        pid = c.c_int(-1)
+        token = self.native.host_start_exec(str(self.wlclient_bin).encode(), argv, c.byref(pid))
+        self.assertGreater(token, 0)
+        self.assertGreater(pid.value, 0)
+        return token, pid.value
+
+    def _wait_frame(self, token, pixels, deadline_s=2.0):
+        end = time.monotonic() + deadline_s
+        while time.monotonic() < end:
+            rc = self.native.host_step(token, pixels, 50)
+            if rc == 1:
+                return bytes(pixels)
+            self.assertEqual(rc, 0, f"unexpected step rc={rc}")
+        self.fail("timed out waiting for wlclient frame")
+
+    def _assert_pid_gone(self, pid, timeout_s=0.5):
+        end = time.monotonic() + timeout_s
+        while time.monotonic() < end:
+            if not Path(f"/proc/{pid}").exists():
+                return
+            stat_path = Path(f"/proc/{pid}/stat")
+            if stat_path.exists() and " Z " in stat_path.read_text(encoding="utf-8", errors="ignore"):
+                time.sleep(0.01)
+                continue
+            time.sleep(0.01)
+        self.fail(f"child pid {pid} still present in /proc after reap")
+
+    def test_host_session_15_cycles_reap_fd_stability_and_input_deltas(self):
+        if self.wlclient_bin is None:
+            self.skipTest("needs gcc")
+        FLAG_HAD, FLAG_REAPED, FLAG_ZEROED, FLAG_DRAINED = 1, 2, 4, 8
+        pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
+        # Warm up one cycle so lazy allocations settle before measuring FD baseline.
+        tok, pid = self._start_wlclient()
+        self._wait_frame(tok, pixels)
+        self.native.host_close(tok, None, None)
+        self._assert_pid_gone(pid)
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        for cycle in range(15):
+            token, child_pid = self._start_wlclient()
+            try:
+                f1 = self._wait_frame(token, pixels)
+                # Cross-frame pointer drag + press/release updates rendered frame.
+                self.assertTrue(self.native.host_pointer(token, 1, 90 + cycle, 120, 0x110, 1))
+                f2 = self._wait_frame(token, pixels)
+                self.assertNotEqual(f1, f2, f"cycle {cycle}: pointer down did not redraw")
+                self.assertTrue(self.native.host_pointer(token, 0, 180, 160, 0, 0))
+                f3 = self._wait_frame(token, pixels)
+                self.assertNotEqual(f2, f3, f"cycle {cycle}: drag move did not redraw")
+                self.assertTrue(self.native.host_pointer(token, 1, 180, 160, 0x110, 0))
+                self._wait_frame(token, pixels)
+                # Keyboard Tab, Space, ArrowRight repeat, R.
+                self.assertTrue(self.native.host_key(token, 15, 1))
+                self.assertTrue(self.native.host_key(token, 15, 0))
+                f_tab = self._wait_frame(token, pixels)
+                self.assertTrue(self.native.host_key(token, 57, 1))
+                self.assertTrue(self.native.host_key(token, 57, 0))
+                f_spc = self._wait_frame(token, pixels)
+                self.assertNotEqual(f_tab, f_spc)
+                self.assertTrue(self.native.host_key(token, 106, 1))
+                self.assertTrue(self.native.host_key(token, 106, 0))
+                f_arr = self._wait_frame(token, pixels)
+                self.assertNotEqual(f_spc, f_arr)
+                self.assertTrue(self.native.host_key(token, 19, 1))
+                self.assertTrue(self.native.host_key(token, 19, 0))
+                f_rst = self._wait_frame(token, pixels)
+                self.assertNotEqual(f_arr, f_rst)
+            finally:
+                exit_code = c.c_int(-99)
+                frame_count = c.c_int(-1)
+                flags = self.native.host_close(token, c.byref(exit_code), c.byref(frame_count))
+            self.assertEqual(flags, FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+            self.assertGreaterEqual(frame_count.value, 8)
+            self.assertFalse(self.native.host_has_active_session())
+            self._assert_pid_gone(child_pid)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), baseline_fds)
+
+    def test_host_session_double_close_stale_token_and_fast_exit(self):
+        if self.wlclient_bin is None:
+            self.skipTest("needs gcc")
+        FLAG_HAD, FLAG_REAPED, FLAG_ZEROED, FLAG_DRAINED = 1, 2, 4, 8
+        # Fast exit immediately after start, before any frame arrives.
+        t1, p1 = self._start_wlclient()
+        flags = self.native.host_close(t1, None, None)
+        self.assertEqual(flags, FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+        self._assert_pid_gone(p1)
+        # Double close is idempotent.
+        flags2 = self.native.host_close(t1, None, None)
+        self.assertEqual(flags2, FLAG_ZEROED)
+        # Start a new session and verify stale token t1 cannot close t2.
+        t2, p2 = self._start_wlclient()
+        try:
+            stale_flags = self.native.host_close(t1, None, None)
+            self.assertEqual(stale_flags, 0)
+            self.assertTrue(self.native.host_has_active_session())
+            pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
+            self._wait_frame(t2, pixels)
+            # Clean quit via Esc yields exit code 0 and full reap.
+            self.assertTrue(self.native.host_key(t2, 1, 1))
+            end = time.monotonic() + 2.0
+            rc = 0
+            while time.monotonic() < end:
+                rc = self.native.host_step(t2, pixels, 50)
+                if rc == -1:
+                    break
+            self.assertEqual(rc, -1)
+        finally:
+            exit_code = c.c_int(-99)
+            frame_count = c.c_int(-1)
+            flags = self.native.host_close(t2, c.byref(exit_code), c.byref(frame_count))
+        self.assertEqual(flags, FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+        self.assertEqual(exit_code.value, 0)
+        self.assertGreaterEqual(frame_count.value, 1)
+        self._assert_pid_gone(p2)
+
+    def test_host_input_and_close_do_not_block_on_step_poll(self):
+        if self.wlclient_bin is None:
+            self.skipTest("needs gcc")
+        FLAG_HAD, FLAG_REAPED, FLAG_ZEROED, FLAG_DRAINED = 1, 2, 4, 8
+        token, pid = self._start_wlclient()
+        pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
+        self._wait_frame(token, pixels)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            # First prove pointer/key complete immediately while step() sits in poll(1500).
+            fut = pool.submit(self.native.host_step, token, pixels, 1500)
+            time.sleep(0.05)
+            t0 = time.monotonic()
+            self.assertTrue(self.native.host_pointer(token, 1, 120, 110, 0x110, 1))
+            self.assertTrue(self.native.host_key(token, 15, 1))
+            input_ms = (time.monotonic() - t0) * 1000
+            self.assertLess(input_ms, 100.0, f"input blocked on step poll: {input_ms:.1f}ms")
+            self.assertEqual(fut.result(timeout=1.0), 1)
+            # Drain any follow-up frame triggered by the queued key event so wlclient is idle.
+            while self.native.host_step(token, pixels, 80) == 1:
+                pass
+            # Now prove close() wakes an idle step(1500) promptly via self-pipe.
+            fut2 = pool.submit(self.native.host_step, token, pixels, 1500)
+            time.sleep(0.05)
+            t1 = time.monotonic()
+            flags = self.native.host_close(token, None, None)
+            close_ms = (time.monotonic() - t1) * 1000
+            self.assertEqual(flags, FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+            self.assertEqual(fut2.result(timeout=0.5), -1)
+            self.assertLess(close_ms, 300.0, f"close waited on step poll: {close_ms:.1f}ms")
+        self._assert_pid_gone(pid)
 
     def test_loader_path_rejects_writable_symlink_and_wrong_name(self):
         with tempfile.TemporaryDirectory() as work:

@@ -357,6 +357,9 @@ class CompatSession(context: Context) : Closeable {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
             child.destroyForcibly()
+            try { child.waitFor(500, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
             for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
                 try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
             }
@@ -414,6 +417,9 @@ class CompatSession(context: Context) : Closeable {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
             child.destroyForcibly()
+            try { child.waitFor(500, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
             for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
                 try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
             }
@@ -483,6 +489,9 @@ class CompatSession(context: Context) : Closeable {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
             child.destroyForcibly()
+            try { child.waitFor(500, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
             // A broken pipe here must not disconnect the independent workspace.
             for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
                 try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
