@@ -74,6 +74,15 @@ typedef struct MockHostState {
     bool            not_ready_consumed_sems;
     bool            fail_next_reset_fences;
     bool            fail_next_fence_wait;
+    atomic_bool     fence_wait_timeout;
+    atomic_bool     fence_wait_device_lost;
+    atomic_uint     seen_destroy_fence;
+    atomic_uint     seen_free_cmd_bufs;
+    atomic_uint     seen_destroy_cmd_pool;
+    atomic_uint     seen_destroy_buf;
+    atomic_uint     seen_destroy_img;
+    uint32_t        seen_destroy_order[16];
+    uint32_t        seen_destroy_order_len;
     bool            corrupt_hostfs_read;
     bool            kill_on_next_submit;
     atomic_bool     timeline_wait_started;
@@ -371,17 +380,40 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
     case OP_DESTROY_INSTANCE:
     case OP_DESTROY_DEVICE:
     case OP_FREE_MEMORY:
+        return VK_SUCCESS;
     case OP_DESTROY_BUFFER:
+        atomic_fetch_add(&m->seen_destroy_buf, 1u);
+        if (m->seen_destroy_order_len < 16u) m->seen_destroy_order[m->seen_destroy_order_len++] = opcode;
+        return VK_SUCCESS;
     case OP_DESTROY_IMAGE:
+        atomic_fetch_add(&m->seen_destroy_img, 1u);
+        if (m->seen_destroy_order_len < 16u) m->seen_destroy_order[m->seen_destroy_order_len++] = opcode;
+        return VK_SUCCESS;
     case OP_DESTROY_COMMAND_POOL:
+        atomic_fetch_add(&m->seen_destroy_cmd_pool, 1u);
+        if (m->seen_destroy_order_len < 16u) m->seen_destroy_order[m->seen_destroy_order_len++] = opcode;
+        return VK_SUCCESS;
     case OP_FREE_COMMAND_BUFFERS:
+        atomic_fetch_add(&m->seen_free_cmd_bufs, 1u);
+        if (m->seen_destroy_order_len < 16u) m->seen_destroy_order[m->seen_destroy_order_len++] = opcode;
+        return VK_SUCCESS;
     case OP_RESET_COMMAND_BUFFER:
+        return VK_SUCCESS;
     case OP_DESTROY_FENCE:
+        atomic_fetch_add(&m->seen_destroy_fence, 1u);
+        if (m->seen_destroy_order_len < 16u) m->seen_destroy_order[m->seen_destroy_order_len++] = opcode;
+        return VK_SUCCESS;
     case OP_DESTROY_SEMAPHORE:
     case OP_DEVICE_WAIT_IDLE:
     case OP_QUEUE_WAIT_IDLE:
         return VK_SUCCESS;
     case OP_WAIT_FOR_FENCES:
+        if (atomic_load(&m->fence_wait_device_lost)) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (atomic_load(&m->fence_wait_timeout)) {
+            return VK_TIMEOUT;
+        }
         if (m->fail_next_fence_wait) {
             m->fail_next_fence_wait = false;
             return VK_ERROR_DEVICE_LOST;

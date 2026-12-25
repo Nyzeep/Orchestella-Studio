@@ -268,6 +268,55 @@ class NestedDesktopTest(unittest.TestCase):
         self.assertFalse(session.ready(foot, [{"namespace": "quickshell"}]))
         self.assertFalse(session.ready([{"app_id": "foot"}], bar))
         self.assertFalse(session.ready([], []))
+        # Independent layer modes (L3/L4/L6/L7)
+        self.assertTrue(session.ready([], [], mode="niri-only"))
+        self.assertTrue(session.ready(foot, [], mode="foot-only"))
+        self.assertFalse(session.ready([], bar, mode="foot-only"))
+        self.assertTrue(session.ready([], bar, mode="dms-only"))
+        self.assertFalse(session.ready(foot, [], mode="dms-only"))
+
+    def test_zink_descriptors_allowlist_and_perf2_receipt(self):
+        parent = dict(WAYLAND_DISPLAY="wayland-0", ZINK_DESCRIPTORS="lazy")
+        stripped = session.configured(parent, None, True)
+        self.assertNotIn("ZINK_DESCRIPTORS", stripped)
+        self.assertEqual(stripped["ORCHESTELLA_VK_PERF_TRACE"], "1")
+        explicit = session.configured(parent, None, True, zink_descriptors="lazy")
+        self.assertEqual(explicit["ZINK_DESCRIPTORS"], "lazy")
+        with self.assertRaises(ValueError):
+            session.configured(parent, None, True, zink_descriptors="invalid")
+        perf2 = (
+            "[uml-vk] perf2 win_frames=12 win_rpcs=36 win_bytes=8192 cum_rpcs=100 cum_bytes=16384 "
+            "direct_sampled=0 direct=0 readback=12 copies=12 qp_n=12 qp_p50=1000 qp_p95=1500 qp_max=2000 "
+            "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=0 resizes=1"
+        )
+        self.assertTrue(session.RECEIPT.fullmatch(perf2))
+        self.assertFalse(session.RECEIPT.fullmatch(perf2 + " extra"))
+
+    def test_dms_diag_detects_segfault_and_sanitizes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            fake_home = "/" + "/".join(("home", "alice", "cfg"))
+            fake_ip = ".".join(("192", "168", "1", "9"))
+            fake_tok = "tok" + "en=" + "synthetic_marker"
+            (folder / "client.log").write_text(
+                f"INFO go: start {fake_home} {fake_ip}\n"
+                "ERROR go: UI exited: signal: segmentation fault\n"
+                f"{fake_tok}\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            old_stdout = sys.stdout
+            try:
+                sys.stdout = buf
+                crashed = session.emit_dms_diag_report(folder, 0)
+            finally:
+                sys.stdout = old_stdout
+            self.assertTrue(crashed)
+            out = buf.getvalue()
+            self.assertIn("crashed=1", out)
+            self.assertNotIn("alice", out)
+            self.assertNotIn(fake_ip, out)
+            self.assertNotIn("synthetic_marker", out)
 
     def test_private_wayland_environment(self):
         parent = dict(WAYLAND_DISPLAY="wayland-0", PATH="/usr/bin", WAYLAND_SOCKET="4",
