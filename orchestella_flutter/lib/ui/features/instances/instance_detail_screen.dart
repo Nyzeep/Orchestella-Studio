@@ -363,13 +363,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     }
   }
 
-  String _formatBytes(int bytes) {
-    if (bytes <= 0) return '0 MB';
-    final gb = bytes / (1024 * 1024 * 1024);
-    if (gb >= 1.0) return '${gb.toStringAsFixed(2)} GB';
-    final mb = bytes / (1024 * 1024);
-    return '${mb.toStringAsFixed(0)} MB';
-  }
+  bool _isSparseUmlVolume(InstanceDetailData detail) =>
+      detail.summary.engineId == 'user_mode_kernel' &&
+      detail.rootVolumeFormat.contains('显式声明');
 
   @override
   Widget build(BuildContext context) {
@@ -755,10 +751,23 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     InstanceDetailData detail,
     OpticalThemeData theme,
   ) {
-    final known = detail.diskPhysicalBytes >= 0 && detail.diskCapacityBytes > 0;
+    final hasCapacity = detail.diskCapacityBytes > 0;
+    final hasHostAllocated = detail.diskPhysicalBytes >= 0;
+    final known = hasHostAllocated && hasCapacity;
+    final overQuota = known && detail.diskPhysicalBytes > detail.diskCapacityBytes;
     final usedRatio = known
         ? (detail.diskPhysicalBytes / detail.diskCapacityBytes).clamp(0.0, 1.0)
         : 0.0;
+    final capacityLabel = hasCapacity
+        ? capacityText(detail.diskCapacityBytes, gibDecimals: 2)
+        : '未知';
+    final allocatedLabel = hasHostAllocated
+        ? capacityText(detail.diskPhysicalBytes, gibDecimals: 2)
+        : '未知（宿主读取失败或溢出）';
+    final allocatedSource = _isSparseUmlVolume(detail)
+        ? '按宿主 st_blocks（512 B 块）统计'
+        : '按宿主文件大小统计';
+    final muted = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -770,28 +779,71 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
             children: [
               CapacityRow(
                 asset: OrchestellaIconAssets.icSymHardDisk,
-                label: '根卷存储',
-                value: known ? '${(usedRatio * 100).round()}%' : '—',
+                label: '根卷宿主占用',
+                value: !known
+                    ? '—'
+                    : overQuota
+                    ? '>100%'
+                    : '${(usedRatio * 100).round()}%',
                 fraction: known ? usedRatio : null,
                 detail: known
-                    ? '${_formatBytes(detail.diskPhysicalBytes)} / ${_formatBytes(detail.diskCapacityBytes)}'
-                    : '物理占用未知 · 配额 ${_formatBytes(detail.diskCapacityBytes)}',
+                    ? overQuota
+                          ? '$allocatedLabel / $capacityLabel（超过虚拟逻辑容量）'
+                          : '$allocatedLabel / $capacityLabel'
+                    : !hasCapacity
+                    ? '虚拟逻辑容量未知'
+                    : '宿主已分配未知 · 虚拟容量 $capacityLabel',
               ),
-              if (known &&
-                  detail.diskPhysicalBytes <= detail.diskCapacityBytes) ...[
+              if (known && !overQuota) ...[
                 const SizedBox(height: 10),
                 StorageDistribution(
+                  gibDecimals: 2,
+                  onCard: true,
                   parts: [
-                    (label: '物理占用', bytes: detail.diskPhysicalBytes),
+                    (label: '宿主已分配', bytes: detail.diskPhysicalBytes),
                     (
-                      label: '配额差额',
+                      label: '未分配配额',
                       bytes:
                           detail.diskCapacityBytes - detail.diskPhysicalBytes,
                     ),
                   ],
                 ),
+              ] else if (overQuota) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '宿主已分配空间超过虚拟逻辑容量，请检查根卷文件状态。',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: OpticalSurfaceCard.inkOnCard(
+                      context,
+                      theme.statusError,
+                    ),
+                  ),
+                ),
               ],
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
+              _KeyValueRow(
+                label: '虚拟逻辑容量',
+                value: hasCapacity ? '$capacityLabel（只增不减上限）' : '未知',
+              ),
+              _KeyValueRow(
+                label: '宿主已分配空间',
+                value: hasHostAllocated
+                    ? '$allocatedLabel（$allocatedSource）'
+                    : allocatedLabel,
+              ),
+              const _KeyValueRow(
+                label: '来宾内部可用空间',
+                value: '未在宿主端采集，请在来宾终端运行 df -h / 查看',
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: 2, bottom: 6),
+                child: Text(
+                  '说明：容量按二进制 GiB / MiB 换算；未分配配额不代表来宾内 df 可用空间。',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: muted,
+                  ),
+                ),
+              ),
               _KeyValueRow(label: '根卷格式', value: detail.rootVolumeFormat),
               ConstrainedBox(
                 constraints: const BoxConstraints(minHeight: 48),
@@ -862,20 +914,23 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     ),
                   ),
                   if (detail.canResetState && detail.summary.canLaunch)
-                    TextButton.icon(
-                      key: const ValueKey('detail_reset_state_btn'),
-                      onPressed: () async {
-                        final res = await widget.viewModel
-                            .resetInstanceStateById(widget.instanceId);
-                        if (!mounted) return;
-                        _setFeedback(
-                          res.message ?? '状态已复位',
-                          isError: res.status != CommandStatus.completed,
-                        );
-                        await _loadAll();
-                      },
-                      icon: const Icon(Icons.refresh_rounded),
-                      label: const Text('复位实例状态'),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 48),
+                      child: TextButton.icon(
+                        key: const ValueKey('detail_reset_state_btn'),
+                        onPressed: () async {
+                          final res = await widget.viewModel
+                              .resetInstanceStateById(widget.instanceId);
+                          if (!mounted) return;
+                          _setFeedback(
+                            res.message ?? '状态已复位',
+                            isError: res.status != CommandStatus.completed,
+                          );
+                          await _loadAll();
+                        },
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('复位实例状态'),
+                      ),
                     ),
                   ConstrainedBox(
                     constraints: const BoxConstraints(minHeight: 48),
@@ -886,12 +941,18 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                         backgroundColor: theme.statusError.withValues(
                           alpha: 0.16,
                         ),
-                        foregroundColor: theme.statusError,
+                        foregroundColor: OpticalSurfaceCard.inkOnCard(
+                          context,
+                          theme.statusError,
+                        ),
                       ),
                       icon: OrchestellaIcon(
                         OrchestellaIconAssets.icSymDelete,
                         size: 16,
-                        color: theme.statusError,
+                        color: OpticalSurfaceCard.inkOnCard(
+                          context,
+                          theme.statusError,
+                        ),
                       ),
                       label: const Text('永久删除实例'),
                     ),
@@ -960,7 +1021,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
           const SizedBox(height: 8),
           _QuotaSliderRow(
             label: '内存配额',
-            valueLabel: '$_draftRamMb MB（安全上限 $safeLimit MB）',
+            valueLabel: '$_draftRamMb MiB（安全上限 $safeLimit MiB）',
             value: _draftRamMb.toDouble().clamp(512, maxSafeRam.toDouble()),
             min: 512,
             max: maxSafeRam.toDouble(),
@@ -972,8 +1033,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
           ),
           const SizedBox(height: 8),
           _QuotaSliderRow(
-            label: '根卷逻辑容量（只增不减）',
-            valueLabel: '$_draftDiskGb GB（当前 $minDisk GB）',
+            label: '根卷虚拟逻辑容量（只增不减）',
+            valueLabel: '$_draftDiskGb GiB（当前 $minDisk GiB）',
             value: _draftDiskGb.toDouble().clamp(
               minDisk.toDouble(),
               maxDisk.toDouble(),
@@ -991,15 +1052,17 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
             key: const ValueKey('detail_hw_gpu_switch'),
             title: Text(
               _graphics?['title'] as String? ?? 'GPU 加速',
-              style: Theme.of(context).textTheme.bodyMedium
-                  ?.copyWith(color: theme.text),
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: OpticalSurfaceCard.inkOnCard(context, theme.text),
+              ),
             ),
             subtitle: Text(
               _graphics == null
                   ? '正在检查图形能力…'
                   : _graphics?['detail'] as String? ?? '暂时无法确认图形能力，请重新打开配额页。',
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: theme.textDim),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
+              ),
             ),
             value: gpuAvailable && _draftGpu,
             onChanged: detail.canModifyHardware && gpuAvailable
@@ -1147,8 +1210,12 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   padding: const EdgeInsets.symmetric(vertical: 8),
                   child: Text(
                     '暂无端口转发规则。可添加宿主非特权端口（1024-65535）映射至 Guest 端口。',
-                    style: Theme.of(context).textTheme.bodySmall
-                        ?.copyWith(color: theme.textDim),
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: OpticalSurfaceCard.inkOnCard(
+                        context,
+                        theme.textDim,
+                      ),
+                    ),
                   ),
                 )
               else
@@ -1183,11 +1250,18 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                                 '${rule.description.isEmpty ? '自定义转发' : rule.description}'
                                 '${rule.usesLan && rule.enabled ? ' · 局域网可访问' : ''}'
                                 ' · ${rule.statusLabel}',
-                                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                  color: rule.usesLan && rule.enabled
-                                      ? theme.statusError
-                                      : theme.textDim,
-                                ),
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: rule.usesLan && rule.enabled
+                                          ? OpticalSurfaceCard.inkOnCard(
+                                              context,
+                                              theme.statusError,
+                                            )
+                                          : OpticalSurfaceCard.inkOnCard(
+                                              context,
+                                              theme.textDim,
+                                            ),
+                                    ),
                               ),
                             ],
                           ),
@@ -1397,21 +1471,29 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
           const SizedBox(height: 10),
           if (detail.crashSummary != null) ...[
             OpticalErrorBanner(message: '最近崩溃记录：${detail.crashSummary}'),
-            TextButton(onPressed: _crashLogPath, child: const Text('查看崩溃日志路径')),
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: TextButton(
+                onPressed: _crashLogPath,
+                child: const Text('查看崩溃日志路径'),
+              ),
+            ),
             const SizedBox(height: 10),
           ],
           if (detail.recoveryGuidance != null) ...[
             Text(
               '恢复建议：${detail.recoveryGuidance}',
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: theme.text),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: OpticalSurfaceCard.inkOnCard(context, theme.text),
+              ),
             ),
             const SizedBox(height: 10),
           ] else if (detail.crashSummary == null)
             Text(
               '未发现启动回退或崩溃记录。',
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: theme.textDim),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
+              ),
             ),
           const SizedBox(height: 12),
           Wrap(
@@ -1486,6 +1568,8 @@ class _KeyValueRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
+    final labelInk = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
+    final valueInk = OpticalSurfaceCard.inkOnCard(context, theme.text);
     final textScale = MediaQuery.textScalerOf(context).scale(1.0);
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1498,13 +1582,13 @@ class _KeyValueRow extends StatelessWidget {
                 Text(
                   label,
                   style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.textDim),
+                      ?.copyWith(color: labelInk),
                 ),
                 const SizedBox(height: 2),
                 Text(
                   value,
                   style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.text),
+                      ?.copyWith(color: valueInk),
                 ),
               ],
             ),
@@ -1520,14 +1604,14 @@ class _KeyValueRow extends StatelessWidget {
                 child: Text(
                   label,
                   style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.textDim),
+                      ?.copyWith(color: labelInk),
                 ),
               ),
               Expanded(
                 child: Text(
                   value,
                   style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.text),
+                      ?.copyWith(color: valueInk),
                 ),
               ),
             ],

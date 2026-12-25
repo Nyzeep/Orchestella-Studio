@@ -24,7 +24,11 @@ class LocalEditorReentryTest {
         val installed = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"installed","installed":true}""")
         val missing = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"planned"}""")
         assertTrue(LocalEditorReadiness.guidance(installed, true).contains("尚未启动"))
+        assertTrue(LocalEditorReadiness.guidance(installed, true).contains("切换组件 → code-server"))
         assertTrue(LocalEditorReadiness.guidance(missing, true).contains("尚未安装"))
+        assertTrue(LocalEditorReadiness.guidance(missing, true).contains("切换组件 → code-server"))
+        val portInUse = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"failed","reason":"port-in-use"}""")
+        assertTrue(LocalEditorReadiness.guidance(portInUse, true).contains("端口已被占用"))
         assertTrue(LocalEditorReadiness.guidance(installed, false).contains("不支持原生编辑器转发"))
         assertFalse(LocalEditorReadiness.guidance(installed, false).contains("「功能」"))
     }

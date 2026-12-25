@@ -162,7 +162,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('宿主内存 · 可用'), findsOneWidget);
       expect(find.text('总容量'), findsOneWidget);
-      expect(find.text('3.0 GB'), findsOneWidget);
+      expect(find.text('3.0 GiB'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('host_storage_distribution')),
         findsNothing,

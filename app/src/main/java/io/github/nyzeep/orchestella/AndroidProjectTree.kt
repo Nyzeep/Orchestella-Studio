@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.io.IOException
+import java.util.Locale
 
 /** Never convert a tree URI into a filesystem path. All child identifiers remain
  * scoped to the selected grant. Provider metadata and directory order are untrusted. */
@@ -75,8 +76,9 @@ internal class AndroidProjectTree(
         var remaining = ProjectRules.TOTAL
         fun visit(parent: Uri, prefix: String, level: Int) {
             for (entry in rows(parent, true)) {
-                if (entry.name.lowercase() in setOf(".git", ".ssh", ".env") ||
-                    entry.name.startsWith(".env.", ignoreCase = true)) continue
+                val lower = entry.name.lowercase(Locale.ROOT)
+                if (lower in setOf(".git", ".ssh", ".env") ||
+                    lower.startsWith(".env.")) continue
                 if (level > ProjectRules.DEPTH || files.size >= ProjectRules.COUNT) {
                     throw ProjectProblem("请选择最多 6 层、192 项的项目目录。")
                 }
