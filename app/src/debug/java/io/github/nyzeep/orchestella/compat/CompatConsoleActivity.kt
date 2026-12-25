@@ -487,7 +487,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                             "\nedit [文件] 编辑文本、.lua、.sh 或 .sql 脚本" +
                             "\napps 查看查询、压缩、编码与校验命令" +
                             "\n试试 printf abc | base64 | unbase64 | wc -c" +
-                            "\napps --check 检查动态库、PT_INTERP、RPATH 与运行限制" +
+                            "\napps --check [--json] 检查动态库、PT_INTERP、RPATH、执行与运行限制" +
                             "\napps --manifest 查看随包清单 · apps --sample 查看示例流程" +
                             "\nwlclient 独立 Linux Wayland 窗口 · wlview 宿主示例 · vkview Vulkan 视图" +
                             "\nclear 清屏 · exit 关闭会话")

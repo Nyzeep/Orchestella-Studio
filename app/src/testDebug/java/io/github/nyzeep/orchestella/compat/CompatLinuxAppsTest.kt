@@ -188,6 +188,103 @@ class CompatLinuxAppsTest {
         assertNull(LinuxRequest.frame(name, ByteArray(65537)))
     }
 
+    @Test fun appsCheckSynchronizesTextExitCodeAndJsonAcrossRoundtripFailures() {
+        val encFail = CompatCheckEvaluator.evaluateCli(
+            id = "minigzip", command = "minigzip", dependencies = listOf("zlibio", "zlib", "musl"),
+            ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = true, deniedOk = true,
+            roundtripRequired = true, compressCode = 1, compressValidGzip = false,
+        )
+        assertFalse(encFail.passed)
+        assertFalse(encFail.statusText.contains("通过"))
+        assertTrue(encFail.statusText.contains("往返压缩失败(1)"))
+        assertEquals(CheckPhaseStatus.FAIL, encFail.roundtripCompressStatus)
+        assertEquals(CheckPhaseStatus.NOT_RUN, encFail.roundtripDecompressStatus)
+        val encReport = CompatCheckReport(listOf(encFail))
+        assertEquals(1, encReport.exitCode)
+        assertTrue(encReport.formatJson().contains("\"exit_code\":1"))
+        assertTrue(encReport.formatJson().contains("\"ok\":false"))
+        assertTrue(encReport.formatJson().contains("\"roundtrip_compress\":\"fail\""))
+        assertFalse(encReport.formatText().contains("通过 (PT_INTERP"))
+
+        val badMagic = CompatCheckEvaluator.evaluateCli(
+            id = "minigzip", command = "minigzip", dependencies = listOf("zlibio", "zlib", "musl"),
+            ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = true, deniedOk = true,
+            roundtripRequired = true, compressCode = 0, compressValidGzip = false,
+        )
+        assertFalse(badMagic.passed)
+        assertTrue(badMagic.statusText.contains("非有效 gzip"))
+
+        val decFail = CompatCheckEvaluator.evaluateCli(
+            id = "minigzip", command = "minigzip", dependencies = listOf("zlibio", "zlib", "musl"),
+            ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = true, deniedOk = true,
+            roundtripRequired = true, compressCode = 0, compressValidGzip = true,
+            decompressCode = 2, decompressMatched = false,
+        )
+        assertFalse(decFail.passed)
+        assertFalse(decFail.statusText.contains("通过"))
+        assertTrue(decFail.statusText.contains("往返解压失败(2)"))
+        assertEquals(CheckPhaseStatus.PASS, decFail.roundtripCompressStatus)
+        assertEquals(CheckPhaseStatus.FAIL, decFail.roundtripDecompressStatus)
+
+        val decMismatch = CompatCheckEvaluator.evaluateCli(
+            id = "minigzip", command = "minigzip", dependencies = listOf("zlibio", "zlib", "musl"),
+            ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = true, deniedOk = true,
+            roundtripRequired = true, compressCode = 0, compressValidGzip = true,
+            decompressCode = 0, decompressMatched = false,
+        )
+        assertFalse(decMismatch.passed)
+        assertTrue(decMismatch.statusText.contains("往返解压结果不符"))
+
+        val wlPending = CompatCheckEvaluator.evaluateWayland("wlclient", "wlclient", listOf("musl"), 0)
+        assertTrue(wlPending.passed)
+        assertEquals(CheckPhaseStatus.PASS, wlPending.dependencyStatus)
+        assertEquals(CheckPhaseStatus.NOT_RUN, wlPending.executionStatus)
+        assertEquals(CheckPhaseStatus.PENDING_RUNTIME, wlPending.interactiveStatus)
+        val okReport = CompatCheckReport(listOf(
+            CompatCheckEvaluator.evaluateCli(
+                id = "minigzip", command = "minigzip", dependencies = listOf("zlibio", "zlib", "musl"),
+                ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = true, deniedOk = true,
+                roundtripRequired = true, compressCode = 0, compressValidGzip = true,
+                decompressCode = 0, decompressMatched = true,
+            ),
+            wlPending,
+        ))
+        assertEquals(0, okReport.exitCode)
+        assertTrue(okReport.formatJson().contains("\"interactive_pending\":1"))
+        assertTrue(okReport.formatJson().contains("\"execution\":\"not_run\""))
+        assertTrue(okReport.formatText().contains("待交互验收 1"))
+    }
+
+    @Test fun sampleProjectGuideContainsOnlySupportedSingleCommands() {
+        val commands = CompatAppManifest.sampleProjectGuide().lines()
+            .filter { it.startsWith("   ") }
+            .map { it.trim() }
+        assertTrue(commands.isNotEmpty())
+        fun hasUnquotedCompoundOperator(line: String): Boolean {
+            var quote = '\u0000'
+            for (i in line.indices) {
+                val c = line[i]
+                if (quote != '\u0000') {
+                    if (c == quote) quote = '\u0000'
+                    continue
+                }
+                if (c == '\'' || c == '"') { quote = c; continue }
+                if (c == '&' || c == ';' || c == '`') return true
+                if (c == '$' && i + 1 < line.length && line[i + 1] == '(') return true
+            }
+            return quote != '\u0000'
+        }
+        for (line in commands) {
+            assertFalse("unsupported shell operator in sample: $line", hasUnquotedCompoundOperator(line))
+            val first = LinuxRequest.command(line)
+            if (UpstreamCliApp.named(first) != null) {
+                assertNotNull("UpstreamCliRequest rejected sample: $line", UpstreamCliRequest.parse(line, "/home"))
+            } else {
+                assertTrue("unexpected sample command: $line", first in setOf("mkdir", "printf", "csvsql", "wlclient"))
+            }
+        }
+    }
+
     @Test fun installedElfGraphIsTransitiveAndIsolatedPerApplication() {
         val bin = System.getenv("ORCHESTELLA_COMPAT_BIN_DIR")
         assumeTrue(System.getProperty("os.name") == "Linux" && !bin.isNullOrBlank())
