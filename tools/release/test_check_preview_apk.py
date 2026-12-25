@@ -42,6 +42,8 @@ class PreviewTest(unittest.TestCase):
         entries[gate.ABI + "liborchestella_lua54cli.so"] = b"/lib/ld-musl-aarch64.so.1\0liborchestella_lua54.so"
         entries[gate.ABI + "liborchestella_minigzip.so"] = (
             b"/lib/ld-musl-aarch64.so.1\0liborchestella_zlibio.so\0liborchestella_zlib.so")
+        entries[gate.ABI + "liborchestella_md2html.so"] = (
+            b"/lib/ld-musl-aarch64.so.1\0liborchestella_md4c.so")
         entries[gate.ABI + "liborchestella_wlclient.so"] = b"/lib/ld-musl-aarch64.so.1\0wl_compositor"
         entries["AndroidManifest.xml"] = b"test"
         entries["classes.dex"] = _build_dex(["L" + c.replace(".", "/") + ";" for c in gate.PRIVATE | {gate.LAUNCHER}])
@@ -60,7 +62,7 @@ class PreviewTest(unittest.TestCase):
     def test_missing_dynamic_program_or_display_fails_closed(self):
         for tool in ("musl", "sqlite", "sql", "wlshm", "zlib", "zlibio", "gzstream", "gzip", "gunzip", "crc32", "json",
                      "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
-                     "lua54", "lua54cli", "minigzip", "wlclient"):
+                     "lua54", "lua54cli", "minigzip", "md4c", "md2html", "wlclient"):
             with self.subTest(tool=tool), self.assertRaisesRegex(gate.InvalidPreview, "MISSING_LIBRARY"):
                 self.check(extra={gate.ABI + f"liborchestella_{tool}.so": b""})
 
@@ -72,7 +74,7 @@ class PreviewTest(unittest.TestCase):
     def test_rejects_unrestricted_tools_and_broken_transitive_library_links(self):
         for name in ("gzip", "gunzip", "crc32", "json", "gzstream", "zlibio",
                      "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
-                     "lua54cli", "minigzip"):
+                     "lua54cli", "minigzip", "md2html"):
             with self.subTest(name=name), self.assertRaisesRegex(gate.InvalidPreview, "LINUX_PAYLOAD|UPSTREAM_ELF_INTERP"):
                 self.check(extra={gate.ABI + f"liborchestella_{name}.so": b"wrong program"})
         with self.assertRaisesRegex(gate.InvalidPreview, "UPSTREAM_ELF_INTERP"):

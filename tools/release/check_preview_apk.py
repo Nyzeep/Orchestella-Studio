@@ -128,6 +128,7 @@ def check(archive):
     for name, imports in (
         ("lua54cli", ("lua54",)),
         ("minigzip", ("zlibio",)),
+        ("md2html", ("md4c",)),
         ("wlclient", ()),
     ):
         image = archive.read(ABI + f"liborchestella_{name}.so")

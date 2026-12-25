@@ -60,6 +60,17 @@ class CompatLinuxAppsTest {
         assertTrue(pipe.stages[1] is RequestStage.Cli)
         assertEquals(LinuxApp.SHA3SUM, (pipe.stages[2] as RequestStage.Framed).app)
 
+        assertTrue(CompatAppManifest.formatInfo("md2html").contains("md4c"))
+        val mdPipe = requireNotNull(UpstreamCliRequest.parse("md2html --github < note.md | sha3sum > note.sum", home))
+        assertEquals(2, mdPipe.stages.size)
+        assertEquals(UpstreamCliApp.MD2HTML, (mdPipe.stages[0] as RequestStage.Cli).app)
+        assertEquals(listOf("--github"), (mdPipe.stages[0] as RequestStage.Cli).args)
+        assertEquals(LinuxApp.SHA3SUM, (mdPipe.stages[1] as RequestStage.Framed).app)
+        assertEquals("$home/note.md", mdPipe.input)
+        assertEquals("$home/note.sum", mdPipe.output)
+        assertEquals(Triple(emptyList<String>(), "# Hi\n".toList(), "<h1>Hi</h1>\n".toList()),
+            UpstreamCliApp.MD2HTML.probe().let { Triple(it.first, it.second.toList(), it.third.toList()) })
+
         for (bad in listOf(
             "minigzip < a.txt",
             "minigzip < a.txt >> b.gz",

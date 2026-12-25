@@ -21,7 +21,7 @@ set(shared_sources
     linux/membarrier.c linux/memfd_create.c linux/prctl.c linux/sysinfo.c linux/utimes.c
     locale/__mo_lookup.c locale/c_locale.c locale/langinfo.c locale/locale_map.c locale/newlocale.c
     locale/setlocale.c locale/uselocale.c
-    malloc/libc_calloc.c malloc/mallocng/donate.c malloc/replaced.c
+    malloc/calloc.c malloc/libc_calloc.c malloc/mallocng/donate.c malloc/replaced.c
     math/ceil.c math/round.c math/trunc.c
     misc/getauxval.c misc/getrlimit.c misc/syscall.c misc/uname.c
     multibyte/internal.c multibyte/mbrtowc.c multibyte/mbsinit.c
@@ -42,10 +42,10 @@ set(shared_sources
     stdio/getchar.c stdio/pclose.c stdio/perror.c stdio/popen.c stdio/putchar.c stdio/putc.c
     stdio/remove.c stdio/rename.c stdio/setvbuf.c stdio/sscanf.c stdio/tmpfile.c stdio/tmpnam.c
     stdio/ungetc.c stdio/vdprintf.c stdio/vfscanf.c stdio/vsscanf.c
-    stdlib/abs.c stdlib/atoi.c stdlib/atol.c stdlib/bsearch.c stdlib/labs.c stdlib/qsort.c
+    stdlib/abs.c stdlib/atoi.c stdlib/atol.c stdlib/bsearch.c stdlib/labs.c stdlib/qsort.c stdlib/qsort_nr.c
     stdlib/strtol.c
-    string/memmove.c string/memrchr.c string/strcat.c string/strdup.c string/strncat.c
-    string/strrchr.c string/strtok.c string/strtok_r.c
+    string/memmove.c string/memrchr.c string/stpncpy.c string/strcat.c string/strdup.c
+    string/strncat.c string/strncpy.c string/strrchr.c string/strtok.c string/strtok_r.c
     temp/__randname.c temp/mkostemps.c temp/mkstemp.c
     thread/__timedwait.c thread/__tls_get_addr.c thread/__wait.c
     thread/aarch64/__unmapself.s thread/aarch64/clone.s thread/lock_ptc.c
@@ -168,6 +168,16 @@ target_include_directories(orchestella_lua54 PRIVATE "${lua}")
 target_compile_definitions(orchestella_lua54 PRIVATE LUA_USE_POSIX)
 target_link_libraries(orchestella_lua54 PRIVATE orchestella_musl)
 
+# Unmodified md4c 0.5.2 CommonMark/GFM parser and HTML renderer (MIT).
+add_library(orchestella_md4c SHARED
+    "${md4c_root}/src/md4c.c"
+    "${md4c_root}/src/md4c-html.c"
+    "${md4c_root}/src/entity.c"
+)
+target_include_directories(orchestella_md4c PRIVATE "${md4c_root}/src")
+target_compile_definitions(orchestella_md4c PRIVATE MD4C_USE_UTF8)
+target_link_libraries(orchestella_md4c PRIVATE orchestella_musl)
+
 set(app_start "${musl}/crt/crt1.c")
 set_source_files_properties("${app_start}" PROPERTIES COMPILE_OPTIONS "-DCRT;-fno-stack-protector"
     INCLUDE_DIRECTORIES "${musl}/src/include;${musl}/src/internal")
@@ -194,7 +204,7 @@ target_include_directories(orchestella_sqlfuncs PRIVATE "${sqlite}")
 target_compile_definitions(orchestella_sqlfuncs PRIVATE SQLITE_CORE SQLITE_OMIT_LOAD_EXTENSION NDEBUG)
 target_link_libraries(orchestella_sqlfuncs PRIVATE orchestella_sqlite orchestella_musl)
 set(linux_targets orchestella_musl orchestella_sqlite orchestella_zlib orchestella_zlibio
-    orchestella_lua54 orchestella_gzstream orchestella_sqlfuncs)
+    orchestella_lua54 orchestella_md4c orchestella_gzstream orchestella_sqlfuncs)
 set(app_entries "")
 set(cli_app_entries "")
 set(wl_app_entries "")
@@ -272,7 +282,13 @@ compat_upstream_cli_app(minigzip "${unpacked}/zlib-1.3.1/test/minigzip.c" orches
 target_include_directories(orchestella_minigzip PRIVATE "${zlib}")
 target_compile_definitions(orchestella_minigzip PRIVATE HAVE_UNISTD_H=1)
 
-# 3. Real lightweight Linux user-space interactive Wayland client (wl_shm + memfd + xdg_shell + wl_seat)
+# 3. md4c 0.5.2 official md2html (MIT) -> liborchestella_md4c.so -> libc.so
+compat_upstream_cli_app(md2html "${md4c_root}/md2html/md2html.c" orchestella_md4c)
+target_sources(orchestella_md2html PRIVATE "${md4c_root}/md2html/cmdline.c")
+target_include_directories(orchestella_md2html PRIVATE "${md4c_root}/src" "${md4c_root}/md2html")
+target_compile_definitions(orchestella_md2html PRIVATE MD_VERSION_MAJOR=0 MD_VERSION_MINOR=5 MD_VERSION_RELEASE=2)
+
+# 4. Real lightweight Linux user-space interactive Wayland client (wl_shm + memfd + xdg_shell + wl_seat)
 compat_wl_client_app(wlclient "${CMAKE_CURRENT_LIST_DIR}/wayland/wlclient.c")
 
 file(CONFIGURE OUTPUT "${unpacked}/compat_apps.h" CONTENT "${app_entries}" @ONLY)

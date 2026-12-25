@@ -128,6 +128,23 @@
       "capabilities": ["lua-5.4-runtime", "full-stdlib-seccomp-confined"]
     },
     {
+      "id": "md4c",
+      "kind": "library",
+      "version": "0.5.2",
+      "soname": "liborchestella_md4c.so",
+      "file": "liborchestella_md4c.so",
+      "executable": false,
+      "ptInterp": null,
+      "rpathPolicy": "none",
+      "dtNeeded": ["musl"],
+      "sandboxProfile": "library",
+      "entrySource": "unmodified-upstream",
+      "license": "MIT",
+      "upstreamArchive": "md4c-0.5.2.tar.gz",
+      "upstreamSha": "sha256:55d0111d48fb11883aaee91465e642b8b640775a4d6993c2d0e7a8092758ef21",
+      "capabilities": ["commonmark-0.31", "gfm-extensions", "utf8"]
+    },
+    {
       "id": "sql",
       "kind": "framed-v1",
       "version": "3.55.0",
@@ -331,6 +348,24 @@
       "license": "Zlib",
       "upstreamArchive": "zlib-1.3.1.tar.gz",
       "upstreamSha": "sha256:9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
+      "capabilities": ["argv", "stdin", "stdout", "stderr", "exit-code", "rlimits"]
+    },
+    {
+      "id": "md2html",
+      "command": "md2html",
+      "kind": "elf-cli-v1",
+      "version": "0.5.2",
+      "soname": "liborchestella_md2html.so",
+      "file": "liborchestella_md2html.so",
+      "executable": true,
+      "ptInterp": "/lib/ld-musl-aarch64.so.1",
+      "rpathPolicy": "origin-only",
+      "dtNeeded": ["md4c", "musl"],
+      "sandboxProfile": "elf-cli-v1",
+      "entrySource": "unmodified-upstream",
+      "license": "MIT",
+      "upstreamArchive": "md4c-0.5.2.tar.gz",
+      "upstreamSha": "sha256:55d0111d48fb11883aaee91465e642b8b640775a4d6993c2d0e7a8092758ef21",
       "capabilities": ["argv", "stdin", "stdout", "stderr", "exit-code", "rlimits"]
     },
     {

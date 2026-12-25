@@ -18,9 +18,12 @@ compat_unpack(lua-5.4.9 2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e
 compat_unpack(musl-1.2.6 d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a)
 # Original source from https://distfiles.alpinelinux.org/distfiles/v3.22/zlib-1.3.1.tar.gz
 compat_unpack(zlib-1.3.1 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23)
+# Original release from https://github.com/mity/md4c/archive/refs/tags/release-0.5.2.tar.gz
+compat_unpack(md4c-0.5.2 55d0111d48fb11883aaee91465e642b8b640775a4d6993c2d0e7a8092758ef21)
 set(zlib "${unpacked}/zlib-1.3.1")
 set(lua "${unpacked}/lua-5.4.9/src")
 set(musl "${unpacked}/musl-1.2.6")
+set(md4c_root "${unpacked}/md4c-release-0.5.2")
 set(arch "${musl}/arch/aarch64")
 
 # Reproduce musl's tools/mkalltypes.sed and bits/syscall.h for aarch64.
@@ -44,6 +47,7 @@ string(SUBSTRING "${lua_header}" ${start} -1 lua_license)
 string(REGEX REPLACE "\n\\*+/.*" "" lua_license "${lua_license}")
 file(READ "${musl}/COPYRIGHT" musl_license)
 file(READ "${zlib}/LICENSE" zlib_license)
+file(READ "${md4c_root}/LICENSE.md" md4c_license)
 set(notices "${lua_license}\n\n${musl_license}
 Copyright (c) 2012-2020, Arm Limited.
 Copyright (c) 2018, Arm Limited.
@@ -57,7 +61,10 @@ software is freely granted, provided that this notice
 is preserved.
 
 zlib 1.3.1
-${zlib_license}")
+${zlib_license}
+
+md4c 0.5.2
+${md4c_license}")
 string(REPLACE "\"" "\\\"" notices "${notices}")
 string(REPLACE "\n" "\\n\"\n\"" notices "${notices}")
 file(CONFIGURE OUTPUT "${unpacked}/compat_notices.h"

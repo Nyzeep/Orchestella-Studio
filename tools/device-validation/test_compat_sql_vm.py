@@ -42,7 +42,7 @@ class CompatSqlVmTest(unittest.TestCase):
             files = ["init", "lib", "member.gz"]
             for tool in ("musl", "sql", "sqlite", "zlib", "zlibio", "crc32", "gzip", "gunzip", "gzstream", "json",
                          "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
-                         "lua54", "lua54cli", "minigzip", "wlclient",
+                         "lua54", "lua54cli", "minigzip", "md4c", "md2html", "wlclient",
                          "compat", "wc", "lua"):
                 name = f"liborchestella_{tool}.so"
                 target = root / "lib" / name

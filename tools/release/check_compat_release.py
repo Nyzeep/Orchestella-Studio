@@ -22,7 +22,7 @@ INTERNAL_LIBS = {f"liborchestella_{tool}.so" for tool in (
     "compat", "wc", "lua", "vkplot", "musl", "sqlite", "sql", "wlshm",
     "zlib", "zlibio", "gzstream", "gzip", "gunzip", "crc32", "json",
     "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
-    "lua54", "lua54cli", "minigzip", "wlclient",
+    "lua54", "lua54cli", "minigzip", "md4c", "md2html", "wlclient",
 )}
 INTERNAL_CLASSES = ("compat.", "CompatTerminalPane", "bench.TerminalBenchActivity", "GatewaySlotProbeProvider")
 

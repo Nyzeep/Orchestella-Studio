@@ -42,6 +42,7 @@ internal object CompatAppManifest {
         CompatManifestEntry("zlibio", null, LinuxAppKind.LIBRARY, "1.3.1", "liborchestella_zlibio.so", "liborchestella_zlibio.so", false, null, "none", listOf("zlib", "musl"), "library", "unmodified-upstream", "Zlib"),
         CompatManifestEntry("gzstream", null, LinuxAppKind.LIBRARY, "1.0.0", "liborchestella_gzstream.so", "liborchestella_gzstream.so", false, null, "none", listOf("zlib", "musl"), "library", "wrapper", "GPL-3.0-or-later"),
         CompatManifestEntry("lua54", null, LinuxAppKind.LIBRARY, "5.4.9", "liborchestella_lua54.so", "liborchestella_lua54.so", false, null, "none", listOf("musl"), "library", "unmodified-upstream", "MIT"),
+        CompatManifestEntry("md4c", null, LinuxAppKind.LIBRARY, "0.5.2", "liborchestella_md4c.so", "liborchestella_md4c.so", false, null, "none", listOf("musl"), "library", "unmodified-upstream", "MIT"),
         CompatManifestEntry("sql", "sql", LinuxAppKind.FRAMED_V1, "3.55.0", "liborchestella_sql.so", "liborchestella_sql.so", true, null, "none", listOf("sqlfuncs", "sqlite", "musl"), "framed-v1", "wrapper", "GPL-3.0-or-later"),
         CompatManifestEntry("query", "query", LinuxAppKind.FRAMED_V1, "3.55.0", "liborchestella_query.so", "liborchestella_query.so", true, null, "none", listOf("sqlfuncs", "sqlite", "musl"), "framed-v1", "wrapper", "GPL-3.0-or-later"),
         CompatManifestEntry("csvsql", "csvsql", LinuxAppKind.FRAMED_V1, "3.55.0", "liborchestella_csvsql.so", "liborchestella_csvsql.so", true, null, "none", listOf("sqlfuncs", "sqlite", "musl"), "framed-v1", "wrapper", "GPL-3.0-or-later"),
@@ -54,6 +55,7 @@ internal object CompatAppManifest {
         CompatManifestEntry("json", "json", LinuxAppKind.FRAMED_V1, "3.55.0", "liborchestella_json.so", "liborchestella_json.so", true, null, "none", listOf("sqlite", "gzstream", "musl"), "framed-v1", "wrapper", "GPL-3.0-or-later"),
         CompatManifestEntry("lua54cli", "lua54", LinuxAppKind.ELF_CLI_V1, "5.4.9", "liborchestella_lua54cli.so", "liborchestella_lua54cli.so", true, MUSL_INTERP, "origin-only", listOf("lua54", "musl"), "elf-cli-v1", "unmodified-upstream", "MIT"),
         CompatManifestEntry("minigzip", "minigzip", LinuxAppKind.ELF_CLI_V1, "1.3.1", "liborchestella_minigzip.so", "liborchestella_minigzip.so", true, MUSL_INTERP, "origin-only", listOf("zlibio", "musl"), "elf-cli-v1", "unmodified-upstream", "Zlib"),
+        CompatManifestEntry("md2html", "md2html", LinuxAppKind.ELF_CLI_V1, "0.5.2", "liborchestella_md2html.so", "liborchestella_md2html.so", true, MUSL_INTERP, "origin-only", listOf("md4c", "musl"), "elf-cli-v1", "unmodified-upstream", "MIT"),
         CompatManifestEntry("wlclient", "wlclient", LinuxAppKind.WAYLAND_CLIENT_V1, "1.0.0", "liborchestella_wlclient.so", "liborchestella_wlclient.so", true, MUSL_INTERP, "origin-only", listOf("musl"), "wl-client-v1", "project-native", "GPL-3.0-or-later"),
     )
 
@@ -115,7 +117,8 @@ internal enum class UpstreamCliApp(
     val usage: String,
 ) {
     LUA54("lua54", "lua54cli", "lua54 -e 'print(6*7)' 或 lua54 - < script.lua · 未修改上游 Lua 5.4.9 CLI"),
-    MINIGZIP("minigzip", "minigzip", "minigzip < in > out.gz / minigzip -d < in.gz · 未修改上游 zlib minigzip");
+    MINIGZIP("minigzip", "minigzip", "minigzip < in > out.gz / minigzip -d < in.gz · 未修改上游 zlib minigzip"),
+    MD2HTML("md2html", "md2html", "md2html [--github] < note.md > note.html · 未修改上游 md4c 0.5.2 CommonMark CLI");
 
     fun probe(): Triple<List<String>, ByteArray, ByteArray> {
         val json = """{"x":1}""".toByteArray()
@@ -125,12 +128,14 @@ internal enum class UpstreamCliApp(
         return when (this) {
             LUA54 -> Triple(listOf("-e", "print(6*7)"), ByteArray(0), "42\n".toByteArray())
             MINIGZIP -> Triple(listOf("-d"), compressed, json)
+            MD2HTML -> Triple(emptyList(), "# Hi\n".toByteArray(), "<h1>Hi</h1>\n".toByteArray())
         }
     }
 
     fun securityDenialProbe(): Pair<List<String>, String> = when (this) {
         LUA54 -> listOf("-e", "local f,e=io.open('/etc/passwd'); if f then os.exit(9) end; print('DENIED')") to "DENIED\n"
         MINIGZIP -> listOf("/etc/passwd") to ""
+        MD2HTML -> listOf("/etc/passwd") to ""
     }
 
     companion object {
