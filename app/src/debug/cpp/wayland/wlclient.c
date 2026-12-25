@@ -557,10 +557,20 @@ static int create_sealed_pool(struct AppState *s) {
     return 1;
 }
 
+static int install_stop_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_stop;
+    sigemptyset(&sa.sa_mask);
+    // Do not set SA_RESTART so SIGTERM/SIGINT interrupts recvmsg promptly.
+    if (sigaction(SIGINT, &sa, NULL) || sigaction(SIGTERM, &sa, NULL)) return 0;
+    sa.sa_handler = SIG_IGN;
+    if (sigaction(SIGPIPE, &sa, NULL)) return 0;
+    return 1;
+}
+
 int main(int argc, char **argv) {
-    signal(SIGINT, on_stop);
-    signal(SIGTERM, on_stop);
-    signal(SIGPIPE, SIG_IGN);
+    if (!install_stop_handlers()) return 1;
 
     struct AppState s;
     memset(&s, 0, sizeof s);
@@ -669,7 +679,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (s.pool) munmap(s.pool, POOL_BYTES);
+    if (s.pool && s.pool != MAP_FAILED) munmap(s.pool, POOL_BYTES);
     if (s.shm_fd >= 0) close(s.shm_fd);
+    if (s.sock >= 0) close(s.sock);
     return ok ? 0 : 1;
 }

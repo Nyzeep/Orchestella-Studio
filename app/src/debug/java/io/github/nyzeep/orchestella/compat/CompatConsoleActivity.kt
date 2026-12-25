@@ -158,6 +158,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     private data class Draft(val loaded: String, val text: String)
     private val drafts = mutableMapOf<String, Draft>()
     private var lastCommand: CompatResult? = null
+    var lastWaylandReceipt: WaylandCloseReceipt? = null
+        private set
     private var currentStep by mutableStateOf<FileStep?>(null)
     var fileStep: FileStep?
         get() = currentStep
@@ -181,15 +183,16 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         viewingWayland = true
     }
 
-    fun closeWayland(presented: Boolean) {
+    fun closeWayland(receipt: WaylandCloseReceipt) {
         if (!viewingWayland) return
         viewingWayland = false
-        val label = if (waylandMode == WaylandMode.LINUX_CLIENT) {
-            if (presented) "Wayland · 独立 Linux 进程 (wlclient) · wl_shm · 480 × 300 · 已重绘" else "未启动 Linux Wayland 客户端。"
-        } else {
-            if (presented) "Wayland · 宿主内私有示例 (wlview) · wl_shm · 480 × 300 · 已重绘" else "未显示 Wayland 窗口。"
-        }
-        val result = CompatResult(if (presented) 0 else 1, label, 0, lastCommand?.cwd ?: "/home")
+        lastWaylandReceipt = receipt
+        val result = CompatResult(
+            exitCode = receipt.terminalExitCode,
+            output = receipt.formatTerminalLine(),
+            elapsedUs = 0,
+            cwd = lastCommand?.cwd ?: "/home",
+        )
         lastCommand = result
         buffer.finish(result)
         redraw()

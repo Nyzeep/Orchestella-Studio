@@ -20,14 +20,14 @@
 #ifdef __ANDROID__
 #include <android/bitmap.h>
 #include <android/sharedmem.h>
-#include <fcntl.h>
 #include <jni.h>
+#endif
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <vector>
-#endif
 
 namespace {
 using Word = uint32_t;
@@ -445,7 +445,6 @@ bool validLoaderPath(const char *path) {
 }
 } // namespace wlhost
 
-#ifdef __ANDROID__
 namespace wlhost {
 #ifndef F_GET_SEALS
 #define F_GET_SEALS 1034
@@ -461,9 +460,28 @@ enum : Word {
     ObjPointer = 15, ObjKeyboard = 16
 };
 
+enum : int {
+    CloseFlagHadSession = 1 << 0,
+    CloseFlagReaped = 1 << 1,
+    CloseFlagSessionZeroed = 1 << 2,
+    CloseFlagDrained = 1 << 3,
+};
+
+struct ReapResult {
+    bool reaped = true;
+    int exitCode = -1;
+};
+
+struct CloseReceipt {
+    int flags = 0;
+    int exitCode = -1;
+    int frameCount = 0;
+};
+
 struct HostSession {
     Wire wire;
     pid_t pid = -1;
+    int wakeFd[2] = {-1, -1};
     File shm;
     void *pool = MAP_FAILED;
     bool argbSent = false;
@@ -478,40 +496,133 @@ struct HostSession {
     bool hasDamage = false;
     Word pendingCb = 0;
     Word serial = 1;
-    Word token = 0;
+    uint64_t token = 0;
+    int refs = 1;
+    bool closing = false;
+    bool reaped = true;
+    int exitCode = -1;
+    int frameCount = 0;
+    pthread_mutex_t writeLock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t stepLock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t reapLock = PTHREAD_MUTEX_INITIALIZER;
 
-    explicit HostSession(int fd) : wire(fd) {}
+    explicit HostSession(int fd) : wire(fd) {
+        if (pipe2(wakeFd, O_CLOEXEC | O_NONBLOCK) != 0) {
+            wakeFd[0] = -1;
+            wakeFd[1] = -1;
+        }
+    }
+
     ~HostSession() {
+        signalClose();
+        reapChild();
         if (pool != MAP_FAILED) munmap(pool, PoolBytes);
         if (wire.fd >= 0) close(wire.fd);
-        if (pid > 0) {
-            kill(pid, SIGTERM);
-            int status = 0;
-            for (int i = 0; i < 20; ++i) {
-                pid_t r = waitpid(pid, &status, WNOHANG);
-                if (r == pid || (r < 0 && errno != EINTR)) break;
-                timespec ts{0, 10000000};
-                nanosleep(&ts, nullptr);
-            }
-            if (waitpid(pid, &status, WNOHANG) == 0) {
-                kill(pid, SIGKILL);
-                while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            }
+        if (wakeFd[0] >= 0) close(wakeFd[0]);
+        if (wakeFd[1] >= 0) close(wakeFd[1]);
+        pthread_mutex_destroy(&reapLock);
+        pthread_mutex_destroy(&stepLock);
+        pthread_mutex_destroy(&writeLock);
+    }
+
+    static int decodeWaitStatus(int status) {
+        if (WIFEXITED(status)) return WEXITSTATUS(status);
+        if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+        return -1;
+    }
+
+    // Safe to call concurrently while step()/sendPointer()/sendKey() hold refs:
+    // close(wire.fd) and close(wakeFd) only run in ~HostSession when refs == 0.
+    void signalClose() {
+        if (wakeFd[1] >= 0) {
+            char byte = 1;
+            ssize_t ignored;
+            do { ignored = write(wakeFd[1], &byte, 1); } while (ignored < 0 && errno == EINTR);
+            (void)ignored;
         }
+        if (wire.fd >= 0) shutdown(wire.fd, SHUT_RDWR);
+    }
+
+    ReapResult reapChild() {
+        pthread_mutex_lock(&reapLock);
+        if (pid <= 0) {
+            ReapResult cached{reaped, exitCode};
+            pthread_mutex_unlock(&reapLock);
+            return cached;
+        }
+        pid_t target = pid;
+        int status = 0;
+        pid_t r;
+        do { r = waitpid(target, &status, WNOHANG); } while (r < 0 && errno == EINTR);
+        if (r == target) {
+            pid = -1;
+            reaped = true;
+            exitCode = decodeWaitStatus(status);
+            pthread_mutex_unlock(&reapLock);
+            return {reaped, exitCode};
+        }
+        if (r < 0 && errno == ECHILD) {
+            pid = -1;
+            reaped = true;
+            exitCode = -1;
+            pthread_mutex_unlock(&reapLock);
+            return {reaped, exitCode};
+        }
+        kill(target, SIGTERM);
+        for (int i = 0; i < 15; ++i) {
+            do { r = waitpid(target, &status, WNOHANG); } while (r < 0 && errno == EINTR);
+            if (r == target) {
+                pid = -1;
+                reaped = true;
+                exitCode = decodeWaitStatus(status);
+                pthread_mutex_unlock(&reapLock);
+                return {reaped, exitCode};
+            }
+            if (r < 0 && errno == ECHILD) {
+                pid = -1;
+                reaped = true;
+                exitCode = -1;
+                pthread_mutex_unlock(&reapLock);
+                return {reaped, exitCode};
+            }
+            timespec ts{0, 10000000};
+            nanosleep(&ts, nullptr);
+        }
+        kill(target, SIGKILL);
+        for (int i = 0; i < 50; ++i) {
+            do { r = waitpid(target, &status, WNOHANG); } while (r < 0 && errno == EINTR);
+            if (r == target) {
+                pid = -1;
+                reaped = true;
+                exitCode = decodeWaitStatus(status);
+                pthread_mutex_unlock(&reapLock);
+                return {reaped, exitCode};
+            }
+            if (r < 0 && errno == ECHILD) {
+                pid = -1;
+                reaped = true;
+                exitCode = -1;
+                pthread_mutex_unlock(&reapLock);
+                return {reaped, exitCode};
+            }
+            timespec ts{0, 10000000};
+            nanosleep(&ts, nullptr);
+        }
+        reaped = false;
+        exitCode = -1;
+        pthread_mutex_unlock(&reapLock);
+        return {false, -1};
+    }
+
+    bool sendLocked(const Message &m, int descriptor = -1) {
+        pthread_mutex_lock(&writeLock);
+        bool ok = wire.send(m, descriptor);
+        pthread_mutex_unlock(&writeLock);
+        return ok;
     }
 
     bool done(Word callback) {
-        return wire.send({callback, 0, {millis()}}) && wire.send({ObjDisplay, 1, {callback}});
-    }
-
-    bool validHex(const char *s) {
-        if (!s || s[0] != '#' || strlen(s) != 7) return false;
-        for (int i = 1; i <= 6; ++i) {
-            char c = s[i];
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
-                return false;
-        }
-        return true;
+        return sendLocked({callback, 0, {millis()}}) && sendLocked({ObjDisplay, 1, {callback}});
     }
 
     bool sendGlobals() {
@@ -519,7 +630,7 @@ struct HostSession {
             {ObjCompositor, "wl_compositor", 21}, {ObjShm, "wl_shm", 29},
             {ObjWm, "xdg_wm_base", 46}, {ObjSeat, "wl_seat", 57}
         };
-        for (const auto &g : globals) if (!wire.send(g.registry(false))) return false;
+        for (const auto &g : globals) if (!sendLocked(g.registry(false))) return false;
         return true;
     }
 
@@ -539,33 +650,73 @@ struct HostSession {
         return true;
     }
 
-    // Returns: 1 = frame copied into bitmap, 0 = idle/timeout, -1 = clean exit, -2 = error.
-    int step(JNIEnv *env, jobject bitmap, int timeoutMs) {
-        pollfd pfd{wire.fd, POLLIN, 0};
-        int ready = poll(&pfd, 1, timeoutMs < 0 ? 0 : timeoutMs);
-        if (ready < 0) return errno == EINTR ? 0 : -2;
-        if (ready == 0) return 0;
-        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
-            if (!(pfd.revents & POLLIN)) return -1;
+    bool isClosing() const {
+        return __atomic_load_n(&closing, __ATOMIC_ACQUIRE);
+    }
+
+    // Returns: 1 = frame copied, 0 = idle/timeout, -1 = clean exit/closing, -2 = error.
+    template<typename CopyFn>
+    int stepWithCopy(int timeoutMs, CopyFn &&copyFrame) {
+        pthread_mutex_lock(&stepLock);
+        if (isClosing()) {
+            pthread_mutex_unlock(&stepLock);
+            return -1;
         }
+        pollfd pfds[2] = {
+            {wire.fd, POLLIN, 0},
+            {wakeFd[0], POLLIN, 0},
+        };
+        nfds_t nfds = wakeFd[0] >= 0 ? 2 : 1;
+        int ready = poll(pfds, nfds, timeoutMs < 0 ? 0 : timeoutMs);
+        if (isClosing()) {
+            pthread_mutex_unlock(&stepLock);
+            return -1;
+        }
+        if (ready < 0) {
+            int rc = errno == EINTR ? 0 : -2;
+            pthread_mutex_unlock(&stepLock);
+            return rc;
+        }
+        if (ready == 0) {
+            pthread_mutex_unlock(&stepLock);
+            return 0;
+        }
+        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            pthread_mutex_unlock(&stepLock);
+            return -1;
+        }
+        if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            if (!(pfds[0].revents & POLLIN)) {
+                pthread_mutex_unlock(&stepLock);
+                return -1;
+            }
+        }
+        int result = 0;
         for (int iter = 0; iter < 64; ++iter) {
-            pollfd check{wire.fd, POLLIN, 0};
-            if (iter > 0 && poll(&check, 1, 0) <= 0) return 0;
+            if (isClosing()) { result = -1; break; }
+            if (iter > 0) {
+                pollfd check{wire.fd, POLLIN, 0};
+                if (poll(&check, 1, 0) <= 0) { result = 0; break; }
+            }
             Message m;
-            if (!wire.receive(m)) return -1;
+            if (!wire.receive(m)) { result = -1; break; }
             Word op = m.header & 0xffffu;
+            bool isCreatePool = (m.object == ObjShm && op == 0 && (m.header >> 16) == 16);
+            if (!isCreatePool && wire.received.fd >= 0) { result = -2; break; }
             if (m.object == ObjDisplay && op == 1 && (m.header >> 16) == 12) {
-                if (!sendGlobals()) return -2;
+                if (!sendGlobals()) { result = -2; break; }
             } else if (m.object == ObjDisplay && op == 0 && (m.header >> 16) == 12) {
                 Word cb = m.args[0];
-                if (!done(cb)) return -2;
+                if (!done(cb)) { result = -2; break; }
             } else if (m.object == ObjRegistry && op == 0) {
                 if (!argbSent && m.args[0] == 29) {
                     argbSent = true;
-                    if (!wire.send({ObjShm, 0, {Argb8888}}) || !wire.send({ObjShm, 0, {1}})) return -2;
+                    if (!sendLocked({ObjShm, 0, {Argb8888}}) || !sendLocked({ObjShm, 0, {1}})) {
+                        result = -2; break;
+                    }
                 }
                 if (m.args[0] == 57) {
-                    if (!wire.send({ObjSeat, 0, {3}})) return -2; // pointer + keyboard
+                    if (!sendLocked({ObjSeat, 0, {3}})) { result = -2; break; } // pointer + keyboard
                 }
             } else if (m.object == ObjCompositor && op == 0) {
                 // create_surface
@@ -577,14 +728,16 @@ struct HostSession {
                 // get_toplevel
             } else if (m.object == ObjXdgSurface && op == 4) {
                 xdgConfigured = true;
-            } else if (m.object == ObjShm && op == 0 && (m.header >> 16) == 16) {
-                if (m.args[0] != ObjShmPool || m.args[1] != PoolBytes || !importPool()) return -2;
+            } else if (isCreatePool) {
+                if (m.args[0] != ObjShmPool || m.args[1] != PoolBytes || !importPool()) {
+                    result = -2; break;
+                }
             } else if (m.object == ObjShmPool && op == 0 && (m.header >> 16) == 32) {
                 Word id = m.args[0];
                 if ((id == ObjBuffer0 || id == ObjBuffer1) && m.args[2] == Width &&
                     m.args[3] == Height && m.args[4] == Width * 4 && m.args[5] == Argb8888) {
                     buffers[id - ObjBuffer0] = true;
-                } else return -2;
+                } else { result = -2; break; }
             } else if (m.object == ObjSeat && op == 0 && (m.header >> 16) == 12 && m.args[0] == ObjPointer) {
                 hasPointer = true;
             } else if (m.object == ObjSeat && op == 1 && (m.header >> 16) == 12 && m.args[0] == ObjKeyboard) {
@@ -597,77 +750,190 @@ struct HostSession {
                 pendingCb = m.args[0];
             } else if (m.object == ObjSurface && op == Commit) {
                 if (!xdgConfigured) {
-                    if (!wire.send({ObjToplevel, 0, {Width, Height, 0}}) ||
-                        !wire.send({ObjXdgSurface, 0, {serial++}})) return -2;
+                    if (!sendLocked({ObjToplevel, 0, {Width, Height, 0}}) ||
+                        !sendLocked({ObjXdgSurface, 0, {serial++}})) { result = -2; break; }
                 } else if (poolReady && (pendingAttach == ObjBuffer0 || pendingAttach == ObjBuffer1) && hasDamage) {
                     int slot = int(pendingAttach - ObjBuffer0);
                     Word cb = pendingCb;
                     pendingAttach = 0;
                     hasDamage = false;
                     pendingCb = 0;
-                    if (!buffers[slot]) return -2;
-                    AndroidBitmapInfo info{};
-                    void *dst = nullptr;
-                    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
-                        info.width != Width || info.height != Height ||
-                        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-                        AndroidBitmap_lockPixels(env, bitmap, &dst) != ANDROID_BITMAP_RESULT_SUCCESS) {
-                        return -2;
-                    }
+                    if (!buffers[slot]) { result = -2; break; }
                     auto *src = static_cast<const Word *>(pool) + size_t(slot) * Pixels;
-                    auto *out = static_cast<Word *>(dst);
-                    // Wayland ARGB8888 (little-endian BGRA) -> Android RGBA_8888 (swap R/B in one pass).
-                    for (Word i = 0; i < Pixels; ++i) {
-                        Word p = src[i];
-                        out[i] = (p & 0xff00ff00u) | ((p & 0x00ff0000u) >> 16) | ((p & 0x000000ffu) << 16);
-                    }
-                    AndroidBitmap_unlockPixels(env, bitmap);
-                    if (!wire.send({ObjBuffer0 + Word(slot), 0})) return -2;
-                    if (cb && !done(cb)) return -2;
-                    return 1;
+                    if (!copyFrame(src)) { result = -2; break; }
+                    __atomic_fetch_add(&frameCount, 1, __ATOMIC_RELEASE);
+                    if (!sendLocked({ObjBuffer0 + Word(slot), 0})) { result = -2; break; }
+                    if (cb && !done(cb)) { result = -2; break; }
+                    result = 1;
+                    break;
                 }
             }
         }
-        return 0;
+        pthread_mutex_unlock(&stepLock);
+        return result;
     }
 
     bool sendPointer(int type, int x, int y, int button, int state) {
-        if (!hasPointer || x < 0 || x >= int(Width) || y < 0 || y >= int(Height)) return false;
+        pthread_mutex_lock(&writeLock);
+        if (isClosing() || !__atomic_load_n(&hasPointer, __ATOMIC_ACQUIRE) ||
+            x < 0 || x >= int(Width) || y < 0 || y >= int(Height)) {
+            pthread_mutex_unlock(&writeLock);
+            return false;
+        }
+        bool ok = false;
         if (type == 0) {
             if (!pointerEntered) {
                 pointerEntered = true;
-                return wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
+                ok = wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
+            } else {
+                ok = wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
             }
-            return wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
-        }
-        if (type == 1) {
+        } else if (type == 1) {
+            bool enteredOk = true;
             if (!pointerEntered) {
                 pointerEntered = true;
-                if (!wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}})) return false;
+                enteredOk = wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
             } else {
-                if (!wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}})) return false;
+                enteredOk = wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
             }
-            return wire.send({ObjPointer, 3, {serial++, millis(), Word(button), Word(state ? 1 : 0)}});
+            ok = enteredOk && wire.send({ObjPointer, 3, {serial++, millis(), Word(button), Word(state ? 1 : 0)}});
         }
-        return false;
+        pthread_mutex_unlock(&writeLock);
+        return ok;
     }
 
     bool sendKey(int keycode, int state) {
-        if (!hasKeyboard) return false;
+        pthread_mutex_lock(&writeLock);
+        if (isClosing() || !__atomic_load_n(&hasKeyboard, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&writeLock);
+            return false;
+        }
+        bool ok = true;
         if (!kbdEntered) {
             kbdEntered = true;
-            if (!wire.send({ObjKeyboard, 1, {serial++, ObjSurface, 0}})) return false;
+            ok = wire.send({ObjKeyboard, 1, {serial++, ObjSurface, 0}});
         }
-        return wire.send({ObjKeyboard, 3, {serial++, millis(), Word(keycode), Word(state ? 1 : 0)}});
+        if (ok) ok = wire.send({ObjKeyboard, 3, {serial++, millis(), Word(keycode), Word(state ? 1 : 0)}});
+        pthread_mutex_unlock(&writeLock);
+        return ok;
     }
 };
 
 pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t gCond = PTHREAD_COND_INITIALIZER;
 HostSession *gSession = nullptr;
-Word gNextToken = 1;
+uint64_t gNextToken = 1;
+
+HostSession *acquireSession(uint64_t token) {
+    if (!token) return nullptr;
+    pthread_mutex_lock(&gLock);
+    HostSession *s = (gSession && !gSession->closing && gSession->token == token) ? gSession : nullptr;
+    if (s) ++s->refs;
+    pthread_mutex_unlock(&gLock);
+    return s;
+}
+
+void releaseSession(HostSession *s) {
+    if (!s) return;
+    bool destroy = false;
+    pthread_mutex_lock(&gLock);
+    int remaining = --s->refs;
+    if (remaining == 0) {
+        destroy = true;
+    } else if (remaining == 1 && s->closing) {
+        pthread_cond_broadcast(&gCond);
+    }
+    pthread_mutex_unlock(&gLock);
+    if (destroy) delete s;
+}
+
+CloseReceipt finishDetachedSession(HostSession *s) {
+    CloseReceipt receipt{};
+    receipt.flags |= CloseFlagHadSession;
+    s->signalClose();
+    ReapResult rr = s->reapChild();
+    if (rr.reaped) receipt.flags |= CloseFlagReaped;
+    receipt.exitCode = rr.exitCode;
+    receipt.frameCount = __atomic_load_n(&s->frameCount, __ATOMIC_ACQUIRE);
+
+    timespec deadline{};
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_nsec += 500000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += 1;
+        deadline.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&gLock);
+    while (s->refs > 1) {
+        if (pthread_cond_timedwait(&gCond, &gLock, &deadline) == ETIMEDOUT) break;
+    }
+    if (s->refs == 1) receipt.flags |= CloseFlagDrained;
+    if (gSession == nullptr) receipt.flags |= CloseFlagSessionZeroed;
+    pthread_mutex_unlock(&gLock);
+
+    releaseSession(s);
+    return receipt;
+}
+
+uint64_t publishSession(HostSession *session) {
+    HostSession *previous = nullptr;
+    pthread_mutex_lock(&gLock);
+    if (gSession) {
+        previous = gSession;
+        gSession = nullptr;
+        __atomic_store_n(&previous->closing, true, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&gLock);
+    if (previous) finishDetachedSession(previous);
+
+    pthread_mutex_lock(&gLock);
+    if (gSession) {
+        HostSession *raced = gSession;
+        gSession = nullptr;
+        __atomic_store_n(&raced->closing, true, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&gLock);
+        finishDetachedSession(raced);
+        pthread_mutex_lock(&gLock);
+    }
+    uint64_t token = gNextToken++;
+    if (!token) token = gNextToken++;
+    session->token = token;
+    session->refs = 1;
+    session->reaped = (session->pid <= 0);
+    gSession = session;
+    pthread_mutex_unlock(&gLock);
+    return token;
+}
+
+CloseReceipt closeSessionByToken(uint64_t token) {
+    HostSession *s = nullptr;
+    bool zeroed = false;
+    pthread_mutex_lock(&gLock);
+    if (token && gSession && gSession->token == token) {
+        s = gSession;
+        gSession = nullptr;
+        __atomic_store_n(&s->closing, true, __ATOMIC_RELEASE);
+    }
+    zeroed = (gSession == nullptr);
+    pthread_mutex_unlock(&gLock);
+    if (!s) {
+        CloseReceipt receipt{};
+        if (zeroed) receipt.flags |= CloseFlagSessionZeroed;
+        return receipt;
+    }
+    return finishDetachedSession(s);
+}
+
+bool hasActiveSession() {
+    pthread_mutex_lock(&gLock);
+    bool active = (gSession != nullptr);
+    pthread_mutex_unlock(&gLock);
+    return active;
+}
 
 } // namespace wlhost
 
+#ifdef __ANDROID__
 extern "C" JNIEXPORT jintArray JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_renderNative(
         JNIEnv *env, jclass, jint x, jint y) {
@@ -747,64 +1013,157 @@ Java_io_github_nyzeep_orchestella_compat_CompatWayland_startClientNative(
         _exit(126);
     }
     close(sockets[1]);
-    timeval tv{2, 0};
+    timeval tv{0, 500000};
     setsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     auto *session = new wlhost::HostSession(sockets[0]);
     session->pid = pid;
-    pthread_mutex_lock(&wlhost::gLock);
-    delete wlhost::gSession;
-    session->token = wlhost::gNextToken++;
-    if (!session->token) session->token = wlhost::gNextToken++;
-    wlhost::gSession = session;
-    jlong token = static_cast<jlong>(session->token);
-    pthread_mutex_unlock(&wlhost::gLock);
-    return token;
+    return static_cast<jlong>(wlhost::publishSession(session));
 }
 
 extern "C" JNIEXPORT jint JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_stepClientNative(
         JNIEnv *env, jclass, jlong token, jobject bitmap, jint timeoutMs) {
     if (!token || !bitmap) return -2;
-    pthread_mutex_lock(&wlhost::gLock);
-    int rc = (wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token)
-        ? wlhost::gSession->step(env, bitmap, timeoutMs) : -1;
-    pthread_mutex_unlock(&wlhost::gLock);
+    wlhost::HostSession *s = wlhost::acquireSession(static_cast<uint64_t>(token));
+    if (!s) return -1;
+    int rc = s->stepWithCopy(timeoutMs, [&](const Word *src) {
+        AndroidBitmapInfo info{};
+        void *dst = nullptr;
+        if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+            info.width != Width || info.height != Height ||
+            info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+            AndroidBitmap_lockPixels(env, bitmap, &dst) != ANDROID_BITMAP_RESULT_SUCCESS) {
+            return false;
+        }
+        auto *out = static_cast<Word *>(dst);
+        // Wayland ARGB8888 (little-endian BGRA) -> Android RGBA_8888 (swap R/B in one pass).
+        for (Word i = 0; i < Pixels; ++i) {
+            Word p = src[i];
+            out[i] = (p & 0xff00ff00u) | ((p & 0x00ff0000u) >> 16) | ((p & 0x000000ffu) << 16);
+        }
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return true;
+    });
+    wlhost::releaseSession(s);
     return rc;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_pointerClientNative(
         JNIEnv *, jclass, jlong token, jint type, jint x, jint y, jint button, jint state) {
-    pthread_mutex_lock(&wlhost::gLock);
-    bool ok = wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token &&
-        wlhost::gSession->sendPointer(type, x, y, button, state);
-    pthread_mutex_unlock(&wlhost::gLock);
+    wlhost::HostSession *s = wlhost::acquireSession(static_cast<uint64_t>(token));
+    if (!s) return JNI_FALSE;
+    bool ok = s->sendPointer(type, x, y, button, state);
+    wlhost::releaseSession(s);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_keyClientNative(
         JNIEnv *, jclass, jlong token, jint keycode, jint state) {
-    pthread_mutex_lock(&wlhost::gLock);
-    bool ok = wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token &&
-        wlhost::gSession->sendKey(keycode, state);
-    pthread_mutex_unlock(&wlhost::gLock);
+    wlhost::HostSession *s = wlhost::acquireSession(static_cast<uint64_t>(token));
+    if (!s) return JNI_FALSE;
+    bool ok = s->sendKey(keycode, state);
+    wlhost::releaseSession(s);
     return ok ? JNI_TRUE : JNI_FALSE;
 }
 
-extern "C" JNIEXPORT void JNICALL
+extern "C" JNIEXPORT jintArray JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_closeClientNative(
-        JNIEnv *, jclass, jlong token) {
-    pthread_mutex_lock(&wlhost::gLock);
-    if (wlhost::gSession && static_cast<jlong>(wlhost::gSession->token) == token) {
-        delete wlhost::gSession;
-        wlhost::gSession = nullptr;
-    }
-    pthread_mutex_unlock(&wlhost::gLock);
+        JNIEnv *env, jclass, jlong token) {
+    wlhost::CloseReceipt receipt = wlhost::closeSessionByToken(static_cast<uint64_t>(token));
+    jint values[3] = {receipt.flags, receipt.exitCode, receipt.frameCount};
+    jintArray out = env->NewIntArray(3);
+    if (env->ExceptionCheck() || !out) return nullptr;
+    env->SetIntArrayRegion(out, 0, 3, values);
+    return out;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_hasActiveSessionNative(
+        JNIEnv *, jclass) {
+    return wlhost::hasActiveSession() ? JNI_TRUE : JNI_FALSE;
 }
 #else
 extern "C" bool render_sample(int x, int y, Word *output) { return render(x, y, output); }
 extern "C" bool run_sample_client(int fd) { return Client(fd).run(); }
 extern "C" bool validate_loader_path(const char *path) { return wlhost::validLoaderPath(path); }
+
+extern "C" uint64_t host_start_exec(const char *exe, char *const argv[], int *child_pid_out) {
+    if (!exe || !argv) return 0;
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets)) return 0;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(sockets[0]);
+        close(sockets[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        if (dup2(sockets[1], 3) < 0) _exit(126);
+        int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 3) close(devnull);
+        }
+        int maxFd = int(sysconf(_SC_OPEN_MAX));
+        if (maxFd < 64 || maxFd > 4096) maxFd = 1024;
+        for (int fd = 4; fd < maxFd; ++fd) close(fd);
+        char *envp[] = {nullptr};
+        execve(exe, argv, envp);
+        _exit(126);
+    }
+    close(sockets[1]);
+    timeval tv{0, 500000};
+    setsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(sockets[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    auto *session = new wlhost::HostSession(sockets[0]);
+    session->pid = pid;
+    if (child_pid_out) *child_pid_out = int(pid);
+    return wlhost::publishSession(session);
+}
+
+extern "C" int host_step(uint64_t token, Word *out_pixels, int timeout_ms) {
+    wlhost::HostSession *s = wlhost::acquireSession(token);
+    if (!s) return -1;
+    int rc = s->stepWithCopy(timeout_ms, [&](const Word *src) {
+        if (!out_pixels) return false;
+        memcpy(out_pixels, src, FrameBytes);
+        return true;
+    });
+    wlhost::releaseSession(s);
+    return rc;
+}
+
+extern "C" bool host_pointer(uint64_t token, int type, int x, int y, int button, int state) {
+    wlhost::HostSession *s = wlhost::acquireSession(token);
+    if (!s) return false;
+    bool ok = s->sendPointer(type, x, y, button, state);
+    wlhost::releaseSession(s);
+    return ok;
+}
+
+extern "C" bool host_key(uint64_t token, int keycode, int state) {
+    wlhost::HostSession *s = wlhost::acquireSession(token);
+    if (!s) return false;
+    bool ok = s->sendKey(keycode, state);
+    wlhost::releaseSession(s);
+    return ok;
+}
+
+extern "C" int host_close(uint64_t token, int *exit_code_out, int *frame_count_out) {
+    wlhost::CloseReceipt r = wlhost::closeSessionByToken(token);
+    if (exit_code_out) *exit_code_out = r.exitCode;
+    if (frame_count_out) *frame_count_out = r.frameCount;
+    return r.flags;
+}
+
+extern "C" bool host_has_active_session() {
+    return wlhost::hasActiveSession();
+}
 #endif
