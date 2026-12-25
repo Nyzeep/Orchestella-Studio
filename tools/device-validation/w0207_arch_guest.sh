@@ -1,5 +1,6 @@
 #!/bin/sh
-# W02·07 / R13. Only the run-specific Arch QA guest may start a transaction.
+# W02·07 / R14. Only the run-specific Arch QA guest may start or recover a transaction.
+# Scope: QA guest shell layer only (not exposed in product UI).
 set -eu
 export LC_ALL=C
 umask 077
@@ -12,20 +13,43 @@ persist="$instance_home/w0207-persist.txt"
 config="$probe_dir/pacman.conf"
 cache=/var/cache/pacman/pkg
 mirror=/run/w0207-cache
+system_pacman_conf=/etc/pacman.conf
+system_mirrorlist=/etc/pacman.d/mirrorlist
 state_file="$probe_dir/upgrade-state.env"
 backup_dir="$probe_dir/pre-upgrade-backup"
 db_lock=/var/lib/pacman/db.lck
+pinned_snapshot_id=2026-10
+pinned_before_manifest=36c299c7040c54be4f002dfa3e88e6c82e60a8bf48968b80e94c0f80e5cf81dc
 min_free_kib=${W0207_MIN_FREE_KIB:-524288}
 free_margin_kib=${W0207_FREE_MARGIN_KIB:-262144}
 run_token=${1-}
 mode=${2-}
 cache_digest=${3-}
 
+state_schema=2
+operation_id=
+state_op_id=
+state_run_token=
+state_host=
+state_workdir=
+state_mode=
+state_cache_digest=
+state_snapshot_id=
+state_input_snapshot=
+state_db_lock_present=0
+state_backup_dir=
+state_error=NONE
+state_detail=
 current_stage=INIT
 phase_class=init
 install_started=0
+install_ever_started=0
+install_completed=0
 backup_ready=0
+backup_kind=none
 verified_packages=0
+plan_sha256=none
+sync_db_sha256=none
 last_failure=NONE
 last_retry_safe=0
 last_recovery=NONE
@@ -34,6 +58,7 @@ pacman_pid=
 heartbeat=
 mirror_mounted=0
 in_failure=0
+resume_mode=0
 
 # Vetted HTTPS Arch Linux ARM mirrors (2026-12-25 HEAD probe: 200 OK, TLS valid).
 # Plaintext HTTP and mirror.archlinuxarm.org (TLS cert hostname mismatch) are excluded.
@@ -64,6 +89,29 @@ active_pacman_pid() {
     fi
 }
 
+generate_operation_id() {
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+        tr -d -- '-\n' < /proc/sys/kernel/random/uuid
+    else
+        od -An -tx1 -N16 /dev/urandom | tr -d -- ' \n'
+    fi
+}
+
+is_hex32() {
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{32}$'
+}
+
+is_hex64() {
+    printf '%s\n' "$1" | grep -Eq '^[0-9a-f]{64}$'
+}
+
+is_terminal_stage() {
+    case "$1" in
+        FINALIZED | CONFIG_RESTORED | ROLLED_BACK) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 recovery_hint_for() {
     case "$1" in
         NONE) printf 'NONE|none\n' ;;
@@ -72,8 +120,9 @@ recovery_hint_for() {
         MIRROR_UNREACHABLE) printf 'CHECK_MIRROR_OR_TLS|check network/DNS/TLS and retry download against vetted HTTPS mirrors\n' ;;
         REPOSITORY_DRIFT) printf 'REFRESH_AND_REPLAN|refresh sync metadata (-Syy), re-plan upgrade, then resume download\n' ;;
         TRUNCATED_DOWNLOAD) printf 'RETRY_DOWNLOAD|remove only orphaned .part files in package cache and re-download incomplete packages\n' ;;
+        PART_CLEANUP_FAILED) printf 'INSPECT_CACHE|failed to remove orphaned .part download files; do not retry until cache is clean\n' ;;
         DOWNLOAD_INTERRUPTED | USER_CANCELLED | PROCESS_KILLED)
-            if [ "$install_started" = 1 ]; then
+            if [ "$install_started" = 1 ] || [ "$install_ever_started" = 1 ]; then
                 printf 'RESTORE_BACKUP|active install transaction interrupted; do not auto-retry or delete db.lck; restore cold backup\n'
             elif [ "$(db_lock_present)" = 1 ]; then
                 printf 'INSPECT_LOCK_AND_PROCESS|db.lck present after interruption; verify no pacman process is alive before any manual recovery\n'
@@ -82,11 +131,16 @@ recovery_hint_for() {
             fi
             ;;
         DB_LOCK_ACTIVE) printf 'INSPECT_LOCK_AND_PROCESS|never blindly remove db.lck; confirm pacman PID exited and inspect transaction state\n' ;;
-        INTERRUPTED_TRANSACTION) printf 'RESTORE_BACKUP|active install transaction interrupted; do not replay pacman -Su; roll back pre-upgrade backup\n' ;;
+        INTERRUPTED_TRANSACTION) printf 'RESTORE_BACKUP|active install transaction interrupted; do not replay pacman -Su; roll back pre-upgrade cold backup\n' ;;
         CONFIG_CHANGED | POLICY_VIOLATION) printf 'RESTORE_BACKUP|restore verified system config or inspect pacman policy before retrying\n' ;;
         RECOVERY_FAILED | ROLLBACK_REQUIRED) printf 'RESTORE_BACKUP|in-guest metadata rollback incomplete; restore host-side cold backup\n' ;;
+        LEGACY_STATE_SCHEMA | STATE_SCHEMA_MISMATCH | CORRUPT_STATE | STATE_CONTRADICTION | \
+        INSTANCE_MISMATCH | INSTANCE_HOST_MISMATCH | WORKDIR_MISMATCH | INPUT_SOURCE_MISMATCH | \
+        INPUT_SNAPSHOT_MISMATCH | OPERATION_ID_MISMATCH | BACKUP_DIR_MISMATCH)
+            printf 'INSPECT_STATE|state validation failed (%s); stopped read-only without mutating files\n' "$1"
+            ;;
         *)
-            if [ "$install_started" = 1 ]; then
+            if [ "$install_started" = 1 ] || [ "$install_ever_started" = 1 ]; then
                 printf 'RESTORE_BACKUP|inspect install failure and restore host-side cold backup\n'
             else
                 printf 'INSPECT_LOCK_AND_PROCESS|inspect upgrade log and state before retrying\n'
@@ -97,7 +151,7 @@ recovery_hint_for() {
 
 compute_retry_safe() {
     reason=$1
-    if [ "$install_started" = 1 ] || [ "$(db_lock_present)" = 1 ]; then
+    if [ "$install_started" = 1 ] || [ "$install_ever_started" = 1 ] || [ "$install_completed" = 1 ] || [ "$(db_lock_present)" = 1 ]; then
         printf '0\n'
         return
     fi
@@ -111,36 +165,117 @@ compute_retry_safe() {
     esac
 }
 
+reset_state_vars() {
+    state_schema=
+    state_op_id=
+    state_run_token=
+    state_host=
+    state_workdir=
+    state_mode=
+    state_cache_digest=
+    state_snapshot_id=
+    state_input_snapshot=
+    state_db_lock_present=0
+    state_backup_dir=
+    state_error=NONE
+    state_detail=
+    current_stage=INIT
+    phase_class=init
+    install_started=0
+    install_ever_started=0
+    install_completed=0
+    last_failure=NONE
+    last_retry_safe=0
+    last_recovery=NONE
+    last_remaining=none
+    plan_sha256=none
+    sync_db_sha256=none
+    verified_packages=0
+    backup_ready=0
+    backup_kind=none
+}
+
+ensure_operation_id() {
+    if [ -z "${operation_id:-}" ]; then
+        if [ -f "$probe_dir/transaction/op.id" ] && [ ! -L "$probe_dir/transaction/op.id" ]; then
+            candidate_op=$(tr -d '\n' < "$probe_dir/transaction/op.id")
+            if is_hex32 "$candidate_op"; then
+                operation_id=$candidate_op
+            fi
+        fi
+    fi
+    if [ -z "${operation_id:-}" ]; then
+        operation_id=$(generate_operation_id)
+    fi
+}
+
 write_state() {
     current_stage=$1
     phase_class=$2
     last_failure=${3-NONE}
+    ensure_operation_id
+    case "$current_stage" in
+        FINALIZED)
+            install_started=0
+            install_ever_started=1
+            install_completed=1
+            last_failure=NONE
+            ;;
+        CONFIG_RESTORED | ROLLED_BACK)
+            install_started=0
+            install_completed=0
+            last_failure=NONE
+            ;;
+        INSTALL_UPGRADE | INSTALL_PROBE)
+            install_started=1
+            install_ever_started=1
+            install_completed=0
+            ;;
+    esac
+    if [ "$backup_ready" = 1 ]; then
+        backup_kind=config_and_metadata
+    else
+        backup_kind=none
+    fi
     lock_state=$(db_lock_present)
-    last_retry_safe=$(compute_retry_safe "$last_failure")
-    if [ "$current_stage" = FINALIZED ]; then
+    if is_terminal_stage "$current_stage"; then
         last_retry_safe=0
+    else
+        last_retry_safe=$(compute_retry_safe "$last_failure")
     fi
     hint=$(recovery_hint_for "$last_failure")
     last_recovery=${hint%%|*}
     last_remaining=${hint#*|}
+    host_name=$(uname -n)
     ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || printf 'unknown')
     if [ -d "$probe_dir" ] && [ ! -L "$probe_dir" ]; then
         target_state="$probe_dir/upgrade-state.env"
         tmp_state="$probe_dir/.upgrade-state.$$.tmp"
         {
-            printf 'STATE_SCHEMA=1\n'
+            printf 'STATE_SCHEMA=2\n'
+            printf 'OPERATION_ID=%s\n' "$operation_id"
             printf 'RUN_TOKEN=%s\n' "$run_token"
+            printf 'INSTANCE_HOST=%s\n' "$host_name"
+            printf 'WORKDIR=%s\n' "$probe_dir"
             printf 'MODE=%s\n' "$mode"
+            printf 'CACHE_DIGEST=%s\n' "$cache_digest"
+            printf 'SNAPSHOT_ID=%s\n' "$pinned_snapshot_id"
+            printf 'INPUT_SNAPSHOT=%s\n' "$pinned_before_manifest"
             printf 'STAGE=%s\n' "$current_stage"
             printf 'PHASE_CLASS=%s\n' "$phase_class"
             printf 'INSTALL_STARTED=%s\n' "$install_started"
+            printf 'INSTALL_EVER_STARTED=%s\n' "$install_ever_started"
+            printf 'INSTALL_COMPLETED=%s\n' "$install_completed"
             printf 'DB_LOCK_PRESENT=%s\n' "$lock_state"
             printf 'FAILURE_REASON=%s\n' "$last_failure"
             printf 'RETRY_SAFE=%s\n' "$last_retry_safe"
             printf 'RECOVERY_ACTION=%s\n' "$last_recovery"
             printf 'REMAINING_WORK=%s\n' "$last_remaining"
+            printf 'PLAN_SHA256=%s\n' "$plan_sha256"
+            printf 'SYNC_DB_SHA256=%s\n' "$sync_db_sha256"
             printf 'VERIFIED_PACKAGES=%s\n' "$verified_packages"
             printf 'BACKUP_READY=%s\n' "$backup_ready"
+            printf 'BACKUP_KIND=%s\n' "$backup_kind"
             printf 'BACKUP_DIR=%s\n' "$backup_dir"
             printf 'UPDATED_AT_UTC=%s\n' "$ts"
         } > "$tmp_state"
@@ -150,31 +285,236 @@ write_state() {
     fi
 }
 
+state_fail() {
+    state_error=$1
+    state_detail=$2
+    last_failure=$1
+    last_retry_safe=0
+    last_recovery=INSPECT_STATE
+    last_remaining=$2
+    return 1
+}
+
 load_state() {
+    reset_state_vars
     target_state="$probe_dir/upgrade-state.env"
-    test -f "$target_state" && test ! -L "$target_state" || return 1
-    while IFS='=' read -r k v; do
+    if [ ! -e "$target_state" ] && [ ! -L "$target_state" ]; then
+        state_fail STATE_MISSING "upgrade state file not found"
+        return 1
+    fi
+    if [ ! -f "$target_state" ] || [ -L "$target_state" ]; then
+        state_fail CORRUPT_STATE "upgrade state file is not a regular file"
+        return 1
+    fi
+    size_bytes=$(wc -c < "$target_state" | tr -d ' ')
+    case "$size_bytes" in
+        '' | *[!0-9]*) state_fail CORRUPT_STATE "cannot determine state file size"; return 1 ;;
+    esac
+    if [ "$size_bytes" -eq 0 ] || [ "$size_bytes" -gt 16384 ]; then
+        state_fail CORRUPT_STATE "upgrade state file empty or oversized"
+        return 1
+    fi
+    perm=$(stat -c %a "$target_state" 2>/dev/null || printf '')
+    if [ "$(id -u)" = 0 ] && [ "$probe_dir" = /var/tmp/orchestella-w0207 ]; then
+        if [ "$(stat -c %u:%a "$target_state" 2>/dev/null || printf '')" != 0:600 ]; then
+            state_fail CORRUPT_STATE "unsafe state file ownership or permissions"
+            return 1
+        fi
+    else
+        case "$perm" in
+            '' | *[2367]? | *[2367]) state_fail CORRUPT_STATE "state file is group/world writable"; return 1 ;;
+        esac
+    fi
+    if grep -q "$(printf '\r')" "$target_state"; then
+        state_fail CORRUPT_STATE "state file contains CR characters"
+        return 1
+    fi
+    last_byte=$(awk 'END { if (NR == 0) print "empty" }' "$target_state")
+    if [ "$last_byte" = empty ]; then
+        state_fail CORRUPT_STATE "state file has no entries"
+        return 1
+    fi
+    seen_keys=' '
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            *=*) ;;
+            *) state_fail CORRUPT_STATE "malformed line in state file"; return 1 ;;
+        esac
+        k=${line%%=*}
+        v=${line#*=}
+        case "$seen_keys" in
+            *" $k "*) state_fail CORRUPT_STATE "duplicate key $k in state file"; return 1 ;;
+        esac
+        seen_keys="$seen_keys$k "
         case "$k" in
+            STATE_SCHEMA) state_schema=$v ;;
+            OPERATION_ID) state_op_id=$v ;;
+            RUN_TOKEN) state_run_token=$v ;;
+            INSTANCE_HOST) state_host=$v ;;
+            WORKDIR) state_workdir=$v ;;
+            MODE) state_mode=$v ;;
+            CACHE_DIGEST) state_cache_digest=$v ;;
+            SNAPSHOT_ID) state_snapshot_id=$v ;;
+            INPUT_SNAPSHOT) state_input_snapshot=$v ;;
             STAGE) current_stage=$v ;;
             PHASE_CLASS) phase_class=$v ;;
             INSTALL_STARTED) install_started=$v ;;
+            INSTALL_EVER_STARTED) install_ever_started=$v ;;
+            INSTALL_COMPLETED) install_completed=$v ;;
+            DB_LOCK_PRESENT) state_db_lock_present=$v ;;
             FAILURE_REASON) last_failure=$v ;;
             RETRY_SAFE) last_retry_safe=$v ;;
             RECOVERY_ACTION) last_recovery=$v ;;
             REMAINING_WORK) last_remaining=$v ;;
+            PLAN_SHA256) plan_sha256=$v ;;
+            SYNC_DB_SHA256) sync_db_sha256=$v ;;
             VERIFIED_PACKAGES) verified_packages=$v ;;
             BACKUP_READY) backup_ready=$v ;;
+            BACKUP_KIND) backup_kind=$v ;;
+            BACKUP_DIR) state_backup_dir=$v ;;
+            UPDATED_AT_UTC) ;;
+            *) state_fail CORRUPT_STATE "unknown key $k in state file"; return 1 ;;
         esac
     done < "$target_state"
+
+    if [ "$state_schema" = 1 ]; then
+        state_fail LEGACY_STATE_SCHEMA "legacy schema v1 state requires read-only inspection"
+        return 1
+    fi
+    if [ "$state_schema" != 2 ]; then
+        state_fail STATE_SCHEMA_MISMATCH "unsupported state schema version: ${state_schema:-missing}"
+        return 1
+    fi
+    for req_key in OPERATION_ID RUN_TOKEN INSTANCE_HOST WORKDIR MODE CACHE_DIGEST SNAPSHOT_ID INPUT_SNAPSHOT \
+        STAGE PHASE_CLASS INSTALL_STARTED INSTALL_EVER_STARTED INSTALL_COMPLETED DB_LOCK_PRESENT \
+        FAILURE_REASON RETRY_SAFE RECOVERY_ACTION REMAINING_WORK PLAN_SHA256 SYNC_DB_SHA256 \
+        VERIFIED_PACKAGES BACKUP_READY BACKUP_KIND BACKUP_DIR UPDATED_AT_UTC; do
+        case "$seen_keys" in
+            *" $req_key "*) ;;
+            *) state_fail CORRUPT_STATE "missing required key $req_key in state file"; return 1 ;;
+        esac
+    done
+    is_hex32 "$state_op_id" || { state_fail CORRUPT_STATE "invalid OPERATION_ID format"; return 1; }
+    if [ -d "$probe_dir/transaction" ] || [ -e "$probe_dir/transaction/op.id" ] || [ -L "$probe_dir/transaction/op.id" ]; then
+        if [ ! -f "$probe_dir/transaction/op.id" ] || [ -L "$probe_dir/transaction/op.id" ]; then
+            state_fail OPERATION_ID_MISMATCH "transaction op.id missing or unsafe"
+            return 1
+        fi
+        tx_op_id=$(tr -d '\n' < "$probe_dir/transaction/op.id")
+        if [ "$tx_op_id" != "$state_op_id" ]; then
+            state_fail OPERATION_ID_MISMATCH "state OPERATION_ID does not match transaction/op.id"
+            return 1
+        fi
+    fi
+    operation_id=$state_op_id
+
+    if [ -n "${run_token:-}" ] && [ "$state_run_token" != "$run_token" ]; then
+        state_fail INSTANCE_MISMATCH "state RUN_TOKEN does not match target run token"
+        return 1
+    fi
+    expected_host=$(uname -n)
+    if [ "$state_host" != "$expected_host" ]; then
+        state_fail INSTANCE_HOST_MISMATCH "state INSTANCE_HOST does not match current host"
+        return 1
+    fi
+    if [ "$state_workdir" != "$probe_dir" ]; then
+        state_fail WORKDIR_MISMATCH "state WORKDIR does not match probe directory"
+        return 1
+    fi
+    if [ -n "${mode:-}" ] && [ "$state_mode" != "$mode" ]; then
+        state_fail INPUT_SOURCE_MISMATCH "state MODE does not match requested mode"
+        return 1
+    fi
+    if [ -n "${cache_digest:-}" ] && [ "$state_cache_digest" != "$cache_digest" ]; then
+        state_fail INPUT_SOURCE_MISMATCH "state CACHE_DIGEST does not match requested cache digest"
+        return 1
+    fi
+    if [ "$state_snapshot_id" != "$pinned_snapshot_id" ] || [ "$state_input_snapshot" != "$pinned_before_manifest" ]; then
+        state_fail INPUT_SNAPSHOT_MISMATCH "state snapshot does not match pinned 2026-10 input"
+        return 1
+    fi
+    if [ "$state_backup_dir" != "$backup_dir" ]; then
+        state_fail BACKUP_DIR_MISMATCH "state BACKUP_DIR does not match expected backup directory"
+        return 1
+    fi
+    case "$current_stage" in
+        INIT | PREFLIGHT | KEYRING | SYNC | PLAN | DOWNLOAD | VERIFY | BACKUP | \
+        INSTALL_UPGRADE | INSTALL_PROBE | POST_CHECK | FINALIZED | FAILED | CONFIG_RESTORED | ROLLED_BACK) ;;
+        *) state_fail CORRUPT_STATE "unknown STAGE value: $current_stage"; return 1 ;;
+    esac
+    case "$phase_class" in
+        init | download | transaction | post | done) ;;
+        *) state_fail CORRUPT_STATE "unknown PHASE_CLASS value: $phase_class"; return 1 ;;
+    esac
+    for flag_val in "$install_started" "$install_ever_started" "$install_completed" "$state_db_lock_present" "$last_retry_safe" "$backup_ready"; do
+        case "$flag_val" in
+            0 | 1) ;;
+            *) state_fail CORRUPT_STATE "boolean field outside {0,1}"; return 1 ;;
+        esac
+    done
+    case "$verified_packages" in
+        '' | *[!0-9]*) state_fail CORRUPT_STATE "invalid VERIFIED_PACKAGES integer"; return 1 ;;
+    esac
+    if [ "$plan_sha256" != none ] && ! is_hex64 "$plan_sha256"; then
+        state_fail CORRUPT_STATE "invalid PLAN_SHA256 digest"
+        return 1
+    fi
+    if [ "$sync_db_sha256" != none ] && ! is_hex64 "$sync_db_sha256"; then
+        state_fail CORRUPT_STATE "invalid SYNC_DB_SHA256 digest"
+        return 1
+    fi
+    if [ "$backup_ready" = 1 ] && [ "$backup_kind" != config_and_metadata ]; then
+        state_fail STATE_CONTRADICTION "backup_ready=1 requires BACKUP_KIND=config_and_metadata"
+        return 1
+    fi
+    if [ "$backup_ready" = 0 ] && [ "$backup_kind" != none ]; then
+        state_fail STATE_CONTRADICTION "backup_ready=0 requires BACKUP_KIND=none"
+        return 1
+    fi
+    if [ "$current_stage" = FINALIZED ]; then
+        if [ "$install_started" != 0 ] || [ "$install_completed" != 1 ] || [ "$install_ever_started" != 1 ] || \
+           [ "$last_failure" != NONE ] || [ "$last_retry_safe" != 0 ] || [ "$state_db_lock_present" != 0 ]; then
+            state_fail STATE_CONTRADICTION "FINALIZED state carries contradictory or stale in-flight flags"
+            return 1
+        fi
+    fi
+    if [ "$current_stage" = CONFIG_RESTORED ] || [ "$current_stage" = ROLLED_BACK ]; then
+        if [ "$install_started" != 0 ] || [ "$install_completed" != 0 ] || [ "$install_ever_started" != 0 ] || \
+           [ "$last_failure" != NONE ] || [ "$last_retry_safe" != 0 ]; then
+            state_fail STATE_CONTRADICTION "restored terminal state carries contradictory flags"
+            return 1
+        fi
+    fi
+    if [ "$install_completed" = 1 ] && [ "$current_stage" != FINALIZED ]; then
+        state_fail STATE_CONTRADICTION "INSTALL_COMPLETED=1 outside FINALIZED stage"
+        return 1
+    fi
+    if [ "$install_started" = 1 ] && { [ "$install_ever_started" != 1 ] || [ "$install_completed" != 0 ]; }; then
+        state_fail STATE_CONTRADICTION "INSTALL_STARTED=1 conflicts with lifecycle flags"
+        return 1
+    fi
+    case "$current_stage" in
+        INSTALL_UPGRADE | INSTALL_PROBE)
+            if [ "$install_started" != 1 ]; then
+                state_fail STATE_CONTRADICTION "install stage requires INSTALL_STARTED=1"
+                return 1
+            fi
+            ;;
+    esac
+    return 0
 }
 
 emit_recovery_summary() {
     lock_state=$(db_lock_present)
     part_count=$(find "$cache" -maxdepth 2 -type f -name '*.part' 2>/dev/null | wc -l | tr -d ' ' || printf '0')
     pkg_count=$(find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' ! -name '*.sig' 2>/dev/null | wc -l | tr -d ' ' || printf '0')
+    printf 'STATE_SCHEMA=%s\n' "${state_schema:-2}"
+    printf 'OPERATION_ID=%s\n' "${operation_id:-none}"
     printf 'UPGRADE_STATE_STAGE=%s\n' "$current_stage"
     printf 'UPGRADE_PHASE_CLASS=%s\n' "$phase_class"
     printf 'INSTALL_STARTED=%s\n' "$install_started"
+    printf 'INSTALL_EVER_STARTED=%s\n' "$install_ever_started"
+    printf 'INSTALL_COMPLETED=%s\n' "$install_completed"
     printf 'DB_LOCK_PRESENT=%s\n' "$lock_state"
     printf 'FAILURE_REASON=%s\n' "$last_failure"
     printf 'RETRY_SAFE=%s\n' "$last_retry_safe"
@@ -184,6 +524,8 @@ emit_recovery_summary() {
     printf 'CACHED_PACKAGE_COUNT=%s\n' "$pkg_count"
     printf 'PARTIAL_FILE_COUNT=%s\n' "$part_count"
     printf 'BACKUP_READY=%s\n' "$backup_ready"
+    printf 'BACKUP_KIND=%s\n' "$backup_kind"
+    printf 'RECOVERY_LAYER=qa_guest_shell\n'
 }
 
 unmount_mirror_if_needed() {
@@ -268,7 +610,7 @@ check_policy() {
     if printf '%s\n' "$effective" | grep -Eq '^DisableSandbox|^(XferCommand|IgnorePkg|IgnoreGroup)[[:space:]=]'; then
         reject 'unexpected sandbox, cache or package exclusion setting'
     fi
-    if [ "$1" = /etc/pacman.conf ] && printf '%s\n' "$effective" | grep -q '^CacheServer'; then
+    if [ "$1" = "$system_pacman_conf" ] && printf '%s\n' "$effective" | grep -q '^CacheServer'; then
         reject 'unexpected system cache override'
     fi
     # pacman expands the shorthand into flag tokens; ordering carries no meaning here.
@@ -482,8 +824,13 @@ run_pacman() {
     done
     printf 'PACMAN_%s_ATTEMPTS=%s\n' "$name" "$attempt"
     if [ "$name" = DOWNLOAD ]; then
-        grep -qx alpm "$log.temp-owner" || fail_with POLICY_VIOLATION 'no alpm-owned temporary download observed'
-        printf 'PACMAN_DOWNLOAD_TEMP_OWNER=alpm\n'
+        if [ -f "$log.temp-owner" ] && grep -qx alpm "$log.temp-owner"; then
+            printf 'PACMAN_DOWNLOAD_TEMP_OWNER=alpm\n'
+        elif [ "$resume_mode" = 1 ] && ! grep -Eiq 'downloading |retrieving ' "$log"; then
+            printf 'PACMAN_DOWNLOAD_TEMP_OWNER=not_required_all_cached\n'
+        else
+            fail_with POLICY_VIOLATION 'no alpm-owned temporary download observed'
+        fi
     fi
     case "$name" in DOWNLOAD|INSTALL)
         fs_count=$(grep -Eic '^debug: filesystem access has been restricted to .*, Landlock ABI is [1-9][0-9]*' "$log" || :)
@@ -536,8 +883,8 @@ prepare_backup_snapshot() {
     write_state BACKUP download NONE
     rm -rf "$backup_dir"
     mkdir -m 700 "$backup_dir"
-    cp /etc/pacman.conf "$backup_dir/pacman.conf"
-    cp /etc/pacman.d/mirrorlist "$backup_dir/mirrorlist"
+    cp "$system_pacman_conf" "$backup_dir/pacman.conf"
+    cp "$system_mirrorlist" "$backup_dir/mirrorlist"
     cp "$probe_dir/before" "$backup_dir/before.manifest"
     cp "$probe_dir/plan" "$backup_dir/plan.manifest"
     cp "$probe_dir/payloads" "$backup_dir/payloads.txt"
@@ -555,7 +902,8 @@ prepare_backup_snapshot() {
     )
     sync "$backup_dir/backup.sha256" 2>/dev/null || sync
     backup_ready=1
-    printf 'BACKUP_READY=1\nBACKUP_DIR=%s\n' "$backup_dir"
+    backup_kind=config_and_metadata
+    printf 'BACKUP_READY=1\nBACKUP_KIND=config_and_metadata\nBACKUP_SCOPE=metadata_and_config_only\nFULL_COLD_BACKUP_AVAILABLE=0\nBACKUP_DIR=%s\n' "$backup_dir"
     printf 'BACKUP_MANIFEST_SHA256=%s\n' "$(digest "$backup_dir/backup.sha256")"
 }
 
@@ -618,50 +966,111 @@ prepare_source() {
             next
         }
         {print}
-    ' /etc/pacman.conf > "$config"
+    ' "$system_pacman_conf" > "$config"
     check_policy "$config"
 }
 
-upgrade_and_install() {
-    install_traps
-    check_systemd
-    check_policy /etc/pacman.conf
-    if [ -e "$persist" ] || [ -L "$persist" ] || ! mkdir "$probe_dir/transaction"; then
-        reject 'refusing to reuse an instance'
+cleanup_partial_downloads() {
+    cleaned_parts=0
+    remaining_parts=0
+    cleanup_failed=0
+    part_list="$probe_dir/.part-list.$$"
+    if ! find "$cache" -maxdepth 2 -type f -name '*.part' > "$part_list"; then
+        rm -f -- "$part_list"
+        printf 'PART_CLEANUP_FAILED=1\nCLEANED_PART_FILES=0\nREMAINING_PART_FILES=unknown\n'
+        return 1
     fi
-    write_state PREFLIGHT download NONE
-    if [ "$(db_lock_present)" = 1 ]; then
-        fail_with DB_LOCK_ACTIVE 'pacman db.lck present before upgrade'
+    while IFS= read -r part; do
+        [ -n "$part" ] || continue
+        case "$part" in
+            "$cache"/*.part) ;;
+            *)
+                cleanup_failed=1
+                continue
+                ;;
+        esac
+        if [ -L "$part" ] || [ ! -f "$part" ]; then
+            cleanup_failed=1
+            continue
+        fi
+        if rm -- "$part"; then
+            if [ -e "$part" ] || [ -L "$part" ]; then
+                cleanup_failed=1
+            else
+                cleaned_parts=$((cleaned_parts + 1))
+            fi
+        else
+            cleanup_failed=1
+        fi
+    done < "$part_list"
+    rm -f -- "$part_list"
+    rem_list="$probe_dir/.rem-list.$$"
+    if ! find "$cache" -maxdepth 2 -type f -name '*.part' > "$rem_list"; then
+        rm -f -- "$rem_list"
+        printf 'PART_CLEANUP_FAILED=1\nCLEANED_PART_FILES=%s\nREMAINING_PART_FILES=unknown\n' "$cleaned_parts"
+        return 1
     fi
-    check_free_space "$min_free_kib" /
-    manifest "$probe_dir/before"
-    before=$(digest "$probe_dir/before")
-    printf 'BEFORE_MANIFEST_SHA256=%s\n' "$before"
-    test "$before" = '36c299c7040c54be4f002dfa3e88e6c82e60a8bf48968b80e94c0f80e5cf81dc' ||
-        fail_with POLICY_VIOLATION 'package set differs from the locked 2026-10 snapshot'
-    if pacman -Q "$package" >/dev/null 2>&1; then
-        fail_with POLICY_VIOLATION "probe package $package was present before installation"
+    remaining_parts=$(wc -l < "$rem_list" | tr -d ' ')
+    rm -f -- "$rem_list"
+    if [ "$cleanup_failed" = 1 ] || [ "$remaining_parts" -gt 0 ]; then
+        printf 'PART_CLEANUP_FAILED=1\nCLEANED_PART_FILES=%s\nREMAINING_PART_FILES=%s\n' "$cleaned_parts" "$remaining_parts"
+        return 1
     fi
-    sha256sum /etc/pacman.conf > "$probe_dir/system-config"
-    cp /etc/pacman.d/mirrorlist "$probe_dir/original-mirrors"
-    prepare_source
-    write_state KEYRING download NONE
-    pacman-key --init > "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'pacman keyring initialization failed'
-    pacman-key --populate archlinuxarm >> "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'official keyring population failed'
-    printf 'PACMAN_BEFORE=%s\n' "$(pacman -Q pacman | cut -d ' ' -f 2)"
-    df -Pk / | awk 'NR == 2 {print "GUEST_PRE_UPGRADE_USED_KIB=" $3 "\nGUEST_PRE_UPGRADE_AVAILABLE_KIB=" $4}'
+    stale_list="$probe_dir/.stale-dirs.$$"
+    if ! find "$cache" -mindepth 1 -maxdepth 1 -type d -name 'download-*' > "$stale_list"; then
+        rm -f -- "$stale_list"
+        printf 'STALE_DOWNLOAD_DIR_CHECK_FAILED=1\nCLEANED_PART_FILES=%s\nREMAINING_PART_FILES=0\n' "$cleaned_parts"
+        return 1
+    fi
+    while IFS= read -r sdir; do
+        [ -n "$sdir" ] || continue
+        if ! rmdir -- "$sdir"; then
+            rm -f -- "$stale_list"
+            printf 'STALE_DOWNLOAD_DIR_REMAINS=%s\nCLEANED_PART_FILES=%s\nREMAINING_PART_FILES=0\n' "$sdir" "$cleaned_parts"
+            return 1
+        fi
+    done < "$stale_list"
+    rm -f -- "$stale_list"
+    printf 'PART_CLEANUP_OK=1\nCLEANED_PART_FILES=%s\nREMAINING_PART_FILES=0\n' "$cleaned_parts"
+    return 0
+}
 
-    write_state SYNC download NONE
-    run_pacman SYNC 3 180 -Syy
-    databases=$(sync_digest)
-    write_state PLAN download NONE
-    plan_upgrade "$probe_dir/plan"
-    test -s "$probe_dir/plan" || fail_with POLICY_VIOLATION 'no system upgrade available'
-    pacman --config "$config" --noconfirm -Sup --print-format '%f' > "$probe_dir/payloads"
+complete_upgrade_pipeline() {
+    need_resync=${1-1}
+    before=$(digest "$probe_dir/before")
+    if [ "$need_resync" = 1 ]; then
+        write_state SYNC download NONE
+        run_pacman SYNC 3 180 -Syy
+        databases=$(sync_digest)
+        sync_db_sha256=$databases
+        write_state PLAN download NONE
+        plan_upgrade "$probe_dir/plan"
+        test -s "$probe_dir/plan" || fail_with POLICY_VIOLATION 'no system upgrade available'
+        plan_sha256=$(digest "$probe_dir/plan")
+        write_state PLAN download NONE
+        pacman --config "$config" --noconfirm -Sup --print-format '%f' > "$probe_dir/payloads"
+    else
+        databases=$(sync_digest)
+        if [ "$databases" != "$sync_db_sha256" ]; then
+            printf 'REPOSITORY_DRIFT_DETECTED=1\n'
+            fail_with REPOSITORY_DRIFT 'sync databases changed before download resume'
+        fi
+        test -s "$probe_dir/plan" || fail_with POLICY_VIOLATION 'saved upgrade plan is missing'
+        test "$(digest "$probe_dir/plan")" = "$plan_sha256" || fail_with POLICY_VIOLATION 'saved upgrade plan digest mismatch'
+        test -s "$probe_dir/payloads" || fail_with POLICY_VIOLATION 'saved upgrade payloads list is missing'
+    fi
     dl_kib=$(planned_download_kib)
     check_free_space "$((dl_kib + free_margin_kib))" /
+    cache_before_list="$probe_dir/.cache-before.$$"
+    find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' ! -name '*.sig' -printf '%f\n' | sort > "$cache_before_list"
     write_state DOWNLOAD download NONE
     run_pacman DOWNLOAD 3 1500 -Suw
+    cache_after_list="$probe_dir/.cache-after.$$"
+    find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' ! -name '*.sig' -printf '%f\n' | sort > "$cache_after_list"
+    reused_pkgs=$(comm -12 "$cache_before_list" "$cache_after_list" | wc -l | tr -d ' ')
+    added_pkgs=$(comm -13 "$cache_before_list" "$cache_after_list" | wc -l | tr -d ' ')
+    rm -f -- "$cache_before_list" "$cache_after_list"
+    printf 'DOWNLOAD_REUSED_CACHED_PACKAGES=%s\nDOWNLOAD_ADDED_PACKAGES=%s\n' "$reused_pkgs" "$added_pkgs"
     if [ "$(sync_digest)" != "$databases" ]; then
         fail_with REPOSITORY_DRIFT 'repository drift while downloading'
     fi
@@ -677,6 +1086,8 @@ upgrade_and_install() {
 
     count_before=$(grep -Fc '[ALPM] upgraded ' /var/log/pacman.log || :)
     install_started=1
+    install_ever_started=1
+    install_completed=0
     write_state INSTALL_UPGRADE transaction NONE
     run_pacman INSTALL_UPGRADE 1 1800 -Su
     count_after=$(grep -Fc '[ALPM] upgraded ' /var/log/pacman.log || :)
@@ -686,7 +1097,7 @@ upgrade_and_install() {
     manifest "$probe_dir/after"
     verify_plan
     df -Pk / | awk 'NR == 2 {print "GUEST_POST_UPGRADE_USED_KIB=" $3 "\nGUEST_POST_UPGRADE_AVAILABLE_KIB=" $4}'
-    check_policy /etc/pacman.conf
+    check_policy "$system_pacman_conf"
     check_policy "$config"
     write_state INSTALL_PROBE transaction NONE
     run_pacman INSTALL 1 600 -S "$package"
@@ -712,12 +1123,58 @@ upgrade_and_install() {
     printf 'ORC_W0207_PACKAGES_OK\n'
 }
 
+upgrade_and_install() {
+    resume_mode=0
+    install_traps
+    check_systemd
+    check_policy "$system_pacman_conf"
+    if [ -e "$persist" ] || [ -L "$persist" ] || ! mkdir "$probe_dir/transaction"; then
+        reject 'refusing to reuse an instance'
+    fi
+    operation_id=$(generate_operation_id)
+    (set -C; printf '%s\n' "$operation_id" > "$probe_dir/transaction/op.id") || reject 'cannot persist operation id'
+    chmod 600 "$probe_dir/transaction/op.id"
+    sync "$probe_dir/transaction/op.id" 2>/dev/null || sync
+    write_state PREFLIGHT download NONE
+    if [ "$(db_lock_present)" = 1 ]; then
+        fail_with DB_LOCK_ACTIVE 'pacman db.lck present before upgrade'
+    fi
+    check_free_space "$min_free_kib" /
+    manifest "$probe_dir/before"
+    before=$(digest "$probe_dir/before")
+    printf 'BEFORE_MANIFEST_SHA256=%s\n' "$before"
+    test "$before" = "$pinned_before_manifest" ||
+        fail_with POLICY_VIOLATION 'package set differs from the locked 2026-10 snapshot'
+    if pacman -Q "$package" >/dev/null 2>&1; then
+        fail_with POLICY_VIOLATION "probe package $package was present before installation"
+    fi
+    sha256sum "$system_pacman_conf" > "$probe_dir/system-config"
+    cp "$system_mirrorlist" "$probe_dir/original-mirrors"
+    prepare_source
+    write_state KEYRING download NONE
+    pacman-key --init > "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'pacman keyring initialization failed'
+    pacman-key --populate archlinuxarm >> "$probe_dir/keyring.log" 2>&1 || fail_with POLICY_VIOLATION 'official keyring population failed'
+    printf 'PACMAN_BEFORE=%s\n' "$(pacman -Q pacman | cut -d ' ' -f 2)"
+    df -Pk / | awk 'NR == 2 {print "GUEST_PRE_UPGRADE_USED_KIB=" $3 "\nGUEST_PRE_UPGRADE_AVAILABLE_KIB=" $4}'
+    complete_upgrade_pipeline 1
+}
+
 recover_upgrade() {
-    execute=${1-plan}
+    action=${1-plan}
+    case "$action" in
+        plan | cleanup | execute) ;;
+        *)
+            printf 'RECOVERY_RESULT=UNKNOWN_SUBCOMMAND\nREAD_ONLY=1\n'
+            printf 'ORC_W0207_FAILURE=unknown recover subcommand: %s\n' "$action" >&2
+            return 1
+            ;;
+    esac
     if ! load_state; then
-        printf 'UPGRADE_STATE_STAGE=UNKNOWN\nFAILURE_REASON=UNKNOWN\nRETRY_SAFE=0\nRECOVERY_ACTION=INSPECT_LOCK_AND_PROCESS\n'
+        printf 'STATE_VALID=0\nREAD_ONLY=1\nUPGRADE_STATE_STAGE=INVALID\nFAILURE_REASON=%s\nRETRY_SAFE=0\nRECOVERY_ACTION=INSPECT_STATE\nREMAINING_WORK=%s\n' \
+            "$state_error" "$state_detail"
         return 1
     fi
+    printf 'STATE_VALID=1\n'
     lock_state=$(db_lock_present)
     live_pid=$(active_pacman_pid || :)
     if [ -n "$live_pid" ]; then
@@ -736,7 +1193,15 @@ recover_upgrade() {
         emit_recovery_summary
         return 1
     fi
-    if [ "$install_started" = 1 ]; then
+    if is_terminal_stage "$current_stage"; then
+        last_retry_safe=0
+        last_recovery=NONE
+        last_remaining=none
+        printf 'IDEMPOTENT_TERMINAL=1\nNOOP=1\nCLEANUP_ONLY=0\nRETRY_RESUMED=0\nSAFE_RETRY_EXECUTED=0\n'
+        emit_recovery_summary
+        return 0
+    fi
+    if [ "$install_started" = 1 ] || [ "$install_ever_started" = 1 ]; then
         last_failure=INTERRUPTED_TRANSACTION
         last_retry_safe=0
         last_recovery=RESTORE_BACKUP
@@ -749,49 +1214,141 @@ recover_upgrade() {
     last_recovery=${hint%%|*}
     last_remaining=${hint#*|}
     emit_recovery_summary
-    if [ "$execute" != execute ]; then
+    if [ "$action" = plan ]; then
+        printf 'READ_ONLY=1\n'
         return 0
     fi
     if [ "$last_retry_safe" != 1 ]; then
+        printf 'READ_ONLY=1\nSAFE_RETRY_EXECUTED=0\nRETRY_RESUMED=0\n'
         printf 'ORC_W0207_FAILURE=refusing unsafe retry for %s\n' "$last_failure" >&2
         return 1
     fi
-    # Clean ONLY orphaned .part files in package cache; preserve verified packages and user files.
-    find "$cache" -maxdepth 2 -type f -name '*.part' -delete 2>/dev/null || :
-    printf 'SAFE_RETRY_EXECUTED=1\nPRESERVED_CACHE_PACKAGES=%s\n' \
-        "$(find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' ! -name '*.sig' 2>/dev/null | wc -l | tr -d ' ')"
-    return 0
+    if [ "$action" = cleanup ]; then
+        if ! cleanup_partial_downloads; then
+            write_state FAILED "$phase_class" PART_CLEANUP_FAILED
+            printf 'CLEANUP_ONLY=1\nRETRY_RESUMED=0\nSAFE_RETRY_EXECUTED=0\nUPGRADE_COMPLETED=0\nRECOVERY_RESULT=CLEANUP_FAILED\n'
+            printf 'ORC_W0207_FAILURE=failed to clean partial download files\n' >&2
+            return 1
+        fi
+        printf 'CLEANUP_ONLY=1\nRETRY_RESUMED=0\nSAFE_RETRY_EXECUTED=0\nUPGRADE_COMPLETED=0\nRECOVERY_RESULT=CLEANUP_ONLY_OK\nPRESERVED_CACHE_PACKAGES=%s\n' \
+            "$(find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' ! -name '*.sig' | wc -l | tr -d ' ')"
+        return 0
+    fi
+
+    # Full validated recovery execution: clean .part files, verify inputs, and
+    # actually resume through download, signature verification, install, and finalize.
+    if [ ! -d "$probe_dir/transaction" ] || [ ! -f "$probe_dir/transaction/op.id" ] || [ -L "$probe_dir/transaction/op.id" ]; then
+        printf 'READ_ONLY=1\nSAFE_RETRY_EXECUTED=0\nRETRY_RESUMED=0\n'
+        printf 'ORC_W0207_FAILURE=missing transaction directory or op.id for resume\n' >&2
+        return 1
+    fi
+    if [ -e "$persist" ] || [ -L "$persist" ]; then
+        printf 'READ_ONLY=1\nSAFE_RETRY_EXECUTED=0\nRETRY_RESUMED=0\n'
+        printf 'ORC_W0207_FAILURE=refusing to resume when persist marker already exists\n' >&2
+        return 1
+    fi
+    resumed_from_failure=$last_failure
+    resumed_from_stage=$current_stage
+    resume_mode=1
+    install_traps
+    check_systemd
+    check_policy "$system_pacman_conf"
+    test -f "$probe_dir/system-config" || fail_with CONFIG_CHANGED 'missing baseline system-config digest'
+    sha256sum --check --status "$probe_dir/system-config" || fail_with CONFIG_CHANGED 'system pacman.conf changed before resume'
+    test -f "$probe_dir/original-mirrors" || fail_with CONFIG_CHANGED 'missing original mirrorlist snapshot'
+    test -f "$probe_dir/before" || fail_with INPUT_SNAPSHOT_MISMATCH 'missing before package manifest'
+    test "$(digest "$probe_dir/before")" = "$pinned_before_manifest" || fail_with INPUT_SNAPSHOT_MISMATCH 'before manifest differs from pinned 2026-10 snapshot'
+    if ! cleanup_partial_downloads; then
+        fail_with PART_CLEANUP_FAILED 'failed to clean partial download files before resume'
+    fi
+    preserved_before=$(find "$cache" -maxdepth 1 -type f -name '*.pkg.tar.*' ! -name '*.sig' | wc -l | tr -d ' ')
+    printf 'RESUMED_FROM_FAILURE=%s\nRESUMED_FROM_STAGE=%s\nPRESERVED_CACHE_PACKAGES=%s\n' \
+        "$resumed_from_failure" "$resumed_from_stage" "$preserved_before"
+    check_free_space "$min_free_kib" /
+    prepare_source
+    need_resync=0
+    if [ "$resumed_from_failure" = REPOSITORY_DRIFT ] || [ "$sync_db_sha256" = none ] || [ "$plan_sha256" = none ] || \
+       [ ! -s "$probe_dir/plan" ] || [ ! -s "$probe_dir/payloads" ] || [ ! -s "$probe_dir/database-hashes" ]; then
+        need_resync=1
+    fi
+    printf 'CLEANUP_ONLY=0\nRETRY_RESUMED=1\nSAFE_RETRY_EXECUTED=1\nRESUME_REPLAN=%s\n' "$need_resync"
+    complete_upgrade_pipeline "$need_resync"
 }
 
 rollback_meta() {
     apply=${1-verify}
-    load_state || {
-        printf 'ROLLBACK_STATUS=NO_STATE\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
-        return 1
-    }
-    if [ -n "$(active_pacman_pid || :)" ]; then
-        printf 'ROLLBACK_STATUS=BLOCKED_ACTIVE_PACMAN\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+    case "$apply" in
+        verify | apply) ;;
+        *)
+            printf 'ROLLBACK_STATUS=UNKNOWN_SUBCOMMAND\nREAD_ONLY=1\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+            return 1
+            ;;
+    esac
+    if ! load_state; then
+        printf 'ROLLBACK_STATUS=INVALID_STATE\nSTATE_ERROR=%s\nREAD_ONLY=1\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n' "$state_error"
         return 1
     fi
-    if [ "$backup_ready" != 1 ] || [ ! -f "$backup_dir/backup.sha256" ]; then
-        printf 'ROLLBACK_STATUS=NO_BACKUP\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+    if [ -n "$(active_pacman_pid || :)" ]; then
+        printf 'ROLLBACK_STATUS=BLOCKED_ACTIVE_PACMAN\nREAD_ONLY=1\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        return 1
+    fi
+    if [ "$current_stage" = FINALIZED ]; then
+        printf 'ROLLBACK_STATUS=TERMINAL_FINALIZED\nIDEMPOTENT_TERMINAL=1\nREAD_ONLY=1\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=0\nBACKUP_KIND=%s\n' "$backup_kind"
+        return 0
+    fi
+    if [ "$current_stage" = CONFIG_RESTORED ] || [ "$current_stage" = ROLLED_BACK ]; then
+        printf 'ROLLBACK_STATUS=ALREADY_CONFIG_RESTORED\nIDEMPOTENT_TERMINAL=1\nREAD_ONLY=1\nCONFIG_RESTORED=1\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=0\nBACKUP_KIND=%s\n' "$backup_kind"
+        return 0
+    fi
+    if [ "$backup_ready" != 1 ] || [ ! -f "$backup_dir/backup.sha256" ] || [ -L "$backup_dir/backup.sha256" ]; then
+        printf 'ROLLBACK_STATUS=NO_BACKUP\nREAD_ONLY=1\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
         return 1
     fi
     if ! (cd "$backup_dir" && sha256sum --check --status backup.sha256); then
-        printf 'ROLLBACK_STATUS=BACKUP_CORRUPT\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        printf 'ROLLBACK_STATUS=BACKUP_CORRUPT\nREAD_ONLY=1\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
         return 1
     fi
-    if [ "$apply" = apply ]; then
-        cp "$backup_dir/pacman.conf" /etc/pacman.conf
-        cp "$backup_dir/mirrorlist" /etc/pacman.d/mirrorlist
-        sync
+    printf 'BACKUP_KIND=config_and_metadata\nFULL_COLD_BACKUP=0\nMETADATA_BACKUP_VERIFIED=1\n'
+    if [ "$apply" = verify ]; then
+        printf 'READ_ONLY=1\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\n'
+        if [ "$install_started" = 1 ] || [ "$install_ever_started" = 1 ]; then
+            printf 'ROLLBACK_STATUS=METADATA_ONLY_COLD_BACKUP_REQUIRED\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        else
+            printf 'ROLLBACK_STATUS=VERIFY_OK_CONFIG_BACKUP_ONLY\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=0\n'
+        fi
+        return 0
     fi
-    if [ "$install_started" = 1 ]; then
-        printf 'ROLLBACK_STATUS=METADATA_ONLY_COLD_BACKUP_REQUIRED\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
-    else
-        write_state ROLLED_BACK done NONE
-        printf 'ROLLBACK_STATUS=CONFIG_RESTORED\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=0\n'
+    # apply path: strictly refuse if db.lck exists or install ever started.
+    if [ "$(db_lock_present)" = 1 ]; then
+        printf 'ROLLBACK_STATUS=BLOCKED_DB_LOCK\nREAD_ONLY=1\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        return 1
     fi
+    if [ "$install_started" = 1 ] || [ "$install_ever_started" = 1 ]; then
+        printf 'ROLLBACK_STATUS=REFUSED_INSTALL_STARTED_COLD_BACKUP_REQUIRED\nREAD_ONLY=1\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        return 1
+    fi
+    tmp_conf="$system_pacman_conf.w0207.$$.tmp"
+    tmp_mirrors="$system_mirrorlist.w0207.$$.tmp"
+    if ! cp "$backup_dir/pacman.conf" "$tmp_conf" || ! chmod 644 "$tmp_conf" || ! mv -f "$tmp_conf" "$system_pacman_conf"; then
+        rm -f -- "$tmp_conf"
+        printf 'ROLLBACK_STATUS=CONFIG_RESTORE_FAILED\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        return 1
+    fi
+    if ! cp "$backup_dir/mirrorlist" "$tmp_mirrors" || ! chmod 644 "$tmp_mirrors" || ! mv -f "$tmp_mirrors" "$system_mirrorlist"; then
+        rm -f -- "$tmp_mirrors"
+        printf 'ROLLBACK_STATUS=CONFIG_RESTORE_FAILED\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        return 1
+    fi
+    sync
+    if [ "$(digest "$system_pacman_conf")" != "$(digest "$backup_dir/pacman.conf")" ] || \
+       [ "$(digest "$system_mirrorlist")" != "$(digest "$backup_dir/mirrorlist")" ]; then
+        printf 'ROLLBACK_STATUS=CONFIG_RESTORE_VERIFY_FAILED\nCONFIG_RESTORED=0\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=1\n'
+        return 1
+    fi
+    install_started=0
+    write_state CONFIG_RESTORED done NONE
+    printf 'ROLLBACK_STATUS=CONFIG_RESTORED\nCONFIG_RESTORED=1\nFULL_COLD_BACKUP_RESTORED=0\nHOST_COLD_BACKUP_ROLLBACK_REQUIRED=0\n'
+    return 0
 }
 
 verify_signatures() {
@@ -842,11 +1399,11 @@ check_mirrorlist() {
 
 state() {
     check_systemd
-    check_policy /etc/pacman.conf
+    check_policy "$system_pacman_conf"
     sha256sum --check --status "$probe_dir/system-config" || reject 'system mirror or policy changed'
     test ! -e "$config" || reject 'temporary pacman configuration still present'
     if findmnt -n -M "$mirror" >/dev/null; then reject 'unexpected QA cache mount'; fi
-    check_mirrorlist "$probe_dir/original-mirrors" /etc/pacman.d/mirrorlist
+    check_mirrorlist "$probe_dir/original-mirrors" "$system_mirrorlist"
     pacman -Dk > "$probe_dir/db-check.log" 2>&1 || reject 'inconsistent package database'
     plan_upgrade "$probe_dir/pending"
     test ! -s "$probe_dir/pending" || reject 'pending system upgrades remain'
@@ -887,9 +1444,17 @@ case "${4-}" in
     packages) upgrade_and_install ;;
     status)
         if load_state; then
+            printf 'STATE_VALID=1\nREAD_ONLY=1\n'
+            if is_terminal_stage "$current_stage"; then
+                printf 'IDEMPOTENT_TERMINAL=1\n'
+            fi
             emit_recovery_summary
+        elif [ "$state_error" = STATE_MISSING ]; then
+            printf 'STATE_VALID=0\nREAD_ONLY=1\nUPGRADE_STATE_STAGE=UNINITIALIZED\nDB_LOCK_PRESENT=%s\nRECOVERY_LAYER=qa_guest_shell\n' "$(db_lock_present)"
         else
-            printf 'UPGRADE_STATE_STAGE=UNINITIALIZED\nDB_LOCK_PRESENT=%s\n' "$(db_lock_present)"
+            printf 'STATE_VALID=0\nREAD_ONLY=1\nUPGRADE_STATE_STAGE=INVALID\nFAILURE_REASON=%s\nRETRY_SAFE=0\nRECOVERY_ACTION=INSPECT_STATE\nREMAINING_WORK=%s\nRECOVERY_LAYER=qa_guest_shell\n' \
+                "$state_error" "$state_detail"
+            exit 1
         fi
         ;;
     recover) recover_upgrade "${5-plan}" ;;

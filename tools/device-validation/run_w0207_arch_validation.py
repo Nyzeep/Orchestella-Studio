@@ -80,15 +80,41 @@ def probe_online_mirrors(timeout: int = 12) -> list[dict]:
     return results
 
 
-def verify_cold_backup_rollback(before_digest: str, restored_digest: str, user_marker_before: str, user_marker_after: str) -> dict:
-    """Confirm a host-side cold backup rollback restored exact volume bytes and user files."""
+def verify_cold_backup_rollback(
+    before_digest: str,
+    restored_digest: str,
+    user_marker_before: str,
+    user_marker_after: str,
+    *,
+    backup_kind: str = "full_cold_backup",
+    backup_digest: str | None = None,
+    dirty_digest: str | None = None,
+) -> dict:
+    """Confirm a host-side full cold backup rollback restored exact volume bytes and user files."""
+    if backup_kind != "full_cold_backup":
+        raise ValueError(f"Only full_cold_backup can certify volume rollback, got {backup_kind}")
     if not HEX.fullmatch(before_digest) or not HEX.fullmatch(restored_digest):
         raise ValueError("Invalid SHA-256 digest for cold backup rollback check")
+    if backup_digest is not None:
+        if not HEX.fullmatch(backup_digest):
+            raise ValueError("Invalid backup SHA-256 digest for cold backup rollback check")
+        if backup_digest != before_digest:
+            raise ValueError("Cold backup volume digest does not match pre-upgrade volume")
+    if dirty_digest is not None:
+        if not HEX.fullmatch(dirty_digest):
+            raise ValueError("Invalid dirty SHA-256 digest for cold backup rollback check")
+        if dirty_digest == restored_digest:
+            raise ValueError("Dirty volume digest unexpectedly matches restored cold backup")
     if before_digest != restored_digest:
         raise ValueError("Restored cold backup volume digest mismatch")
     if not HEX.fullmatch(user_marker_before) or user_marker_before != user_marker_after:
         raise ValueError("User file marker changed after cold backup rollback")
-    return {"rollback_verified": True, "volume_sha256": restored_digest, "user_marker_sha256": user_marker_after}
+    return {
+        "rollback_verified": True,
+        "backup_kind": "full_cold_backup",
+        "volume_sha256": restored_digest,
+        "user_marker_sha256": user_marker_after,
+    }
 
 
 def require_physical_4k_arm64(profile: dict) -> None:
@@ -303,7 +329,9 @@ def require_lifecycle(receipt: dict, lock: dict) -> None:
     upgraded = lifecycle.get("packages")
     expect(upgraded, CACHE_MODE=cache["mode"], CACHE_SHA256=cache["sha256"],
            PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
-           UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="1", BACKUP_READY="1",
+           UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="0",
+           INSTALL_EVER_STARTED="1", INSTALL_COMPLETED="1",
+           BACKUP_READY="1", BACKUP_KIND="config_and_metadata",
            BEFORE_MANIFEST_SHA256=lock["rootfs_inspection"]["installed_package_manifest_sha256"],
            PACMAN_BEFORE=lock["rootfs_inspection"]["package_versions"]["pacman"])
     if cache["mode"] == "offline":

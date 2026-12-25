@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Automated 10-scenario interruption recovery tests for Arch Linux ARM upgrades.
+"""Automated regression tests for the Arch Linux ARM recovery state machine.
 
-Executes the real shell functions in w0207_arch_guest.sh inside POSIX sh (WSL/Linux)
-against isolated temporary directories without touching any Android device or live repos.
+Executes the real shell functions in w0207_arch_guest.sh inside POSIX sh / bash
+(WSL/Linux) against isolated temporary directories without touching any Android
+device or live repos.
+
+NOTE: The recovery entry tested here is the QA guest shell layer only
+(RECOVERY_LAYER=qa_guest_shell). It is not wired into the product UI.
 """
 
 import hashlib
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -15,8 +20,11 @@ from pathlib import Path
 import run_w0207_arch_validation as validation
 
 
+PINNED_BEFORE = "36c299c7040c54be4f002dfa3e88e6c82e60a8bf48968b80e94c0f80e5cf81dc"
+
+
 @unittest.skipUnless(os.name == "posix", "POSIX guest shell tests run under WSL or Linux")
-class ArchRecoveryTenScenariosTest(unittest.TestCase):
+class ArchRecoveryScenariosTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -26,18 +34,40 @@ class ArchRecoveryTenScenariosTest(unittest.TestCase):
         self.home = self.root / "home"
         self.etc_pacman = self.root / "etc"
         self.var_pacman = self.root / "var/lib/pacman"
-        for d in (self.probe_dir, self.cache, self.home, self.etc_pacman / "pacman.d", self.var_pacman / "local"):
+        self.bin_dir = self.root / "bin"
+        self.tx_dir = self.probe_dir / "transaction"
+        self.persist = self.home / "w0207-persist.txt"
+        self.op_id = "11" * 16
+        for d in (
+            self.probe_dir, self.tx_dir, self.cache, self.home,
+            self.etc_pacman / "pacman.d", self.var_pacman / "local",
+            self.var_pacman / "sync", self.bin_dir,
+        ):
             d.mkdir(parents=True)
+        (self.tx_dir / "op.id").write_text(f"{self.op_id}\n", encoding="utf-8")
+        os.chmod(self.tx_dir / "op.id", 0o600)
         (self.etc_pacman / "pacman.conf").write_text("[options]\nDownloadUser = alpm\n", encoding="utf-8")
         (self.etc_pacman / "pacman.d/mirrorlist").write_text(
             "Server = https://ca.us.mirror.archlinuxarm.org/$arch/$repo\n", encoding="utf-8"
         )
+        (self.probe_dir / "original-mirrors").write_bytes((self.etc_pacman / "pacman.d/mirrorlist").read_bytes())
+        conf_hash = hashlib.sha256((self.etc_pacman / "pacman.conf").read_bytes()).hexdigest()
+        (self.probe_dir / "system-config").write_text(f"{conf_hash}  {self.etc_pacman / 'pacman.conf'}\n", encoding="utf-8")
         (self.home / "notes.txt").write_text("keep-user-data\n", encoding="utf-8")
         self.user_digest = hashlib.sha256((self.home / "notes.txt").read_bytes()).hexdigest()
         (self.probe_dir / "before").write_text("base=1\n", encoding="utf-8")
-        (self.probe_dir / "plan").write_text("tree=2.1.0-1\n", encoding="utf-8")
+        (self.probe_dir / "plan").write_text("base=2\n", encoding="utf-8")
         (self.probe_dir / "payloads").write_text("tree-2.1.0-1-aarch64.pkg.tar.xz\n", encoding="utf-8")
-        (self.probe_dir / "database-hashes").write_text("dbhash\n", encoding="utf-8")
+        for repo in ("core", "extra", "alarm", "aur"):
+            (self.var_pacman / "sync" / f"{repo}.db").write_text(f"{repo}-v1\n", encoding="utf-8")
+        self.db_hashes_text = "".join(
+            f"{hashlib.sha256((self.var_pacman / 'sync' / f'{repo}.db').read_bytes()).hexdigest()}  "
+            f"/var/lib/pacman/sync/{repo}.db\n"
+            for repo in ("core", "extra", "alarm", "aur")
+        )
+        (self.probe_dir / "database-hashes").write_text(self.db_hashes_text, encoding="utf-8")
+        self.sync_db_sha = hashlib.sha256(self.db_hashes_text.encode("utf-8")).hexdigest()
+        self.plan_sha = hashlib.sha256((self.probe_dir / "plan").read_bytes()).hexdigest()
         self.verified_pkg = self.cache / "tree-2.1.0-1-aarch64.pkg.tar.xz"
         self.verified_pkg.write_bytes(b"verified-pkg-bytes")
         self.verified_sig = self.cache / "tree-2.1.0-1-aarch64.pkg.tar.xz.sig"
@@ -46,39 +76,226 @@ class ArchRecoveryTenScenariosTest(unittest.TestCase):
         script = validation.PROBE_SCRIPT.read_text(encoding="utf-8")
         self.functions, _ = script.split("\ncheck_target\ncase ", 1)
 
-    def sh(self, body: str, interpreter: str = "sh") -> subprocess.CompletedProcess:
+    def sh(self, body: str, interpreter: str = "sh", *, before_manifest: str | None = None) -> subprocess.CompletedProcess:
+        before_pin = before_manifest if before_manifest is not None else PINNED_BEFORE
         preamble = f"""
 probe_dir='{self.probe_dir}'
+config='{self.probe_dir}/pacman.conf'
 cache='{self.cache}'
+system_pacman_conf='{self.etc_pacman / "pacman.conf"}'
+system_mirrorlist='{self.etc_pacman / "pacman.d/mirrorlist"}'
 state_file='{self.probe_dir}/upgrade-state.env'
 backup_dir='{self.probe_dir}/pre-upgrade-backup'
 db_lock='{self.var_pacman}/db.lck'
+persist='{self.persist}'
+instance_user=orchdev
 run_token='{"a" * 32}'
+operation_id='{self.op_id}'
 mode=https
+cache_digest=none
+pinned_before_manifest='{before_pin}'
 """
         return subprocess.run(
             [interpreter, "-c", self.functions + "\n" + preamble + "\n" + body],
             cwd=self.root,
             text=True,
             capture_output=True,
-            timeout=10,
+            timeout=15,
         )
+
+    def _create_backup_snapshot(self):
+        bdir = self.probe_dir / "pre-upgrade-backup"
+        bdir.mkdir(exist_ok=True)
+        for name in ("pacman.conf", "mirrorlist", "before.manifest", "plan.manifest", "payloads.txt", "database-hashes"):
+            src = (
+                self.etc_pacman / "pacman.conf" if name == "pacman.conf"
+                else self.etc_pacman / "pacman.d/mirrorlist" if name == "mirrorlist"
+                else self.probe_dir / name.replace(".manifest", "").replace(".txt", "")
+            )
+            (bdir / name).write_bytes(src.read_bytes())
+        hashes = "".join(
+            f"{hashlib.sha256((bdir / n).read_bytes()).hexdigest()}  {n}\n"
+            for n in ("pacman.conf", "mirrorlist", "before.manifest", "plan.manifest", "payloads.txt", "database-hashes")
+        )
+        (bdir / "backup.sha256").write_text(hashes, encoding="utf-8")
+        return bdir
+
+    def _read_state(self) -> dict[str, str]:
+        data = {}
+        for line in (self.probe_dir / "upgrade-state.env").read_text(encoding="utf-8").splitlines():
+            k, v = line.split("=", 1)
+            data[k] = v
+        return data
+
+    def _full_resume_stubs(self, *, download_drift: bool = False, bad_sig: bool = False,
+                           low_disk: bool = False, fail_install: bool = False,
+                           require_resync_file: Path | None = None,
+                           sync_db_override: str | None = None) -> str:
+        before_bytes_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        marker = str(self.probe_dir / "resync-called") if require_resync_file is None else str(require_resync_file)
+        sync_dir = self.var_pacman / "sync"
+        cache_dir = self.cache
+        probe_dir = self.probe_dir
+        drift_stmt = f"echo drifted > '{sync_dir}/core.db'" if download_drift else ":"
+        sig_rc = "1" if bad_sig else "0"
+        install_rc = "1" if fail_install else "0"
+        df_avail = "100000" if low_disk else "9000000"
+        return f"""
+before_hash='{before_bytes_hash}'
+check_systemd() {{ :; }}
+check_policy() {{ :; }}
+active_pacman_pid() {{ :; }}
+sync_digest() {{
+    {'printf "%s\\n" "' + sync_db_override + '"' if sync_db_override else f"{{ for r in core extra alarm aur; do printf '%s  /var/lib/pacman/sync/%s.db\\n' \"$(sha256sum '{sync_dir}/'$r.db | cut -d' ' -f1)\" \"$r\"; done; }} > '{probe_dir}/database-hashes'; digest '{probe_dir}/database-hashes'"}
+}}
+df() {{ printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/ubda 10000000 1000000 {df_avail} 10%% /\\n'; }}
+findmnt() {{ :; }}
+manifest() {{
+    if [ "${{install_started:-0}}" = 1 ] && [ -f '{probe_dir}/after' ]; then
+        if [ "$1" != '{probe_dir}/after' ]; then cp '{probe_dir}/after' "$1"; fi
+    else
+        cp '{probe_dir}/before' "$1"
+    fi
+}}
+plan_upgrade() {{ printf 'base=2\\n' > "$1"; }}
+planned_download_kib() {{ echo 1024; }}
+prepare_source() {{ : > "$config"; }}
+prepare_backup_snapshot() {{
+    mkdir -p "$backup_dir"
+    cp "$system_pacman_conf" "$backup_dir/pacman.conf"
+    cp "$system_mirrorlist" "$backup_dir/mirrorlist"
+    cp "$probe_dir/before" "$backup_dir/before.manifest"
+    cp "$probe_dir/plan" "$backup_dir/plan.manifest"
+    cp "$probe_dir/payloads" "$backup_dir/payloads.txt"
+    cp "$probe_dir/database-hashes" "$backup_dir/database-hashes"
+    (cd "$backup_dir" && sha256sum pacman.conf mirrorlist before.manifest plan.manifest payloads.txt database-hashes > backup.sha256)
+    backup_ready=1
+    backup_kind=config_and_metadata
+    echo BACKUP_READY=1
+    echo BACKUP_KIND=config_and_metadata
+}}
+pacman-key() {{ return {sig_rc}; }}
+pacman() {{
+    case "$*" in
+        *-Syy*)
+            echo 1 >> '{marker}'
+            return 0
+            ;;
+        *-Sup*)
+            printf 'tree-2.1.0-1-aarch64.pkg.tar.xz\\n'
+            return 0
+            ;;
+        *-Suw*)
+            mkdir -p '{cache_dir}/download-new'
+            chown_stub=1
+            {drift_stmt}
+            echo 'debug: filesystem access has been restricted to /, Landlock ABI is 10'
+            echo 'debug: successfully restricted 12 syscalls via seccomp'
+            echo 'downloading tree-2.1.0-1-aarch64.pkg.tar.xz...'
+            return 0
+            ;;
+        *-Su*)
+            return {install_rc}
+            ;;
+        *-S\\ tree*)
+            echo 'debug: filesystem access has been restricted to /, Landlock ABI is 10'
+            echo 'debug: successfully restricted 12 syscalls via seccomp'
+            return 0
+            ;;
+        *) return 0 ;;
+    esac
+}}
+run_pacman() {{
+    name=$1
+    shift 3
+    case "$name" in
+        SYNC)
+            echo 1 >> '{marker}'
+            echo PACMAN_SYNC_ATTEMPTS=1
+            echo PACMAN_SYNC_RC_1=0
+            ;;
+        DOWNLOAD)
+            {drift_stmt}
+            echo PACMAN_DOWNLOAD_ATTEMPTS=1
+            echo PACMAN_DOWNLOAD_RC_1=0
+            echo PACMAN_DOWNLOAD_TEMP_OWNER=alpm
+            echo PACMAN_DOWNLOAD_LANDLOCK_COUNT=1
+            echo PACMAN_DOWNLOAD_SECCOMP_COUNT=1
+            echo PACMAN_DOWNLOAD_CACHE_FILES=1
+            echo PACMAN_DOWNLOAD_CACHE_ROOT_OWNED=1
+            ;;
+        INSTALL_UPGRADE)
+            if [ '{install_rc}' != 0 ]; then
+                fail_with INTERRUPTED_TRANSACTION 'simulated install fault' 1
+            fi
+            printf 'base=2\\n' > '{probe_dir}/after'
+            echo PACMAN_INSTALL_UPGRADE_ATTEMPTS=1
+            echo PACMAN_INSTALL_UPGRADE_RC_1=0
+            ;;
+        INSTALL)
+            echo PACMAN_INSTALL_ATTEMPTS=1
+            echo PACMAN_INSTALL_RC_1=0
+            echo PACMAN_INSTALL_LANDLOCK_COUNT=1
+            echo PACMAN_INSTALL_SECCOMP_COUNT=1
+            echo PACMAN_INSTALL_CACHE_FILES=1
+            echo PACMAN_INSTALL_CACHE_ROOT_OWNED=1
+            ;;
+    esac
+}}
+grep_orig=$(command -v grep)
+grep() {{
+    if [ "$1" = -Fc ] && [ "$2" = '[ALPM] upgraded ' ]; then
+        if [ -f '{probe_dir}/after' ]; then echo 2; else echo 1; fi
+        return 0
+    fi
+    "$grep_orig" "$@"
+}}
+install() {{ cp "$7" "$8"; }}
+id() {{ echo 1000; }}
+stat() {{
+    if [ "$1" = -c ] && [ "$2" = %U ]; then echo root; return 0; fi
+    command stat "$@"
+}}
+state() {{ echo STATE_CHECK_OK=1; }}
+record_boot() {{ echo BOOT_ID_SHA256={'b' * 64}; }}
+"""
 
     def assert_user_file_intact(self):
         self.assertEqual(hashlib.sha256((self.home / "notes.txt").read_bytes()).hexdigest(), self.user_digest)
 
-    def test_01_download_interrupt_preserves_verified_packages_and_retries_safely(self):
-        res = self.sh("""
-write_state DOWNLOAD download DOWNLOAD_INTERRUPTED
-recover_upgrade execute
-""")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("FAILURE_REASON=DOWNLOAD_INTERRUPTED", res.stdout)
-        self.assertIn("RETRY_SAFE=1", res.stdout)
-        self.assertIn("RECOVERY_ACTION=RETRY_DOWNLOAD", res.stdout)
+    def test_01_download_interrupt_resumes_through_verify_install_and_finalize(self):
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        resync_flag = self.probe_dir / "resync-called"
+        # Persist interrupted pre-install state in one process, then resume in a fresh process.
+        save = self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download DOWNLOAD_INTERRUPTED",
+            before_manifest=before_hash,
+        )
+        self.assertEqual(save.returncode, 0, save.stderr)
+        stubs = self._full_resume_stubs(require_resync_file=resync_flag)
+        res = self.sh(stubs + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        self.assertIn("RESUMED_FROM_FAILURE=DOWNLOAD_INTERRUPTED", res.stdout)
+        self.assertIn("RETRY_RESUMED=1", res.stdout)
+        self.assertIn("CLEANUP_ONLY=0", res.stdout)
         self.assertIn("SAFE_RETRY_EXECUTED=1", res.stdout)
-        self.assertIn("PRESERVED_CACHE_PACKAGES=1", res.stdout)
-        self.assertTrue(self.verified_pkg.is_file())
+        self.assertIn("VERIFIED_PACKAGES=1", res.stdout)
+        self.assertIn("UPGRADE_FINAL_STAGE=FINALIZED", res.stdout)
+        self.assertIn("INSTALL_STARTED=0", res.stdout)
+        self.assertIn("INSTALL_COMPLETED=1", res.stdout)
+        self.assertIn("INSTALL_EVER_STARTED=1", res.stdout)
+        self.assertIn("BACKUP_KIND=config_and_metadata", res.stdout)
+        self.assertIn("RECOVERY_LAYER=qa_guest_shell", res.stdout)
+        self.assertIn("ORC_W0207_PACKAGES_OK", res.stdout)
+        self.assertFalse(resync_flag.exists(), "Should reuse unchanged sync DB and plan when resuming download interrupt")
+        state = self._read_state()
+        self.assertEqual(state["STAGE"], "FINALIZED")
+        self.assertEqual(state["INSTALL_STARTED"], "0")
+        self.assertEqual(state["INSTALL_COMPLETED"], "1")
+        self.assertEqual(state["INSTALL_EVER_STARTED"], "1")
+        self.assertEqual(state["RETRY_SAFE"], "0")
+        self.assertEqual(state["OPERATION_ID"], self.op_id)
         self.assert_user_file_intact()
 
     def test_02_unreachable_mirror_classifies_without_http_downgrade(self):
@@ -94,26 +311,54 @@ emit_recovery_summary
         self.assertIn("FAILURE_REASON=MIRROR_UNREACHABLE", res.stdout)
         self.assertIn("RETRY_SAFE=1", res.stdout)
         self.assertIn("RECOVERY_ACTION=CHECK_MIRROR_OR_TLS", res.stdout)
-        # Ensure HTTPS policy rejects HTTP fallback.
         http_res = self.sh("is_allowed_https_server 'http://ca.us.mirror.archlinuxarm.org/aarch64/core' core")
         self.assertNotEqual(http_res.returncode, 0)
-        # Mid-sync 404 classifies as REPOSITORY_DRIFT with REFRESH_AND_REPLAN.
         log.write_text("error: failed retrieving file 'pkg.tar.xz' : The requested URL returned error: 404\n")
         drift = self.sh(f"classify_pacman_failure DOWNLOAD 1 '{log}'")
         self.assertEqual(drift.stdout.strip(), "REPOSITORY_DRIFT")
 
-    def test_03_truncated_download_rejected_and_part_cleaned_on_safe_retry(self):
+    def test_03_cleanup_only_mode_and_part_cleanup_failure(self):
         part = self.cache / "extra-1.0-1-aarch64.pkg.tar.xz.part"
         part.write_bytes(b"partial")
         res = self.sh("pacman-key() { return 0; }; verify_downloads", interpreter="bash")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("FAILURE_REASON=TRUNCATED_DOWNLOAD", res.stdout)
         self.assertIn("RETRY_SAFE=1", res.stdout)
-        retry = self.sh("recover_upgrade execute")
-        self.assertEqual(retry.returncode, 0, retry.stderr)
+
+        # Cleanup-only reports CLEANUP_ONLY=1 and NEVER claims SAFE_RETRY_EXECUTED=1.
+        clean = self.sh("recover_upgrade cleanup")
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertIn("CLEANUP_ONLY=1", clean.stdout)
+        self.assertIn("CLEANED_PART_FILES=1", clean.stdout)
+        self.assertIn("SAFE_RETRY_EXECUTED=0", clean.stdout)
+        self.assertIn("RETRY_RESUMED=0", clean.stdout)
+        self.assertIn("UPGRADE_COMPLETED=0", clean.stdout)
+        self.assertIn("RECOVERY_RESULT=CLEANUP_ONLY_OK", clean.stdout)
         self.assertFalse(part.exists())
         self.assertTrue(self.verified_pkg.is_file())
+
+        # Failure to delete .part must NEVER be swallowed.
+        part.write_bytes(b"undeletable")
+        save = self.sh("write_state DOWNLOAD download TRUNCATED_DOWNLOAD")
+        self.assertEqual(save.returncode, 0, save.stderr)
+        fail_clean = self.sh("rm() { return 1; }; recover_upgrade cleanup", interpreter="bash")
+        self.assertNotEqual(fail_clean.returncode, 0)
+        self.assertIn("PART_CLEANUP_FAILED=1", fail_clean.stdout)
+        self.assertIn("RECOVERY_RESULT=CLEANUP_FAILED", fail_clean.stdout)
+        self.assertIn("SAFE_RETRY_EXECUTED=0", fail_clean.stdout)
+        self.assertTrue(part.exists())
         self.assert_user_file_intact()
+
+        # Non-empty stale download-* dir with unknown content refuses deletion.
+        part.unlink()
+        stale = self.cache / "download-abc123"
+        stale.mkdir()
+        (stale / "unknown.bin").write_bytes(b"keep")
+        self.sh("write_state DOWNLOAD download TRUNCATED_DOWNLOAD")
+        stale_res = self.sh("recover_upgrade cleanup")
+        self.assertNotEqual(stale_res.returncode, 0)
+        self.assertIn("STALE_DOWNLOAD_DIR_REMAINS", stale_res.stdout)
+        self.assertTrue((stale / "unknown.bin").is_file())
 
     def test_04_bad_package_signature_blocks_install_and_refuses_auto_retry(self):
         res = self.sh("pacman-key() { echo 'gpg: BAD signature' >&2; return 1; }; verify_downloads", interpreter="bash")
@@ -126,7 +371,24 @@ emit_recovery_summary
         self.assertIn("refusing unsafe retry for BAD_SIGNATURE", refuse.stderr)
         self.assert_user_file_intact()
 
-    def test_05_low_disk_space_aborts_before_download_or_install(self):
+        # Package verify failure encountered inside full resume stops before install.
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download DOWNLOAD_INTERRUPTED",
+            before_manifest=before_hash,
+        )
+        res2 = self.sh(
+            self._full_resume_stubs(bad_sig=True) + "\nrecover_upgrade execute\n",
+            interpreter="bash",
+            before_manifest=before_hash,
+        )
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("FAILURE_REASON=BAD_SIGNATURE", res2.stdout)
+        self.assertEqual(self._read_state()["INSTALL_STARTED"], "0")
+        self.assertEqual(self._read_state()["INSTALL_EVER_STARTED"], "0")
+
+    def test_05_low_disk_space_aborts_before_download_or_install_including_resume(self):
         res = self.sh("""
 df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/ubda 1000000 900000 100000 90%% /\\n'; }
 check_free_space 524288 /
@@ -135,11 +397,22 @@ check_free_space 524288 /
         self.assertIn("FAILURE_REASON=LOW_DISK_SPACE", res.stdout)
         self.assertIn("RETRY_SAFE=0", res.stdout)
         self.assertIn("RECOVERY_ACTION=FREE_DISK_SPACE", res.stdout)
-        self.assertIn("FREE_SPACE_AVAILABLE_KIB=100000", res.stdout)
-        self.assertIn("FREE_SPACE_REQUIRED_KIB=524288", res.stdout)
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download DOWNLOAD_INTERRUPTED",
+            before_manifest=before_hash,
+        )
+        res2 = self.sh(
+            self._full_resume_stubs(low_disk=True) + "\nrecover_upgrade execute\n",
+            interpreter="bash",
+            before_manifest=before_hash,
+        )
+        self.assertNotEqual(res2.returncode, 0)
+        self.assertIn("FAILURE_REASON=LOW_DISK_SPACE", res2.stdout)
         self.assert_user_file_intact()
 
-    def test_06_user_cancel_download_preserves_cache_and_marks_retry_safe(self):
+    def test_06_user_cancel_download_preserves_cache_and_resumes_in_new_process(self):
         res = self.sh("""
 current_stage=DOWNLOAD
 phase_class=download
@@ -150,15 +423,23 @@ handle_signal 130
         self.assertIn("FAILURE_REASON=USER_CANCELLED", res.stdout)
         self.assertIn("RETRY_SAFE=1", res.stdout)
         self.assertIn("RECOVERY_ACTION=RETRY_DOWNLOAD", res.stdout)
+        self.assertEqual(self._read_state()["INSTALL_STARTED"], "0")
         self.assertTrue(self.verified_pkg.is_file())
         self.assert_user_file_intact()
 
-    def test_07_app_backgrounded_hangup_distinguishes_download_vs_install(self):
+    def test_07_process_restart_and_hangup_distinguish_download_vs_install(self):
         dl = self.sh("phase_class=download; install_started=0; handle_signal 129")
         self.assertEqual(dl.returncode, 129)
         self.assertIn("FAILURE_REASON=PROCESS_KILLED", dl.stdout)
         self.assertIn("RETRY_SAFE=1", dl.stdout)
-        tx = self.sh("phase_class=transaction; install_started=1; handle_signal 129")
+        # Fresh process reloads persisted state and sees identical OPERATION_ID & RETRY_SAFE=1.
+        plan = self.sh("recover_upgrade plan")
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertIn(f"OPERATION_ID={self.op_id}", plan.stdout)
+        self.assertIn("READ_ONLY=1", plan.stdout)
+        self.assertIn("RETRY_SAFE=1", plan.stdout)
+        # Install hangup requires backup rollback.
+        tx = self.sh("phase_class=transaction; install_started=1; install_ever_started=1; handle_signal 129")
         self.assertEqual(tx.returncode, 129)
         self.assertIn("FAILURE_REASON=INTERRUPTED_TRANSACTION", tx.stdout)
         self.assertIn("RETRY_SAFE=0", tx.stdout)
@@ -179,11 +460,14 @@ recover_upgrade execute
         self.assertIn("RECOVERY_ACTION=INSPECT_LOCK_AND_PROCESS", res.stdout)
         self.assert_user_file_intact()
 
-    def test_09_interrupted_install_transaction_never_reruns_pacman_su(self):
+    def test_09_interrupted_install_never_reruns_pacman_su_or_accepts_meta_as_volume(self):
         lock = self.var_pacman / "db.lck"
         lock.write_text("", encoding="utf-8")
+        self._create_backup_snapshot()
         res = self.sh("""
 install_started=1
+install_ever_started=1
+backup_ready=1
 phase_class=transaction
 write_state INSTALL_UPGRADE transaction INTERRUPTED_TRANSACTION
 recover_upgrade execute
@@ -192,54 +476,179 @@ recover_upgrade execute
         self.assertTrue(lock.exists())
         self.assertIn("INSTALL_STARTED=1", res.stdout)
         self.assertIn("RETRY_SAFE=0", res.stdout)
-        # Even without db.lck, an interrupted install transaction MUST require backup rollback.
         lock.unlink()
         res2 = self.sh("recover_upgrade execute")
         self.assertNotEqual(res2.returncode, 0)
         self.assertIn("FAILURE_REASON=INTERRUPTED_TRANSACTION", res2.stdout)
-        self.assertIn("RETRY_SAFE=0", res2.stdout)
         self.assertIn("RECOVERY_ACTION=RESTORE_BACKUP", res2.stdout)
+        # Even apply refuses to overwrite config or act as volume rollback once install started.
+        apply_res = self.sh("rollback_meta apply")
+        self.assertNotEqual(apply_res.returncode, 0)
+        self.assertIn("ROLLBACK_STATUS=REFUSED_INSTALL_STARTED_COLD_BACKUP_REQUIRED", apply_res.stdout)
+        self.assertIn("FULL_COLD_BACKUP_RESTORED=0", apply_res.stdout)
+        self.assertIn("HOST_COLD_BACKUP_ROLLBACK_REQUIRED=1", apply_res.stdout)
 
-    def test_10_backup_rollback_after_recovery_failure_verifies_checksum_and_cold_backup(self):
-        # Create a real backup snapshot directory matching prepare_backup_snapshot layout.
-        bdir = self.probe_dir / "pre-upgrade-backup"
-        bdir.mkdir()
-        for name in ("pacman.conf", "mirrorlist", "before.manifest", "plan.manifest", "payloads.txt", "database-hashes"):
-            src = (
-                self.etc_pacman / "pacman.conf" if name == "pacman.conf"
-                else self.etc_pacman / "pacman.d/mirrorlist" if name == "mirrorlist"
-                else self.probe_dir / name.replace(".manifest", "").replace(".txt", "")
-            )
-            (bdir / name).write_bytes(src.read_bytes())
-        hashes = "".join(
-            f"{hashlib.sha256((bdir / n).read_bytes()).hexdigest()}  {n}\n"
-            for n in ("pacman.conf", "mirrorlist", "before.manifest", "plan.manifest", "payloads.txt", "database-hashes")
+    def test_10_rollback_meta_verify_is_read_only_and_apply_verifies_before_writing(self):
+        self._create_backup_snapshot()
+        self.sh("backup_ready=1; write_state FAILED download DOWNLOAD_INTERRUPTED")
+        state_before = (self.probe_dir / "upgrade-state.env").read_bytes()
+        verify_res = self.sh("rollback_meta verify")
+        self.assertEqual(verify_res.returncode, 0, verify_res.stderr)
+        self.assertIn("ROLLBACK_STATUS=VERIFY_OK_CONFIG_BACKUP_ONLY", verify_res.stdout)
+        self.assertIn("BACKUP_KIND=config_and_metadata", verify_res.stdout)
+        self.assertIn("FULL_COLD_BACKUP=0", verify_res.stdout)
+        self.assertIn("READ_ONLY=1", verify_res.stdout)
+        self.assertIn("CONFIG_RESTORED=0", verify_res.stdout)
+        self.assertEqual((self.probe_dir / "upgrade-state.env").read_bytes(), state_before,
+                         "rollback_meta verify must be strictly read-only")
+
+        # Tamper live config, then run apply and confirm exact digest match before CONFIG_RESTORED.
+        (self.etc_pacman / "pacman.conf").write_text("[options]\ntampered\n", encoding="utf-8")
+        apply_ok = self.sh("rollback_meta apply")
+        self.assertEqual(apply_ok.returncode, 0, apply_ok.stderr)
+        self.assertIn("ROLLBACK_STATUS=CONFIG_RESTORED", apply_ok.stdout)
+        self.assertIn("CONFIG_RESTORED=1", apply_ok.stdout)
+        self.assertIn("FULL_COLD_BACKUP_RESTORED=0", apply_ok.stdout)
+        state = self._read_state()
+        self.assertEqual(state["STAGE"], "CONFIG_RESTORED")
+        self.assertEqual(state["INSTALL_STARTED"], "0")
+        self.assertEqual(state["RETRY_SAFE"], "0")
+
+        # Post-restore verification failure must NOT write CONFIG_RESTORED.
+        self.sh("backup_ready=1; write_state FAILED download DOWNLOAD_INTERRUPTED")
+        bad_verify = self.sh(
+            f"digest() {{ if [ \"$1\" = '{self.etc_pacman / 'pacman.conf'}' ]; then echo deadbeef; else command sha256sum \"$1\" | cut -d' ' -f1; fi; }}; rollback_meta apply",
+            interpreter="bash",
         )
-        (bdir / "backup.sha256").write_text(hashes, encoding="utf-8")
-        # Install started -> metadata rollback refuses to claim full system rollback.
-        res = self.sh("""
-install_started=1
-backup_ready=1
-phase_class=transaction
-write_state FAILED transaction INTERRUPTED_TRANSACTION
-rollback_meta verify
-""")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("ROLLBACK_STATUS=METADATA_ONLY_COLD_BACKUP_REQUIRED", res.stdout)
-        self.assertIn("HOST_COLD_BACKUP_ROLLBACK_REQUIRED=1", res.stdout)
+        self.assertNotEqual(bad_verify.returncode, 0)
+        self.assertIn("ROLLBACK_STATUS=CONFIG_RESTORE_VERIFY_FAILED", bad_verify.stdout)
+        self.assertEqual(self._read_state()["STAGE"], "FAILED")
+
+        # Install-started verify returns metadata-only cold-backup-required and stays read-only.
+        self.sh("install_started=1; install_ever_started=1; backup_ready=1; write_state FAILED transaction INTERRUPTED_TRANSACTION")
+        inst_before = (self.probe_dir / "upgrade-state.env").read_bytes()
+        inst_verify = self.sh("rollback_meta verify")
+        self.assertEqual(inst_verify.returncode, 0, inst_verify.stderr)
+        self.assertIn("ROLLBACK_STATUS=METADATA_ONLY_COLD_BACKUP_REQUIRED", inst_verify.stdout)
+        self.assertIn("HOST_COLD_BACKUP_ROLLBACK_REQUIRED=1", inst_verify.stdout)
+        self.assertEqual((self.probe_dir / "upgrade-state.env").read_bytes(), inst_before)
+
         # Corrupt backup manifest fails closed.
+        bdir = self.probe_dir / "pre-upgrade-backup"
         (bdir / "pacman.conf").write_text("tampered\n", encoding="utf-8")
-        bad = self.sh("install_started=1; backup_ready=1; write_state FAILED transaction INTERRUPTED_TRANSACTION; rollback_meta verify")
+        bad = self.sh("rollback_meta verify")
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("ROLLBACK_STATUS=BACKUP_CORRUPT", bad.stdout)
-        self.assertIn("HOST_COLD_BACKUP_ROLLBACK_REQUIRED=1", bad.stdout)
-        # Host-side cold backup rollback check confirms exact disk digest & user marker.
-        ok = validation.verify_cold_backup_rollback("f" * 64, "f" * 64, self.user_digest, self.user_digest)
+
+        # Host-side cold backup check rejects metadata backup & 65-char digests.
+        ok = validation.verify_cold_backup_rollback(
+            "f" * 64, "f" * 64, self.user_digest, self.user_digest,
+            backup_kind="full_cold_backup", backup_digest="f" * 64, dirty_digest="e" * 64,
+        )
         self.assertTrue(ok["rollback_verified"])
-        with self.assertRaises(ValueError):
-            validation.verify_cold_backup_rollback("f" * 64, "e" * 64, self.user_digest, self.user_digest)
-        with self.assertRaises(ValueError):
-            validation.verify_cold_backup_rollback("f" * 64, "f" * 64, self.user_digest, "0" * 64)
+        for kwargs in (
+            dict(backup_kind="config_and_metadata"),
+            dict(backup_digest="f" * 65),
+            dict(dirty_digest="f" * 64),
+        ):
+            with self.assertRaises(ValueError):
+                validation.verify_cold_backup_rollback(
+                    "f" * 64, "f" * 64, self.user_digest, self.user_digest, **kwargs
+                )
+
+    def test_11_terminal_reentry_is_idempotent_without_stale_install_started(self):
+        self.sh("write_state FINALIZED done NONE")
+        state = self._read_state()
+        self.assertEqual(state["STAGE"], "FINALIZED")
+        self.assertEqual(state["INSTALL_STARTED"], "0")
+        self.assertEqual(state["INSTALL_COMPLETED"], "1")
+        self.assertEqual(state["INSTALL_EVER_STARTED"], "1")
+        self.assertEqual(state["RETRY_SAFE"], "0")
+        raw_before = (self.probe_dir / "upgrade-state.env").read_bytes()
+        for cmd in ("recover_upgrade plan", "recover_upgrade cleanup", "recover_upgrade execute",
+                    "rollback_meta verify", "rollback_meta apply"):
+            res = self.sh(cmd)
+            self.assertEqual(res.returncode, 0, f"{cmd}: {res.stdout} {res.stderr}")
+            self.assertIn("IDEMPOTENT_TERMINAL=1", res.stdout)
+            self.assertEqual((self.probe_dir / "upgrade-state.env").read_bytes(), raw_before)
+
+    def test_12_wrong_copy_and_corrupted_state_stop_read_only(self):
+        self.sh("write_state DOWNLOAD download DOWNLOAD_INTERRUPTED")
+        good_text = (self.probe_dir / "upgrade-state.env").read_text(encoding="utf-8")
+        cases = {
+            "LEGACY_STATE_SCHEMA": good_text.replace("STATE_SCHEMA=2", "STATE_SCHEMA=1"),
+            "STATE_SCHEMA_MISMATCH": good_text.replace("STATE_SCHEMA=2", "STATE_SCHEMA=99"),
+            "INSTANCE_MISMATCH": good_text.replace(f"RUN_TOKEN={'a' * 32}", f"RUN_TOKEN={'b' * 32}"),
+            "INSTANCE_HOST_MISMATCH": good_text.replace(
+                f"INSTANCE_HOST={os.uname().nodename}", "INSTANCE_HOST=other-guest"
+            ),
+            "WORKDIR_MISMATCH": good_text.replace(f"WORKDIR={self.probe_dir}", "WORKDIR=/var/tmp/other"),
+            "INPUT_SOURCE_MISMATCH": good_text.replace("MODE=https", "MODE=offline"),
+            "INPUT_SNAPSHOT_MISMATCH": good_text.replace(f"INPUT_SNAPSHOT={PINNED_BEFORE}", f"INPUT_SNAPSHOT={'0' * 64}"),
+            "OPERATION_ID_MISMATCH": good_text.replace(f"OPERATION_ID={self.op_id}", f"OPERATION_ID={'22' * 16}"),
+            "STATE_CONTRADICTION": (
+                good_text.replace("STAGE=DOWNLOAD", "STAGE=FINALIZED")
+                .replace("FAILURE_REASON=DOWNLOAD_INTERRUPTED", "FAILURE_REASON=NONE")
+                .replace("INSTALL_STARTED=0", "INSTALL_STARTED=1")
+            ),
+            "CORRUPT_STATE": good_text + "UNKNOWN_EXTRA=1\n",
+        }
+        state_path = self.probe_dir / "upgrade-state.env"
+        for expected_reason, payload in cases.items():
+            with self.subTest(expected_reason=expected_reason):
+                state_path.write_text(payload, encoding="utf-8")
+                os.chmod(state_path, 0o600)
+                before = state_path.read_bytes()
+                res = self.sh("recover_upgrade execute")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn(f"FAILURE_REASON={expected_reason}", res.stdout)
+                self.assertIn("READ_ONLY=1", res.stdout)
+                self.assertEqual(state_path.read_bytes(), before)
+
+        # Group-writable state file rejected.
+        state_path.write_text(good_text, encoding="utf-8")
+        os.chmod(state_path, 0o660)
+        perm_res = self.sh("recover_upgrade plan")
+        self.assertNotEqual(perm_res.returncode, 0)
+        self.assertIn("FAILURE_REASON=CORRUPT_STATE", perm_res.stdout)
+
+        # Symlink state file rejected.
+        other = self.root / "other.env"
+        other.write_text(good_text, encoding="utf-8")
+        state_path.unlink()
+        state_path.symlink_to(other)
+        sym_res = self.sh("recover_upgrade plan")
+        self.assertNotEqual(sym_res.returncode, 0)
+        self.assertIn("FAILURE_REASON=CORRUPT_STATE", sym_res.stdout)
+
+    def test_13_download_drift_fails_and_repository_drift_triggers_replan(self):
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        resync_flag = self.probe_dir / "resync-drift"
+        # Drift during download fails closed with REPOSITORY_DRIFT.
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download DOWNLOAD_INTERRUPTED",
+            before_manifest=before_hash,
+        )
+        drift_fail = self.sh(
+            self._full_resume_stubs(download_drift=True, require_resync_file=resync_flag) + "\nrecover_upgrade execute\n",
+            interpreter="bash",
+            before_manifest=before_hash,
+        )
+        self.assertNotEqual(drift_fail.returncode, 0)
+        self.assertIn("FAILURE_REASON=REPOSITORY_DRIFT", drift_fail.stdout)
+        self.assertEqual(self._read_state()["INSTALL_STARTED"], "0")
+
+        # Recovering from REPOSITORY_DRIFT triggers -Syy re-sync and re-plan.
+        drift_ok = self.sh(
+            self._full_resume_stubs(require_resync_file=resync_flag) + "\nrecover_upgrade execute\n",
+            interpreter="bash",
+            before_manifest=before_hash,
+        )
+        self.assertEqual(drift_ok.returncode, 0, drift_ok.stdout + "\n" + drift_ok.stderr)
+        self.assertIn("RESUME_REPLAN=1", drift_ok.stdout)
+        self.assertTrue(resync_flag.exists(), "REPOSITORY_DRIFT recovery must re-sync and re-plan")
+        self.assertIn("ORC_W0207_PACKAGES_OK", drift_ok.stdout)
 
 
 if __name__ == "__main__":

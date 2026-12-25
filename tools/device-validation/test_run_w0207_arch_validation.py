@@ -246,7 +246,9 @@ class ArchEvidenceTest(unittest.TestCase):
         snapshot = self.lock["rootfs_inspection"]
         self.packages = dict(self.state, BOOT_ID_SHA256="a" * 64, CACHE_MODE="offline", CACHE_SHA256="3" * 64,
                              UPGRADE_COUNT="4", PACMAN_DOWNLOAD_TEMP_OWNER="alpm", PACMAN_CACHE_OWNER="root",
-                             UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="1", BACKUP_READY="1",
+                             UPGRADE_FINAL_STAGE="FINALIZED", INSTALL_STARTED="0",
+                             INSTALL_EVER_STARTED="1", INSTALL_COMPLETED="1",
+                             BACKUP_READY="1", BACKUP_KIND="config_and_metadata",
                              VERIFIED_PACKAGES="5",
                              BEFORE_MANIFEST_SHA256=snapshot["installed_package_manifest_sha256"],
                              PACMAN_BEFORE=snapshot["package_versions"]["pacman"])
@@ -338,8 +340,8 @@ class ArchEvidenceTest(unittest.TestCase):
                             PACMAN_INSTALL_UPGRADE_RC_1="124", PACMAN_DOWNLOAD_SECCOMP_COUNT="0",
                             PACMAN_DOWNLOAD_CACHE_ROOT_OWNED="4", PACMAN_INSTALL_LANDLOCK_COUNT=None,
                             PACMAN_INSTALL_CACHE_ROOT_OWNED=None, PACMAN_DOWNLOAD_TEMP_OWNER="root",
-                            PACMAN_CACHE_OWNER="alpm", UPGRADE_FINAL_STAGE="DOWNLOAD", INSTALL_STARTED="0",
-                            BACKUP_READY="0", VERIFIED_PACKAGES="4",
+                            PACMAN_CACHE_OWNER="alpm", UPGRADE_FINAL_STAGE="DOWNLOAD", INSTALL_STARTED="1",
+                            INSTALL_COMPLETED="0", BACKUP_READY="0", BACKUP_KIND="none", VERIFIED_PACKAGES="4",
                             CACHE_SHA256="0" * 64, SYNC_DB_SHA256="f" * 64, BEFORE_MANIFEST_SHA256=None,
                             SIGNATURE_POLICY="Optional", PACKAGE_SIGNATURE_VERIFIED=True, PENDING_UPGRADES="1")
 
