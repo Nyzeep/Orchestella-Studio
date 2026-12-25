@@ -260,7 +260,8 @@ upgrade_and_install() {
     if pacman -Q "$package" >/dev/null 2>&1; then
         reject "probe package $package was present before installation"
     fi
-    sha256sum /etc/pacman.conf /etc/pacman.d/mirrorlist > "$probe_dir/system-config"
+    sha256sum /etc/pacman.conf > "$probe_dir/system-config"
+    cp /etc/pacman.d/mirrorlist "$probe_dir/original-mirrors"
     prepare_source
     pacman-key --init > "$probe_dir/keyring.log" 2>&1 || reject 'pacman keyring initialization failed'
     pacman-key --populate archlinuxarm >> "$probe_dir/keyring.log" 2>&1 || reject 'official keyring population failed'
@@ -329,13 +330,35 @@ verify_signatures() {
     printf 'PACKAGE_VERSION=%s\nPACKAGE_SIGNATURE_VERIFIED=1\n' "${version#* }"
 }
 
+check_mirrorlist() {
+    original=$(digest "$1")
+    current=$(digest "$2")
+    printf 'MIRRORLIST_SHA256=%s\n' "$current"
+    if test "$original" = "$current"; then
+        printf 'SYSTEM_CONFIG_UNCHANGED=1\nMIRRORLIST_REFRESH=unchanged\n'
+        return
+    fi
+    # Only accept the exact signed 20261124-2 file replacing the dated seed.
+    # Its comments change, but no active directive may change or move.
+    if test "$original" != e25f0bc284287342b221377d2a0ca0203eaf13f52d369d6676c4730a8e2b1de1 ||
+        test "$current" != f6b8e8a22e6cb5008fe86455c3ae24b2965f210162819dfc663dcf42c5433344 ||
+        ! grep -Fxq 'pacman-mirrorlist=20261124-2' "$probe_dir/plan"; then
+        reject 'unrecognized mirrorlist change'
+    fi
+    sed '/^[[:space:]]*#/d' "$1" > "$probe_dir/before-directives"
+    sed '/^[[:space:]]*#/d' "$2" > "$probe_dir/after-directives"
+    test "$(digest "$probe_dir/before-directives")" = "$(digest "$probe_dir/after-directives")" ||
+        reject 'active mirrors changed'
+    printf 'SYSTEM_CONFIG_UNCHANGED=0\nMIRRORLIST_REFRESH=signed_comments\n'
+}
+
 state() {
     check_systemd
     check_policy /etc/pacman.conf
     sha256sum --check --status "$probe_dir/system-config" || reject 'system mirror or policy changed'
     test ! -e "$config" || reject 'temporary pacman configuration still present'
     if findmnt -n -M "$mirror" >/dev/null; then reject 'unexpected QA cache mount'; fi
-    printf 'SYSTEM_CONFIG_UNCHANGED=1\n'
+    check_mirrorlist "$probe_dir/original-mirrors" /etc/pacman.d/mirrorlist
     pacman -Dk > "$probe_dir/db-check.log" 2>&1 || reject 'inconsistent package database'
     plan_upgrade "$probe_dir/pending"
     test ! -s "$probe_dir/pending" || reject 'pending system upgrades remain'
