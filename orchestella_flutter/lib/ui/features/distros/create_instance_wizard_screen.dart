@@ -1,3 +1,4 @@
+import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
@@ -176,10 +177,18 @@ class _CreateInstanceWizardScreenState
                 Expanded(
                   child: LayoutBuilder(
                     builder: (context, box) {
+                      final compactHeight =
+                          MediaQuery.sizeOf(context).height < 450;
                       final wide =
                           box.maxWidth >= 740 &&
                           MediaQuery.textScalerOf(context).scale(16) <= 22;
-                      final groups = <Widget>[];
+                      final groupData =
+                          <
+                            ({
+                              DistroGroup? group,
+                              List<DistroCatalogEntryData> items,
+                            })
+                          >[];
                       for (final group in [...DistroGroup.values, null]) {
                         final items = _entries
                             .where(
@@ -187,30 +196,20 @@ class _CreateInstanceWizardScreenState
                             )
                             .toList();
                         if (items.isEmpty) continue;
-                        groups.add(
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            spacing: 10,
-                            children: [
-                              OpticalSectionHeading(
-                                title: group?.label ?? '其他',
-                                summary: '${items.length} 个系统',
-                                icon: switch (group) {
-                                  DistroGroup.primary =>
-                                    Icons.star_outline_rounded,
-                                  DistroGroup.community =>
-                                    Icons.people_outline_rounded,
-                                  _ => Icons.layers_outlined,
-                                },
-                              ),
-                              for (final item in items) _choice(context, item),
-                            ],
-                          ),
-                        );
+                        groupData.add((group: group, items: items));
                       }
+                      final balancedPair =
+                          wide &&
+                          groupData.length == 2 &&
+                          (groupData[0].items.length -
+                                      groupData[1].items.length)
+                                  .abs() <=
+                              1;
                       return SingleChildScrollView(
                         key: const ValueKey('wizard_distro_scroll'),
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                        padding: compactHeight
+                            ? const EdgeInsets.fromLTRB(16, 4, 16, 8)
+                            : const EdgeInsets.fromLTRB(16, 8, 16, 12),
                         child: Align(
                           alignment: Alignment.topCenter,
                           child: ConstrainedBox(
@@ -218,7 +217,7 @@ class _CreateInstanceWizardScreenState
                               maxWidth: wide ? 1060 : 620,
                             ),
                             child: Column(
-                              spacing: 18,
+                              spacing: compactHeight ? 14 : 18,
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 if (_loading)
@@ -227,35 +226,62 @@ class _CreateInstanceWizardScreenState
                                   OpticalSurfaceCard(
                                     child: Text(
                                       '当前目录没有可进入的 QEMU / UML 配置。',
-                                      style: TextStyle(color: theme.text),
+                                      style: TextStyle(
+                                        color: OpticalSurfaceCard.inkOnCard(
+                                          context,
+                                          theme.text,
+                                        ),
+                                      ),
                                     ),
                                   )
-                                else if (wide && groups.length > 1)
+                                else if (balancedPair)
                                   Row(
                                     spacing: 16,
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                      Expanded(child: groups.first),
                                       Expanded(
-                                        child: Column(
-                                          spacing: 18,
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.stretch,
-                                          children: groups.skip(1).toList(),
+                                        child: _groupColumn(
+                                          context,
+                                          groupData[0].group,
+                                          groupData[0].items,
+                                        ),
+                                      ),
+                                      Expanded(
+                                        child: _groupColumn(
+                                          context,
+                                          groupData[1].group,
+                                          groupData[1].items,
                                         ),
                                       ),
                                     ],
                                   )
+                                else if (wide)
+                                  for (final entry in groupData)
+                                    _groupTwoColumn(
+                                      context,
+                                      entry.group,
+                                      entry.items,
+                                    )
                                 else
-                                  ...groups,
+                                  for (final entry in groupData)
+                                    _groupColumn(
+                                      context,
+                                      entry.group,
+                                      entry.items,
+                                    ),
                                 if (_notice != null)
                                   Semantics(
                                     liveRegion: true,
                                     child: OpticalSurfaceCard(
                                       child: Text(
                                         _notice!,
-                                        style: TextStyle(color: theme.text),
+                                        style: TextStyle(
+                                          color: OpticalSurfaceCard.inkOnCard(
+                                            context,
+                                            theme.text,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -270,7 +296,9 @@ class _CreateInstanceWizardScreenState
                 if (!_loading &&
                     (_entries.isEmpty || _checkInstances || selected != null))
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                    padding: MediaQuery.sizeOf(context).height < 450
+                        ? const EdgeInsets.fromLTRB(16, 4, 16, 8)
+                        : const EdgeInsets.fromLTRB(16, 6, 16, 12),
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(
                         maxWidth: 620,
@@ -304,6 +332,88 @@ class _CreateInstanceWizardScreenState
           ),
         ],
       ),
+    );
+  }
+
+  OpticalSectionHeading _groupHeading(DistroGroup? group, int itemCount) =>
+      OpticalSectionHeading(
+        title: group?.label ?? '其他',
+        summary: '$itemCount 个系统',
+        icon: switch (group) {
+          DistroGroup.primary => Icons.star_outline_rounded,
+          DistroGroup.community => Icons.people_outline_rounded,
+          _ => Icons.layers_outlined,
+        },
+      );
+
+  Widget _groupColumn(
+    BuildContext context,
+    DistroGroup? group,
+    List<DistroCatalogEntryData> items,
+  ) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    spacing: 10,
+    children: [
+      _groupHeading(group, items.length),
+      for (final item in items) _choice(context, item),
+    ],
+  );
+
+  /// Full-width section with balanced even/odd columns so tall expanded cards
+  /// do not leave a multi-group empty void along the opposite edge.
+  /// Cards stay in stable columns across taps; traversal order stays linear.
+  Widget _groupTwoColumn(
+    BuildContext context,
+    DistroGroup? group,
+    List<DistroCatalogEntryData> items,
+  ) {
+    if (items.length < 2) return _groupColumn(context, group, items);
+    final left = <int>[
+      for (var i = 0; i < items.length; i += 2) i,
+    ];
+    final right = <int>[
+      for (var i = 1; i < items.length; i += 2) i,
+    ];
+    Widget orderedCard(int index) => FocusTraversalOrder(
+      order: NumericFocusOrder(index.toDouble()),
+      child: Semantics(
+        sortKey: OrdinalSortKey(index.toDouble()),
+        child: _choice(context, items[index]),
+      ),
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 10,
+      children: [
+        _groupHeading(group, items.length),
+        FocusTraversalGroup(
+          policy: OrderedTraversalPolicy(),
+          child: Semantics(
+            container: true,
+            explicitChildNodes: true,
+            child: Row(
+              spacing: 16,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 10,
+                    children: [for (final i in left) orderedCard(i)],
+                  ),
+                ),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    spacing: 10,
+                    children: [for (final i in right) orderedCard(i)],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -429,7 +539,11 @@ class _CreateInstanceWizardScreenState
                           Text(
                             '${entry.displayName} ${entry.version}',
                             style: type.titleMedium?.copyWith(
-                              color: theme.text,
+                              color: OpticalSurfaceCard.inkOnCard(
+                                context,
+                                theme.text,
+                                hero: picked,
+                              ),
                             ),
                           ),
                           Text(
