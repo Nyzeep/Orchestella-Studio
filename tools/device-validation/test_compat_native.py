@@ -237,18 +237,19 @@ class CompatSourceTest(unittest.TestCase):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
         cmake = (cpp / "userland.cmake").read_text(encoding="utf-8")
         archives = {
-            "zlib-1.3.1": "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23",
-            "lua-5.4.9": "2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6",
-            "musl-1.2.6": "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a",
+            "zlib-1.3.1": ("9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23", "zlib-1.3.1"),
+            "lua-5.4.9": ("2335b6c582a52654f94612bf10d2f4672805d05329aa6568b1d8cd9e5c6fb8e6", "lua-5.4.9"),
+            "musl-1.2.6": ("d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a", "musl-1.2.6"),
+            "md4c-0.5.2": ("55d0111d48fb11883aaee91465e642b8b640775a4d6993c2d0e7a8092758ef21", "md4c-release-0.5.2"),
         }
-        for name, digest in archives.items():
+        for name, (digest, top_dir) in archives.items():
             path = cpp / "third_party" / (name + ".tar.gz")
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
             self.assertIn(f"compat_unpack({name} {digest})", cmake)
             with tarfile.open(path, "r|gz") as archive:
                 for member in archive:
                     parts = PurePosixPath(member.name).parts
-                    self.assertEqual(parts[0], name)
+                    self.assertEqual(parts[0], top_dir)
                     self.assertNotIn("..", parts)
                     self.assertTrue(member.isfile() or member.isdir())
                     if member.isfile():
@@ -265,7 +266,7 @@ class CompatDynamicElfTest(unittest.TestCase):
         for tool in ("compat", "wc", "lua", "wlshm", "musl", "sql", "sqlite", "json",
                      "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
                      "gzip", "gunzip", "gzstream", "zlib", "zlibio", "crc32",
-                     "lua54", "lua54cli", "minigzip", "wlclient"):
+                     "lua54", "lua54cli", "minigzip", "md4c", "md2html", "wlclient"):
             name = f"liborchestella_{tool}.so"
             with self.subTest(tool=tool):
                 self.assertFalse((first / name).samefile(second / name))
@@ -321,7 +322,8 @@ class CompatDynamicElfTest(unittest.TestCase):
                 for notice in (b"www.sqlite.org/copyright.html", b"Public domain", b"Rich Felker",
                                b"SQLite ext/misc", b"base64, shathree, decimal, regexp, series",
                                b"Arm Limited", b"Sun Microsystems", b"Permission is hereby granted",
-                               b"zlib 1.3.1", b"Jean-loup Gailly and Mark Adler", b"Altered source versions"):
+                               b"zlib 1.3.1", b"Jean-loup Gailly and Mark Adler", b"Altered source versions",
+                               b"md4c 0.5.2", b"Martin Mit"):
                     self.assertIn(notice, elf)
 
         # Verify unmodified upstream CLI ELFs & Wayland client carry real PT_INTERP and 16KB align.
@@ -330,13 +332,15 @@ class CompatDynamicElfTest(unittest.TestCase):
                 ("lua54", "liborchestella_lua54.so", ["libc.so"]),
                 ("lua54cli", "liborchestella_lua54cli.so", ["liborchestella_lua54.so", "libc.so"]),
                 ("minigzip", "liborchestella_minigzip.so", ["liborchestella_zlibio.so", "libc.so"]),
+                ("md4c", "liborchestella_md4c.so", ["libc.so"]),
+                ("md2html", "liborchestella_md2html.so", ["liborchestella_md4c.so", "libc.so"]),
                 ("wlclient", "liborchestella_wlclient.so", ["libc.so"])):
             with self.subTest(upstream=name):
                 elf = (Path(BIN_DIR) / f"liborchestella_{name}.so").read_bytes()
                 self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
                 self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))
                 entry, offset = struct.unpack_from("<QQ", elf, 24)
-                is_exec = name in {"lua54cli", "minigzip", "wlclient"}
+                is_exec = name in {"lua54cli", "minigzip", "md2html", "wlclient"}
                 self.assertEqual(entry != 0, is_exec)
                 stride, count = struct.unpack_from("<HH", elf, 54)
                 segments = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * stride) for i in range(count)]
