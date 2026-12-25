@@ -1027,75 +1027,86 @@ def parse_layer_log(
                 if DMS_BAR_RE.search(line):
                     has_dms_bar = True
 
-    _scan_main_lines(scoped_text.splitlines(), is_host_stream=False)
-    if host_text:
-        _scan_main_lines(host_text.splitlines(), is_host_stream=True)
-
     # Unified L1 replay: if an archived L1 log contains an embedded live JSON report
-    # (as emitted by --run-l1), re-validate its fields fail-closed without trusting status.
-    if layer == "L1" and max_probe == 0 and not probe_clear_ok and not probe_exit_ok:
-        emb = _extract_embedded_l1_json(scoped_text)
-        if emb is not None:
-            emb_rid = str(emb.get("run_id") or "")
-            if emb_rid:
-                seen_run_ids.add(emb_rid)
-                if not report.run_id:
-                    report.run_id = emb_rid
-            emb_rc = emb.get("exit_code")
-            if isinstance(emb_rc, int) and not isinstance(emb_rc, bool):
-                report.exit_code_sources["embedded_json"] = emb_rc
-            for fr in emb.get("failure_reasons") or []:
-                if isinstance(fr, str) and fr:
-                    _add_fail(report, fr)
-            for cc in emb.get("crash_cues") or []:
-                if isinstance(cc, str) and cc and cc not in report.crash_cues:
-                    report.crash_cues.append(cc)
-                    _add_fail(report, "process_crash")
-            for ts in emb.get("timeline_stalls") or []:
-                if isinstance(ts, str) and ts and ts not in report.timeline_stalls:
-                    report.timeline_stalls.append(ts)
-                    guest_timeline_stall = True
-                    _add_fail(report, "embedded_timeline_stall")
-            raw_lines = emb.get("raw_probe_lines")
-            if isinstance(raw_lines, list) and raw_lines:
-                _scan_main_lines([str(x) for x in raw_lines], is_host_stream=False)
+    # (as emitted by --run-l1, whether legacy R14 format or new format with raw_probe_lines),
+    # parse the embedded JSON first so quoted strings inside raw_probe_lines cannot fool
+    # line-level substring checks and cause premature skip of structured replay.
+    emb_l1 = _extract_embedded_l1_json(scoped_text) if layer == "L1" else None
+    if emb_l1 is not None:
+        emb_rid = str(emb_l1.get("run_id") or "")
+        if emb_rid:
+            seen_run_ids.add(emb_rid)
+            if not report.run_id:
+                report.run_id = emb_rid
+        emb_rc = emb_l1.get("exit_code")
+        if isinstance(emb_rc, int) and not isinstance(emb_rc, bool):
+            report.exit_code_sources["embedded_json"] = emb_rc
+        for fr in emb_l1.get("failure_reasons") or []:
+            if isinstance(fr, str) and fr:
+                _add_fail(report, fr)
+        for cc in emb_l1.get("crash_cues") or []:
+            if isinstance(cc, str) and cc and cc not in report.crash_cues:
+                report.crash_cues.append(cc)
+                _add_fail(report, "process_crash")
+        for ts in emb_l1.get("timeline_stalls") or []:
+            if isinstance(ts, str) and ts and ts not in report.timeline_stalls:
+                report.timeline_stalls.append(ts)
+                guest_timeline_stall = True
+                _add_fail(report, "embedded_timeline_stall")
+        # Also scan any non-JSON wrapper lines (e.g. L1_RC=0 / === RUN_START ===).
+        wrapper_lines = [
+            raw for raw in scoped_text.splitlines()
+            if not raw.lstrip().startswith(("{", "}", "[", "]", '"'))
+        ]
+        if wrapper_lines:
+            _scan_main_lines(wrapper_lines, is_host_stream=False)
+        raw_lines = emb_l1.get("raw_probe_lines")
+        if isinstance(raw_lines, list) and raw_lines:
+            _scan_main_lines([str(x) for x in raw_lines], is_host_stream=False)
+        else:
+            # Re-validate legacy R14 embedded L1 JSON strictly from structured evidence fields.
+            emb_dev = str(emb_l1.get("device_kind") or "unknown")
+            if report.device_kind == "unknown" and emb_dev in ("integrated", "discrete", "cpu", "other"):
+                report.device_kind = emb_dev
+            emb_frames = emb_l1.get("frames_verified")
+            emb_submits = emb_l1.get("submit_count")
+            emb_stages = emb_l1.get("stages") if isinstance(emb_l1.get("stages"), dict) else {}
+            if isinstance(emb_submits, int) and not isinstance(emb_submits, bool) and emb_submits > 0:
+                report.submit_count = max(report.submit_count, emb_submits)
+                report.stages.queue_accept = "ok"
+            if (
+                isinstance(emb_frames, int)
+                and not isinstance(emb_frames, bool)
+                and emb_frames > 0
+                and emb_stages.get("process_start") == "ok"
+                and emb_stages.get("gpu_complete") == "ok"
+                and emb_stages.get("actual_pixels") == "ok"
+            ):
+                probe_bridge_ok = emb_dev in ("integrated", "discrete")
+                probe_clear_ok = True
+                max_probe = max(max_probe, emb_frames)
+                report.stages.process_start = "ok"
+                report.stages.gpu_complete = "ok"
+                if emb_stages.get("exit_cleanup") == "ok" and emb_rc in (None, 0):
+                    probe_exit_ok = True
+        if report.elapsed_ms is None:
+            if isinstance(emb_l1.get("elapsed_ms"), int) and not isinstance(emb_l1.get("elapsed_ms"), bool):
+                probe_elapsed_ms = emb_l1["elapsed_ms"]
+                report.elapsed_ms = probe_elapsed_ms
             else:
-                # Re-validate legacy R14 embedded L1 JSON strictly from structured evidence fields.
-                emb_dev = str(emb.get("device_kind") or "unknown")
-                if report.device_kind == "unknown" and emb_dev in ("integrated", "discrete", "cpu", "other"):
-                    report.device_kind = emb_dev
-                emb_frames = emb.get("frames_verified")
-                emb_submits = emb.get("submit_count")
-                emb_stages = emb.get("stages") if isinstance(emb.get("stages"), dict) else {}
-                if isinstance(emb_submits, int) and not isinstance(emb_submits, bool) and emb_submits > 0:
-                    report.submit_count = max(report.submit_count, emb_submits)
-                    report.stages.queue_accept = "ok"
-                if (
-                    isinstance(emb_frames, int)
-                    and not isinstance(emb_frames, bool)
-                    and emb_frames > 0
-                    and emb_stages.get("process_start") == "ok"
-                    and emb_stages.get("gpu_complete") == "ok"
-                    and emb_stages.get("actual_pixels") == "ok"
-                ):
-                    probe_bridge_ok = emb_dev in ("integrated", "discrete")
-                    probe_clear_ok = True
-                    max_probe = max(max_probe, emb_frames)
-                    report.stages.process_start = "ok"
-                    report.stages.gpu_complete = "ok"
-                    if emb_stages.get("exit_cleanup") == "ok" and emb_rc in (None, 0):
-                        probe_exit_ok = True
-                if isinstance(emb.get("elapsed_ms"), int) and not isinstance(emb.get("elapsed_ms"), bool):
-                    probe_elapsed_ms = emb["elapsed_ms"]
-                    report.elapsed_ms = probe_elapsed_ms
-                else:
-                    for note in emb.get("notes") or []:
-                        if isinstance(note, str):
-                            em = re.search(r"elapsed_ms=(\d+)", note)
-                            if em:
-                                probe_elapsed_ms = int(em.group(1))
-                                report.elapsed_ms = probe_elapsed_ms
-                                break
+                for note in emb_l1.get("notes") or []:
+                    if isinstance(note, str):
+                        em = re.search(r"elapsed_ms=(\d+)", note)
+                        if em:
+                            probe_elapsed_ms = int(em.group(1))
+                            report.elapsed_ms = probe_elapsed_ms
+                            break
+        if host_text:
+            _scan_main_lines(host_text.splitlines(), is_host_stream=True)
+    else:
+        _scan_main_lines(scoped_text.splitlines(), is_host_stream=False)
+        if host_text:
+            _scan_main_lines(host_text.splitlines(), is_host_stream=True)
 
     # Resolve expected run_id & window_id BEFORE validating auxiliary channels (DMS, host, interactive, screenshots).
     expected_run_id = run_id or report.run_id
