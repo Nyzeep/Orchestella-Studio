@@ -1684,13 +1684,19 @@ public final class W0105FullValidationProbe extends Instrumentation {
         // Debian and Ubuntu must project UML and the default SMP allocation without assistance.
         W0204UiDriver.requireNode(ui.device, By.descContains("（完整档 SMP）"), W0204_UI_TIMEOUT_MS);
         UiObject2 quota = W0204UiDriver.scrollTo(ui.device,
-                By.desc(Pattern.compile("[1-9]\\d* vCPU")), W0204_UI_TIMEOUT_MS);
-        int cores = Integer.parseInt(quota.getContentDescription().split(" ")[0]);
+                By.res("install_cpu_value"), W0204_UI_TIMEOUT_MS);
+        String quotaLabel = quota.getContentDescription();
+        if (quotaLabel == null || quotaLabel.isBlank()) quotaLabel = quota.getText();
+        require(quotaLabel != null && quotaLabel.matches("[1-9]\\d* vCPU"),
+                "unexpected vCPU quota semantics label: " + quotaLabel);
+        int cores = Integer.parseInt(quotaLabel.split(" ")[0]);
         if (candidate && cores < UmlLaunchSpec.MIN_SMP_VCPUS) {
             W0204UiDriver.click(ui.device, "增加 vCPU", W0204_UI_TIMEOUT_MS);
         }
         W0204UiDriver.requireNode(ui.device,
-                By.desc(Pattern.compile("([" + UmlLaunchSpec.MIN_SMP_VCPUS + "-9]|[1-9]\\d+) vCPU")), 15_000L);
+                By.res("install_cpu_value").desc(
+                        Pattern.compile("([" + UmlLaunchSpec.MIN_SMP_VCPUS + "-9]|[1-9]\\d+) vCPU")),
+                15_000L);
         if (candidate) {
             lastWizardHardwareTexts = W0204UiDriver.visibleTexts(ui.device, 160);
         } else {

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import run_w0207_arch_validation as validation
@@ -65,6 +66,16 @@ class ArchValidationTest(unittest.TestCase):
             script.write_bytes(b"#!/bin/sh\r\nset -eu\r\n")
             with self.assertRaisesRegex(ValueError, "LF line endings"):
                 validation.check_guest_script(script)
+
+    def test_resolve_adb_refuses_legacy_windows_stub(self) -> None:
+        with unittest.mock.patch.object(validation.os, "name", "nt"), \
+             unittest.mock.patch.dict(validation.os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "Legacy Windows adb.exe"):
+                validation.resolve_adb_path(r"C:\Windows\adb.exe")
+            self.assertEqual(
+                r"C:\Sdk\platform-tools\adb.exe",
+                validation.resolve_adb_path(r"C:\Sdk\platform-tools\adb.exe"),
+            )
 
     def test_staging_pushes_then_publishes_only_after_both_digests(self) -> None:
         digest = hashlib.sha256(b"probe-bytes").hexdigest()
