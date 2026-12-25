@@ -37,8 +37,20 @@ class WaylandTest(unittest.TestCase):
         cls.native.run_sample_client.restype = c.c_bool
         cls.native.validate_loader_path.argtypes = [c.c_char_p]
         cls.native.validate_loader_path.restype = c.c_bool
+        cls.native.host_alloc_generation.argtypes = []
+        cls.native.host_alloc_generation.restype = c.c_uint64
+        cls.native.host_active_generation.argtypes = []
+        cls.native.host_active_generation.restype = c.c_uint64
         cls.native.host_start_exec.argtypes = [c.c_char_p, c.POINTER(c.c_char_p), c.POINTER(c.c_int)]
         cls.native.host_start_exec.restype = c.c_uint64
+        cls.native.host_start_exec_gen.argtypes = [c.c_char_p, c.POINTER(c.c_char_p), c.c_uint64, c.POINTER(c.c_int)]
+        cls.native.host_start_exec_gen.restype = c.c_uint64
+        cls.native.host_start_exec_gen_gate.argtypes = [
+            c.c_char_p, c.POINTER(c.c_char_p), c.c_uint64, c.c_int, c.c_int, c.POINTER(c.c_int),
+        ]
+        cls.native.host_start_exec_gen_gate.restype = c.c_uint64
+        cls.native.host_invalidate_generation.argtypes = [c.c_uint64, c.POINTER(c.c_int), c.POINTER(c.c_int)]
+        cls.native.host_invalidate_generation.restype = c.c_int
         cls.native.host_step.argtypes = [c.c_uint64, c.POINTER(c.c_uint32), c.c_int]
         cls.native.host_step.restype = c.c_int
         cls.native.host_pointer.argtypes = [c.c_uint64, c.c_int, c.c_int, c.c_int, c.c_int, c.c_int]
@@ -54,8 +66,120 @@ class WaylandTest(unittest.TestCase):
             subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                             WLCLIENT_SOURCE, "-o", wlclient_bin], check=True)
             cls.wlclient_bin = wlclient_bin
+            # Build small fault-injection clients for non-zero exit, SIGTERM-ignore
+            # forced-kill timeout, and post-first-frame protocol error tests.
+            helper_src = Path(directory.name) / "fault_helper.c"
+            helper_src.write_text(r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static int send_w(int fd, uint32_t obj, uint32_t op, const uint32_t *args, uint32_t n, int pass_fd) {
+    uint32_t msg[64] = {0};
+    msg[0] = obj;
+    uint32_t bytes = 8u + n * 4u;
+    msg[1] = (op & 0xffffu) | (bytes << 16);
+    if (n && args) memcpy(&msg[2], args, n * 4u);
+    struct iovec iov = {msg, bytes};
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof cbuf);
+    struct msghdr mh;
+    memset(&mh, 0, sizeof mh);
+    mh.msg_iov = &iov;
+    mh.msg_iovlen = 1;
+    if (pass_fd >= 0) {
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof cbuf;
+        struct cmsghdr *c = CMSG_FIRSTHDR(&mh);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &pass_fd, sizeof(int));
+    }
+    return sendmsg(fd, &mh, MSG_NOSIGNAL) == (ssize_t)bytes;
+}
+
+static int recv_one(int fd, uint32_t *hdr) {
+    uint32_t body[64];
+    ssize_t n = recv(fd, hdr, 8, MSG_WAITALL);
+    if (n != 8) return 0;
+    uint32_t bytes = hdr[1] >> 16;
+    if (bytes > 8 && recv(fd, body, bytes - 8, MSG_WAITALL) != (ssize_t)(bytes - 8)) return 0;
+    return 1;
+}
+
+static int bind_g(int fd, uint32_t num, const char *name, uint32_t id) {
+    uint32_t slen = (uint32_t)strlen(name) + 1u;
+    uint32_t words = (slen + 3u) / 4u;
+    uint32_t args[16] = {0};
+    args[0] = num; args[1] = slen;
+    memcpy(&args[2], name, slen);
+    args[2 + words] = 1u; args[3 + words] = id;
+    return send_w(fd, 2, 0, args, 4u + words, -1);
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "exit7";
+    if (!strcmp(mode, "ignore_term")) signal(SIGTERM, SIG_IGN);
+    int fd = 3;
+    uint32_t a1[2], hdr[2];
+    a1[0] = 2; send_w(fd, 1, 1, a1, 1, -1);
+    a1[0] = 3; send_w(fd, 1, 0, a1, 1, -1);
+    while (recv_one(fd, hdr)) if (hdr[0] == 3 && (hdr[1] & 0xffffu) == 0) break;
+    bind_g(fd, 21, "wl_compositor", 4);
+    bind_g(fd, 29, "wl_shm", 5);
+    bind_g(fd, 46, "xdg_wm_base", 6);
+    a1[0] = 7; send_w(fd, 4, 0, a1, 1, -1);
+    a1[0] = 8; a1[1] = 7; send_w(fd, 6, 2, a1, 2, -1);
+    a1[0] = 9; send_w(fd, 8, 1, a1, 1, -1);
+    send_w(fd, 7, 6, NULL, 0, -1);
+    while (recv_one(fd, hdr)) if (hdr[0] == 8 && (hdr[1] & 0xffffu) == 0) break;
+    a1[0] = 1; send_w(fd, 8, 4, a1, 1, -1);
+    uint32_t pool_bytes = 2u * 480u * 300u * 4u;
+    int mfd = (int)syscall(__NR_memfd_create, "fault-wl", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (mfd < 0 || ftruncate(mfd, pool_bytes) != 0) return 91;
+    fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+    a1[0] = 10; a1[1] = pool_bytes;
+    send_w(fd, 5, 0, a1, 2, mfd);
+    uint32_t bargs[6] = {11, 0, 480, 300, 480 * 4, 0};
+    send_w(fd, 10, 0, bargs, 6, -1);
+    uint32_t att[3] = {11, 0, 0}, dmg[4] = {0, 0, 480, 300}, cb[1] = {17};
+    send_w(fd, 7, 1, att, 3, -1);
+    send_w(fd, 7, 2, dmg, 4, -1);
+    send_w(fd, 7, 3, cb, 1, -1);
+    send_w(fd, 7, 6, NULL, 0, -1);
+    while (recv_one(fd, hdr)) if (hdr[0] == 17 && (hdr[1] & 0xffffu) == 0) break;
+
+    if (!strcmp(mode, "exit7")) {
+        close(mfd); close(fd);
+        return 7;
+    }
+    if (!strcmp(mode, "proto_err")) {
+        // Send an unexpected SCM_RIGHTS FD on a non-create_pool message -> host step returns -2.
+        a1[0] = 18;
+        send_w(fd, 1, 0, a1, 1, mfd);
+        sleep(2);
+        return 0;
+    }
+    if (!strcmp(mode, "ignore_term")) {
+        for (;;) pause();
+    }
+    return 0;
+}
+""", encoding="utf-8")
+            cls.fault_bin = Path(directory.name) / "fault_helper"
+            subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            helper_src, "-o", cls.fault_bin], check=True)
         else:
             cls.wlclient_bin = None
+            cls.fault_bin = None
 
     def _start_wlclient(self):
         self.assertIsNotNone(self.wlclient_bin, "needs gcc to build wlclient")
@@ -170,10 +294,212 @@ class WaylandTest(unittest.TestCase):
             exit_code = c.c_int(-99)
             frame_count = c.c_int(-1)
             flags = self.native.host_close(t2, c.byref(exit_code), c.byref(frame_count))
-        self.assertEqual(flags, FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+        self.assertEqual(flags & (FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED),
+                         FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
         self.assertEqual(exit_code.value, 0)
         self.assertGreaterEqual(frame_count.value, 1)
         self._assert_pid_gone(p2)
+
+    def test_reverse_order_generation_publish_never_evicts_newer_session(self):
+        if self.wlclient_bin is None:
+            self.skipTest("needs gcc")
+        FLAG_HAD, FLAG_REAPED, FLAG_ZEROED, FLAG_DRAINED = 1, 2, 4, 8
+        pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
+        # Warm up baseline FD count.
+        wt, wp = self._start_wlclient()
+        self._wait_frame(wt, pixels)
+        self.native.host_close(wt, None, None)
+        self._assert_pid_gone(wp)
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+
+        gen_a = self.native.host_alloc_generation()
+        gen_b = self.native.host_alloc_generation()
+        self.assertGreater(gen_b, gen_a)
+
+        ready_r, ready_w = os.pipe()
+        gate_r, gate_w = os.pipe()
+        pid_a = c.c_int(-1)
+        argv = (c.c_char_p * 2)(str(self.wlclient_bin).encode(), None)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut_a = pool.submit(
+                    self.native.host_start_exec_gen_gate,
+                    str(self.wlclient_bin).encode(),
+                    argv,
+                    gen_a,
+                    ready_w,
+                    gate_r,
+                    c.byref(pid_a),
+                )
+                # Wait until A has genuinely forked its child process and paused right before publishSession().
+                self.assertEqual(os.read(ready_r, 1), b"\x01")
+                self.assertGreater(pid_a.value, 0)
+
+                # Now launch newer B and verify B renders frames and accepts input.
+                pid_b = c.c_int(-1)
+                tok_b = self.native.host_start_exec_gen(
+                    str(self.wlclient_bin).encode(), argv, gen_b, c.byref(pid_b)
+                )
+                self.assertGreater(tok_b, 0)
+                self.assertGreater(pid_b.value, 0)
+                self.assertEqual(self.native.host_active_generation(), gen_b)
+                f1 = self._wait_frame(tok_b, pixels)
+                self.assertTrue(self.native.host_pointer(tok_b, 1, 140, 110, 0x110, 1))
+                f2 = self._wait_frame(tok_b, pixels)
+                self.assertNotEqual(f1, f2)
+
+                # Release stale A into publishSession() AFTER B is already live.
+                os.close(gate_w)
+                gate_w = -1
+                tok_a = fut_a.result(timeout=3.0)
+                self.assertEqual(tok_a, 0, "stale generation A must be rejected by publishSession")
+                self._assert_pid_gone(pid_a.value)
+
+                # B must remain active, uninterrupted, and continue rendering on input.
+                self.assertTrue(self.native.host_has_active_session())
+                self.assertEqual(self.native.host_active_generation(), gen_b)
+                self.assertTrue(self.native.host_key(tok_b, 15, 1))
+                self.assertTrue(self.native.host_key(tok_b, 15, 0))
+                f3 = self._wait_frame(tok_b, pixels)
+                self.assertNotEqual(f2, f3)
+
+                exit_code = c.c_int(-99)
+                frame_count = c.c_int(-1)
+                flags = self.native.host_close(tok_b, c.byref(exit_code), c.byref(frame_count))
+                self.assertEqual(flags & (FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED),
+                                 FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+                self.assertEqual(exit_code.value, 0)
+                self.assertGreaterEqual(frame_count.value, 3)
+                self.assertFalse(self.native.host_has_active_session())
+                self.assertEqual(self.native.host_active_generation(), 0)
+                self._assert_pid_gone(pid_b.value)
+        finally:
+            for fd in (ready_r, ready_w, gate_r, gate_w):
+                if fd >= 0:
+                    os.close(fd)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), baseline_fds)
+
+    def test_invalidate_generation_rejects_in_flight_start_and_preserves_newer_generation(self):
+        if self.wlclient_bin is None:
+            self.skipTest("needs gcc")
+        pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
+        baseline_fds = len(os.listdir("/proc/self/fd"))
+        gen_a = self.native.host_alloc_generation()
+        ready_r, ready_w = os.pipe()
+        gate_r, gate_w = os.pipe()
+        pid_a = c.c_int(-1)
+        argv = (c.c_char_p * 2)(str(self.wlclient_bin).encode(), None)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut_a = pool.submit(
+                    self.native.host_start_exec_gen_gate,
+                    str(self.wlclient_bin).encode(),
+                    argv,
+                    gen_a,
+                    ready_w,
+                    gate_r,
+                    c.byref(pid_a),
+                )
+                self.assertEqual(os.read(ready_r, 1), b"\x01")
+                self.assertGreater(pid_a.value, 0)
+                # User exits while A is still starting: invalidate gen_a before publishSession.
+                inv_flags = self.native.host_invalidate_generation(gen_a, None, None)
+                self.assertEqual(inv_flags, 4)  # session zeroed, no published session yet
+                os.close(gate_w)
+                gate_w = -1
+                self.assertEqual(fut_a.result(timeout=3.0), 0)
+                self._assert_pid_gone(pid_a.value)
+                self.assertFalse(self.native.host_has_active_session())
+
+            # Newer gen_b starts cleanly and stale invalidate(gen_a) must NOT close gen_b.
+            gen_b = self.native.host_alloc_generation()
+            pid_b = c.c_int(-1)
+            tok_b = self.native.host_start_exec_gen(str(self.wlclient_bin).encode(), argv, gen_b, c.byref(pid_b))
+            self.assertGreater(tok_b, 0)
+            try:
+                f1 = self._wait_frame(tok_b, pixels)
+                stale_inv = self.native.host_invalidate_generation(gen_a, None, None)
+                self.assertEqual(stale_inv, 0)
+                self.assertTrue(self.native.host_has_active_session())
+                self.assertEqual(self.native.host_active_generation(), gen_b)
+                self.assertTrue(self.native.host_key(tok_b, 57, 1))
+                self.assertTrue(self.native.host_key(tok_b, 57, 0))
+                f2 = self._wait_frame(tok_b, pixels)
+                self.assertNotEqual(f1, f2)
+            finally:
+                self.native.host_close(tok_b, None, None)
+            self._assert_pid_gone(pid_b.value)
+        finally:
+            for fd in (ready_r, ready_w, gate_r, gate_w):
+                if fd >= 0:
+                    os.close(fd)
+        self.assertEqual(len(os.listdir("/proc/self/fd")), baseline_fds)
+
+    def test_non_zero_exit_forced_kill_and_post_first_frame_protocol_error(self):
+        if self.fault_bin is None:
+            self.skipTest("needs gcc")
+        FLAG_HAD, FLAG_REAPED, FLAG_ZEROED, FLAG_DRAINED = 1, 2, 4, 8
+        FLAG_FORCED_KILL, FLAG_EXITED_BEFORE_REAP = 16, 32
+        pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
+
+        # 1. Child renders first frame then exits non-zero (7) on its own.
+        pid1 = c.c_int(-1)
+        argv1 = (c.c_char_p * 3)(str(self.fault_bin).encode(), b"exit7", None)
+        t1 = self.native.host_start_exec(str(self.fault_bin).encode(), argv1, c.byref(pid1))
+        self.assertGreater(t1, 0)
+        self._wait_frame(t1, pixels)
+        end = time.monotonic() + 2.0
+        rc = 0
+        while time.monotonic() < end:
+            rc = self.native.host_step(t1, pixels, 50)
+            if rc == -1:
+                break
+        self.assertEqual(rc, -1)
+        # Wait briefly so child has exited before host_close invokes WNOHANG.
+        time.sleep(0.05)
+        code1, frames1 = c.c_int(-99), c.c_int(-1)
+        f1 = self.native.host_close(t1, c.byref(code1), c.byref(frames1))
+        self.assertEqual(f1 & (FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED),
+                         FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+        self.assertTrue(f1 & FLAG_EXITED_BEFORE_REAP)
+        self.assertFalse(f1 & FLAG_FORCED_KILL)
+        self.assertEqual(code1.value, 7)
+        self.assertEqual(frames1.value, 1)
+        self._assert_pid_gone(pid1.value)
+
+        # 2. Child ignores SIGTERM after first frame -> reap escalates to SIGKILL with FLAG_FORCED_KILL.
+        pid2 = c.c_int(-1)
+        argv2 = (c.c_char_p * 3)(str(self.fault_bin).encode(), b"ignore_term", None)
+        t2 = self.native.host_start_exec(str(self.fault_bin).encode(), argv2, c.byref(pid2))
+        self.assertGreater(t2, 0)
+        self._wait_frame(t2, pixels)
+        code2, frames2 = c.c_int(-99), c.c_int(-1)
+        f2 = self.native.host_close(t2, c.byref(code2), c.byref(frames2))
+        self.assertEqual(f2 & (FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED | FLAG_FORCED_KILL),
+                         FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED | FLAG_FORCED_KILL)
+        self.assertEqual(code2.value, 137)
+        self.assertEqual(frames2.value, 1)
+        self._assert_pid_gone(pid2.value)
+
+        # 3. Child renders first frame then violates wire protocol (unexpected FD) -> step returns -2.
+        pid3 = c.c_int(-1)
+        argv3 = (c.c_char_p * 3)(str(self.fault_bin).encode(), b"proto_err", None)
+        t3 = self.native.host_start_exec(str(self.fault_bin).encode(), argv3, c.byref(pid3))
+        self.assertGreater(t3, 0)
+        self._wait_frame(t3, pixels)
+        end = time.monotonic() + 2.0
+        rc3 = 0
+        while time.monotonic() < end:
+            rc3 = self.native.host_step(t3, pixels, 50)
+            if rc3 < 0:
+                break
+        self.assertEqual(rc3, -2)
+        code3, frames3 = c.c_int(-99), c.c_int(-1)
+        f3 = self.native.host_close(t3, c.byref(code3), c.byref(frames3))
+        self.assertEqual(f3 & (FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED),
+                         FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
+        self.assertEqual(frames3.value, 1)
+        self._assert_pid_gone(pid3.value)
 
     def test_host_input_and_close_do_not_block_on_step_poll(self):
         if self.wlclient_bin is None:
