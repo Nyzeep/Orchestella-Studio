@@ -83,12 +83,12 @@ class CompatConsoleActivity : ComponentActivity() {
     }
 
     internal fun handleTerminalInput(event: CompatLineEditor.Event) {
-        if (event is CompatLineEditor.Submit && (event.command == "wlview" || event.command == "wlclient")) {
+        val command = (event as? CompatLineEditor.Submit)?.command?.trim()
+        if (command == "wlview" || command == "wlclient") {
             WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
-            console.openWayland(if (event.command == "wlclient") WaylandMode.LINUX_CLIENT else WaylandMode.HOST_SAMPLE)
+            console.openWayland(if (command == "wlclient") WaylandMode.LINUX_CLIENT else WaylandMode.HOST_SAMPLE)
             return
         }
-        val command = (event as? CompatLineEditor.Submit)?.command?.trim()
         if (command == "files" || command == "projects") {
             console.redraw()
             showFiles(directProjects = command == "projects")

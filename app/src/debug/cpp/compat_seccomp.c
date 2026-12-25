@@ -157,11 +157,11 @@ int restrict_app(void) {
 
 // Unmodified upstream CLI ELFs loaded by liborchestella_musl.so. Applied right
 // before jumping to the target entry point (before .init_array and main).
-// Allows stdin(0), stdout(1), stderr(2), signals and non-exec heap only.
-// Denies filesystem paths, exec, clone/fork, sockets, ioctls and PROT_EXEC.
+// Allows stdin(0) via read/readv (musl fread uses readv), stdout(1), stderr(2),
+// signals and non-exec heap only. Denies paths, exec, clone/fork, sockets, ioctls, PROT_EXEC.
 int restrict_elf_cli(void) {
     static const struct sock_filter filter[] = {
-        BEGIN, ONLY(read, 0), ALLOW_FD12(write), ALLOW_FD12(writev), ALLOW_FD_LE2(fstat),
+        BEGIN, ONLY(read, 0), ONLY(readv, 0), ALLOW_FD12(write), ALLOW_FD12(writev), ALLOW_FD_LE2(fstat),
         ACCEPT(close), ACCEPT(lseek), ACCEPT(exit), ACCEPT(exit_group),
         ACCEPT(clock_gettime), ACCEPT(setitimer), ACCEPT(nanosleep), ACCEPT(clock_nanosleep),
         ACCEPT(rt_sigaction), ACCEPT(rt_sigprocmask), ACCEPT(rt_sigreturn),
@@ -176,7 +176,8 @@ int restrict_elf_cli(void) {
     if (INSTALL(filter)) return -EPERM;
     if (check_transport() || sys(openat, AT_FDCWD, ".", O_RDONLY, 0) != -EPERM ||
         sys(execve, "", 0, 0, 0) != -EPERM || sys(getppid, 0, 0, 0, 0) != -EPERM ||
-        sys(read, 3, 0, 0, 0) != -EPERM || sys(read, 4, 0, 0, 0) != -EPERM ||
+        sys(read, 3, 0, 0, 0) != -EPERM || sys(readv, 3, 0, 0, 0) != -EPERM ||
+        sys(read, 4, 0, 0, 0) != -EPERM ||
         sys(prlimit64, 0, COMPAT_RLIMIT_AS, 0, 0) != -EPERM ||
         sys6(mmap, 0, 0, PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0) != -EPERM) return -EPERM;
     return 0;

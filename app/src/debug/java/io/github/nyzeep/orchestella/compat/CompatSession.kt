@@ -214,7 +214,14 @@ class CompatSession(context: Context) : Closeable {
                     deny.exitCode != 0
                 }
                 val ok = ldCheck.exitCode == 0 && run.exitCode == 0 &&
-                    run.data.contentEquals(expected) && deniedOk
+                    run.data.contentEquals(expected) && deniedOk &&
+                    if (cli == UpstreamCliApp.MINIGZIP) {
+                        val enc = runCliTool(install.loader, cli.manifestId, emptyList(), expected)
+                        val dec = if (enc.exitCode == 0 && enc.data.size >= 2 &&
+                            enc.data[0] == 0x1f.toByte() && enc.data[1] == 0x8b.toByte()
+                        ) runCliTool(install.loader, cli.manifestId, listOf("-d"), enc.data) else null
+                        dec != null && dec.exitCode == 0 && dec.data.contentEquals(expected)
+                    } else true
                 if (!ok) failed = true
                 val status = when {
                     ldCheck.exitCode != 0 -> "加载器自检失败(${ldCheck.exitCode})"
