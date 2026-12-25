@@ -4,6 +4,8 @@ package io.github.nyzeep.orchestella.compat
 import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -35,6 +37,141 @@ class CompatLinuxAppsTest {
         editor.feed(byteArrayOf(9))
         assertEquals("csvsql ", editor.text)
         assertEquals(setOf(LinuxApp.QUERY, LinuxApp.CSVSQL), LinuxApp.entries.filter { it.needsQuery }.toSet())
+    }
+
+    @Test fun manifestAndUpstreamCliParsingEnforceTrustAndOverwriteBoundaries() {
+        assertEquals("orchestella.compat.manifest/v1", CompatAppManifest.SCHEMA)
+        assertEquals("bundled-immutable", CompatAppManifest.LIFECYCLE)
+        assertTrue(CompatAppManifest.formatManifest().contains("动态下载执行: 已禁用"))
+        assertTrue(CompatAppManifest.formatInfo("lua54").contains("unmodified-upstream"))
+        assertTrue(CompatAppManifest.formatInfo("minigzip").contains("zlibio"))
+        assertTrue(CompatAppManifest.sampleProjectGuide().contains("minigzip"))
+
+        val home = CompatFiles.HOME
+        val lua = requireNotNull(UpstreamCliRequest.parse("lua54 -e 'print(1|2)' < in.lua > out.txt", "$home/p"))
+        assertEquals(1, lua.stages.size)
+        assertEquals("$home/p/in.lua", lua.input)
+        assertEquals("$home/p/out.txt", lua.output)
+        assertEquals(listOf("-e", "print(1|2)"), (lua.stages[0] as RequestStage.Cli).args)
+
+        val pipe = requireNotNull(UpstreamCliRequest.parse("minigzip < a.txt | minigzip -d | sha3sum > a.sum", home))
+        assertEquals(3, pipe.stages.size)
+        assertTrue(pipe.stages[0] is RequestStage.Cli)
+        assertTrue(pipe.stages[1] is RequestStage.Cli)
+        assertEquals(LinuxApp.SHA3SUM, (pipe.stages[2] as RequestStage.Framed).app)
+
+        for (bad in listOf(
+            "minigzip < a.txt",
+            "minigzip < a.txt >> b.gz",
+            "lua54 -e 'print(1)' >> out.txt",
+            "lua54 -e 'print(1)' < /etc/passwd",
+            "lua54 -e 'print(1)' > ../escape",
+            "lua54 -e 'print(1)' ; id",
+            "lua54 -e 'print(1)' | sh",
+            "lua54 -e 'print(1)' | query 'select ?1'",
+            "./evil",
+            "$home/evil",
+            "minigzip < a.txt > a.txt",
+        )) {
+            assertNull(bad, UpstreamCliRequest.parse(bad, home))
+        }
+    }
+
+    @Test fun syntheticElfChecksRejectBadInterpRpathTextrelAlignmentAndNeededTraversal() {
+        fun buildElf(
+            soname: String = "liborchestella_wlclient.so",
+            interp: String? = "/lib/ld-musl-aarch64.so.1",
+            needed: List<String> = listOf("libc.so"),
+            rpath: String? = null,
+            textrel: Boolean = false,
+            align: Long = 16384L,
+            osAbi: Byte = 0,
+            entry: Long = 0x1000L,
+        ): ByteArray {
+            val str = java.io.ByteArrayOutputStream()
+            str.write(0)
+            fun addStr(s: String): Long {
+                val off = str.size().toLong()
+                str.write(s.toByteArray(Charsets.US_ASCII))
+                str.write(0)
+                return off
+            }
+            val soOff = addStr(soname)
+            val neededOffs = needed.map(::addStr)
+            val rpathOff = rpath?.let(::addStr)
+            val strBytes = str.toByteArray()
+            val dynBuf = ByteBuffer.allocate(16 * 12).order(ByteOrder.LITTLE_ENDIAN)
+            dynBuf.putLong(14).putLong(soOff)
+            for (o in neededOffs) dynBuf.putLong(1).putLong(o)
+            if (rpathOff != null) dynBuf.putLong(29).putLong(rpathOff)
+            if (textrel) dynBuf.putLong(22).putLong(0)
+            dynBuf.putLong(5).putLong(0x2000L)
+            dynBuf.putLong(10).putLong(strBytes.size.toLong())
+            dynBuf.putLong(0).putLong(0)
+            val dynBytes = dynBuf.array()
+            val interpBytes = interp?.let { (it + "\u0000").toByteArray(Charsets.US_ASCII) }
+            val phCount = 2 + if (interpBytes != null) 1 else 0
+            val out = ByteArray(0x3000)
+            val buf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+            buf.putInt(0x464c457f).put(2).put(1).put(1).put(osAbi)
+            buf.putShort(16, 3).putShort(18, 183).putInt(20, 1).putLong(24, entry)
+            buf.putLong(32, 64L).putShort(52, 64).putShort(54, 56).putShort(56, phCount.toShort())
+            // PT_LOAD covering [0x0000, 0x3000)
+            buf.position(64)
+            buf.putInt(1).putInt(5).putLong(0).putLong(0).putLong(0).putLong(0x3000).putLong(0x3000).putLong(align)
+            // PT_DYNAMIC at 0x1800
+            buf.putInt(2).putInt(4).putLong(0x1800).putLong(0x1800).putLong(0x1800).putLong(dynBytes.size.toLong()).putLong(dynBytes.size.toLong()).putLong(8)
+            if (interpBytes != null) {
+                buf.putInt(3).putInt(4).putLong(0x1900).putLong(0x1900).putLong(0x1900).putLong(interpBytes.size.toLong()).putLong(interpBytes.size.toLong()).putLong(1)
+                System.arraycopy(interpBytes, 0, out, 0x1900, interpBytes.size)
+            }
+            System.arraycopy(dynBytes, 0, out, 0x1800, dynBytes.size)
+            System.arraycopy(strBytes, 0, out, 0x2000, strBytes.size)
+            return out
+        }
+
+        val dir = Files.createTempDirectory("compat-elf-policy").toFile()
+        try {
+            val musl = File(dir, "liborchestella_musl.so")
+            val wl = File(dir, "liborchestella_wlclient.so")
+            musl.writeBytes(buildElf(soname = "libc.so", interp = null, needed = emptyList()))
+            wl.writeBytes(buildElf())
+            assertTrue(musl.setExecutable(true))
+            assertTrue(wl.setExecutable(true))
+            // On Linux, also enforce read-only check; on Windows skip directory permission check.
+            assumeTrue(System.getProperty("os.name") == "Linux")
+            musl.setWritable(false, false)
+            wl.setWritable(false, false)
+            dir.setWritable(false, false)
+            assumeTrue(!dir.canWrite())
+
+            val ok = CompatLinuxImages.inspectEntry(dir, "wlclient")
+            assertEquals("/lib/ld-musl-aarch64.so.1", ok.ptInterp)
+            assertEquals("origin-only", ok.rpathPolicy)
+            assertEquals(16384L, ok.minPageAlign)
+
+            fun rewriteWl(bytes: ByteArray): String {
+                dir.setWritable(true); wl.setWritable(true)
+                wl.writeBytes(bytes)
+                wl.setExecutable(true); wl.setWritable(false, false); dir.setWritable(false, false)
+                return assertThrows(IOException::class.java) { CompatLinuxImages.inspectEntry(dir, "wlclient") }.message ?: ""
+            }
+            assertTrue(rewriteWl(buildElf(interp = "/system/bin/linker64")).contains("PT_INTERP"))
+            assertTrue(rewriteWl(buildElf(rpath = "/tmp")).contains("RPATH"))
+            assertTrue(rewriteWl(buildElf(rpath = "\$ORIGIN/../evil")).contains("RPATH"))
+            assertTrue(rewriteWl(buildElf(textrel = true)).contains("TEXTREL"))
+            assertTrue(rewriteWl(buildElf(align = 4096L)).contains("16384"))
+            assertTrue(rewriteWl(buildElf(needed = listOf("../evil.so"))).contains("非法路径"))
+            assertTrue(rewriteWl(buildElf(osAbi = 9)).contains("OSABI"))
+            // Literal $ORIGIN is allowed for wl-client-v1 / elf-cli-v1.
+            dir.setWritable(true); wl.setWritable(true)
+            wl.writeBytes(buildElf(rpath = "\$ORIGIN"))
+            wl.setExecutable(true); wl.setWritable(false, false); dir.setWritable(false, false)
+            assertEquals("origin-only", CompatLinuxImages.inspectEntry(dir, "wlclient").rpathPolicy)
+        } finally {
+            dir.setWritable(true)
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun binaryFramesHaveNoCommandSyntaxAndDistinguishAnEmptyFileFromARead() {
