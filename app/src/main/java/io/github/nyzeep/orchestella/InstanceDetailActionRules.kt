@@ -24,7 +24,7 @@ internal object InstanceDetailActionRules {
 
     fun requestShutdown(session: ExecutionSession) {
         val client = session.bridgeClient() ?: throw IOException("运行会话没有控制连接")
-        if (!client.isReady) throw IOException("控制连接尚未完成认证")
+        if (!client.isControlAuthenticated) throw IOException("控制连接尚未完成认证")
         if (!client.power(BridgeControl.PowerAction.POWEROFF).accepted()) {
             throw IOException("Linux 未接受关机请求")
         }

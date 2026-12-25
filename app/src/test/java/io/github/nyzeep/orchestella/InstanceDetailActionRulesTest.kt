@@ -134,6 +134,108 @@ class InstanceDetailActionRulesTest {
         assertFalse(unauthenticated.terminated)
     }
 
+    @Test fun shutdownSerializesBehindInFlightReauthenticatingCommand() {
+        val hostIn = java.io.PipedInputStream(8192)
+        val guestOut = java.io.PipedOutputStream(hostIn)
+        val guestIn = java.io.PipedInputStream(8192)
+        val hostOut = java.io.PipedOutputStream(guestIn)
+        val requests = java.io.BufferedReader(java.io.InputStreamReader(guestIn, Charsets.US_ASCII))
+        val client = BridgeClient(hostIn, hostOut)
+        client.startResponsePump({ null }, 1500L)
+        val token = "0".repeat(64)
+        val reauthEntered = java.util.concurrent.CountDownLatch(1)
+        val releaseReauth = java.util.concurrent.CountDownLatch(1)
+        val done = java.util.concurrent.CountDownLatch(2)
+        val guestError = java.util.concurrent.atomic.AtomicReference<Throwable>()
+        val guest = kotlin.concurrent.thread(isDaemon = true) {
+            try {
+                assertEquals("ORCHESTELLA/HELLO 1 1 $token", requests.readLine())
+                guestOut.write("ORCHESTELLA/READY 1\n".toByteArray(Charsets.US_ASCII))
+                guestOut.flush()
+
+                assertEquals("ORCHESTELLA/HELLO 1 1 $token", requests.readLine())
+                reauthEntered.countDown()
+                assertTrue(releaseReauth.await(3, java.util.concurrent.TimeUnit.SECONDS))
+                guestOut.write("ORCHESTELLA/READY 1\n".toByteArray(Charsets.US_ASCII))
+                guestOut.flush()
+                assertEquals("ORCHESTELLA/PING", requests.readLine())
+                guestOut.write("ORCHESTELLA/PONG 1\n".toByteArray(Charsets.US_ASCII))
+                guestOut.flush()
+                assertEquals("ORCHESTELLA/PING", requests.readLine())
+                guestOut.write("ORCHESTELLA/PONG 1\n".toByteArray(Charsets.US_ASCII))
+                guestOut.flush()
+
+                assertEquals("ORCHESTELLA/HELLO 1 1 $token", requests.readLine())
+                guestOut.write("ORCHESTELLA/READY 1\n".toByteArray(Charsets.US_ASCII))
+                guestOut.flush()
+                assertEquals("ORCHESTELLA/PING", requests.readLine())
+                guestOut.write("ORCHESTELLA/PONG 1\n".toByteArray(Charsets.US_ASCII))
+                guestOut.flush()
+                assertEquals("ORCHESTELLA/POWER poweroff", requests.readLine())
+                guestOut.write("ORCHESTELLA/OK power\n".toByteArray(Charsets.US_ASCII))
+                guestOut.flush()
+            } catch (t: Throwable) {
+                guestError.set(t)
+            }
+        }
+        try {
+            assertTrue(client.handshake(token).accepted())
+            val session = object : ExecutionSession {
+                override fun bridgeClient(): BridgeClient = client
+                override fun controlInput(): OutputStream = throw AssertionError()
+                override fun controlOutput(): InputStream = throw AssertionError()
+                override fun terminalInput(): OutputStream = throw AssertionError()
+                override fun terminalOutput(): InputStream = throw AssertionError()
+                override fun waitFor(): Int = throw AssertionError()
+                override fun close() = throw AssertionError()
+            }
+            val pingErr = java.util.concurrent.atomic.AtomicReference<Throwable>()
+            val pingThread = kotlin.concurrent.thread(isDaemon = true) {
+                try {
+                    assertTrue(client.ping().accepted())
+                } catch (t: Throwable) {
+                    pingErr.set(t)
+                } finally {
+                    done.countDown()
+                    done.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            assertTrue(reauthEntered.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertFalse(client.isReady)
+            assertTrue(client.isControlAuthenticated)
+
+            val shutdownErr = java.util.concurrent.atomic.AtomicReference<Throwable>()
+            val shutdownThread = kotlin.concurrent.thread(isDaemon = true) {
+                try {
+                    InstanceDetailActionRules.requestShutdown(session)
+                } catch (t: Throwable) {
+                    shutdownErr.set(t)
+                } finally {
+                    done.countDown()
+                    done.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2)
+            while (shutdownThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.sleep(5)
+            }
+            releaseReauth.countDown()
+            assertTrue(done.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            pingThread.join(2000)
+            shutdownThread.join(2000)
+            guest.join(2000)
+            assertNull(guestError.get())
+            assertNull(pingErr.get())
+            assertNull(shutdownErr.get())
+        } finally {
+            releaseReauth.countDown()
+            hostOut.close()
+            guestOut.close()
+            hostIn.close()
+            guestIn.close()
+        }
+    }
+
     @Test fun crashedAndInterruptedInstancesCanPowerOnAndResetSafelyWhenConfirmedStopped() {
         val storeDir = temporaryFolder.newFolder("dw09_instances").toPath()
         val store = InstanceLifecycle.FileStore(storeDir)

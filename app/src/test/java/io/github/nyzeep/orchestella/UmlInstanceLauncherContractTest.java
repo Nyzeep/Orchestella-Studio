@@ -199,22 +199,49 @@ public final class UmlInstanceLauncherContractTest {
         AtomicInteger bridgeResizeCols = new AtomicInteger();
         AtomicInteger bridgeResizeRows = new AtomicInteger();
         AtomicBoolean powerOffCalled = new AtomicBoolean(false);
+        CountDownLatch powerReplyConsumed = new CountDownLatch(1);
+        handle1.setOnHostControlReadAfterPowerOk(powerReplyConsumed::countDown);
+        OutputStream guestControlOut = new java.io.FilterOutputStream(handle1.guestControlOut()) {
+            private final StringBuilder outLine = new StringBuilder();
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                out.write(b, off, len);
+                String chunk = new String(b, off, len, StandardCharsets.US_ASCII);
+                outLine.append(chunk);
+                if (outLine.indexOf("ORCHESTELLA/OK power\n") >= 0 && powerOffCalled.get()) {
+                    outLine.setLength(0);
+                    out.flush();
+                    // Wait until BridgeClient's reader consumes OK power and loops to next read()
+                    // so coordinator exit-watcher does not close the pipe before OK power is delivered.
+                    try {
+                        powerReplyConsumed.await(3, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    handle1.alive.set(false);
+                    exitGate.countDown();
+                } else if (outLine.length() > 256) {
+                    outLine.delete(0, outLine.length() - 128);
+                }
+            }
+        };
         Thread guestBridgeThread = new Thread(() -> {
             try {
                 UmlBridgeAdapter adapter = new UmlBridgeAdapter(
                         handle1.guestControlIn(),
-                        handle1.guestControlOut(),
+                        guestControlOut,
                         alpine.bridgeToken(),
                         (cols, rows) -> {
                             bridgeResizeCols.set(cols);
                             bridgeResizeRows.set(rows);
-                            bridgeResized.countDown();
+                            if (cols == 120 && rows == 40) {
+                                bridgeResized.countDown();
+                            }
                             return true;
                         },
                         action -> {
                             if (action == BridgeControl.PowerAction.POWEROFF) {
                                 powerOffCalled.set(true);
-                                exitGate.countDown();
                             }
                             return true;
                         });
@@ -250,6 +277,8 @@ public final class UmlInstanceLauncherContractTest {
                 PersistentTerminalSessionPool.getInstance().getHolder(alpine.id());
         assertNotNull("session holder must be published in terminal pool", holder);
         CountDownLatch readyLatch = new CountDownLatch(1);
+        CountDownLatch initialPongLatch = new CountDownLatch(1);
+        CountDownLatch initialResizeLatch = new CountDownLatch(1);
         AtomicReference<Throwable> bridgeServeError = new AtomicReference<>();
         Thread hostBridgeThread = new Thread(() -> {
             try {
@@ -257,8 +286,8 @@ public final class UmlInstanceLauncherContractTest {
                         session, alpine.bridgeToken(), 80, 24,
                         new BridgeConnector.Events() {
                             @Override public void onReady() { readyLatch.countDown(); }
-                            @Override public void onPong() {}
-                            @Override public void onResize(int columns, int rows) {}
+                            @Override public void onPong() { initialPongLatch.countDown(); }
+                            @Override public void onResize(int columns, int rows) { initialResizeLatch.countDown(); }
                         }, null, null, null);
             } catch (Throwable failure) {
                 if (readyLatch.getCount() > 0) {
@@ -269,6 +298,9 @@ public final class UmlInstanceLauncherContractTest {
         hostBridgeThread.setDaemon(true);
         hostBridgeThread.start();
         assertTrue("Bridge handshake must succeed", readyLatch.await(5, TimeUnit.SECONDS));
+        assertTrue("Bridge initial ping must succeed", initialPongLatch.await(5, TimeUnit.SECONDS));
+        assertTrue("Bridge initial 80x24 resize must settle before 120x40 check",
+                initialResizeLatch.await(5, TimeUnit.SECONDS));
         assertNull(bridgeServeError.get());
         assertTrue(session.readinessTracker().snapshot().bridgeReady());
 
@@ -297,6 +329,15 @@ public final class UmlInstanceLauncherContractTest {
         // Trigger clean guest shutdown and confirm coordinator releases root + ephemeral dir.
         session.terminate();
         assertTrue(powerOffCalled.get());
+        UmlInstanceLauncher.Session.ShutdownEvidence shutdownEvidence = session.lastShutdownEvidence();
+        assertNotNull("terminate must record structured shutdown evidence", shutdownEvidence);
+        assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.ACCEPTED,
+                shutdownEvidence.guestPoweroffOutcome());
+        assertTrue("clean guest poweroff must exit before host fallback destroy()",
+                shutdownEvidence.guestExitedBeforeHostStop());
+        assertFalse("clean guest poweroff must not require host fallback kill",
+                shutdownEvidence.hostFallbackStopUsed());
+        assertTrue("shutdown must release root reservation", shutdownEvidence.rootReleased());
         assertTrue("Coordinator launch thread must finish after guest exit",
                 launchDone.await(5, TimeUnit.SECONDS));
         assertNull(coordinatorFailure.get());
@@ -329,6 +370,609 @@ public final class UmlInstanceLauncherContractTest {
                         && ExecutionSessionRegistry.get(alpine.id()) == null
                         && !InstanceLaunchGuard.isInFlight(alpine.id()),
                 5_000, "second coordinator launch did not finish transitioning to STOPPED and release root");
+    }
+
+    @Test(timeout = 15_000)
+    public void terminateWhileBridgeReauthenticatingStillSendsGuestPoweroff() throws Exception {
+        Path root = tmp.newFolder("reauth-terminate").toPath();
+        File filesDir = root.resolve("files").toFile();
+        File nativeDir = root.resolve("native").toFile();
+        assertTrue(filesDir.mkdirs());
+        assertTrue(nativeDir.mkdirs());
+        Path runtimeDir = root.resolve("runtime");
+        Path rootVol = root.resolve("qa-uml.raw");
+        Files.createFile(rootVol);
+        String id = UUID.randomUUID().toString();
+        cleanupInstanceIds.add(id);
+
+        byte[] tarGz = buildMinimalAlpineTarGz();
+        UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+        CountDownLatch exitGate = new CountDownLatch(1);
+        FakeUmlProcessHandle handle = new FakeUmlProcessHandle(4199L, exitGate, 0);
+        UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                nativeDir, filesDir, (spec, cols, rows) -> handle, registry,
+                () -> new ByteArrayInputStream(tarGz), System::nanoTime,
+                200L, 200L, 200L);
+
+        InstanceStrategyLauncher.LaunchParameters params = new InstanceStrategyLauncher.LaunchParameters(
+                id, TOKEN, "alpine-minirootfs.tar.gz", rootVol.toString(),
+                runtimeDir.toString(), root.toString(),
+                "orchestellaqa", VmHardwareConfig.defaultConfig());
+        UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) launcher.launch(params);
+
+        CountDownLatch enteredSecondHello = new CountDownLatch(1);
+        CountDownLatch releaseSecondHello = new CountDownLatch(1);
+        AtomicInteger helloCount = new AtomicInteger();
+        AtomicBoolean powerOffCalled = new AtomicBoolean(false);
+        InputStream gatedControlIn = new java.io.FilterInputStream(handle.guestControlIn()) {
+            private final StringBuilder line = new StringBuilder();
+            @Override
+            public int read() throws IOException {
+                int b = super.read();
+                if (b >= 0) {
+                    line.append((char) b);
+                    if (b == '\n') {
+                        String text = line.toString();
+                        line.setLength(0);
+                        if (text.startsWith("ORCHESTELLA/HELLO ") && helloCount.incrementAndGet() == 2) {
+                            enteredSecondHello.countDown();
+                            try {
+                                releaseSecondHello.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    }
+                }
+                return b;
+            }
+        };
+
+        Thread guestBridge = new Thread(() -> {
+            try {
+                new UmlBridgeAdapter(
+                        gatedControlIn,
+                        handle.guestControlOut(),
+                        TOKEN,
+                        (cols, rows) -> true,
+                        action -> {
+                            if (action == BridgeControl.PowerAction.POWEROFF) {
+                                powerOffCalled.set(true);
+                                handle.alive.set(false);
+                                exitGate.countDown();
+                            }
+                            return true;
+                        }).serve();
+            } catch (IOException ignored) {
+            }
+        }, "guest-bridge-reauth-race");
+        guestBridge.setDaemon(true);
+        guestBridge.start();
+
+        BridgeClient client = session.bridgeClient();
+        client.startResponsePump(line -> "ORCHESTELLA/ERROR unsupported-command\n", 1500L, 1500L, 100L);
+        assertTrue(client.handshake(TOKEN).accepted());
+
+        AtomicReference<Throwable> resizeError = new AtomicReference<>();
+        CountDownLatch resizeDone = new CountDownLatch(1);
+        Thread concurrentResize = new Thread(() -> {
+            try {
+                assertTrue(client.resize(80, 24).accepted());
+            } catch (Throwable failure) {
+                resizeError.set(failure);
+            } finally {
+                resizeDone.countDown();
+                try {
+                    // Keep PipedOutputStream writer thread alive until shutdown completes.
+                    exitGate.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }, "concurrent-bridge-resize");
+        concurrentResize.setDaemon(true);
+        concurrentResize.start();
+
+        assertTrue("concurrent resize must enter reauthenticate()",
+                enteredSecondHello.await(3, TimeUnit.SECONDS));
+        assertEquals("reauthenticating", client.readinessState());
+        assertFalse("isReady() is transiently false while reauthenticating", client.isReady());
+
+        AtomicReference<Throwable> terminateError = new AtomicReference<>();
+        CountDownLatch terminateDone = new CountDownLatch(1);
+        Thread terminateThread = new Thread(() -> {
+            try {
+                session.terminate();
+            } catch (Throwable failure) {
+                terminateError.set(failure);
+            } finally {
+                terminateDone.countDown();
+            }
+        }, "concurrent-terminate");
+        terminateThread.start();
+
+        awaitCondition(
+                () -> terminateThread.getState() == Thread.State.BLOCKED || !terminateThread.isAlive(),
+                3_000,
+                "terminate thread neither blocked on BridgeClient nor exited");
+        releaseSecondHello.countDown();
+
+        assertTrue("terminate must complete", terminateDone.await(5, TimeUnit.SECONDS));
+        assertNull("terminate must not throw", terminateError.get());
+        assertTrue("concurrent resize must finish cleanly", resizeDone.await(5, TimeUnit.SECONDS));
+        assertNull("concurrent resize must succeed before poweroff", resizeError.get());
+        assertTrue("guest POWEROFF must be invoked even when terminate races reauthenticate()",
+                powerOffCalled.get());
+        assertFalse("root reservation must be released after terminate()", registry.isReserved(rootVol));
+        UmlInstanceLauncher.Session.ShutdownEvidence evidence = session.lastShutdownEvidence();
+        assertNotNull(evidence);
+        assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.ACCEPTED,
+                evidence.guestPoweroffOutcome());
+        assertTrue(evidence.guestExitedBeforeHostStop());
+        assertFalse(evidence.hostFallbackStopUsed());
+        assertTrue(evidence.rootReleased());
+        ExecutionSessionRegistry.unregister(id);
+    }
+
+    @Test(timeout = 15_000)
+    public void terminateHandlesLatePoweroffResponseWithinAndBeyondTimeout() throws Exception {
+        byte[] tarGz = buildMinimalAlpineTarGz();
+
+        // 1. Late OK power reply arriving within responseTimeoutMs -> clean guest poweroff, no host fallback.
+        {
+            Path root = tmp.newFolder("late-power-within").toPath();
+            File filesDir = root.resolve("files").toFile();
+            File nativeDir = root.resolve("native").toFile();
+            assertTrue(filesDir.mkdirs());
+            assertTrue(nativeDir.mkdirs());
+            Path rootVol = root.resolve("qa-uml.raw");
+            Files.createFile(rootVol);
+            String id = UUID.randomUUID().toString();
+            cleanupInstanceIds.add(id);
+
+            UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+            CountDownLatch exitGate = new CountDownLatch(1);
+            FakeUmlProcessHandle handle = new FakeUmlProcessHandle(4211L, exitGate, 0);
+            UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                    nativeDir, filesDir, (spec, cols, rows) -> handle, registry,
+                    () -> new ByteArrayInputStream(tarGz), System::nanoTime,
+                    200L, 200L, 200L);
+            UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) launcher.launch(
+                    new InstanceStrategyLauncher.LaunchParameters(
+                            id, TOKEN, "alpine-minirootfs.tar.gz", rootVol.toString(),
+                            root.resolve("runtime").toString(), root.toString(),
+                            "orchestellaqa", VmHardwareConfig.defaultConfig()));
+
+            CountDownLatch powerReceived = new CountDownLatch(1);
+            CountDownLatch allowPowerReply = new CountDownLatch(1);
+            AtomicBoolean powerOffCalled = new AtomicBoolean(false);
+            OutputStream delayedGuestOut = new java.io.FilterOutputStream(handle.guestControlOut()) {
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    String s = new String(b, off, len, StandardCharsets.US_ASCII);
+                    if (s.contains("ORCHESTELLA/OK power")) {
+                        try {
+                            allowPowerReply.await(3, TimeUnit.SECONDS);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                        out.write(b, off, len);
+                        out.flush();
+                        handle.alive.set(false);
+                        exitGate.countDown();
+                        return;
+                    }
+                    out.write(b, off, len);
+                }
+            };
+            Thread guest = new Thread(() -> {
+                try {
+                    new UmlBridgeAdapter(
+                            handle.guestControlIn(), delayedGuestOut, TOKEN,
+                            (c, r) -> true,
+                            action -> {
+                                if (action == BridgeControl.PowerAction.POWEROFF) {
+                                    powerOffCalled.set(true);
+                                    powerReceived.countDown();
+                                }
+                                return true;
+                            }).serve();
+                } catch (IOException ignored) {
+                }
+            }, "guest-bridge-late-ok");
+            guest.setDaemon(true);
+            guest.start();
+
+            BridgeClient client = session.bridgeClient();
+            client.startResponsePump(line -> "ORCHESTELLA/ERROR unsupported-command\n", 1500L, 1500L, 100L);
+            assertTrue(client.handshake(TOKEN).accepted());
+
+            AtomicReference<Throwable> err = new AtomicReference<>();
+            CountDownLatch done = new CountDownLatch(1);
+            Thread term = new Thread(() -> {
+                try { session.terminate(); } catch (Throwable t) { err.set(t); } finally { done.countDown(); }
+            }, "term-late-within");
+            term.start();
+            assertTrue("guest must receive POWEROFF before reply is released",
+                    powerReceived.await(3, TimeUnit.SECONDS));
+            assertEquals("terminate must wait for delayed OK power", 1, done.getCount());
+            allowPowerReply.countDown();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertNull(err.get());
+            assertTrue(powerOffCalled.get());
+            UmlInstanceLauncher.Session.ShutdownEvidence ev = session.lastShutdownEvidence();
+            assertNotNull(ev);
+            assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.ACCEPTED, ev.guestPoweroffOutcome());
+            assertTrue(ev.guestExitedBeforeHostStop());
+            assertFalse(ev.hostFallbackStopUsed());
+            assertTrue(ev.rootReleased());
+            assertFalse(registry.isReserved(rootVol));
+            ExecutionSessionRegistry.unregister(id);
+        }
+
+        // 2. Reply withheld beyond responseTimeoutMs -> TRANSPORT_FAILED + host fallback stops and releases root.
+        {
+            Path root = tmp.newFolder("late-power-timeout").toPath();
+            File filesDir = root.resolve("files").toFile();
+            File nativeDir = root.resolve("native").toFile();
+            assertTrue(filesDir.mkdirs());
+            assertTrue(nativeDir.mkdirs());
+            Path rootVol = root.resolve("qa-uml.raw");
+            Files.createFile(rootVol);
+            String id = UUID.randomUUID().toString();
+            cleanupInstanceIds.add(id);
+
+            UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+            CountDownLatch exitGate = new CountDownLatch(1);
+            FakeUmlProcessHandle handle = new FakeUmlProcessHandle(4212L, exitGate, 0);
+            UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                    nativeDir, filesDir, (spec, cols, rows) -> handle, registry,
+                    () -> new ByteArrayInputStream(tarGz), System::nanoTime,
+                    200L, 200L, 500L);
+            UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) launcher.launch(
+                    new InstanceStrategyLauncher.LaunchParameters(
+                            id, TOKEN, "alpine-minirootfs.tar.gz", rootVol.toString(),
+                            root.resolve("runtime").toString(), root.toString(),
+                            "orchestellaqa", VmHardwareConfig.defaultConfig()));
+
+            CountDownLatch powerReceived = new CountDownLatch(1);
+            CountDownLatch withholdReply = new CountDownLatch(1);
+            Thread guest = new Thread(() -> {
+                try {
+                    new UmlBridgeAdapter(
+                            handle.guestControlIn(),
+                            new java.io.FilterOutputStream(handle.guestControlOut()) {
+                                @Override
+                                public void write(byte[] b, int off, int len) throws IOException {
+                                    String s = new String(b, off, len, StandardCharsets.US_ASCII);
+                                    if (s.contains("ORCHESTELLA/OK power")) {
+                                        try { withholdReply.await(5, TimeUnit.SECONDS); }
+                                        catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                                    }
+                                    out.write(b, off, len);
+                                }
+                            },
+                            TOKEN,
+                            (c, r) -> true,
+                            action -> {
+                                if (action == BridgeControl.PowerAction.POWEROFF) {
+                                    powerReceived.countDown();
+                                }
+                                return true;
+                            }).serve();
+                } catch (IOException ignored) {
+                }
+            }, "guest-bridge-timeout");
+            guest.setDaemon(true);
+            guest.start();
+
+            BridgeClient client = session.bridgeClient();
+            client.startResponsePump(line -> "ORCHESTELLA/ERROR unsupported-command\n", 150L, 1000L, 50L);
+            assertTrue(client.handshake(TOKEN).accepted());
+
+            session.terminate();
+            withholdReply.countDown();
+            assertTrue("guest received POWEROFF before timeout fallback",
+                    powerReceived.await(1, TimeUnit.SECONDS));
+            UmlInstanceLauncher.Session.ShutdownEvidence ev = session.lastShutdownEvidence();
+            assertNotNull(ev);
+            assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.TRANSPORT_FAILED,
+                    ev.guestPoweroffOutcome());
+            assertNotNull(ev.failureDetail());
+            assertFalse("timed-out guest was stopped via host fallback, never masqueraded as clean poweroff",
+                    ev.guestExitedBeforeHostStop());
+            assertTrue(ev.hostFallbackStopUsed());
+            assertTrue(ev.rootReleased());
+            assertFalse(registry.isReserved(rootVol));
+            ExecutionSessionRegistry.unregister(id);
+        }
+    }
+
+    @Test(timeout = 15_000)
+    public void terminateFallsBackCleanlyWhenBridgeDisconnectedBeforeOrDuringPoweroff() throws Exception {
+        byte[] tarGz = buildMinimalAlpineTarGz();
+
+        // 1. Disconnected before terminate() -> SKIPPED_NOT_AUTHENTICATED, host fallback releases root.
+        {
+            Path root = tmp.newFolder("bridge-disc-before").toPath();
+            File filesDir = root.resolve("files").toFile();
+            File nativeDir = root.resolve("native").toFile();
+            assertTrue(filesDir.mkdirs());
+            assertTrue(nativeDir.mkdirs());
+            Path rootVol = root.resolve("qa-uml.raw");
+            Files.createFile(rootVol);
+            String id = UUID.randomUUID().toString();
+            cleanupInstanceIds.add(id);
+
+            UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+            FakeUmlProcessHandle handle = new FakeUmlProcessHandle(4221L, new CountDownLatch(1), 0);
+            UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                    nativeDir, filesDir, (spec, cols, rows) -> handle, registry,
+                    () -> new ByteArrayInputStream(tarGz), System::nanoTime,
+                    150L, 150L, 150L);
+            UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) launcher.launch(
+                    new InstanceStrategyLauncher.LaunchParameters(
+                            id, TOKEN, "alpine-minirootfs.tar.gz", rootVol.toString(),
+                            root.resolve("runtime").toString(), root.toString(),
+                            "orchestellaqa", VmHardwareConfig.defaultConfig()));
+
+            Thread guest = new Thread(() -> {
+                try {
+                    new UmlBridgeAdapter(
+                            handle.guestControlIn(), handle.guestControlOut(), TOKEN,
+                            (c, r) -> true, a -> true).serve();
+                } catch (IOException ignored) {
+                }
+            }, "guest-bridge-disc-before");
+            guest.setDaemon(true);
+            guest.start();
+
+            BridgeClient client = session.bridgeClient();
+            client.startResponsePump(line -> "ORCHESTELLA/ERROR unsupported-command\n", 1000L, 1000L, 50L);
+            assertTrue(client.handshake(TOKEN).accepted());
+            handle.guestControlOut().close();
+            awaitCondition(() -> !client.isControlAuthenticated(), 3_000,
+                    "bridge disconnect was not observed before terminate()");
+
+            session.terminate();
+            UmlInstanceLauncher.Session.ShutdownEvidence ev = session.lastShutdownEvidence();
+            assertNotNull(ev);
+            assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.SKIPPED_NOT_AUTHENTICATED,
+                    ev.guestPoweroffOutcome());
+            assertTrue(ev.hostFallbackStopUsed());
+            assertTrue(ev.rootReleased());
+            assertFalse(registry.isReserved(rootVol));
+            ExecutionSessionRegistry.unregister(id);
+        }
+
+        // 2. Disconnected mid-POWEROFF -> TRANSPORT_FAILED, host fallback stops immediately without 8s stall.
+        {
+            Path root = tmp.newFolder("bridge-disc-during").toPath();
+            File filesDir = root.resolve("files").toFile();
+            File nativeDir = root.resolve("native").toFile();
+            assertTrue(filesDir.mkdirs());
+            assertTrue(nativeDir.mkdirs());
+            Path rootVol = root.resolve("qa-uml.raw");
+            Files.createFile(rootVol);
+            String id = UUID.randomUUID().toString();
+            cleanupInstanceIds.add(id);
+
+            UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+            FakeUmlProcessHandle handle = new FakeUmlProcessHandle(4222L, new CountDownLatch(1), 0);
+            UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                    nativeDir, filesDir, (spec, cols, rows) -> handle, registry,
+                    () -> new ByteArrayInputStream(tarGz), System::nanoTime,
+                    150L, 150L, 150L);
+            UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) launcher.launch(
+                    new InstanceStrategyLauncher.LaunchParameters(
+                            id, TOKEN, "alpine-minirootfs.tar.gz", rootVol.toString(),
+                            root.resolve("runtime").toString(), root.toString(),
+                            "orchestellaqa", VmHardwareConfig.defaultConfig()));
+
+            AtomicBoolean powerSeen = new AtomicBoolean(false);
+            Thread guest = new Thread(() -> {
+                try {
+                    new UmlBridgeAdapter(
+                            handle.guestControlIn(), handle.guestControlOut(), TOKEN,
+                            (c, r) -> true,
+                            action -> {
+                                if (action == BridgeControl.PowerAction.POWEROFF) {
+                                    powerSeen.set(true);
+                                    try { handle.guestControlOut().close(); } catch (IOException ignored) { }
+                                }
+                                return true;
+                            }).serve();
+                } catch (IOException ignored) {
+                }
+            }, "guest-bridge-disc-during");
+            guest.setDaemon(true);
+            guest.start();
+
+            BridgeClient client = session.bridgeClient();
+            client.startResponsePump(line -> "ORCHESTELLA/ERROR unsupported-command\n", 1000L, 1000L, 50L);
+            assertTrue(client.handshake(TOKEN).accepted());
+
+            long startNanos = System.nanoTime();
+            session.terminate();
+            long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+            assertTrue("mid-POWEROFF disconnect must not wait 8s systemd window (elapsedMs=" + elapsedMs + ")",
+                    elapsedMs < 3_000L);
+            assertTrue(powerSeen.get());
+            UmlInstanceLauncher.Session.ShutdownEvidence ev = session.lastShutdownEvidence();
+            assertNotNull(ev);
+            assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.TRANSPORT_FAILED,
+                    ev.guestPoweroffOutcome());
+            assertTrue(ev.hostFallbackStopUsed());
+            assertTrue(ev.rootReleased());
+            assertFalse(registry.isReserved(rootVol));
+            ExecutionSessionRegistry.unregister(id);
+        }
+    }
+
+    @Test(timeout = 15_000)
+    public void terminateWhenProcessAlreadyExitedSkipsPoweroffAndReleasesRoot() throws Exception {
+        Path root = tmp.newFolder("already-exited").toPath();
+        File filesDir = root.resolve("files").toFile();
+        File nativeDir = root.resolve("native").toFile();
+        assertTrue(filesDir.mkdirs());
+        assertTrue(nativeDir.mkdirs());
+        Path rootVol = root.resolve("qa-uml.raw");
+        Files.createFile(rootVol);
+        String id = UUID.randomUUID().toString();
+        cleanupInstanceIds.add(id);
+
+        byte[] tarGz = buildMinimalAlpineTarGz();
+        UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+        CountDownLatch exitGate = new CountDownLatch(1);
+        FakeUmlProcessHandle handle = new FakeUmlProcessHandle(4231L, exitGate, 0);
+        UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                nativeDir, filesDir, (spec, cols, rows) -> handle, registry,
+                () -> new ByteArrayInputStream(tarGz), System::nanoTime,
+                200L, 200L, 200L);
+        UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) launcher.launch(
+                new InstanceStrategyLauncher.LaunchParameters(
+                        id, TOKEN, "alpine-minirootfs.tar.gz", rootVol.toString(),
+                        root.resolve("runtime").toString(), root.toString(),
+                        "orchestellaqa", VmHardwareConfig.defaultConfig()));
+
+        AtomicBoolean powerOffCalled = new AtomicBoolean(false);
+        Thread guest = new Thread(() -> {
+            try {
+                new UmlBridgeAdapter(
+                        handle.guestControlIn(), handle.guestControlOut(), TOKEN,
+                        (c, r) -> true,
+                        action -> {
+                            powerOffCalled.set(true);
+                            return true;
+                        }).serve();
+            } catch (IOException ignored) {
+            }
+        }, "guest-bridge-already-exited");
+        guest.setDaemon(true);
+        guest.start();
+
+        BridgeClient client = session.bridgeClient();
+        client.startResponsePump(line -> "ORCHESTELLA/ERROR unsupported-command\n", 4000L, 4000L, 100L);
+        assertTrue(client.handshake(TOKEN).accepted());
+
+        // Process dies before terminate() while control pipe is still open.
+        handle.alive.set(false);
+        exitGate.countDown();
+
+        long startNanos = System.nanoTime();
+        session.terminate();
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        assertTrue("terminate() on exited process must not block on Bridge timeout (elapsedMs=" + elapsedMs + ")",
+                elapsedMs < 2_000L);
+        assertFalse("already-exited process must not receive POWEROFF", powerOffCalled.get());
+        UmlInstanceLauncher.Session.ShutdownEvidence ev = session.lastShutdownEvidence();
+        assertNotNull(ev);
+        assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.SKIPPED_ALREADY_EXITED,
+                ev.guestPoweroffOutcome());
+        assertTrue(ev.guestExitedBeforeHostStop());
+        assertFalse(ev.hostFallbackStopUsed());
+        assertEquals(StopResult.ALREADY_STOPPED, ev.stopResult());
+        assertTrue(ev.rootReleased());
+        assertFalse(registry.isReserved(rootVol));
+        ExecutionSessionRegistry.unregister(id);
+    }
+
+    @Test(timeout = 15_000)
+    public void terminateRepeatedConcurrentlyAndSequentiallySendsSinglePoweroffAndKeepsGracefulWindow()
+            throws Exception {
+        Path root = tmp.newFolder("repeat-terminate").toPath();
+        File filesDir = root.resolve("files").toFile();
+        File nativeDir = root.resolve("native").toFile();
+        assertTrue(filesDir.mkdirs());
+        assertTrue(nativeDir.mkdirs());
+        Path rootVol = root.resolve("qa-uml.raw");
+        Files.createFile(rootVol);
+        String id = UUID.randomUUID().toString();
+        cleanupInstanceIds.add(id);
+
+        byte[] tarGz = buildMinimalAlpineTarGz();
+        UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
+        CountDownLatch exitGate = new CountDownLatch(1);
+        FakeUmlProcessHandle handle = new FakeUmlProcessHandle(4241L, exitGate, 0);
+        UmlInstanceLauncher launcher = new UmlInstanceLauncher(
+                nativeDir, filesDir, (spec, cols, rows) -> handle, registry,
+                () -> new ByteArrayInputStream(tarGz), System::nanoTime,
+                200L, 200L, 200L);
+        UmlInstanceLauncher.Session session = (UmlInstanceLauncher.Session) launcher.launch(
+                new InstanceStrategyLauncher.LaunchParameters(
+                        id, TOKEN, "alpine-minirootfs.tar.gz", rootVol.toString(),
+                        root.resolve("runtime").toString(), root.toString(),
+                        "orchestellaqa", VmHardwareConfig.defaultConfig()));
+
+        AtomicInteger powerOffCount = new AtomicInteger();
+        CountDownLatch powerAcked = new CountDownLatch(1);
+        CountDownLatch releaseGuestExit = new CountDownLatch(1);
+        Thread guest = new Thread(() -> {
+            try {
+                new UmlBridgeAdapter(
+                        handle.guestControlIn(), handle.guestControlOut(), TOKEN,
+                        (c, r) -> true,
+                        action -> {
+                            if (action == BridgeControl.PowerAction.POWEROFF) {
+                                powerOffCount.incrementAndGet();
+                                Thread delayedExit = new Thread(() -> {
+                                    powerAcked.countDown();
+                                    try { releaseGuestExit.await(5, TimeUnit.SECONDS); }
+                                    catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+                                    handle.alive.set(false);
+                                    exitGate.countDown();
+                                }, "delayed-guest-halt");
+                                delayedExit.setDaemon(true);
+                                delayedExit.start();
+                            }
+                            return true;
+                        }).serve();
+            } catch (IOException ignored) {
+            }
+        }, "guest-bridge-repeat");
+        guest.setDaemon(true);
+        guest.start();
+
+        BridgeClient client = session.bridgeClient();
+        client.startResponsePump(line -> "ORCHESTELLA/ERROR unsupported-command\n", 1500L, 1500L, 100L);
+        assertTrue(client.handshake(TOKEN).accepted());
+
+        AtomicReference<Throwable> err1 = new AtomicReference<>();
+        AtomicReference<Throwable> err2 = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(2);
+        Thread first = new Thread(() -> {
+            try { session.terminate(); } catch (Throwable t) { err1.set(t); } finally { done.countDown(); }
+        }, "terminate-1");
+        first.start();
+
+        assertTrue("first terminate must deliver POWEROFF", powerAcked.await(3, TimeUnit.SECONDS));
+        Thread second = new Thread(() -> {
+            try { session.terminate(); } catch (Throwable t) { err2.set(t); } finally { done.countDown(); }
+        }, "terminate-2");
+        second.start();
+
+        // Second concurrent terminate() must block behind first instead of prematurely killing the guest.
+        awaitCondition(() -> second.getState() == Thread.State.BLOCKED, 3_000,
+                "second concurrent terminate() did not serialize behind first");
+        assertTrue("guest must stay alive while graceful shutdown window is held", handle.isAlive());
+        assertEquals("concurrent terminate() must not send duplicate POWEROFF", 1, powerOffCount.get());
+
+        releaseGuestExit.countDown();
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        assertNull(err1.get());
+        assertNull(err2.get());
+        assertEquals(1, powerOffCount.get());
+
+        // Sequential repeat after confirmed stop is idempotent and preserves primary ACCEPTED evidence.
+        session.terminate();
+        assertEquals(1, powerOffCount.get());
+        UmlInstanceLauncher.Session.ShutdownEvidence ev = session.lastShutdownEvidence();
+        assertNotNull(ev);
+        assertEquals(UmlInstanceLauncher.Session.GuestPoweroffOutcome.ACCEPTED, ev.guestPoweroffOutcome());
+        assertTrue(ev.guestExitedBeforeHostStop());
+        assertFalse(ev.hostFallbackStopUsed());
+        assertTrue(ev.rootReleased());
+        assertFalse(registry.isReserved(rootVol));
+        ExecutionSessionRegistry.unregister(id);
     }
 
     @Test(timeout = 15_000)
@@ -1359,6 +2003,7 @@ public final class UmlInstanceLauncherContractTest {
         private final PipedInputStream guestCtrlRead;
         private final PipedOutputStream guestCtrlWrite;
         private final PipedInputStream hostCtrlRead;
+        private volatile Runnable onHostControlReadAfterPowerOk;
 
         FakeUmlProcessHandle(long pid, CountDownLatch exitGate, int exitCode) throws IOException {
             this.pid = pid;
@@ -1373,6 +2018,10 @@ public final class UmlInstanceLauncherContractTest {
             this.guestCtrlRead = new PipedInputStream(hostCtrlWrite, 16 * 1024);
             this.guestCtrlWrite = new PipedOutputStream();
             this.hostCtrlRead = new PipedInputStream(guestCtrlWrite, 16 * 1024);
+        }
+
+        void setOnHostControlReadAfterPowerOk(Runnable callback) {
+            this.onHostControlReadAfterPowerOk = callback;
         }
 
         InputStream guestPtyIn() { return guestPtyRead; }
@@ -1413,7 +2062,36 @@ public final class UmlInstanceLauncherContractTest {
         @Override public OutputStream terminalInput() { return hostPtyWrite; }
         @Override public InputStream terminalOutput() { return hostPtyRead; }
         @Override public OutputStream controlInput() { return hostCtrlWrite; }
-        @Override public InputStream controlOutput() { return hostCtrlRead; }
+        @Override public InputStream controlOutput() {
+            if (onHostControlReadAfterPowerOk == null) {
+                return hostCtrlRead;
+            }
+            return new java.io.FilterInputStream(hostCtrlRead) {
+                private final StringBuilder seen = new StringBuilder();
+                private boolean powerOkDelivered;
+                private boolean fired;
+
+                @Override
+                public int read() throws IOException {
+                    if (powerOkDelivered && !fired) {
+                        fired = true;
+                        Runnable cb = onHostControlReadAfterPowerOk;
+                        if (cb != null) cb.run();
+                    }
+                    int v = super.read();
+                    if (v >= 0 && !powerOkDelivered) {
+                        seen.append((char) v);
+                        if (seen.length() > 64) {
+                            seen.delete(0, seen.length() - 64);
+                        }
+                        if (seen.indexOf("ORCHESTELLA/OK power\n") >= 0) {
+                            powerOkDelivered = true;
+                        }
+                    }
+                    return v;
+                }
+            };
+        }
 
         @Override
         public boolean resizeTerminal(int columns, int rows) {
