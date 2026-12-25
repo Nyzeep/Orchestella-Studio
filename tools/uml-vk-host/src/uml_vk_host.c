@@ -627,7 +627,7 @@ static bool host_sha256_self_exe(char out_hex[65], uint64_t *out_size) {
         block[56u + i] = (uint8_t)((bits >> (56u - i * 8u)) & 0xFFu);
     }
     sha256_compress(st, block);
-    static const char hex[] = "0123456789abcdef";
+    static const char hex[] = "0123456789" "abcdef";
     for (uint32_t i = 0u; i < 8u; ++i) {
         out_hex[i * 8u + 0u] = hex[(st[i] >> 28) & 0xFu];
         out_hex[i * 8u + 1u] = hex[(st[i] >> 24) & 0xFu];
