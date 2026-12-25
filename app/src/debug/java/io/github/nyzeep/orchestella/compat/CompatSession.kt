@@ -129,7 +129,16 @@ class CompatSession(context: Context) : Closeable {
             val input = DataInputStream(child.inputStream)
             val output = DataOutputStream(child.outputStream)
             var usedApp = false
-            val reply = CompatProtocol.command(bytes, input, output, startNs) { tool, arg, data ->
+            val reply = CompatProtocol.command(
+                bytes,
+                input,
+                output,
+                startNs,
+                cliStage = { cli, args, data ->
+                    usedApp = true
+                    runCliStage(cli, args, data)
+                },
+            ) { tool, arg, data ->
                 usedApp = true
                 runStage(tool, arg, data)
             }
@@ -138,6 +147,18 @@ class CompatSession(context: Context) : Closeable {
                 CompatResult(1, "结果包含二进制数据。请用 > 新文件名 保存。", reply.elapsedUs, cwd)
             } else reply.text()
         }
+    }
+
+    private fun runCliStage(cli: UpstreamCliApp, args: List<String>, data: ByteArray): CompatProtocol.Reply {
+        fun error(code: Int, message: String) = CompatProtocol.Reply(code, message.toByteArray(), 0, cwd)
+        val directory = CompatLaunchPolicy.shell(app)?.parentFile
+            ?: return error(122, "无法确认随包应用的安装目录。")
+        val install = try {
+            CompatLinuxImages.inspect(directory, cli)
+        } catch (e: IOException) {
+            return error(122, "${e.message}。输入 apps --check 检查随包应用。")
+        }
+        return runCliTool(install.loader, cli.manifestId, args, data)
     }
 
     private fun runStage(tool: LinuxApp, argument: ByteArray, data: ByteArray): CompatProtocol.Reply {
@@ -200,6 +221,7 @@ class CompatSession(context: Context) : Closeable {
                     responseExitCode = response.exitCode,
                     responseMessage = response.text().output,
                     outputMatched = response.data.contentEquals(expected),
+                    childReaped = response.reaped,
                 ))
             }
             for (cli in UpstreamCliApp.entries) {
@@ -216,15 +238,17 @@ class CompatSession(context: Context) : Closeable {
                     continue
                 }
                 val ldCheck = runLoaderCheck(install.loader, cli.manifestId)
+                var allReaped = ldCheck.reaped
                 val (args, input, expected) = cli.probe()
                 val run = if (ldCheck.exitCode == 0) {
-                    runCliTool(install.loader, cli.manifestId, args, input)
+                    runCliTool(install.loader, cli.manifestId, args, input).also { allReaped = allReaped && it.reaped }
                 } else {
                     CompatProtocol.Reply(-1, ByteArray(0), 0, cwd)
                 }
                 val (denyArgs, denyExpected) = cli.securityDenialProbe()
                 val deny = if (ldCheck.exitCode == 0 && run.exitCode == 0 && run.data.contentEquals(expected)) {
                     runCliTool(install.loader, cli.manifestId, denyArgs, ByteArray(0))
+                        .also { allReaped = allReaped && it.reaped }
                 } else {
                     null
                 }
@@ -242,11 +266,13 @@ class CompatSession(context: Context) : Closeable {
                     run.data.contentEquals(expected) && deniedOk
                 ) {
                     val enc = runCliTool(install.loader, cli.manifestId, emptyList(), expected)
+                    allReaped = allReaped && enc.reaped
                     compressCode = enc.exitCode
                     compressValidGzip = enc.exitCode == 0 && enc.data.size >= 2 &&
                         enc.data[0] == 0x1f.toByte() && enc.data[1] == 0x8b.toByte()
                     if (compressValidGzip) {
                         val dec = runCliTool(install.loader, cli.manifestId, listOf("-d"), enc.data)
+                        allReaped = allReaped && dec.reaped
                         decompressCode = dec.exitCode
                         decompressMatched = dec.exitCode == 0 && dec.data.contentEquals(expected)
                     }
@@ -265,6 +291,7 @@ class CompatSession(context: Context) : Closeable {
                     compressValidGzip = compressValidGzip,
                     decompressCode = decompressCode,
                     decompressMatched = decompressMatched,
+                    allReaped = allReaped,
                 ))
             }
             for (wl in CompatAppManifest.wlEntries) {
@@ -286,6 +313,7 @@ class CompatSession(context: Context) : Closeable {
                     command = wl.command ?: wl.id,
                     dependencies = install.dependencies,
                     ldCheckCode = ldCheck.exitCode,
+                    childReaped = ldCheck.reaped,
                 ))
             }
             val report = CompatCheckReport(entries)
@@ -370,30 +398,39 @@ class CompatSession(context: Context) : Closeable {
 
     private fun runLoaderCheck(loader: File, manifestId: String): CompatProtocol.Reply {
         val started = System.nanoTime()
-        fun reply(code: Int, bytes: ByteArray) =
-            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd)
+        fun reply(code: Int, bytes: ByteArray, reaped: Boolean = true) =
+            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd, reaped)
         val child = try {
             ProcessBuilder(loader.absolutePath, "--check-elf", manifestId)
                 .directory(loader.parentFile)
                 .apply { environment().clear() }
                 .start()
         } catch (_: IOException) {
-            return reply(122, "无法启动随包加载器".toByteArray())
+            return reply(122, "无法启动随包加载器".toByteArray(), reaped = true)
         } catch (_: SecurityException) {
-            return reply(122, "系统拒绝启动加载器".toByteArray())
+            return reply(122, "系统拒绝启动加载器".toByteArray(), reaped = true)
         }
         toolProcess.set(child)
         val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
+        var exitCode = 122
+        var payload = ByteArray(0)
         try {
             child.outputStream.close()
-            val out = readBounded(child.inputStream, 16384) ?: return reply(1, "依赖列表过长".toByteArray())
-            val code = child.waitFor()
-            return reply(code, out)
+            val out = readBounded(child.inputStream, 16384)
+            if (out == null) {
+                exitCode = 1
+                payload = "依赖列表过长".toByteArray()
+            } else {
+                exitCode = child.waitFor()
+                payload = out
+            }
         } catch (_: IOException) {
-            return reply(122, "加载器自检中断".toByteArray())
+            exitCode = 122
+            payload = "加载器自检中断".toByteArray()
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            return reply(124, "加载器自检中断".toByteArray())
+            exitCode = 124
+            payload = "加载器自检中断".toByteArray()
         } finally {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
@@ -405,6 +442,7 @@ class CompatSession(context: Context) : Closeable {
                 try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
             }
         }
+        return reply(exitCode, payload, reaped = !child.isAlive)
     }
 
     private fun runCliTool(
@@ -414,9 +452,9 @@ class CompatSession(context: Context) : Closeable {
         inputData: ByteArray,
     ): CompatProtocol.Reply {
         val started = System.nanoTime()
-        fun result(code: Int, bytes: ByteArray) =
-            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd)
-        fun error(code: Int, text: String) = result(code, "$manifestId · $text".toByteArray())
+        fun result(code: Int, bytes: ByteArray, reaped: Boolean = true) =
+            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd, reaped)
+        fun error(code: Int, text: String, reaped: Boolean = true) = result(code, "$manifestId · $text".toByteArray(), reaped)
         val cmd = listOf(loader.absolutePath, "--elf-run", manifestId, "--") + args
         val child = try {
             ProcessBuilder(cmd).directory(loader.parentFile)
@@ -433,27 +471,45 @@ class CompatSession(context: Context) : Closeable {
         val stderrReader = Thread {
             stderrBytes = readBounded(child.errorStream, 16384) ?: "stderr exceeds 16 KiB".toByteArray()
         }.apply { isDaemon = true; start() }
+        var exitCode = 1
+        var payload = ByteArray(0)
         try {
             if (closed.get()) throw IOException("Session closed")
             child.outputStream.use { if (inputData.isNotEmpty()) it.write(inputData) }
             val out = readBounded(child.inputStream, CompatScript.MAX_BYTES)
-                ?: return error(1, "输出超过 64 KiB。")
-            val code = child.waitFor()
-            stderrReader.join(500)
-            if (code == 122) return error(122, "加载失败、ELF/环境校验拒绝或无法确认运行限制。")
-            if (code == 124 || code == 137 || code == 142 || code == 152) {
-                return error(124, "执行超出时间或资源限制。")
+            if (out == null) {
+                exitCode = 1
+                payload = "$manifestId · 输出超过 64 KiB。".toByteArray()
+            } else {
+                val code = child.waitFor()
+                stderrReader.join(500)
+                when {
+                    code == 122 -> {
+                        exitCode = 122
+                        payload = "$manifestId · 加载失败、ELF/环境校验拒绝或无法确认运行限制。".toByteArray()
+                    }
+                    code == 124 || code == 137 || code == 142 || code == 152 -> {
+                        exitCode = 124
+                        payload = "$manifestId · 执行超出时间或资源限制。".toByteArray()
+                    }
+                    code != 0 -> {
+                        val merged = if (stderrBytes.isNotEmpty()) stderrBytes else out
+                        exitCode = code
+                        payload = if (merged.isEmpty()) "$manifestId · 执行失败（退出码 $code）。".toByteArray() else merged
+                    }
+                    else -> {
+                        exitCode = 0
+                        payload = out
+                    }
+                }
             }
-            if (code != 0) {
-                val merged = if (stderrBytes.isNotEmpty()) stderrBytes else out
-                return if (merged.isEmpty()) error(code, "执行失败（退出码 $code）。") else result(code, merged)
-            }
-            return result(0, out)
         } catch (_: IOException) {
-            return error(1, "执行中断。")
+            exitCode = 1
+            payload = "$manifestId · 执行中断。".toByteArray()
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            return error(124, "执行中断。")
+            exitCode = 124
+            payload = "$manifestId · 执行中断。".toByteArray()
         } finally {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
@@ -465,6 +521,7 @@ class CompatSession(context: Context) : Closeable {
                 try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
             }
         }
+        return result(exitCode, payload, reaped = !child.isAlive)
     }
 
     private fun readBounded(stream: java.io.InputStream, limit: Int): ByteArray? {
@@ -485,9 +542,9 @@ class CompatSession(context: Context) : Closeable {
     // workspace handle, user path, environment or arbitrary argv.
     private fun runTool(loader: File, tool: LinuxApp, data: ByteArray): CompatProtocol.Reply {
         val started = System.nanoTime()
-        fun result(code: Int, bytes: ByteArray) =
-            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd)
-        fun error(code: Int, text: String) = result(code, "${tool.command} · $text".toByteArray())
+        fun result(code: Int, bytes: ByteArray, reaped: Boolean = true) =
+            CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd, reaped)
+        fun error(code: Int, text: String, reaped: Boolean = true) = result(code, "${tool.command} · $text".toByteArray(), reaped)
         val unavailable = "加载失败或无法确认运行限制，未发送数据。"
         val child = try {
             ProcessBuilder(loader.absolutePath, tool.command).directory(loader.parentFile)
@@ -500,32 +557,57 @@ class CompatSession(context: Context) : Closeable {
         toolProcess.set(child)
         val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
         var restricted = false
+        var exitCode = 122
+        var payload = "${tool.command} · $unavailable".toByteArray()
         try {
             if (closed.get()) throw IOException("Session closed")
             val input = DataInputStream(child.inputStream)
             val marker = "restricted-v1\n".toByteArray()
             val header = ByteArray(marker.size)
             input.readFully(header)
-            if (!marker.contentEquals(header)) return error(122, unavailable)
-            restricted = true
-            child.outputStream.use { it.write(data) }
-            val bytes = ByteArray(CompatScript.MAX_BYTES + 1)
-            var size = 0
-            while (size < bytes.size) {
-                val n = input.read(bytes, size, bytes.size - size)
-                if (n < 0) break
-                size += n
+            if (marker.contentEquals(header)) {
+                restricted = true
+                child.outputStream.use { it.write(data) }
+                val bytes = ByteArray(CompatScript.MAX_BYTES + 1)
+                var size = 0
+                while (size < bytes.size) {
+                    val n = input.read(bytes, size, bytes.size - size)
+                    if (n < 0) break
+                    size += n
+                }
+                if (size == bytes.size) {
+                    exitCode = 1
+                    payload = "${tool.command} · 输出超过 64 KiB。".toByteArray()
+                } else {
+                    val code = child.waitFor()
+                    when {
+                        code !in 0..2 -> {
+                            exitCode = 124
+                            payload = "${tool.command} · 执行中断或超时。".toByteArray()
+                        }
+                        code != 0 && size == 0 -> {
+                            exitCode = code
+                            payload = "${tool.command} · 输入无效或执行失败。".toByteArray()
+                        }
+                        else -> {
+                            exitCode = code
+                            payload = bytes.copyOf(size)
+                        }
+                    }
+                }
             }
-            if (size == bytes.size) return error(1, "输出超过 64 KiB。")
-            val code = child.waitFor()
-            if (code !in 0..2) return error(124, "执行中断或超时。")
-            if (code != 0 && size == 0) return error(code, "输入无效或执行失败。")
-            return result(code, bytes.copyOf(size))
         } catch (_: IOException) {
-            return if (restricted) error(1, "执行中断。") else error(122, unavailable)
+            if (restricted) {
+                exitCode = 1
+                payload = "${tool.command} · 执行中断。".toByteArray()
+            } else {
+                exitCode = 122
+                payload = "${tool.command} · $unavailable".toByteArray()
+            }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            return error(124, "执行中断。")
+            exitCode = 124
+            payload = "${tool.command} · 执行中断。".toByteArray()
         } finally {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
@@ -538,6 +620,7 @@ class CompatSession(context: Context) : Closeable {
                 try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
             }
         }
+        return result(exitCode, payload, reaped = !child.isAlive)
     }
 
     private fun exchange(
@@ -609,7 +692,13 @@ internal object CompatProtocol {
         return command.toByteArray(Charsets.UTF_8).takeIf { it.size <= 4096 }
     }
 
-    class Reply(val exitCode: Int, val data: ByteArray, val elapsedUs: Long, val cwd: String) {
+    class Reply(
+        val exitCode: Int,
+        val data: ByteArray,
+        val elapsedUs: Long,
+        val cwd: String,
+        val reaped: Boolean = true,
+    ) {
         fun text(preserveOutput: Boolean = false): CompatResult {
             val output = data.toString(Charsets.UTF_8)
             if (preserveOutput && exitCode == 0 && ('\u0000' in output || !output.toByteArray().contentEquals(data))) {
@@ -646,12 +735,13 @@ internal object CompatProtocol {
         return Reply(header.code, bytes, (System.nanoTime() - startNs) / 1000, header.cwd)
     }
 
-    /** OCT1 opts in to OCA1 requests. Never accepted during startup, editor or project traffic. */
+    /** OCT1 opts in to OCA1/OCC1 requests. Never accepted during startup, editor or project traffic. */
     fun command(
         bytes: ByteArray,
         input: DataInputStream,
         output: DataOutputStream,
         startNs: Long,
+        cliStage: ((UpstreamCliApp, List<String>, ByteArray) -> Reply)? = null,
         stage: (LinuxApp, ByteArray, ByteArray) -> Reply,
     ): Reply {
         output.writeInt(0x4f435431)
@@ -660,16 +750,38 @@ internal object CompatProtocol {
         output.flush()
         while (true) {
             val magic = input.readInt()
-            if (magic != 0x4f434131) return readReply(input, startNs, magic)
-            val id = input.readInt()
-            val arg = input.readInt()
-            val size = input.readInt()
-            if (id !in 1..32 || arg !in 0..4096 || size !in 0..CompatFiles.LIMIT)
-                throw IOException("Invalid application frame")
-            val tool = LinuxApp.named(ByteArray(id).also(input::readFully).toString(Charsets.US_ASCII))
-                ?: throw IOException("Unknown application")
-            if (tool.needsQuery != (arg > 0)) throw IOException("Invalid application argument")
-            val reply = stage(tool, ByteArray(arg).also(input::readFully), ByteArray(size).also(input::readFully))
+            val reply = when (magic) {
+                0x4f434131 -> {
+                    val id = input.readInt()
+                    val arg = input.readInt()
+                    val size = input.readInt()
+                    if (id !in 1..32 || arg !in 0..4096 || size !in 0..CompatFiles.LIMIT)
+                        throw IOException("Invalid application frame")
+                    val tool = LinuxApp.named(ByteArray(id).also(input::readFully).toString(Charsets.US_ASCII))
+                        ?: throw IOException("Unknown application")
+                    if (tool.needsQuery != (arg > 0)) throw IOException("Invalid application argument")
+                    stage(tool, ByteArray(arg).also(input::readFully), ByteArray(size).also(input::readFully))
+                }
+                0x4f434331 -> {
+                    val handler = cliStage ?: throw IOException("Unexpected CLI application frame")
+                    val id = input.readInt()
+                    val argc = input.readInt()
+                    val argvLen = input.readInt()
+                    val size = input.readInt()
+                    if (id !in 1..32 || argc !in 0..16 || argvLen !in 0..4096 ||
+                        size !in 0..CompatFiles.LIMIT || (argc == 0) != (argvLen == 0)
+                    ) {
+                        throw IOException("Invalid CLI application frame")
+                    }
+                    val app = UpstreamCliApp.named(ByteArray(id).also(input::readFully).toString(Charsets.US_ASCII))
+                        ?: throw IOException("Unknown CLI application")
+                    val argvRaw = ByteArray(argvLen).also(input::readFully)
+                    val args = parseNullSeparatedArgs(argvRaw, argc)
+                        ?: throw IOException("Invalid CLI application arguments")
+                    handler(app, args, ByteArray(size).also(input::readFully))
+                }
+                else -> return readReply(input, startNs, magic)
+            }
             if (reply.exitCode !in 0..255 || reply.data.size > CompatFiles.LIMIT)
                 throw IOException("Invalid application response")
             output.writeInt(reply.exitCode)
@@ -677,5 +789,24 @@ internal object CompatProtocol {
             output.write(reply.data)
             output.flush()
         }
+    }
+
+    private fun parseNullSeparatedArgs(raw: ByteArray, expectedCount: Int): List<String>? {
+        if (expectedCount == 0) return if (raw.isEmpty()) emptyList() else null
+        if (raw.isEmpty() || raw.last() != 0.toByte()) return null
+        val out = ArrayList<String>(expectedCount)
+        var start = 0
+        for (i in raw.indices) {
+            if (raw[i] == 0.toByte()) {
+                val len = i - start
+                if (len > 512) return null
+                val slice = raw.copyOfRange(start, i)
+                val decoded = slice.toString(Charsets.UTF_8)
+                if (!decoded.toByteArray(Charsets.UTF_8).contentEquals(slice)) return null
+                out.add(decoded)
+                start = i + 1
+            }
+        }
+        return out.takeIf { it.size == expectedCount && start == raw.size }
     }
 }

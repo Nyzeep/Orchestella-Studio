@@ -256,6 +256,65 @@ static int check_limits(void) {
            check_tool(NORMAL, "gunzip", COMPRESSION, joined, n, 0, binary, 32768);
 }
 
+static int exercise_cli(const char *cmd, char *const cli_args[], unsigned argc,
+                        const void *data, size_t length, FILE *forward) {
+    const char *manifest_id = NULL;
+    if (!strcmp(cmd, "lua54")) manifest_id = "lua54cli";
+    else if (!strcmp(cmd, "minigzip")) manifest_id = "minigzip";
+    else if (!strcmp(cmd, "md2html")) manifest_id = "md2html";
+    else return 0;
+
+    int in_p[2], out_p[2], err_p[2], status;
+    if (pipe(in_p) || pipe(out_p) || pipe(err_p)) return 0;
+    pid_t child = fork();
+    if (child < 0) return 0;
+    if (!child) {
+        if (dup2(in_p[0], 0) < 0 || dup2(out_p[1], 1) < 0 || dup2(err_p[1], 2) < 0) _exit(93);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        if (setgid(1001) || setuid(1001) || access("/lib", W_OK) == 0) _exit(90);
+        char *argv[24];
+        unsigned pos = 0;
+        argv[pos++] = "ignored";
+        argv[pos++] = "--elf-run";
+        argv[pos++] = (char *)manifest_id;
+        argv[pos++] = "--";
+        for (unsigned i = 0; i < argc && pos < 23; ++i) argv[pos++] = cli_args[i];
+        argv[pos] = NULL;
+        char *env[] = {NULL};
+        execve(LOADER, argv, env);
+        _exit(92);
+    }
+    close(in_p[0]); close(out_p[1]); close(err_p[1]);
+    if (length && write(in_p[1], data, length) != (ssize_t)length) {
+        close(in_p[1]); close(out_p[0]); close(err_p[0]);
+        waitpid(child, &status, 0);
+        return 0;
+    }
+    close(in_p[1]);
+    static char out_buf[65537], err_buf[16385];
+    size_t out_n = 0, err_n = 0;
+    ssize_t n;
+    while (out_n < sizeof out_buf && (n = read(out_p[0], out_buf + out_n, sizeof out_buf - out_n)) > 0)
+        out_n += (size_t)n;
+    while (err_n < sizeof err_buf && (n = read(err_p[0], err_buf + err_n, sizeof err_buf - err_n)) > 0)
+        err_n += (size_t)n;
+    close(out_p[0]); close(err_p[0]);
+    if (waitpid(child, &status, 0) != child) return 0;
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    if (out_n > 65536) return 0;
+    const char *reply = out_buf;
+    size_t reply_n = out_n;
+    if (code != 0 && err_n > 0) {
+        reply = err_buf;
+        reply_n = err_n > 16384 ? 16384 : err_n;
+    }
+    uint32_t hdr[2] = {htonl((uint32_t)code), htonl((uint32_t)reply_n)};
+    return fwrite(hdr, sizeof hdr, 1, forward) &&
+           (!reply_n || fwrite(reply, 1, reply_n, forward) == reply_n) &&
+           !fflush(forward);
+}
+
 // Act as the terminal parent, forwarding raw bytes to real, separately
 // restricted workers. The test has no shell interpreter of its own.
 static int command(FILE *in, FILE *out, const char *line, int status, const char *expect) {
@@ -263,19 +322,41 @@ static int command(FILE *in, FILE *out, const char *line, int status, const char
     if (!fwrite(request, sizeof request, 1, in) || fputs(line, in) < 0 || fflush(in)) return 0;
     for (int i = 0; i <= 8; ++i) {
         uint32_t fields[4];
-        char name[33] = {0}, payload[4096 + 1 + 65536];
+        static char name[33], argv_buf[4097], payload[4096 + 1 + 65536];
+        memset(name, 0, sizeof name);
         if (!fread(fields, sizeof fields, 1, out)) return 0;
         unsigned tag = ntohl(fields[0]), id = ntohl(fields[1]);
         unsigned arg = ntohl(fields[2]), size = ntohl(fields[3]);
-        if (size > 65536) return 0;
         if (tag == 0x4f435331) {
-            if (arg != 5 || !fread(name, 5, 1, out) || strcmp(name, "/home") ||
+            if (size > 65536 || arg != 5 || !fread(name, 5, 1, out) || strcmp(name, "/home") ||
                 fread(payload, 1, size, out) != size) return 0;
-            if (id == (unsigned)status && size == strlen(expect) && !memcmp(payload, expect, size)) return 1;
-            printf("Command failed: %s, status=%u, size=%u\n", line, id, size);
+            if (id == (unsigned)status &&
+                (!expect || (size == strlen(expect) && !memcmp(payload, expect, size)))) return 1;
+            printf("Command failed: %s, status=%u (want %d), size=%u\n", line, id, status, size);
             return 0;
         }
-        if (tag != 0x4f434131 || !id || id >= sizeof name || arg > 4096 ||
+        if (tag == 0x4f434331) {
+            uint32_t data_be = 0;
+            if (!fread(&data_be, sizeof data_be, 1, out)) return 0;
+            unsigned argc = arg, argv_len = size, data_len = ntohl(data_be);
+            if (!id || id >= sizeof name || argc > 16 || argv_len > 4096 || data_len > 65536 ||
+                !fread(name, id, 1, out) ||
+                (argv_len && fread(argv_buf, 1, argv_len, out) != argv_len) ||
+                (data_len && fread(payload, 1, data_len, out) != data_len)) return 0;
+            char *cli_args[17];
+            unsigned pos = 0, parsed = 0;
+            while (pos < argv_len && parsed < argc) {
+                cli_args[parsed++] = argv_buf + pos;
+                while (pos < argv_len && argv_buf[pos]) ++pos;
+                if (pos >= argv_len) return 0;
+                ++pos;
+            }
+            if (parsed != argc || pos != argv_len) return 0;
+            cli_args[argc] = NULL;
+            if (!exercise_cli(name, cli_args, argc, payload, data_len, in)) return 0;
+            continue;
+        }
+        if (size > 65536 || tag != 0x4f434131 || !id || id >= sizeof name || arg > 4096 ||
             !fread(name, id, 1, out) || fread(payload, 1, arg, out) != arg) return 0;
         if (arg) payload[arg++] = 0;
         unsigned deps = !strcmp(name, "gzip") || !strcmp(name, "gunzip") ? COMPRESSION : FUNCTIONS;
@@ -357,6 +438,38 @@ static int check_files(void) {
         !command(in, out, "echo ABC! | unbase64 > missing", 1, "unbase64: invalid input\n") ||
         !command(in, out, "cat missing", 1, "No such file or directory") ||
         !command(in, out, "base64 < /etc/os-release", 1, "Path refused") ||
+        // R15 C1: built-in text output pipes to trusted external CLI tools + full repeatable Markdown workflow.
+        !command(in, out, "mkdir -p mdproj", 0, "") ||
+        !command(in, out, "printf '# Release Notes\\n\\n- [x] md4c 0.5.2 ready\\n- [x] seccomp active\\n' > mdproj/notes.md", 0, "") ||
+        !command(in, out, "printf 'item,qty\\n\"tea,hot\",14\\n\"tea,hot\",28\\n' > mdproj/sales.csv", 0, "") ||
+        !command(in, out, "echo '# Quick Preview' | md2html --github", 0, "<h1>Quick Preview</h1>\n") ||
+        !command(in, out, "echo hello | minigzip | minigzip -d", 0, "hello\n") ||
+        !command(in, out, "echo 'print(6*7)' | lua54 -", 0, "42\n") ||
+        !command(in, out, "md2html --github < mdproj/notes.md > mdproj/notes.html", 0, "") ||
+        !command(in, out, "md2html --github < mdproj/notes.md > mdproj/notes.html", 1, "File exists") ||
+        !command(in, out, "echo '# Dup' | md2html --github > mdproj/notes.html", 1, "File exists") ||
+        !command(in, out, "echo '# App' | md2html --github >> mdproj/notes.html", 2, "Invalid arguments. Try help.") ||
+        !command(in, out, "echo hello | minigzip", 2, "Invalid arguments. Try help.") ||
+        !command(in, out, "minigzip < mdproj/notes.html > mdproj/notes.html.gz", 0, "") ||
+        !command(in, out, "minigzip -d < mdproj/notes.html.gz | wc -c", 0, "274\n") ||
+        !command(in, out, "csvsql 'select item, sum(qty) from data group by item' < mdproj/sales.csv", 0, "tea,hot|42\n") ||
+        !command(in, out, "lua54 -e 'print(\"sum=\" .. (14+28))'", 0, "sum=42\n") ||
+        !command(in, out, "echo '# Hi' | md2html --nope > mdproj/never.html", 1, NULL) ||
+        !command(in, out, "cat mdproj/never.html", 1, "No such file or directory") ||
+        !command(in, out, "echo '# Hi' | md2html /etc/passwd", 1, NULL) ||
+        !command(in, out, "md2html --github < /etc/os-release", 1, "Path refused") ||
+        !command(in, out, "echo '# Recovered' | md2html --github | wc -c", 0, "19\n") ||
+        !command(in, out, "echo 'echo \"# Script\" | md2html --github' > mdproj/build.sh", 0, "") ||
+        !command(in, out, "sh mdproj/build.sh > mdproj/script.html", 0, "") ||
+        !command(in, out, "cat mdproj/script.html", 0, "<h1>Script</h1>\n") ||
+        !command(in, out, "sh mdproj/build.sh > mdproj/script.html", 1, "File exists") ||
+        !command(in, out, "rm mdproj/notes.md", 0, "") ||
+        !command(in, out, "rm mdproj/notes.html", 0, "") ||
+        !command(in, out, "rm mdproj/notes.html.gz", 0, "") ||
+        !command(in, out, "rm mdproj/sales.csv", 0, "") ||
+        !command(in, out, "rm mdproj/build.sh", 0, "") ||
+        !command(in, out, "rm mdproj/script.html", 0, "") ||
+        !command(in, out, "rmdir mdproj", 0, "") ||
         !command(in, out, "pwd", 0, "/home")) return 0;
     fclose(in); fclose(out);
     return waitpid(child, &status, 0) == child && status == 0;
@@ -488,7 +601,24 @@ static int check(void) {
         !check_tool(MISSING_IMAGE, APP, 0, NULL, 0, 122, "", 0)) return 0;
     // Only modify the disposable initramfs. A missing DSO must be fatal
     // even when another copy is available in the working directory.
-    return !chdir("/") && !rename(SQLFUNCS, "/liborchestella_sqlfuncs.so") &&
+    if (chdir("/")) return 0;
+    // Also verify missing liborchestella_md4c.so fails closed on --check-elf md2html.
+    if (!rename("/lib/liborchestella_md4c.so", "/liborchestella_md4c.so")) {
+        int st = 0;
+        char *chk_args[] = {"ignored", "--check-elf", "md2html", NULL};
+        char *env_clean[] = {NULL};
+        pid_t p = fork();
+        if (p == 0) {
+            int dn = open("/dev/null", 2);
+            if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            if (setgid(1001) || setuid(1001)) _exit(90);
+            execve(LOADER, chk_args, env_clean);
+            _exit(92);
+        }
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) == 0) return 0;
+        if (rename("/liborchestella_md4c.so", "/lib/liborchestella_md4c.so")) return 0;
+    } else return 0;
+    return !rename(SQLFUNCS, "/liborchestella_sqlfuncs.so") &&
            check_tool(MISSING_IMAGE, "base64", 0, NULL, 0, 127, "", 0) &&
            check_tool(MISSING_IMAGE, "csvsql", 0, NULL, 0, 127, "", 0) &&
            check_tool(NORMAL, "crc32", USE_ZLIB, "", 0, 0, "00000000\n", 9) &&
