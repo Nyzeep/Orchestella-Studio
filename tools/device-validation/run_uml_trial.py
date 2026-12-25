@@ -138,7 +138,8 @@ class Phone:
             code = error.returncode
         booted = check_output(text, spec, nonce, number, userspace)
         reasons = [word for word in ("Kernel panic", "UM_INIT_ERROR", "Permission denied",
-                   "OE_TRIAL_START", "OE_TRIAL_RESULT", "Failed to execute", "No such file")
+                   "OE_TRIAL_START", "OE_TRIAL_RESULT", "tools=0", "disk=0",
+                   "Failed to execute", "No such file")
                    if word in text]
         self.idle()
         return dict(boot=number, returncode=code, seconds=round(time.monotonic() - before, 3),
