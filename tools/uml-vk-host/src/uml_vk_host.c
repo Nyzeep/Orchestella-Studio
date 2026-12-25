@@ -29,6 +29,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -286,16 +287,40 @@ typedef struct HostQueue {
     uint32_t        family;
 } HostQueue;
 
+typedef struct HostCmdStats {
+    uint64_t cb_id;
+    uint32_t stream_len;
+    uint32_t ops;
+    uint32_t draws;
+    uint32_t dispatches;
+    uint32_t copies;
+    uint32_t blits;
+    uint32_t clears;
+    uint32_t barriers;
+    uint32_t events;
+    uint32_t queries;
+    uint32_t rps;
+    uint32_t dyn_rend;
+    uint32_t push_desc;
+    uint32_t exec_sec;
+    uint32_t last_op;
+} HostCmdStats;
+
 typedef struct HostSubmitTrace {
-    uint64_t wait_value;
-    uint64_t signal_value;
-    uint32_t seq;
-    uint32_t cmds;
-    uint8_t  kind; /* 1=legacy, 2=sync2 */
-    VkResult result;
+    uint64_t     wait_value;
+    uint64_t     signal_value;
+    uint32_t     seq;
+    uint32_t     cmds;
+    uint8_t      kind; /* 1=legacy, 2=sync2 */
+    VkResult     result;
+    HostCmdStats cmd_stats;
 } HostSubmitTrace;
 
 #define HOST_SUBMIT_HISTORY 32u
+#define HOST_CB_STATS_CAP   64u
+#define HOST_WAIT_STALL_LOG_NS 1000000000ull
+#define HOST_WAIT_STALL_REPEAT_NS 5000000000ull
+#define HOST_WAIT_STALL_MAX_LOGS 3u
 
 typedef struct HostDevice {
     uint64_t                         id;
@@ -319,12 +344,182 @@ typedef struct HostDevice {
     char                             first_fail_op[24];
     char                             first_fail_stage[24];
     HostSubmitTrace                  recent_submits[HOST_SUBMIT_HISTORY];
+    HostCmdStats                     cb_stats[HOST_CB_STATS_CAP];
+    uint32_t                         cb_stats_cursor;
+    uint64_t                         wait_stall_sem_raw;
+    uint64_t                         wait_stall_target;
+    uint64_t                         wait_stall_start_ns;
+    uint64_t                         wait_stall_last_log_ns;
+    uint32_t                         wait_stall_reports;
+    uint64_t                         fence_stall_start_ns;
+    uint64_t                         fence_stall_last_log_ns;
+    uint32_t                         fence_stall_reports;
     HostDevFns                       fn;
     uint32_t                         in_flight_ops;
     bool                             destroying;
     pthread_cond_t                   drain_cond;
     struct HostDevice               *next;
 } HostDevice;
+
+static uint64_t host_monotonic_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void host_cmd_stats_store(HostDevice *hd, const HostCmdStats *st) {
+    if (!hd || !st || st->cb_id == 0u) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t i = 0u; i < HOST_CB_STATS_CAP; ++i) {
+        if (hd->cb_stats[i].cb_id == st->cb_id) {
+            hd->cb_stats[i] = *st;
+            pthread_mutex_unlock(&hd->diag_lock);
+            return;
+        }
+    }
+    hd->cb_stats[hd->cb_stats_cursor % HOST_CB_STATS_CAP] = *st;
+    hd->cb_stats_cursor++;
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_cmd_stats_reset(HostDevice *hd, uint64_t cb_id) {
+    if (!hd || cb_id == 0u) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t i = 0u; i < HOST_CB_STATS_CAP; ++i) {
+        if (hd->cb_stats[i].cb_id == cb_id) {
+            memset(&hd->cb_stats[i], 0, sizeof(hd->cb_stats[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_cmd_stats_aggregate(HostDevice *hd, const uint64_t *cb_ids,
+                                     uint32_t count, HostCmdStats *out) {
+    memset(out, 0, sizeof(*out));
+    if (!hd || !cb_ids || count == 0u) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t k = 0u; k < count; ++k) {
+        uint64_t id = cb_ids[k];
+        if (id == 0u) continue;
+        for (uint32_t i = 0u; i < HOST_CB_STATS_CAP; ++i) {
+            const HostCmdStats *src = &hd->cb_stats[i];
+            if (src->cb_id != id) continue;
+            if (out->cb_id == 0u) out->cb_id = id;
+            out->stream_len += src->stream_len;
+            out->ops += src->ops;
+            out->draws += src->draws;
+            out->dispatches += src->dispatches;
+            out->copies += src->copies;
+            out->blits += src->blits;
+            out->clears += src->clears;
+            out->barriers += src->barriers;
+            out->events += src->events;
+            out->queries += src->queries;
+            out->rps += src->rps;
+            out->dyn_rend += src->dyn_rend;
+            out->push_desc += src->push_desc;
+            out->exec_sec += src->exec_sec;
+            out->last_op = src->last_op;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_wait_stall_reset_sem(HostDevice *hd, uint64_t sem_raw, uint64_t target) {
+    if (!hd) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    if (hd->wait_stall_sem_raw == sem_raw && hd->wait_stall_target == target) {
+        hd->wait_stall_sem_raw = 0u;
+        hd->wait_stall_target = 0u;
+        hd->wait_stall_start_ns = 0u;
+        hd->wait_stall_last_log_ns = 0u;
+        hd->wait_stall_reports = 0u;
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+/* Guest ICD slices waits into 8ms quantums so queued submits can interleave.
+ * Emit timeout diagnostics for either a single >=100ms timeout or a repeated
+ * 8ms-sliced wait that stalls on the same semaphore target for >=1s. */
+static bool host_wait_stall_should_log_sem(HostDevice *hd, uint64_t sem_raw, uint64_t target,
+                                           uint64_t timeout, uint64_t *waited_ms_out) {
+    if (waited_ms_out) *waited_ms_out = 0u;
+    if (!hd) return false;
+    if (timeout >= 100000000ull) {
+        if (waited_ms_out) *waited_ms_out = timeout / 1000000ull;
+        return true;
+    }
+    uint64_t now = host_monotonic_ns();
+    if (now == 0u) return false;
+    bool emit = false;
+    uint64_t elapsed = 0u;
+    pthread_mutex_lock(&hd->diag_lock);
+    if (hd->wait_stall_sem_raw != sem_raw || hd->wait_stall_target != target ||
+        hd->wait_stall_start_ns == 0u) {
+        hd->wait_stall_sem_raw = sem_raw;
+        hd->wait_stall_target = target;
+        hd->wait_stall_start_ns = now;
+        hd->wait_stall_last_log_ns = 0u;
+        hd->wait_stall_reports = 0u;
+    } else if (now >= hd->wait_stall_start_ns && hd->wait_stall_reports < HOST_WAIT_STALL_MAX_LOGS) {
+        elapsed = now - hd->wait_stall_start_ns;
+        if (elapsed >= HOST_WAIT_STALL_LOG_NS &&
+            (hd->wait_stall_last_log_ns == 0u ||
+             (now >= hd->wait_stall_last_log_ns &&
+              now - hd->wait_stall_last_log_ns >= HOST_WAIT_STALL_REPEAT_NS))) {
+            hd->wait_stall_last_log_ns = now;
+            hd->wait_stall_reports++;
+            emit = true;
+        }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+    if (emit && waited_ms_out) *waited_ms_out = elapsed / 1000000ull;
+    return emit;
+}
+
+static void host_wait_stall_reset_fence(HostDevice *hd) {
+    if (!hd) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    hd->fence_stall_start_ns = 0u;
+    hd->fence_stall_last_log_ns = 0u;
+    hd->fence_stall_reports = 0u;
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static bool host_wait_stall_should_log_fence(HostDevice *hd, uint64_t timeout,
+                                             uint64_t *waited_ms_out) {
+    if (waited_ms_out) *waited_ms_out = 0u;
+    if (!hd) return false;
+    if (timeout >= 100000000ull) {
+        if (waited_ms_out) *waited_ms_out = timeout / 1000000ull;
+        return true;
+    }
+    uint64_t now = host_monotonic_ns();
+    if (now == 0u) return false;
+    bool emit = false;
+    uint64_t elapsed = 0u;
+    pthread_mutex_lock(&hd->diag_lock);
+    if (hd->fence_stall_start_ns == 0u) {
+        hd->fence_stall_start_ns = now;
+        hd->fence_stall_last_log_ns = 0u;
+        hd->fence_stall_reports = 0u;
+    } else if (now >= hd->fence_stall_start_ns && hd->fence_stall_reports < HOST_WAIT_STALL_MAX_LOGS) {
+        elapsed = now - hd->fence_stall_start_ns;
+        if (elapsed >= HOST_WAIT_STALL_LOG_NS &&
+            (hd->fence_stall_last_log_ns == 0u ||
+             (now >= hd->fence_stall_last_log_ns &&
+              now - hd->fence_stall_last_log_ns >= HOST_WAIT_STALL_REPEAT_NS))) {
+            hd->fence_stall_last_log_ns = now;
+            hd->fence_stall_reports++;
+            emit = true;
+        }
+    }
+    pthread_mutex_unlock(&hd->diag_lock);
+    if (emit && waited_ms_out) *waited_ms_out = elapsed / 1000000ull;
+    return emit;
+}
 
 static bool is_supported_host_device_ext(const char *name) {
     if (!name) return false;
@@ -355,7 +550,8 @@ static void host_record_first_fail(HostDevice *hd, const char *op, const char *s
 }
 
 static uint32_t host_record_submit(HostDevice *hd, uint8_t kind, uint64_t wait_val,
-                                   uint64_t sig_val, uint32_t cmds, VkResult vr) {
+                                   uint64_t sig_val, uint32_t cmds, VkResult vr,
+                                   const HostCmdStats *cmd_stats) {
     if (!hd) return 0u;
     uint32_t seq = 0u;
     pthread_mutex_lock(&hd->diag_lock);
@@ -367,6 +563,11 @@ static uint32_t host_record_submit(HostDevice *hd, uint8_t kind, uint64_t wait_v
     st->signal_value = sig_val;
     st->cmds = cmds;
     st->result = vr;
+    if (cmd_stats) {
+        st->cmd_stats = *cmd_stats;
+    } else {
+        memset(&st->cmd_stats, 0, sizeof(st->cmd_stats));
+    }
     if (vr == VK_SUCCESS) {
         hd->last_ok_seq = seq;
         hd->last_ok_sig = sig_val;
@@ -401,6 +602,15 @@ static void host_dump_recent_submits(HostDevice *hd, const char *reason, VkResul
                 st->seq, st->kind == 2u ? "sync2" : "legacy",
                 (unsigned long long)st->wait_value, (unsigned long long)st->signal_value,
                 st->cmds, (int)st->result);
+        const HostCmdStats *cs = &st->cmd_stats;
+        if (cs->ops > 0u) {
+            fprintf(stderr,
+                    "[uml-vk-host] submit_cmds seq=%u len=%u ops=%u draw=%u disp=%u copy=%u blit=%u "
+                    "clr=%u bar=%u ev=%u qry=%u rp=%u dr=%u pd=%u sec=%u last_op=%u\n",
+                    st->seq, cs->stream_len, cs->ops, cs->draws, cs->dispatches, cs->copies,
+                    cs->blits, cs->clears, cs->barriers, cs->events, cs->queries, cs->rps,
+                    cs->dyn_rend, cs->push_desc, cs->exec_sec, cs->last_op);
+        }
     }
 }
 
@@ -1807,8 +2017,15 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     hd->non_coherent_atom_size = props.limits.nonCoherentAtomSize;
                 }
                 /* Adreno Vulkan compiler rejects split-component Fragment inputs
-                 * when the preceding stage emits a packed vector at that Location. */
-                hd->pack_fragment_split_inputs = (props.vendorID == 0x5143u);
+                 * when the preceding stage emits a packed vector at that Location.
+                 * ORCHESTELLA_VK_DISABLE_SPIRV_PACK=1 is a diagnostic A/B switch. */
+                const char *dsp_env = getenv("ORCHESTELLA_VK_DISABLE_SPIRV_PACK");
+                bool disable_spirv_pack = (dsp_env && strcmp(dsp_env, "1") == 0);
+                hd->pack_fragment_split_inputs = (!disable_spirv_pack && props.vendorID == 0x5143u);
+            }
+            if (hd->trace_sync) {
+                fprintf(stderr, "[uml-vk-host] dev_trace trace_sync=1 spirv_pack_enabled=%u\n",
+                        hd->pack_fragment_split_inputs ? 1u : 0u);
             }
             if (s->ifn.vkGetPhysicalDeviceMemoryProperties) {
                 s->ifn.vkGetPhysicalDeviceMemoryProperties(pd, &hd->mem_props);
@@ -3875,6 +4092,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 rb_u64(resp, id);
             }
         }
+        if (vr != VK_SUCCESS && (int32_t)vr < 0) {
+            host_record_first_fail(hd, "gfx_pipeline", "create", cnt, vr);
+            host_dump_recent_submits(hd, "gfx_pipeline", vr);
+        }
         return vr;
     }
     case OP_CREATE_COMPUTE_PIPELINES: {
@@ -4079,20 +4300,24 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
     }
     case OP_RESET_COMMAND_BUFFER: {
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cb_id = rr_u64(&r);
         uint64_t cb_raw = 0u;
         if (!hd || !hd->fn.vkResetCommandBuffer ||
-            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &cb_raw, NULL)) {
+            !uml_vk_ht_lookup_owned(&s->ht, cb_id, UML_VK_HT_COMMAND_BUFFER, hd->id, &cb_raw, NULL)) {
             return VK_ERROR_DEVICE_LOST;
         }
         uint32_t flags = rr_u32(&r);
         if (r.err) return VK_ERROR_UNKNOWN;
-        return hd->fn.vkResetCommandBuffer((VkCommandBuffer)(uintptr_t)cb_raw, flags);
+        VkResult vr = hd->fn.vkResetCommandBuffer((VkCommandBuffer)(uintptr_t)cb_raw, flags);
+        if (vr == VK_SUCCESS) host_cmd_stats_reset(hd, cb_id);
+        return vr;
     }
     case OP_SUBMIT_COMMAND_STREAM: {
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
+        uint64_t cb_id = rr_u64(&r);
         uint64_t cb_raw = 0u;
         if (!hd || !hd->fn.vkBeginCommandBuffer || !hd->fn.vkEndCommandBuffer ||
-            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &cb_raw, NULL)) {
+            !uml_vk_ht_lookup_owned(&s->ht, cb_id, UML_VK_HT_COMMAND_BUFFER, hd->id, &cb_raw, NULL)) {
             return VK_ERROR_DEVICE_LOST;
         }
         VkCommandBuffer cb = (VkCommandBuffer)(uintptr_t)cb_raw;
@@ -4125,7 +4350,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         }
         uint32_t fail_op = 0u;
         size_t fail_off = 0u;
-        vr = host_replay_cmd_stream(s, hd, cb, stream, stream_len, &fail_op, &fail_off);
+        HostCmdStats cmd_stats;
+        memset(&cmd_stats, 0, sizeof(cmd_stats));
+        cmd_stats.cb_id = cb_id;
+        cmd_stats.stream_len = stream_len;
+        vr = host_replay_cmd_stream(s, hd, cb, stream, stream_len, &fail_op, &fail_off, &cmd_stats);
+        host_cmd_stats_store(hd, &cmd_stats);
         if (vr != VK_SUCCESS) {
             host_record_first_fail(hd, "cmd_stream", "replay", fail_op, vr);
             fprintf(stderr, "[uml-vk-host] cmd_replay_fail cmd_op=%u off=%zu len=%u vr=%d\n",
@@ -4189,6 +4419,17 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         if (vr != VK_SUCCESS && vr != VK_TIMEOUT) {
             host_record_first_fail(hd, "wait_fences", "wait", cnt, vr);
             host_dump_recent_submits(hd, "wait_fences", vr);
+        } else if (cnt > 0u && !hd->destroying) {
+            if (vr == VK_SUCCESS) {
+                host_wait_stall_reset_fence(hd);
+            } else if (vr == VK_TIMEOUT && hd->trace_sync) {
+                uint64_t waited_ms = 0u;
+                if (host_wait_stall_should_log_fence(hd, timeout, &waited_ms)) {
+                    fprintf(stderr, "[uml-vk-host] fence_timeout count=%u waited_ms=%llu\n",
+                            cnt, (unsigned long long)waited_ms);
+                    host_dump_recent_submits(hd, "fence_timeout", VK_TIMEOUT);
+                }
+            }
         }
         return vr;
     }
@@ -4296,13 +4537,30 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         if (vr != VK_SUCCESS && vr != VK_TIMEOUT) {
             host_record_first_fail(hd, "wait_sem", "wait", cnt, vr);
             host_dump_recent_submits(hd, "wait_sem", vr);
-        } else if (vr == VK_TIMEOUT && hd->trace_sync && cnt > 0u && timeout >= 100000000ull &&
-                   !hd->destroying && hd->fn.vkGetSemaphoreCounterValueKHR) {
-            uint64_t cur = 0u;
-            VkResult cvr = hd->fn.vkGetSemaphoreCounterValueKHR(hd->dev, sems[0], &cur);
-            if (cvr == VK_SUCCESS) {
-                fprintf(stderr, "[uml-vk-host] timeline_timeout target=%llu current=%llu count=%u\n",
-                        (unsigned long long)vals[0], (unsigned long long)cur, cnt);
+        } else if (cnt > 0u && !hd->destroying) {
+            if (vr == VK_SUCCESS) {
+                host_wait_stall_reset_sem(hd, (uint64_t)(uintptr_t)sems[0], vals[0]);
+            } else if (vr == VK_TIMEOUT && hd->trace_sync) {
+                uint64_t waited_ms = 0u;
+                if (host_wait_stall_should_log_sem(hd, (uint64_t)(uintptr_t)sems[0],
+                                                   vals[0], timeout, &waited_ms)) {
+                    uint64_t cur = 0u;
+                    VkResult cvr = hd->fn.vkGetSemaphoreCounterValueKHR
+                                       ? hd->fn.vkGetSemaphoreCounterValueKHR(hd->dev, sems[0], &cur)
+                                       : VK_ERROR_EXTENSION_NOT_PRESENT;
+                    if (cvr == VK_SUCCESS) {
+                        fprintf(stderr,
+                                "[uml-vk-host] timeline_timeout target=%llu current=%llu count=%u waited_ms=%llu\n",
+                                (unsigned long long)vals[0], (unsigned long long)cur,
+                                cnt, (unsigned long long)waited_ms);
+                    } else {
+                        fprintf(stderr,
+                                "[uml-vk-host] timeline_timeout target=%llu current=err:%d count=%u waited_ms=%llu\n",
+                                (unsigned long long)vals[0], (int)cvr, cnt,
+                                (unsigned long long)waited_ms);
+                    }
+                    host_dump_recent_submits(hd, "timeline_timeout", VK_TIMEOUT);
+                }
             }
         }
         return vr;
@@ -4448,6 +4706,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkSemaphore wsems[VKREM_MAX_SUBMIT_ITEMS], ssems[VKREM_MAX_SUBMIT_ITEMS];
         VkPipelineStageFlags wstages[VKREM_MAX_SUBMIT_ITEMS];
         VkCommandBuffer cbs[VKREM_MAX_SUBMIT_ITEMS];
+        uint64_t cb_ids[VKREM_MAX_SUBMIT_ITEMS];
         uint64_t wvals[VKREM_MAX_SUBMIT_ITEMS], svals[VKREM_MAX_SUBMIT_ITEMS];
         uint32_t wu = 0u, su = 0u, cu = 0u, wvu = 0u, svu = 0u;
         memset(sis, 0, sizeof(sis));
@@ -4475,8 +4734,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 sis[i].commandBufferCount = cc;
                 sis[i].pCommandBuffers = &cbs[cu];
                 for (uint32_t j = 0u; j < cc; ++j) {
+                    uint64_t cb_id = rr_u64(&r);
                     uint64_t raw = 0u;
-                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, cb_id, UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    cb_ids[cu] = cb_id;
                     cbs[cu++] = (VkCommandBuffer)(uintptr_t)raw;
                 }
             }
@@ -4519,7 +4780,9 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             uint64_t max_w = 0u, max_s = 0u;
             for (uint32_t i = 0u; i < wvu; ++i) if (wvals[i] > max_w) max_w = wvals[i];
             for (uint32_t i = 0u; i < svu; ++i) if (svals[i] > max_s) max_s = svals[i];
-            uint32_t seq = host_record_submit(hd, 1u, max_w, max_s, cu, vr);
+            HostCmdStats agg_stats;
+            host_cmd_stats_aggregate(hd, cb_ids, cu, &agg_stats);
+            uint32_t seq = host_record_submit(hd, 1u, max_w, max_s, cu, vr, &agg_stats);
             if (vr != VK_SUCCESS) {
                 host_record_first_fail(hd, "queue_submit", "submit", seq, vr);
                 host_dump_recent_submits(hd, "queue_submit", vr);
@@ -4541,6 +4804,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkSubmitInfo2 sis[VKREM_MAX_SUBMITS];
         VkSemaphoreSubmitInfo wsems[VKREM_MAX_SUBMIT_ITEMS], ssems[VKREM_MAX_SUBMIT_ITEMS];
         VkCommandBufferSubmitInfo cbs[VKREM_MAX_SUBMIT_ITEMS];
+        uint64_t cb_ids[VKREM_MAX_SUBMIT_ITEMS];
         uint32_t wu = 0u, su = 0u, cu = 0u;
         memset(sis, 0, sizeof(sis));
         for (uint32_t i = 0u; i < scnt; ++i) {
@@ -4570,12 +4834,14 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 sis[i].commandBufferInfoCount = cc;
                 sis[i].pCommandBufferInfos = &cbs[cu];
                 for (uint32_t j = 0u; j < cc; ++j) {
+                    uint64_t cb_id = rr_u64(&r);
                     uint64_t raw = 0u;
-                    if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+                    if (!uml_vk_ht_lookup_owned(&s->ht, cb_id, UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
                     memset(&cbs[cu], 0, sizeof(VkCommandBufferSubmitInfo));
                     cbs[cu].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
                     cbs[cu].commandBuffer = (VkCommandBuffer)(uintptr_t)raw;
                     cbs[cu].deviceMask = rr_u32(&r);
+                    cb_ids[cu] = cb_id;
                     cu++;
                 }
             }
@@ -4610,7 +4876,9 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             uint64_t max_w = 0u, max_s = 0u;
             for (uint32_t i = 0u; i < wu; ++i) if (wsems[i].value > max_w) max_w = wsems[i].value;
             for (uint32_t i = 0u; i < su; ++i) if (ssems[i].value > max_s) max_s = ssems[i].value;
-            uint32_t seq = host_record_submit(hd, 2u, max_w, max_s, cu, vr);
+            HostCmdStats agg_stats;
+            host_cmd_stats_aggregate(hd, cb_ids, cu, &agg_stats);
+            uint32_t seq = host_record_submit(hd, 2u, max_w, max_s, cu, vr, &agg_stats);
             if (vr != VK_SUCCESS) {
                 host_record_first_fail(hd, "queue_submit2", "submit", seq, vr);
                 host_dump_recent_submits(hd, "queue_submit2", vr);
