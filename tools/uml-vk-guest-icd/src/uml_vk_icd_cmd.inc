@@ -252,6 +252,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_CmdPushConstants(
 
 static uint32_t desc_write_kind(VkDescriptorType t) {
     switch (t) {
+    case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+        return 0u;
     case VK_DESCRIPTOR_TYPE_SAMPLER:
     case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
@@ -282,13 +284,20 @@ static VkDescriptorImageInfo descriptor_image(VkDescriptorType type, const void 
     return image;
 }
 
-static void serialize_desc_write(RemBuf *s, const VkWriteDescriptorSet *w, bool include_dst_set) {
+static bool serialize_desc_write(RemBuf *s, const VkWriteDescriptorSet *w, bool include_dst_set) {
+    if (!s || !w) return false;
+    uint32_t kind = desc_write_kind(w->descriptorType);
+    if (kind == 0u) return false;
+    if (w->descriptorCount > 0u) {
+        if (kind == 1u && !w->pImageInfo) return false;
+        if (kind == 2u && !w->pBufferInfo) return false;
+        if (kind == 3u && !w->pTexelBufferView) return false;
+    }
     if (include_dst_set) rb_u64(s, (uint64_t)w->dstSet);
     rb_u32(s, w->dstBinding);
     rb_u32(s, w->dstArrayElement);
     rb_u32(s, w->descriptorCount);
     rb_u32(s, (uint32_t)w->descriptorType);
-    uint32_t kind = desc_write_kind(w->descriptorType);
     rb_u32(s, kind);
     if (kind == 1u) {
         for (uint32_t j = 0u; j < w->descriptorCount; ++j) {
@@ -306,18 +315,27 @@ static void serialize_desc_write(RemBuf *s, const VkWriteDescriptorSet *w, bool 
     } else {
         for (uint32_t j = 0u; j < w->descriptorCount; ++j) rb_u64(s, (uint64_t)w->pTexelBufferView[j]);
     }
+    return true;
 }
 
 static VKAPI_ATTR void VKAPI_CALL icd_CmdPushDescriptorSetKHR(
         VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
         uint32_t set, uint32_t descriptorWriteCount, const VkWriteDescriptorSet *pDescriptorWrites) {
-    RemBuf *s = &((IcdCmdBuf *)commandBuffer)->stream;
+    IcdCmdBuf *cb = (IcdCmdBuf *)commandBuffer;
+    if (!cb || !cb->dev || (descriptorWriteCount > 0u && !pDescriptorWrites)) return;
+    RemBuf *s = &cb->stream;
     rb_u32(s, CMD_PUSH_DESC_SET);
     rb_u32(s, (uint32_t)pipelineBindPoint);
     rb_u64(s, (uint64_t)layout);
     rb_u32(s, set);
     rb_u32(s, descriptorWriteCount);
-    for (uint32_t i = 0u; i < descriptorWriteCount; ++i) serialize_desc_write(s, &pDescriptorWrites[i], false);
+    for (uint32_t i = 0u; i < descriptorWriteCount; ++i) {
+        if (!serialize_desc_write(s, &pDescriptorWrites[i], false)) {
+            atomic_store(&cb->dev->descriptor_failed, true);
+            icd_record_first_fail(cb->dev, "push_desc", "serialize", 0u, VK_ERROR_FEATURE_NOT_PRESENT);
+            return;
+        }
+    }
 }
 
 static VKAPI_ATTR void VKAPI_CALL icd_CmdSetViewport(

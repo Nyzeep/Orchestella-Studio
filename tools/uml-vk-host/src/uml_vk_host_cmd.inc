@@ -50,13 +50,19 @@ static inline bool cmd_lookup_handle(const HostSession *s, uint64_t dev_id, uint
 }
 
 static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommandBuffer cmd,
-                                       const uint8_t *stream, size_t stream_len) {
+                                       const uint8_t *stream, size_t stream_len,
+                                       uint32_t *out_fail_op, size_t *out_fail_offset) {
     RemReader r;
     rr_init(&r, stream, stream_len);
     HostDevFns *df = &hd->fn;
+    if (out_fail_op) *out_fail_op = 0u;
+    if (out_fail_offset) *out_fail_offset = 0u;
 
     while (r.pos < r.len && !r.err) {
+        size_t op_off = r.pos;
         uint32_t op = rr_u32(&r);
+        if (out_fail_op) *out_fail_op = op;
+        if (out_fail_offset) *out_fail_offset = op_off;
         if (r.err) break;
         switch (op) {
         case CMD_BEGIN_RENDER_PASS: {
@@ -1444,5 +1450,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             return VK_ERROR_UNKNOWN;
         }
     }
-    return r.err ? VK_ERROR_UNKNOWN : VK_SUCCESS;
+    if (r.err) return VK_ERROR_UNKNOWN;
+    if (out_fail_op) *out_fail_op = 0u;
+    if (out_fail_offset) *out_fail_offset = 0u;
+    return VK_SUCCESS;
 }

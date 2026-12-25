@@ -298,7 +298,10 @@ typedef struct IcdSwapchainImage {
     bool              shm_is_mmap;
     bool              acquired;
     bool              wl_busy;
+    bool              gpu_busy;
 } IcdSwapchainImage;
+
+#define WSI_PERF_SAMPLES 128u
 
 typedef struct IcdSwapchain {
     IcdDevice          *dev;
@@ -318,6 +321,15 @@ typedef struct IcdSwapchain {
     uint32_t            comp_frame_flags;
     uint32_t            comp_direct_frames;
     uint32_t            comp_readback_frames;
+    uint32_t            perf_flat_frames;
+    uint32_t            perf_same_frames;
+    uint64_t            perf_last_hash;
+    bool                perf_has_hash;
+    uint32_t            perf_lat_us[WSI_PERF_SAMPLES];
+    uint32_t            perf_lat_count;
+    uint32_t            perf_lat_idx;
+    bool                readback_in_flight;
+    uint32_t            readback_img_idx;
     bool                reported_mixed;
     bool                readback_inited;
     uint32_t            width;
@@ -334,6 +346,83 @@ typedef struct IcdSwapchain {
     VkFence             readback_fence;
     pthread_mutex_t     lock;
 } IcdSwapchain;
+
+static int wsi_cmp_u32(const void *a, const void *b) {
+    uint32_t va = *(const uint32_t *)a, vb = *(const uint32_t *)b;
+    return (va > vb) - (va < vb);
+}
+
+static void wsi_emit_perf(IcdSwapchain *sc) {
+    if (!sc || !sc->dev || (!sc->dev->trace_wayland && !sc->dev->perf_trace)) return;
+    uint32_t frames = sc->comp_direct_frames + sc->comp_readback_frames;
+    if (frames == 0u) return;
+    uint32_t sorted[WSI_PERF_SAMPLES];
+    uint32_t n = sc->perf_lat_count;
+    uint32_t p50 = 0u, p95 = 0u, max_v = 0u;
+    if (n > 0u) {
+        memcpy(sorted, sc->perf_lat_us, (size_t)n * sizeof(uint32_t));
+        qsort(sorted, n, sizeof(uint32_t), wsi_cmp_u32);
+        p50 = sorted[n / 2u];
+        p95 = sorted[((n - 1u) * 95u) / 100u];
+        max_v = sorted[n - 1u];
+    }
+    uint64_t rpcs = atomic_load(&sc->dev->perf_rpc_count);
+    uint64_t bytes = atomic_load(&sc->dev->perf_mem_write_bytes) +
+                     atomic_load(&sc->dev->perf_mem_read_bytes);
+    uint32_t resizes = atomic_load(&sc->dev->perf_resize_rebuilds);
+    fprintf(stderr,
+            "[uml-vk] perf frames=%u direct=%u readback=%u copies=%u rpcs=%llu bytes=%llu p50=%u p95=%u max=%u flat=%u same=%u resizes=%u\n",
+            frames, sc->comp_direct_frames, sc->comp_readback_frames, sc->comp_readback_frames,
+            (unsigned long long)rpcs, (unsigned long long)bytes,
+            p50, p95, max_v, sc->perf_flat_frames, sc->perf_same_frames, resizes);
+}
+
+static void wsi_record_frame_perf(IcdSwapchain *sc, const IcdSwapchainImage *im, uint64_t start_ns) {
+    uint64_t end_ns = wait_now_ns();
+    if (end_ns >= start_ns && start_ns > 0u) {
+        uint64_t us = (end_ns - start_ns) / 1000ull;
+        if (us > UINT32_MAX) us = UINT32_MAX;
+        sc->perf_lat_us[sc->perf_lat_idx] = (uint32_t)us;
+        sc->perf_lat_idx = (sc->perf_lat_idx + 1u) % WSI_PERF_SAMPLES;
+        if (sc->perf_lat_count < WSI_PERF_SAMPLES) sc->perf_lat_count++;
+    }
+    if (im && im->shm_pixels && im->shm_size >= 4u) {
+        size_t pixels = im->shm_size / 4u;
+        size_t step = pixels / 256u + 1u;
+        uint64_t h = ((uint64_t)0xcbf29ce4u << 32) | 0x84222325u; /* FNV-1a 64-bit basis */
+        bool flat = true;
+        for (size_t i = 0u; i < pixels; i += step) {
+            const uint8_t *px = im->shm_pixels + i * 4u;
+            if (i > 0u && memcmp(im->shm_pixels, px, 3u) != 0) flat = false;
+            h ^= (uint64_t)px[0] | ((uint64_t)px[1] << 8) | ((uint64_t)px[2] << 16);
+            h *= 1099511628211ull;
+        }
+        if (flat) sc->perf_flat_frames++;
+        if (sc->perf_has_hash && h == sc->perf_last_hash) sc->perf_same_frames++;
+        sc->perf_last_hash = h;
+        sc->perf_has_hash = true;
+    }
+    uint32_t total = sc->comp_direct_frames + sc->comp_readback_frames;
+    if (total > 0u && (total % 300u) == 0u) wsi_emit_perf(sc);
+}
+
+static VkResult wsi_wait_readback_fence_bounded(IcdSwapchain *sc, uint64_t timeout_ns) {
+    if (!sc || !sc->readback_in_flight || sc->readback_fence == VK_NULL_HANDLE) return VK_SUCCESS;
+    IcdDevice *dev = sc->dev;
+    if (!dev || !dev->inst || dev->inst->lost) {
+        sc->readback_in_flight = false;
+        if (sc->readback_img_idx < sc->image_count) sc->images[sc->readback_img_idx].gpu_busy = false;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    VkResult vr = wait_fences_rpc(dev, 1u, &sc->readback_fence, VK_TRUE, timeout_ns);
+    if (vr == VK_SUCCESS) {
+        sc->readback_in_flight = false;
+        if (sc->readback_img_idx < sc->image_count) sc->images[sc->readback_img_idx].gpu_busy = false;
+    } else {
+        icd_record_first_fail(dev, "wsi_wait", "fence", 0u, vr);
+    }
+    return vr;
+}
 
 /* Only sample an already-read-back window buffer. Never copy pixels out or
  * report their values. A successful flush does not imply display scanout. */
@@ -430,6 +519,10 @@ static IcdQueue *wsi_get_device_queue(IcdDevice *dev) {
 
 static VkResult wsi_ensure_readback_cmd(IcdSwapchain *sc, uint32_t qf) {
     IcdDevice *dev = sc->dev;
+    if (sc->readback_in_flight) {
+        VkResult wvr = wsi_wait_readback_fence_bounded(sc, 2000000000ull);
+        if (wvr != VK_SUCCESS) return wvr;
+    }
     if (sc->cmd_pool != VK_NULL_HANDLE && sc->cmd_pool_qf == qf && sc->readback_cb != VK_NULL_HANDLE) {
         return VK_SUCCESS;
     }
@@ -651,6 +744,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_GetDeviceGroupSurfacePresentModesKHR(
 static void wsi_destroy_swapchain_resources(IcdSwapchain *sc) {
     if (!sc) return;
     IcdDevice *dev = sc->dev;
+    wsi_emit_perf(sc);
+    if (sc->readback_in_flight) {
+        VkResult wvr = wsi_wait_readback_fence_bounded(sc, 2000000000ull);
+        if (wvr != VK_SUCCESS && dev && dev->inst && !dev->inst->lost) {
+            icd_record_first_fail(dev, "wsi_destroy", "fence_busy", 0u, wvr);
+        }
+    }
     if (sc->readback_fence != VK_NULL_HANDLE) {
         icd_DestroyFence((VkDevice)dev, sc->readback_fence, NULL);
         sc->readback_fence = VK_NULL_HANDLE;
@@ -837,6 +937,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateSwapchainKHR(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+    if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
+        atomic_fetch_add(&dev->perf_resize_rebuilds, 1u);
+    }
     uint32_t img_count = pCreateInfo->minImageCount;
     if (img_count < 2u) img_count = 2u;
     if (img_count > ICD_SWAPCHAIN_MAX_IMGS) img_count = ICD_SWAPCHAIN_MAX_IMGS;
@@ -1074,7 +1177,7 @@ static VkResult wsi_choose_image_locked(IcdSwapchain *sc, uint64_t timeout, uint
                 awaiting_release = true;
                 continue;
             }
-            if (sc->images[idx].acquired) continue;
+            if (sc->images[idx].acquired || sc->images[idx].gpu_busy) continue;
             /* AHB retirements arrive on the next present. Prefer a retired
              * slot, but never repurpose an attached wl_shm buffer for it. */
             if (*chosen == UINT32_MAX) *chosen = idx;
@@ -1136,7 +1239,7 @@ static VkResult wsi_signal_acquire(IcdSwapchain *sc, VkSemaphore semaphore, VkFe
             .signalSemaphoreCount = (semaphore != VK_NULL_HANDLE) ? 1u : 0u,
             .pSignalSemaphores = (semaphore != VK_NULL_HANDLE) ? &semaphore : NULL,
         };
-        return queue_submit_rpc(q, semaphore ? 1u : 0u, semaphore ? &si : NULL, fence, true);
+        return queue_submit_rpc_kind(q, semaphore ? 1u : 0u, semaphore ? &si : NULL, fence, true, 4u);
     }
     return VK_SUCCESS;
 }
@@ -1195,9 +1298,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             continue;
         }
 
+        uint64_t present_start_ns = wait_now_ns();
         pthread_mutex_lock(&sc->lock);
         IcdSwapchainImage *im = &sc->images[img_idx];
-        if (!im->acquired || im->wl_busy) {
+        if (!im->acquired || im->wl_busy || im->gpu_busy) {
             pthread_mutex_unlock(&sc->lock);
             if (pPresentInfo->pResults) pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
             overall = VK_ERROR_OUT_OF_DATE_KHR;
@@ -1296,6 +1400,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                 if (g_wl.display_flush(sc->wl.display) < 0 && errno != EAGAIN)
                     cvr = VK_ERROR_SURFACE_LOST_KHR;
 #endif
+                wsi_record_frame_perf(sc, NULL, present_start_ns);
                 pthread_mutex_unlock(&sc->lock);
                 if (pPresentInfo->pResults) pPresentInfo->pResults[i] = cvr;
                 if (overall == VK_SUCCESS) overall = cvr;
@@ -1437,13 +1542,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             /* Acknowledge the copy under the batch lock. Otherwise another
              * thread could flush a failed submit and leave us waiting on
              * an unsignaled fence. A rejected enqueue keeps the acquisition. */
-            vr = queue_submit_rpc(q, 1u, &si, sc->readback_fence, true);
+            vr = queue_submit_rpc_kind(q, 1u, &si, sc->readback_fence, true, 3u);
         }
         if (vr == VK_SUCCESS) {
+            sc->readback_in_flight = true;
+            sc->readback_img_idx = img_idx;
+            im->gpu_busy = true;
             im->acquired = false;
-            /* The transfer-to-host barrier and this fence cover the private
-             * staging buffer. Leave Mesa's other mappings to its own waits. */
-            vr = wait_fences_rpc(dev, 1u, &sc->readback_fence, VK_TRUE, UINT64_MAX);
+            /* Bounded wait (10s) so a real GPU hang returns an error cleanly
+             * instead of deadlocking forever, keeping gpu_busy set. */
+            vr = wsi_wait_readback_fence_bounded(sc, 10000000000ull);
         }
         if (vr == VK_SUCCESS && im->shm_pixels) {
             vr = mem_read_into_dst(dev, (uint64_t)im->staging_mem, 0u, im->staging_size, im->shm_pixels);
@@ -1485,12 +1593,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
             }
 #endif
         }
+        if (vr == VK_SUCCESS) {
+            wsi_record_frame_perf(sc, im, present_start_ns);
+        }
         if (vr != VK_SUCCESS && g_icd_debug) {
             fprintf(stderr, "[orchestella-vk-icd] QueuePresent failed vr=%d wl_active=%d img=%u\n",
                     (int)vr, (int)sc->wl_active, img_idx);
         }
-        if (vr != VK_SUCCESS && dev->trace_wayland)
+        if (vr != VK_SUCCESS && dev->trace_wayland) {
+            fprintf(stderr, "[uml-vk] wsi img=%u w=%u h=%u acq=%u wl_busy=%u gpu_busy=%u direct=%u readback=%u vr=%d\n",
+                    img_idx, sc->width, sc->height, (unsigned)im->acquired, (unsigned)im->wl_busy,
+                    (unsigned)im->gpu_busy, sc->comp_direct_frames, sc->comp_readback_frames, (int)vr);
             fprintf(stderr, "[uml-vk] wayland=failed\n");
+        }
+        if (vr != VK_SUCCESS) {
+            icd_record_first_fail(dev, "queue_present", sc->wl_active ? "wayland" : "headless", img_idx, vr);
+        }
         pthread_mutex_unlock(&sc->lock);
 
         if (pPresentInfo->pResults) pPresentInfo->pResults[i] = vr;
