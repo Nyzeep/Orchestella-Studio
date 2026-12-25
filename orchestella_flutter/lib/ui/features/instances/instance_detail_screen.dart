@@ -755,7 +755,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     InstanceDetailData detail,
     OpticalThemeData theme,
   ) {
-    final usedRatio = detail.diskCapacityBytes > 0
+    final known = detail.diskPhysicalBytes >= 0 && detail.diskCapacityBytes > 0;
+    final usedRatio = known
         ? (detail.diskPhysicalBytes / detail.diskCapacityBytes).clamp(0.0, 1.0)
         : 0.0;
     return Column(
@@ -770,15 +771,13 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
               CapacityRow(
                 asset: OrchestellaIconAssets.icSymHardDisk,
                 label: '根卷存储',
-                value: detail.diskCapacityBytes > 0
-                    ? '${(usedRatio * 100).round()}%'
-                    : '—',
-                fraction: detail.diskCapacityBytes > 0 ? usedRatio : null,
-                detail:
-                    '${_formatBytes(detail.diskPhysicalBytes)} / ${_formatBytes(detail.diskCapacityBytes)}',
+                value: known ? '${(usedRatio * 100).round()}%' : '—',
+                fraction: known ? usedRatio : null,
+                detail: known
+                    ? '${_formatBytes(detail.diskPhysicalBytes)} / ${_formatBytes(detail.diskCapacityBytes)}'
+                    : '物理占用未知 · 配额 ${_formatBytes(detail.diskCapacityBytes)}',
               ),
-              if (detail.diskCapacityBytes > 0 &&
-                  detail.diskPhysicalBytes >= 0 &&
+              if (known &&
                   detail.diskPhysicalBytes <= detail.diskCapacityBytes) ...[
                 const SizedBox(height: 10),
                 StorageDistribution(
