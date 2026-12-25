@@ -318,12 +318,21 @@ emit_recovery_summary
         self.assertEqual(drift.stdout.strip(), "REPOSITORY_DRIFT")
 
     def test_03_cleanup_only_mode_and_part_cleanup_failure(self):
+        # Add a second planned package so the test covers cleaning an owned .part
+        # while preserving an already-complete cached package.
+        (self.probe_dir / "payloads").write_text(
+            "tree-2.1.0-1-aarch64.pkg.tar.xz\nextra-1.0-1-aarch64.pkg.tar.xz\n",
+            encoding="utf-8",
+        )
         part = self.cache / "extra-1.0-1-aarch64.pkg.tar.xz.part"
         part.write_bytes(b"partial")
         res = self.sh("pacman-key() { return 0; }; verify_downloads", interpreter="bash")
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("FAILURE_REASON=TRUNCATED_DOWNLOAD", res.stdout)
         self.assertIn("RETRY_SAFE=1", res.stdout)
+        # emit_recovery_summary must never count .part files in CACHED_PACKAGE_COUNT.
+        self.assertIn("CACHED_PACKAGE_COUNT=1", res.stdout)
+        self.assertIn("PARTIAL_FILE_COUNT=1", res.stdout)
 
         # Cleanup-only reports CLEANUP_ONLY=1 and NEVER claims SAFE_RETRY_EXECUTED=1.
         clean = self.sh("recover_upgrade cleanup")
@@ -336,6 +345,41 @@ emit_recovery_summary
         self.assertIn("RECOVERY_RESULT=CLEANUP_ONLY_OK", clean.stdout)
         self.assertFalse(part.exists())
         self.assertTrue(self.verified_pkg.is_file())
+
+        # Unowned .part file (not in payloads) must fail closed without deletion.
+        unowned_part = self.cache / "foreign-9.9-1-aarch64.pkg.tar.xz.part"
+        unowned_part.write_bytes(b"foreign-partial")
+        self.sh("write_state DOWNLOAD download TRUNCATED_DOWNLOAD")
+        unowned_res = self.sh("recover_upgrade cleanup")
+        self.assertNotEqual(unowned_res.returncode, 0)
+        self.assertIn("UNOWNED_CACHE_OBJECT_DETECTED=1", unowned_res.stdout)
+        self.assertIn("PART_CLEANUP_FAILED=1", unowned_res.stdout)
+        self.assertTrue(unowned_part.is_file(), "unowned .part file must never be deleted")
+        unowned_part.unlink()
+
+        # Owned .part inside pacman 7 download-* dir (depth 2) is cleaned and empty dir removed.
+        owned_dl_dir = self.cache / "download-owned1"
+        owned_dl_dir.mkdir()
+        (owned_dl_dir / "extra-1.0-1-aarch64.pkg.tar.xz.part").write_bytes(b"part-in-d2")
+        self.sh("write_state DOWNLOAD download TRUNCATED_DOWNLOAD")
+        d2_res = self.sh("recover_upgrade cleanup")
+        self.assertEqual(d2_res.returncode, 0, d2_res.stdout + "\n" + d2_res.stderr)
+        self.assertIn("CLEANED_PART_FILES=1", d2_res.stdout)
+        self.assertFalse(owned_dl_dir.exists())
+
+        # Depth-3 nesting inside download-* fails closed without touching files.
+        deep_dir = self.cache / "download-deep1" / "sub"
+        deep_dir.mkdir(parents=True)
+        deep_file = deep_dir / "extra-1.0-1-aarch64.pkg.tar.xz.part"
+        deep_file.write_bytes(b"nested")
+        self.sh("write_state DOWNLOAD download TRUNCATED_DOWNLOAD")
+        deep_res = self.sh("recover_upgrade cleanup")
+        self.assertNotEqual(deep_res.returncode, 0)
+        self.assertIn("PART_CLEANUP_FAILED=1", deep_res.stdout)
+        self.assertTrue(deep_file.is_file())
+        deep_file.unlink()
+        deep_dir.rmdir()
+        deep_dir.parent.rmdir()
 
         # Failure to delete .part must NEVER be swallowed.
         part.write_bytes(b"undeletable")
@@ -858,6 +902,267 @@ run_pacman DOWNLOAD 1 12 -Suw
         )
         self.assertNotEqual(inst_res.returncode, 0)
         self.assertIn("FAILURE_REASON=INTERRUPTED_TRANSACTION", inst_res.stdout)
+
+    def test_17_positive_cache_reuse_accounting_excludes_parts_sigs_unrelated_corrupt_and_redownloaded(self):
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        # Plan has 4 packages:
+        # 1) reused-1.0: pre-cached, valid sig, unchanged after DOWNLOAD, not transferred -> REUSED
+        # 2) replaced-1.0: pre-cached, corrupt before DOWNLOAD -> pacman replaces with valid bytes -> ADDED (REPLACED)
+        # 3) redownloaded-1.0: pre-cached valid, but DOWNLOAD log shows pacman re-downloaded it -> ADDED (REPLACED)
+        # 4) fresh-1.0: only .part pre-exists, cleaned before DOWNLOAD, then newly fetched -> ADDED
+        # Plus unrelated-9.9 in cache (not in plan) -> UNRELATED (excluded from reused and added)
+        (self.probe_dir / "plan").write_text(
+            "reused=1.0-1\nreplaced=1.0-1\nredownloaded=1.0-1\nfresh=1.0-1\n",
+            encoding="utf-8",
+        )
+        (self.probe_dir / "payloads").write_text(
+            "reused-1.0-1-aarch64.pkg.tar.xz\n"
+            "replaced-1.0-1-aarch64.pkg.tar.xz\n"
+            "redownloaded-1.0-1-aarch64.pkg.tar.xz\n"
+            "fresh-1.0-1-aarch64.pkg.tar.xz\n",
+            encoding="utf-8",
+        )
+        self.plan_sha = hashlib.sha256((self.probe_dir / "plan").read_bytes()).hexdigest()
+        # Clean default tree fixture so counts are exact.
+        self.verified_pkg.unlink()
+        self.verified_sig.unlink()
+
+        reused_bytes = b"R" * 2048
+        replaced_new_bytes = b"N" * 3072
+        redl_bytes = b"D" * 1024
+        fresh_bytes = b"F" * 4096
+
+        (self.cache / "reused-1.0-1-aarch64.pkg.tar.xz").write_bytes(reused_bytes)
+        (self.cache / "reused-1.0-1-aarch64.pkg.tar.xz.sig").write_bytes(b"GOOD_SIG")
+
+        # Pre-existing corrupt file (bad sig / truncated) -> must NOT count as reused
+        (self.cache / "replaced-1.0-1-aarch64.pkg.tar.xz").write_bytes(b"CORRUPT")
+        (self.cache / "replaced-1.0-1-aarch64.pkg.tar.xz.sig").write_bytes(b"BAD_SIG")
+
+        # Pre-existing valid file that pacman decides to transfer again -> must NOT count as reused
+        (self.cache / "redownloaded-1.0-1-aarch64.pkg.tar.xz").write_bytes(redl_bytes)
+        (self.cache / "redownloaded-1.0-1-aarch64.pkg.tar.xz.sig").write_bytes(b"GOOD_SIG")
+
+        # Pre-existing .part for fresh package -> must be cleaned and NOT counted in CACHED_PACKAGE_COUNT
+        (self.cache / "fresh-1.0-1-aarch64.pkg.tar.xz.part").write_bytes(b"HALF")
+
+        # Unrelated cached package outside plan -> excluded from reused & added
+        (self.cache / "unrelated-9.9-1-aarch64.pkg.tar.xz").write_bytes(b"U" * 8192)
+        (self.cache / "unrelated-9.9-1-aarch64.pkg.tar.xz.sig").write_bytes(b"GOOD_SIG")
+
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download PROCESS_KILLED",
+            before_manifest=before_hash,
+        )
+
+        # Ensure tree probe post-install step still passes by creating tree pkg in stub.
+        stubs = self._full_resume_stubs() + f"""
+pacman-key() {{
+    sig="$2"
+    if grep -qx GOOD_SIG "$sig" 2>/dev/null; then return 0; fi
+    return 1
+}}
+run_pacman() {{
+    name=$1
+    shift 3
+    case "$name" in
+        DOWNLOAD)
+            last_pacman_log='{self.probe_dir}/DOWNLOAD.1.log'
+            {{
+                echo 'debug: checking signature for {self.cache}/reused-1.0-1-aarch64.pkg.tar.xz'
+                echo 'downloading replaced-1.0-1-aarch64.pkg.tar.xz...'
+                echo 'downloading redownloaded-1.0-1-aarch64.pkg.tar.xz...'
+                echo 'downloading fresh-1.0-1-aarch64.pkg.tar.xz...'
+            }} > "$last_pacman_log"
+            python3 -c "
+from pathlib import Path
+c = Path('{self.cache}')
+(c / 'replaced-1.0-1-aarch64.pkg.tar.xz').write_bytes(b'N' * 3072)
+(c / 'replaced-1.0-1-aarch64.pkg.tar.xz.sig').write_bytes(b'GOOD_SIG')
+(c / 'fresh-1.0-1-aarch64.pkg.tar.xz').write_bytes(b'F' * 4096)
+(c / 'fresh-1.0-1-aarch64.pkg.tar.xz.sig').write_bytes(b'GOOD_SIG')
+"
+            echo PACMAN_DOWNLOAD_ATTEMPTS=1
+            echo PACMAN_DOWNLOAD_RC_1=0
+            echo PACMAN_DOWNLOAD_TEMP_OWNER=alpm
+            echo PACMAN_DOWNLOAD_LANDLOCK_COUNT=1
+            echo PACMAN_DOWNLOAD_SECCOMP_COUNT=1
+            echo PACMAN_DOWNLOAD_CACHE_FILES=8
+            echo PACMAN_DOWNLOAD_CACHE_ROOT_OWNED=8
+            ;;
+        INSTALL_UPGRADE)
+            printf 'reused=1.0-1\\nreplaced=1.0-1\\nredownloaded=1.0-1\\nfresh=1.0-1\\n' > '{self.probe_dir}/after'
+            echo PACMAN_INSTALL_UPGRADE_ATTEMPTS=1
+            echo PACMAN_INSTALL_UPGRADE_RC_1=0
+            ;;
+        INSTALL)
+            python3 -c "from pathlib import Path; (Path('{self.cache}') / 'tree-2.1.0-1-aarch64.pkg.tar.xz').write_bytes(b'T' * 512)"
+            echo PACMAN_INSTALL_ATTEMPTS=1
+            echo PACMAN_INSTALL_RC_1=0
+            echo PACMAN_INSTALL_LANDLOCK_COUNT=1
+            echo PACMAN_INSTALL_SECCOMP_COUNT=1
+            echo PACMAN_INSTALL_CACHE_FILES=9
+            echo PACMAN_INSTALL_CACHE_ROOT_OWNED=9
+            ;;
+    esac
+}}
+"""
+        res = self.sh(stubs + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        self.assertIn("CLEANED_PART_FILES=1", res.stdout)
+        self.assertIn("PLANNED_PACKAGE_COUNT=4", res.stdout)
+        self.assertIn("DOWNLOAD_REUSED_CACHED_PACKAGES=1", res.stdout)
+        self.assertIn(f"DOWNLOAD_REUSED_BYTES={len(reused_bytes)}", res.stdout)
+        self.assertIn("DOWNLOAD_ADDED_PACKAGES=3", res.stdout)
+        self.assertIn(f"DOWNLOAD_ADDED_BYTES={len(replaced_new_bytes) + len(redl_bytes) + len(fresh_bytes)}", res.stdout)
+        self.assertIn("DOWNLOAD_REPLACED_PACKAGES=2", res.stdout)
+        self.assertIn("UNRELATED_CACHE_PACKAGES=1", res.stdout)
+        self.assertIn("VERIFIED_PACKAGES=4", res.stdout)
+        self.assertIn("UPGRADE_FINAL_STAGE=FINALIZED", res.stdout)
+        attempts = list((self.probe_dir / "attempts").glob(f"{self.op_id}-*.env"))
+        self.assertEqual(len(attempts), 1, "Attempt ownership receipt must be persisted")
+        receipt_text = attempts[0].read_text(encoding="utf-8")
+        self.assertIn(f"OPERATION_ID={self.op_id}", receipt_text)
+        self.assertIn("DOWNLOAD_REUSED_CACHED_PACKAGES=1", receipt_text)
+        self.assertIn("DOWNLOAD_ADDED_PACKAGES=3", receipt_text)
+
+    def test_18_abrupt_process_exit_download_none_recovers_only_when_all_invariants_hold(self):
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        # Simulate abrupt SIGKILL / power loss during DOWNLOAD: state has STAGE=DOWNLOAD, FAILURE_REASON=NONE,
+        # and active.pid points to a dead PID (999999).
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download NONE",
+            before_manifest=before_hash,
+        )
+        (self.tx_dir / "active.pid").write_text(
+            f"PID=999999\nOPERATION_ID={self.op_id}\nBOOT_ID_SHA256={'c' * 64}\nSTART_TICKS=1\n",
+            encoding="utf-8",
+        )
+        os.chmod(self.tx_dir / "active.pid", 0o600)
+        live_stub = f"current_installed_manifest_sha256() {{ echo '{before_hash}'; }}\n"
+
+        # 1. Read-only `recover plan` recognizes verified abrupt pre-install exit without mutating state.
+        state_bytes = (self.probe_dir / "upgrade-state.env").read_bytes()
+        plan_res = self.sh(live_stub + "\nrecover_upgrade plan\n", interpreter="bash", before_manifest=before_hash)
+        self.assertEqual(plan_res.returncode, 0, plan_res.stdout + "\n" + plan_res.stderr)
+        self.assertIn("READ_ONLY=1", plan_res.stdout)
+        self.assertIn("ABRUPT_EXIT_VERIFIED=1", plan_res.stdout)
+        self.assertIn("INFERRED_FAILURE_REASON=ABRUPT_PROCESS_EXIT", plan_res.stdout)
+        self.assertIn("RETRY_SAFE=1", plan_res.stdout)
+        self.assertEqual((self.probe_dir / "upgrade-state.env").read_bytes(), state_bytes)
+
+        # 2. Contradiction: live installed packages changed -> refuse with SYSTEM_MODIFIED_UNEXPECTEDLY, read-only.
+        drift_stub = f"current_installed_manifest_sha256() {{ echo '{'f' * 64}'; }}\n"
+        mod_res = self.sh(drift_stub + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertNotEqual(mod_res.returncode, 0)
+        self.assertIn("FAILURE_REASON=SYSTEM_MODIFIED_UNEXPECTEDLY", mod_res.stdout)
+        self.assertIn("RETRY_SAFE=0", mod_res.stdout)
+        self.assertIn("RECOVERY_ACTION=RESTORE_BACKUP", mod_res.stdout)
+        self.assertEqual((self.probe_dir / "upgrade-state.env").read_bytes(), state_bytes)
+
+        # 3. Contradiction: runner process still alive -> refuse with UPGRADE_PROCESS_ACTIVE.
+        alive_stub = live_stub + "runner_process_still_alive() { return 0; }\n"
+        alive_res = self.sh(alive_stub + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertNotEqual(alive_res.returncode, 0)
+        self.assertIn("FAILURE_REASON=UPGRADE_PROCESS_ACTIVE", alive_res.stdout)
+        self.assertIn("RETRY_SAFE=0", alive_res.stdout)
+        self.assertEqual((self.probe_dir / "upgrade-state.env").read_bytes(), state_bytes)
+
+        # 4. Contradiction: db.lck exists -> refuse with DB_LOCK_ACTIVE and preserve db.lck.
+        lock = self.var_pacman / "db.lck"
+        lock.write_text("", encoding="utf-8")
+        lock_res = self.sh(live_stub + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertNotEqual(lock_res.returncode, 0)
+        self.assertIn("FAILURE_REASON=DB_LOCK_ACTIVE", lock_res.stdout)
+        self.assertTrue(lock.exists(), "db.lck must never be removed on abrupt exit")
+        lock.unlink()
+
+        # 5. Contradiction: INSTALL_UPGRADE / NONE (install already started) -> NEVER whitelisted, refuse.
+        self.sh(
+            f"install_started=1; install_ever_started=1; sync_db_sha256='{self.sync_db_sha}'; "
+            f"plan_sha256='{self.plan_sha}'; write_state INSTALL_UPGRADE transaction NONE",
+            before_manifest=before_hash,
+        )
+        inst_none = self.sh(live_stub + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertNotEqual(inst_none.returncode, 0)
+        self.assertIn("FAILURE_REASON=INTERRUPTED_TRANSACTION", inst_none.stdout)
+        self.assertIn("RETRY_SAFE=0", inst_none.stdout)
+        self.assertIn("RECOVERY_ACTION=RESTORE_BACKUP", inst_none.stdout)
+
+        # 6. Contradiction: system pacman.conf modified -> refuse with CONFIG_CHANGED.
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download NONE",
+            before_manifest=before_hash,
+        )
+        orig_conf = (self.etc_pacman / "pacman.conf").read_bytes()
+        (self.etc_pacman / "pacman.conf").write_text("[options]\ntampered\n", encoding="utf-8")
+        conf_res = self.sh(live_stub + "\nrecover_upgrade execute\n", interpreter="bash", before_manifest=before_hash)
+        self.assertNotEqual(conf_res.returncode, 0)
+        self.assertIn("FAILURE_REASON=CONFIG_CHANGED", conf_res.stdout)
+        self.assertIn("RETRY_SAFE=0", conf_res.stdout)
+        (self.etc_pacman / "pacman.conf").write_bytes(orig_conf)
+
+        # 7. All invariants match -> recover execute resumes same OPERATION_ID through FINALIZED.
+        exec_res = self.sh(
+            self._full_resume_stubs() + "\n" + live_stub + "\nrecover_upgrade execute\n",
+            interpreter="bash",
+            before_manifest=before_hash,
+        )
+        self.assertEqual(exec_res.returncode, 0, exec_res.stdout + "\n" + exec_res.stderr)
+        self.assertIn("ABRUPT_EXIT_VERIFIED=1", exec_res.stdout)
+        self.assertIn("RESUMED_FROM_FAILURE=ABRUPT_PROCESS_EXIT", exec_res.stdout)
+        self.assertIn("UPGRADE_FINAL_STAGE=FINALIZED", exec_res.stdout)
+        self.assertEqual(self._read_state()["OPERATION_ID"], self.op_id)
+        self.assertFalse((self.tx_dir / "active.pid").exists(), "active.pid cleared on FINALIZED")
+
+    def test_19_verify_restored_boot_binds_user_rw_boot_id_op_id_pkgs_and_exit_zero(self):
+        before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download PROCESS_KILLED",
+            before_manifest=before_hash,
+        )
+        uid = os.getuid()
+        gid = os.getgid()
+        stub = f"""
+instance_home='{self.home}'
+check_systemd() {{ :; }}
+current_boot_id_sha256() {{ echo '{"d" * 64}'; }}
+pacman() {{
+    if [ "$1" = -Dk ]; then return 0; fi
+    if [ "$1" = -Q ]; then printf 'base 1\\n'; return 0; fi
+    return 0
+}}
+id() {{
+    if [ "$1" = -u ]; then echo {uid}; elif [ "$1" = -g ]; then echo {gid}; fi
+}}
+su() {{
+    # Emulate ordinary-user shell invocation without requiring root in unit test.
+    sh -c "$5"
+}}
+verify_restored_boot iso-arch-copy-1
+"""
+        res = self.sh(stub, interpreter="bash", before_manifest=before_hash)
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        self.assertIn("RESTORE_INSTANCE_ALIAS=iso-arch-copy-1", res.stdout)
+        self.assertIn(f"RESTORE_BOOT_ID_SHA256={'d' * 64}", res.stdout)
+        self.assertIn(f"RESTORE_OPERATION_ID={self.op_id}", res.stdout)
+        self.assertIn("RESTORE_DB_LOCK_PRESENT=0", res.stdout)
+        self.assertIn("RESTORE_PACMAN_DK=OK", res.stdout)
+        self.assertIn("RESTORE_SVC_MULTI_USER=ACTIVE", res.stdout)
+        self.assertIn("RESTORE_SVC_AGENT=ACTIVE", res.stdout)
+        self.assertIn("RESTORE_PKG_COUNT=1", res.stdout)
+        self.assertIn(f"RESTORE_PKG_SET_SHA256={before_hash}", res.stdout)
+        self.assertIn(f"RESTORE_USER_RW_DIR_STAT={uid}:{gid}:700", res.stdout)
+        self.assertIn(f"RESTORE_USER_RW_FILE_STAT={uid}:{gid}:600", res.stdout)
+        self.assertIn("RESTORE_USER_RW_CHECK=PASS", res.stdout)
+        self.assertIn("RESTORE_VERIFY_EXIT=0", res.stdout)
+        self.assertIn("ORC_W0207_RESTORE_BOOT_OK", res.stdout)
+        self.assertEqual(list(self.home.glob("r15-restore-rw-*")), [], "dedicated rw dir must be cleaned")
+        self.assert_user_file_intact()
 
 
 if __name__ == "__main__":

@@ -431,6 +431,9 @@ pacman-conf() {
             self.assertEqual(ok, result.returncode == 0, result.stderr)
         # Verify vetted HTTPS allowlist vs HTTP / broken-TLS mirror.archlinuxarm.org.
         for server, ok in (
+            ("https://mirrors.ustc.edu.cn/archlinuxarm/aarch64/core", True),
+            ("https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64/core", True),
+            ("https://mirrors.bfsu.edu.cn/archlinuxarm/aarch64/core", True),
             ("https://ca.us.mirror.archlinuxarm.org/aarch64/core", True),
             ("https://fl.us.mirror.archlinuxarm.org/aarch64/core", True),
             ("https://de3.mirror.archlinuxarm.org/aarch64/core", True),
@@ -516,6 +519,65 @@ pacman-conf() {
             result = self.shell('pacman() { if [ "$1" = -Qi ]; then cat query; else echo "tree 1"; fi; }\n'
                                 'verify_signatures')
             self.assertEqual(base == tree == "Signature", result.returncode == 0, result.stderr)
+
+    def test_verify_positive_cache_reuse_and_restored_boot_validators(self):
+        good = {
+            "DOWNLOAD_REUSED_CACHED_PACKAGES": "3",
+            "DOWNLOAD_REUSED_BYTES": "12288",
+            "DOWNLOAD_ADDED_PACKAGES": "97",
+            "DOWNLOAD_ADDED_BYTES": "400000",
+            "PLANNED_PACKAGE_COUNT": "100",
+            "VERIFIED_PACKAGES": "100",
+        }
+        res = validation.verify_positive_cache_reuse(good)
+        self.assertTrue(res["positive_reuse_verified"])
+        for bad in (
+            dict(good, DOWNLOAD_REUSED_CACHED_PACKAGES="0", DOWNLOAD_ADDED_PACKAGES="100"),
+            dict(good, DOWNLOAD_REUSED_BYTES="0"),
+            dict(good, DOWNLOAD_ADDED_PACKAGES="0", DOWNLOAD_REUSED_CACHED_PACKAGES="100"),
+            dict(good, PLANNED_PACKAGE_COUNT="99"),
+            dict(good, VERIFIED_PACKAGES="99"),
+        ):
+            with self.assertRaises(ValueError):
+                validation.verify_positive_cache_reuse(bad)
+
+        boot_ev = {
+            "RESTORE_INSTANCE_ALIAS": "arch-copy-1",
+            "RESTORE_BOOT_ID_SHA256": "a" * 64,
+            "RESTORE_OPERATION_ID": "11" * 16,
+            "RESTORE_DB_LOCK_PRESENT": "0",
+            "RESTORE_PACMAN_DK": "OK",
+            "RESTORE_SVC_MULTI_USER": "ACTIVE",
+            "RESTORE_SVC_AGENT": "ACTIVE",
+            "RESTORE_PKG_SET_SHA256": "b" * 64,
+            "RESTORE_USER_RW_CHECK": "PASS",
+            "RESTORE_USER_RW_SHA256": "c" * 64,
+            "RESTORE_VERIFY_EXIT": "0",
+        }
+        checked = validation.verify_restored_boot_evidence(
+            boot_ev,
+            expected_alias="arch-copy-1",
+            expected_pkg_sha256="b" * 64,
+            prior_boot_id_sha256="9" * 64,
+            expected_operation_id="11" * 16,
+        )
+        self.assertTrue(checked["restored_boot_verified"])
+        for bad in (
+            dict(boot_ev, RESTORE_BOOT_ID_SHA256="9" * 64),
+            dict(boot_ev, RESTORE_OPERATION_ID="22" * 16),
+            dict(boot_ev, RESTORE_DB_LOCK_PRESENT="1"),
+            dict(boot_ev, RESTORE_PACMAN_DK="FAIL"),
+            dict(boot_ev, RESTORE_USER_RW_CHECK="FAIL"),
+            dict(boot_ev, RESTORE_VERIFY_EXIT="1"),
+        ):
+            with self.assertRaises(ValueError):
+                validation.verify_restored_boot_evidence(
+                    bad,
+                    expected_alias="arch-copy-1",
+                    expected_pkg_sha256="b" * 64,
+                    prior_boot_id_sha256="9" * 64,
+                    expected_operation_id="11" * 16,
+                )
 
 
 if __name__ == "__main__":
