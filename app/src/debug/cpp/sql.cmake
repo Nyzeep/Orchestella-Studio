@@ -87,7 +87,7 @@ dynlink_hook(
 )
 dynlink_hook(
     "\tif (dyn[0]&(1<<DT_RUNPATH))\n\t\tp->rpath_orig = p->strings + dyn[DT_RUNPATH];"
-    "\tif (dyn[0]&(1<<DT_RUNPATH))\n\t\tp->rpath_orig = p->strings + dyn[DT_RUNPATH];\n\torchestella_check_dso(p->name, p->rpath_orig, dyn[0]);"
+    "\tif (dyn[0]&(1<<DT_RUNPATH))\n\t\tp->rpath_orig = p->strings + dyn[DT_RUNPATH];\n\torchestella_check_dso(p->rpath_orig, dyn[0]);"
 )
 dynlink_hook(
     "\tif (strchr(name, '/')) {"
@@ -132,7 +132,7 @@ target_compile_options(orchestella_musl PRIVATE -ffreestanding -Wno-unused-comma
 set_source_files_properties("${loader}" "${dynstart}" PROPERTIES COMPILE_OPTIONS "-fno-stack-protector")
 set_source_files_properties("${loader}" PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_LIST_DIR}")
 set_target_properties(orchestella_musl PROPERTIES NO_SONAME TRUE)
-target_link_options(orchestella_musl PRIVATE -Wl,-e,_dlstart,-soname,libc.so)
+target_link_options(orchestella_musl PRIVATE -Wl,-e,_dlstart,-soname,libc.so,-Bsymbolic-functions)
 
 add_library(orchestella_sqlite SHARED "${sqlite}/sqlite3.c")
 target_compile_definitions(orchestella_sqlite PRIVATE SQLITE_THREADSAFE=0 SQLITE_TEMP_STORE=3

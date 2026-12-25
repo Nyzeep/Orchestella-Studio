@@ -80,11 +80,16 @@ static int check_transport(void) {
 }
 
 int check_broker(void) {
-    return sys(prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0) == 1 ? check_transport() : -EPERM;
+    if (sys(prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0) != 1 || check_transport()) return -EPERM;
+    // Verify prlimit64 stays denied after broker filter install (self and other PIDs).
+    if (sys(prlimit64, 1, COMPAT_RLIMIT_CORE, 0, 0) != -EPERM ||
+        sys(prlimit64, 0, COMPAT_RLIMIT_AS, 0, 0) != -EPERM) return -EPERM;
+    return 0;
 }
 
 // Trusted workspace broker. Its only exec sites use the two APK-relative
-// constants. It owns path resolution, file/project frames and atomic publish.
+// constants (wc and lua; musl tools run in separate host-spawned processes).
+// It owns path resolution, file/project frames and atomic publish.
 // No sockets, Binder ioctls, ptrace, process_vm_*, mounts or general IPC.
 int restrict_broker(void) {
     static const struct sock_filter filter[] = {
@@ -97,7 +102,7 @@ int restrict_broker(void) {
         EQ(__NR_prctl, 0, 7), LOAD(args[0]), EQ(PR_SET_PDEATHSIG, 3, 0),
         EQ(PR_SET_NO_NEW_PRIVS, 2, 0), EQ(PR_GET_NO_NEW_PRIVS, 1, 0),
         EQ(PR_SET_SECCOMP, 0, 1), ALLOW, DENY,
-        // Inherited across exec. musl startup, CLI tools and Wayland client policies run later.
+        // Inherited only by compat's wc/lua children (not musl tools).
         ACCEPT(set_tid_address), ACCEPT(writev), ACCEPT(setitimer), ACCEPT(rt_sigprocmask),
         ACCEPT(rt_sigaction), ACCEPT(rt_sigreturn), ACCEPT(lseek), ACCEPT(geteuid), ACCEPT(getegid),
         ACCEPT(nanosleep), ACCEPT(clock_nanosleep),
@@ -194,7 +199,8 @@ int restrict_wayland_client(void) {
         ACCEPT(uname), ACCEPT(set_tid_address), HEAP_NO_EXEC, DENY,
     };
     if (set_rlimit_cap(COMPAT_RLIMIT_CORE, 0) ||
-        set_rlimit_cap(COMPAT_RLIMIT_FSIZE, 0) ||
+        // Must allow ftruncate(memfd, POOL_BYTES=1152000); openat is denied so no file can be written.
+        set_rlimit_cap(COMPAT_RLIMIT_FSIZE, 2ULL * 1024 * 1024) ||
         set_rlimit_cap(COMPAT_RLIMIT_NOFILE, 16) ||
         set_rlimit_cap(COMPAT_RLIMIT_AS, 256ULL * 1024 * 1024)) return -EPERM;
     if (INSTALL(filter)) return -EPERM;

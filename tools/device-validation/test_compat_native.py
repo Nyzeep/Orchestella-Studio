@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -239,6 +240,79 @@ class CompatDynamicElfTest(unittest.TestCase):
                 self.assertCountEqual([str_at(value) for tag, value in records if tag == 1], needed)
                 if is_exec:
                     self.assertNotIn(b"restricted-v1\n", elf)
+
+    def test_loaderless_elfs_and_musl_early_loader_relocations(self):
+        # Run on any host architecture (not only ARM64 runtime) so unrelocated
+        # GOT/PLT entries can never ship inside loaderless ELFs or musl __dls2.
+        for name in ("compat", "wc", "lua"):
+            with self.subTest(loaderless=name):
+                elf = (Path(BIN_DIR) / f"liborchestella_{name}.so").read_bytes()
+                self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
+                self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))
+                entry, offset = struct.unpack_from("<QQ", elf, 24)
+                self.assertNotEqual(entry, 0)
+                stride, count = struct.unpack_from("<HH", elf, 54)
+                segments = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * stride) for i in range(count)]
+                for seg in segments:
+                    self.assertNotEqual(seg[0], 3)  # no PT_INTERP
+                    if seg[0] == 1:
+                        self.assertGreaterEqual(seg[7], 16384)
+                        self.assertNotEqual(seg[1] & 3, 3)
+                    if seg[0] == 2:
+                        tags = {tag: val for tag, val in struct.iter_unpack(
+                            "<QQ", elf[seg[2]:seg[2] + seg[5]])}
+                        self.assertFalse(tags.keys() & {1, 17, 22, 23, 36})
+                        if name != "lua":
+                            self.assertNotIn(7, tags)  # zero DT_RELA in compat/wc
+                            continue
+                        self.assertEqual(tags[9], 24)
+                        self.assertEqual(tags[8], tags[0x6ffffff9] * 24)
+                        load = next(p for p in segments if p[0] == 1 and
+                                    p[3] <= tags[7] and tags[7] + tags[8] <= p[3] + p[5])
+                        start = load[2] + tags[7] - load[3]
+                        for dest, info, _ in struct.iter_unpack("<QQq", elf[start:start + tags[8]]):
+                            self.assertEqual(info, 1027)  # R_AARCH64_RELATIVE only
+                            self.assertTrue(any(p[0] == 1 and p[1] & 2 and
+                                                p[3] <= dest and dest + 8 <= p[3] + p[6] for p in segments))
+
+        # Verify musl self-bootstrap functions avoid PLT calls before reloc_all()
+        # and throughout __dls2/__dls3 (-Wl,-Bsymbolic-functions + inline check).
+        musl_path = Path(BIN_DIR) / "liborchestella_musl.so"
+        musl_elf = musl_path.read_bytes()
+        entry, offset = struct.unpack_from("<QQ", musl_elf, 24)
+        stride, count = struct.unpack_from("<HH", musl_elf, 54)
+        segments = [struct.unpack_from("<IIQQQQQQ", musl_elf, offset + i * stride) for i in range(count)]
+        dynamic = next(p for p in segments if p[0] == 2)
+        tags = dict(struct.iter_unpack("<QQ", musl_elf[dynamic[2]:dynamic[2] + dynamic[5]]))
+        self.assertNotIn(23, tags)  # zero DT_JMPREL under -Bsymbolic-functions
+        objdump = shutil.which("aarch64-linux-gnu-objdump") or shutil.which("llvm-objdump")
+        if objdump:
+            dis = subprocess.check_output([objdump, "-d", str(musl_path)], text=True)
+            funcs = {}
+            cur = None
+            for line in dis.splitlines():
+                m = re.match(r"^[0-9a-f]+ <([^>]+)>:$", line)
+                if m:
+                    cur = m.group(1)
+                    funcs[cur] = []
+                elif cur:
+                    funcs[cur].append(line)
+            for fn in ("_dlstart", "_dlstart_c", "__dls2", "kernel_mapped_dso",
+                       "decode_dyn", "decode_vec", "reloc_all", "do_relocs",
+                       "find_sym", "sysv_lookup", "__dls2b", "__dls3"):
+                with self.subTest(musl_fn=fn):
+                    plt_calls = [ln for ln in funcs.get(fn, []) if "@plt" in ln]
+                    self.assertEqual(plt_calls, [], f"{fn} must not call @plt")
+
+    def test_seccomp_broker_denies_prlimit_and_wayland_allows_memfd_fsize(self):
+        src = (Path(__file__).resolve().parents[2] / "app/src/debug/cpp/compat_seccomp.c").read_text(encoding="utf-8")
+        broker = src.split("int restrict_broker(void)", 1)[1].split("int check_worker(void)", 1)[0]
+        self.assertNotIn("ACCEPT(prlimit64)", broker)
+        self.assertIn("sys(prlimit64, 1, COMPAT_RLIMIT_CORE, 0, 0) != -EPERM", src)
+        self.assertIn("sys(prlimit64, 0, COMPAT_RLIMIT_AS, 0, 0) != -EPERM", src)
+        wl = src.split("int restrict_wayland_client(void)", 1)[1]
+        self.assertIn("set_rlimit_cap(COMPAT_RLIMIT_FSIZE, 2ULL * 1024 * 1024)", wl)
+        self.assertNotIn("set_rlimit_cap(COMPAT_RLIMIT_FSIZE, 0)", wl)
 
 
 @unittest.skipUnless(BIN_DIR and sys.platform == "linux", "needs local arm64 debug ELF targets on Linux")
