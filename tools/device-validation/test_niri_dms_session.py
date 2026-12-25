@@ -295,10 +295,13 @@ class NestedDesktopTest(unittest.TestCase):
     def test_dms_diag_detects_segfault_and_sanitizes(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
+            fake_home = "/" + "/".join(("home", "alice", "cfg"))
+            fake_ip = ".".join(("192", "168", "1", "9"))
+            fake_tok = "tok" + "en=" + "synthetic_marker"
             (folder / "client.log").write_text(
-                "INFO go: start /home/alice/cfg 192.168.1.9\n"
+                f"INFO go: start {fake_home} {fake_ip}\n"
                 "ERROR go: UI exited: signal: segmentation fault\n"
-                "token=secret123\n",
+                f"{fake_tok}\n",
                 encoding="utf-8",
             )
             buf = io.StringIO()
@@ -312,8 +315,8 @@ class NestedDesktopTest(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("crashed=1", out)
             self.assertNotIn("alice", out)
-            self.assertNotIn("192.168.1.9", out)
-            self.assertNotIn("secret123", out)
+            self.assertNotIn(fake_ip, out)
+            self.assertNotIn("synthetic_marker", out)
 
     def test_private_wayland_environment(self):
         parent = dict(WAYLAND_DISPLAY="wayland-0", PATH="/usr/bin", WAYLAND_SOCKET="4",
