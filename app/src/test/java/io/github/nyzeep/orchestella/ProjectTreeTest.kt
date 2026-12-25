@@ -204,4 +204,18 @@ class ProjectTreeTest {
         assertThrows(IOException::class.java) { phone().snapshot() }
         assertEquals("one", source.readText())
     }
+
+    @Test fun secretDirsAreSkippedEvenUnderTurkishLocale() {
+        val original = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale("tr", "TR"))
+        try {
+            listedName = ".GIT"
+            // .GIT must be excluded by Locale.ROOT folding rather than triggering ASCII name failure or inclusion.
+            val snapshot = phone().snapshot()
+            assertEquals(setOf("src"), snapshot.keys)
+        } finally {
+            java.util.Locale.setDefault(original)
+            listedName = "notes.txt"
+        }
+    }
 }

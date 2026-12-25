@@ -28,10 +28,10 @@ internal object LocalEditorReadiness {
         }
         if (!supported) return summary + "\n\n当前运行环境不支持原生编辑器转发。可打开本实例的终端，用 nano 或 Vim 编辑文件。"
         return summary + when (status?.state()) {
-            "planned" -> "请在「功能」中选择 code-server，完成安装并启动服务，再返回这里重新检查。"
-            "installed" -> "请在「功能」中选择 code-server 并启动服务，再返回这里重新检查。"
+            "planned" -> "请先在「功能」核对支持范围，或在实例终端按需安装并配置密码认证后再重新检查。当前功能页暂未提供一键安装 code-server 按钮。"
+            "installed" -> "请先在实例终端启动 code-server 并确认密码认证，再返回这里重新检查。当前功能页暂未提供一键启停按钮。"
             "installing", "starting" -> "完成后请重新检查。"
-            else -> "请在「功能」中核对服务和认证状态后重试。"
+            else -> "请在「功能」核对服务和认证状态，或在实例终端检查日志后重试。"
         }
     }
 }
