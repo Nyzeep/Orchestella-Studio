@@ -34,6 +34,35 @@ class WaylandTest(unittest.TestCase):
         cls.native.render_sample.restype = c.c_bool
         cls.native.run_sample_client.argtypes = [c.c_int]
         cls.native.run_sample_client.restype = c.c_bool
+        cls.native.validate_loader_path.argtypes = [c.c_char_p]
+        cls.native.validate_loader_path.restype = c.c_bool
+
+    def test_loader_path_rejects_writable_symlink_and_wrong_name(self):
+        with tempfile.TemporaryDirectory() as work:
+            d = Path(work)
+            loader = d / "liborchestella_musl.so"
+            loader.write_bytes(b"\x7fELF")
+            os.chmod(loader, 0o755)
+            # Self-owned writable file must be rejected.
+            self.assertFalse(self.native.validate_loader_path(str(loader).encode()))
+            # Group/world writable bits must always be rejected.
+            for mode in (0o575, 0o557, 0o777):
+                os.chmod(loader, mode)
+                self.assertFalse(self.native.validate_loader_path(str(loader).encode()), oct(mode))
+            # Read+exec-only regular file succeeds (unless running as root).
+            os.chmod(loader, 0o555)
+            if os.geteuid() != 0:
+                self.assertTrue(self.native.validate_loader_path(str(loader).encode()))
+            # Symlink and wrong leaf name fail closed.
+            link = d / "link_dir"
+            link.mkdir()
+            sym = link / "liborchestella_musl.so"
+            sym.symlink_to(loader)
+            self.assertFalse(self.native.validate_loader_path(str(sym).encode()))
+            other = d / "libevil.so"
+            other.write_bytes(b"\x7fELF")
+            os.chmod(other, 0o555)
+            self.assertFalse(self.native.validate_loader_path(str(other).encode()))
 
     def test_pointer_drives_the_second_commit_across_independent_sessions(self):
         pixels = (c.c_uint32 * (WIDTH * HEIGHT))()

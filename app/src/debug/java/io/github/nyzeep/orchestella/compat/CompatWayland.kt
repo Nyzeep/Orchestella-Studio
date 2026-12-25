@@ -171,7 +171,7 @@ internal fun WaylandPanel(
     initialMode: WaylandMode = WaylandMode.LINUX_CLIENT,
     onClose: (Boolean) -> Unit,
 ) {
-    var mode by rememberSaveable { mutableStateOf(initialMode) }
+    var mode by rememberSaveable(initialMode) { mutableStateOf(initialMode) }
     var x by rememberSaveable { mutableIntStateOf(322) }
     var y by rememberSaveable { mutableIntStateOf(82) }
     var retry by remember { mutableIntStateOf(0) }
