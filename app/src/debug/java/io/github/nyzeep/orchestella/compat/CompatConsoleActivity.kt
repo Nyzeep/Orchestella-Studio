@@ -158,6 +158,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     private data class Draft(val loaded: String, val text: String)
     private val drafts = mutableMapOf<String, Draft>()
     private var lastCommand: CompatResult? = null
+    var lastWaylandReceipt: WaylandCloseReceipt? = null
+        private set
     private var currentStep by mutableStateOf<FileStep?>(null)
     var fileStep: FileStep?
         get() = currentStep
@@ -181,15 +183,16 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         viewingWayland = true
     }
 
-    fun closeWayland(presented: Boolean) {
+    fun closeWayland(receipt: WaylandCloseReceipt) {
         if (!viewingWayland) return
         viewingWayland = false
-        val label = if (waylandMode == WaylandMode.LINUX_CLIENT) {
-            if (presented) "Wayland · 独立 Linux 进程 (wlclient) · wl_shm · 480 × 300 · 已重绘" else "未启动 Linux Wayland 客户端。"
-        } else {
-            if (presented) "Wayland · 宿主内私有示例 (wlview) · wl_shm · 480 × 300 · 已重绘" else "未显示 Wayland 窗口。"
-        }
-        val result = CompatResult(if (presented) 0 else 1, label, 0, lastCommand?.cwd ?: "/home")
+        lastWaylandReceipt = receipt
+        val result = CompatResult(
+            exitCode = receipt.terminalExitCode,
+            output = receipt.formatTerminalLine(),
+            elapsedUs = 0,
+            cwd = lastCommand?.cwd ?: "/home",
+        )
         lastCommand = result
         buffer.finish(result)
         redraw()
@@ -484,7 +487,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                             "\nedit [文件] 编辑文本、.lua、.sh 或 .sql 脚本" +
                             "\napps 查看查询、压缩、编码与校验命令" +
                             "\n试试 printf abc | base64 | unbase64 | wc -c" +
-                            "\napps --check 检查动态库、PT_INTERP、RPATH 与运行限制" +
+                            "\napps --check [--json] 检查动态库、PT_INTERP、RPATH、执行与运行限制" +
                             "\napps --manifest 查看随包清单 · apps --sample 查看示例流程" +
                             "\nwlclient 独立 Linux Wayland 窗口 · wlview 宿主示例 · vkview Vulkan 视图" +
                             "\nclear 清屏 · exit 关闭会话")

@@ -31,7 +31,7 @@ class CompatReleaseTest(unittest.TestCase):
             for binary in ("compat", "wc", "lua", "vkplot", "musl", "sqlite", "sql", "wlshm",
                            "zlib", "zlibio", "gzstream", "gzip", "gunzip", "crc32", "json",
                            "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
-                           "lua54", "lua54cli", "minigzip", "wlclient"):
+                           "lua54", "lua54cli", "minigzip", "md4c", "md2html", "wlclient"):
                 with self.subTest(folder=folder, binary=binary), self.assertRaisesRegex(ValueError, "INTERNAL_LINUX_BINARY"):
                     self.check({f"{folder}/liborchestella_{binary}.so": b"payload"})
 

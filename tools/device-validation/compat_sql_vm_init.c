@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Guest-only PID 1 for test_compat_sql_vm.py. Never linked into the APK.
 #include <errno.h>
+#include <fcntl.h>
 #include <arpa/inet.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -406,6 +407,53 @@ static int check(void) {
         close(out[0]);
         if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
             n != 3 || memcmp(buf, "42\n", 3)) return 0;
+    }
+    // Verify unmodified md4c 0.5.2 md2html CLI (--check-elf, env rejection, stdin render, seccomp openat denial).
+    {
+        char *chk_args[] = {"ignored", "--check-elf", "md2html", NULL};
+        char *env_clean[] = {NULL};
+        char *env_dirty[] = {"LD_PRELOAD=bad.so", NULL};
+        int st;
+        pid_t p = fork();
+        if (p == 0) { if (setgid(1001) || setuid(1001)) _exit(90); execve(LOADER, chk_args, env_clean); _exit(92); }
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return 0;
+        p = fork();
+        if (p == 0) { if (setgid(1001) || setuid(1001)) _exit(90); execve(LOADER, chk_args, env_dirty); _exit(92); }
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 122) return 0;
+        int in_pipe[2], out_pipe[2];
+        if (pipe(in_pipe) || pipe(out_pipe)) return 0;
+        char *md_args[] = {"ignored", "--elf-run", "md2html", "--", "--github", NULL};
+        p = fork();
+        if (p == 0) {
+            dup2(in_pipe[0], 0); dup2(out_pipe[1], 1);
+            close(in_pipe[0]); close(in_pipe[1]); close(out_pipe[0]); close(out_pipe[1]);
+            if (setgid(1001) || setuid(1001)) _exit(90);
+            execve(LOADER, md_args, env_clean);
+            _exit(92);
+        }
+        close(in_pipe[0]); close(out_pipe[1]);
+        const char md_in[] = "# Hi\n\n- [x] ok\n";
+        const char md_expect[] = "<h1>Hi</h1>\n<ul>\n<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled checked>ok</li>\n</ul>\n";
+        if (write(in_pipe[1], md_in, sizeof md_in - 1) != (ssize_t)(sizeof md_in - 1)) return 0;
+        close(in_pipe[1]);
+        char buf[256] = {0};
+        size_t total = 0;
+        ssize_t n;
+        while (total < sizeof buf - 1 && (n = read(out_pipe[0], buf + total, sizeof buf - 1 - total)) > 0) total += n;
+        close(out_pipe[0]);
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) != 0 ||
+            total != sizeof md_expect - 1 || memcmp(buf, md_expect, total)) return 0;
+        // Confirm seccomp denies opening /etc/passwd via fopen.
+        char *deny_args[] = {"ignored", "--elf-run", "md2html", "--", "/etc/passwd", NULL};
+        p = fork();
+        if (p == 0) {
+            int dn = open("/dev/null", 2);
+            if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            if (setgid(1001) || setuid(1001)) _exit(90);
+            execve(LOADER, deny_args, env_clean);
+            _exit(92);
+        }
+        if (p < 0 || waitpid(p, &st, 0) != p || !WIFEXITED(st) || WEXITSTATUS(st) == 0) return 0;
     }
     // Python zlib.compress(b'{"x":1}', level=6, wbits=31) on Linux.
     const char gzip[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xab\x56\xaa\x50"
