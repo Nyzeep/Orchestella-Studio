@@ -139,18 +139,87 @@ def check_fault(fault):
         raise ValueError(fault.result())
 
 
-def wait_for_desktop(proc, reader, fault, request, delayed, deadline):
+def _read_duration_done(marker):
+    try:
+        return int(marker.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def _write_duration_done(folder, rc):
+    target = folder / "duration-done"
+    tmp = folder / "duration-done.tmp"
+    try:
+        tmp.write_text(f"{int(rc) if rc is not None else 0}\n", encoding="utf-8")
+        tmp.replace(target)
+    except OSError:
+        pass
+
+
+def _group_gone(pid):
+    if not hasattr(os, "killpg"):
+        return True
+    try:
+        os.killpg(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+
+def finish_bounded_session(proc, folder, reader=None, fault=None, grace=3):
+    """Terminate nested compositor cleanly after --duration expires."""
+    marker = folder / "duration-done"
+    client_rc = _read_duration_done(marker) if marker.exists() else 2
+    stop_session(proc, grace=grace)
+    if reader is not None:
+        reader.join(timeout=1)
+    if fault is not None:
+        check_fault(fault)
+    cleanup_ok = (proc.poll() is not None) and _group_gone(proc.pid) and (client_rc == 0)
+    return (client_rc, cleanup_ok)
+
+
+def wait_for_software_desktop(proc, folder, duration_s=0, grace=3):
+    """Wait for software desktop exit, or terminate cleanly once --duration completes."""
+    if not duration_s or duration_s <= 0:
+        rc = proc.wait()
+        return (rc, rc == 0 and _group_gone(proc.pid))
+    marker = folder / "duration-done"
+    # Backstop deadline in case the client helper stalls past its own duration.
+    deadline = time.monotonic() + duration_s + 10
+    while proc.poll() is None:
+        if marker.exists() or time.monotonic() >= deadline:
+            return finish_bounded_session(proc, folder, grace=grace)
+        time.sleep(0.2)
+    if marker.exists():
+        client_rc = _read_duration_done(marker)
+        return (client_rc, client_rc == 0 and _group_gone(proc.pid))
+    rc = proc.returncode
+    return (rc, rc == 0 and _group_gone(proc.pid))
+
+
+def wait_for_desktop(proc, reader, fault, request, delayed, deadline,
+                     folder=None, duration_s=0, grace=3):
     """Monitor late device errors even after the nested shell has rendered."""
+    marker = (folder / "duration-done") if (folder is not None and duration_s > 0) else None
+    end_deadline = (time.monotonic() + duration_s + 10) if marker is not None else None
     while proc.poll() is None:
         check_fault(fault)
         deadline = check_stall(request, delayed, deadline)
+        if marker is not None and (marker.exists() or time.monotonic() >= end_deadline):
+            rc, _cleanup_ok = finish_bounded_session(proc, folder, reader=reader, fault=fault, grace=grace)
+            return rc
         try:
-            proc.wait(timeout=1)
+            proc.wait(timeout=0.2 if marker is not None else 1)
         except sp.TimeoutExpired:
             continue
     # A final receipt can arrive concurrently with a clean process exit.
     reader.join(timeout=1)
     check_fault(fault)
+    if marker is not None and marker.exists():
+        return _read_duration_done(marker)
     return proc.returncode
 
 
@@ -536,7 +605,9 @@ def clients(folder):
         (folder / "ready").touch(exist_ok=False)
         hold = duration_s if duration_s > 0 else 10
         print(f"[session-client] mode=niri-only ready=1 hold_s={hold}", flush=True)
-        return _wait_bounded_or_exit(lambda: None, hold, request)
+        rc = _wait_bounded_or_exit(lambda: None, hold, request)
+        _write_duration_done(folder, rc)
+        return rc
     if mode == "foot-only":
         term = sp.Popen(["foot", "--app-id=" + APP, "--title=Debian · Orchestella",
                          "--override=main.font=monospace:size=13"])
@@ -547,7 +618,9 @@ def clients(folder):
             (folder / "ready").touch(exist_ok=False)
             print(f"[session-client] mode=foot-only foot_alive=1", flush=True)
             if duration_s > 0:
-                return _wait_bounded_or_exit(term.poll, duration_s, request)
+                rc = _wait_bounded_or_exit(term.poll, duration_s, request)
+                _write_duration_done(folder, rc)
+                return rc
             return term.wait()
         finally:
             stop(term)
@@ -578,6 +651,7 @@ def clients(folder):
             if duration_s > 0:
                 rc = _wait_bounded_or_exit(shell.poll, duration_s, request)
                 print(f"[session-client] mode={mode} exit_rc={rc}", flush=True)
+                _write_duration_done(folder, rc)
                 return rc
             if request is None:
                 rc = shell.wait()
@@ -605,10 +679,12 @@ def clients(folder):
                 return 2
             (folder / "ready").touch(exist_ok=False)
             if duration_s > 0:
-                return _wait_bounded_or_exit(
+                rc = _wait_bounded_or_exit(
                     lambda: term.poll() if term.poll() is not None else shell.poll(),
                     duration_s, request,
                 )
+                _write_duration_done(folder, rc)
+                return rc
             if request is None:
                 return shell.wait()
             while shell.poll() is None:
@@ -927,22 +1003,27 @@ def run_session(parser, args, runtime):
                     else:
                         print("niri: dms:bar detected on nested Wayland.", flush=True)
                     print(status, flush=True)
+                    effective_dur = duration_s if duration_s > 0 else (10 if mode == "niri-only" else 0)
                     if not args.driver:
-                        rc = proc.wait()
+                        rc, cleanup_ok = wait_for_software_desktop(proc, folder, duration_s=effective_dur)
                         if mode == "dms-diag":
                             crashed = emit_dms_diag_report(folder, rc)
-                            print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={0 if crashed else 1}", flush=True)
+                            print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={0 if (crashed or not cleanup_ok) else 1}", flush=True)
                             return 2 if crashed else rc
                         if mode == "dms-only":
                             for entry in read_client_log_tail(folder, max_lines=30):
                                 print(f"ClientLog: {entry}", flush=True)
-                        print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if rc == 0 else 0}", flush=True)
+                        print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if cleanup_ok else 0}", flush=True)
                         return rc
-                    rc = wait_for_desktop(proc, reader, fault, request, delayed, deadline)
+                    rc = wait_for_desktop(
+                        proc, reader, fault, request, delayed, deadline,
+                        folder=folder, duration_s=effective_dur,
+                    )
                     if mode == "dms-only":
                         for entry in read_client_log_tail(folder, max_lines=30):
                             print(f"ClientLog: {entry}", flush=True)
-                    print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if rc == 0 else 0}", flush=True)
+                    cleanup_ok = (rc == 0) and _group_gone(proc.pid)
+                    print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if cleanup_ok else 0}", flush=True)
                     return rc
                 time.sleep(0.5)
             stage = failure_stage("\n".join(evidence)) if args.driver else "nested terminal and DMS panel"
