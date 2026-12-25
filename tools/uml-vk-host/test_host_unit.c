@@ -1483,6 +1483,63 @@ static void test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll(
     printf("PASS test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll\n");
 }
 
+static void test_host_wait_stall_and_cmd_stats(void) {
+    HostDevice hd;
+    memset(&hd, 0, sizeof(hd));
+    pthread_mutex_init(&hd.diag_lock, NULL);
+
+    HostCmdStats st1;
+    memset(&st1, 0, sizeof(st1));
+    st1.cb_id = 101u;
+    st1.stream_len = 64u;
+    host_cmd_stats_add(&st1, CMD_BEGIN_RENDER_PASS);
+    host_cmd_stats_add(&st1, CMD_DRAW_INDEXED);
+    host_cmd_stats_add(&st1, CMD_BLIT_IMAGE);
+    host_cmd_stats_add(&st1, CMD_WAIT_EVENTS);
+    host_cmd_stats_store(&hd, &st1);
+
+    HostCmdStats agg;
+    uint64_t ids[1] = { 101u };
+    host_cmd_stats_aggregate(&hd, ids, 1u, &agg);
+    CHECK(agg.cb_id == 101u && agg.stream_len == 64u && agg.ops == 4u &&
+          agg.rps == 1u && agg.draws == 1u && agg.blits == 1u &&
+          agg.events == 1u && agg.last_op == CMD_WAIT_EVENTS);
+
+    uint32_t seq = host_record_submit(&hd, 1u, 0u, 17u, 1u, VK_SUCCESS, &agg);
+    CHECK(seq == 1u && hd.recent_submits[0].cmd_stats.draws == 1u &&
+          hd.recent_submits[0].cmd_stats.events == 1u);
+
+    /* Reset clears CB stats cleanly */
+    host_cmd_stats_reset(&hd, 101u);
+    host_cmd_stats_aggregate(&hd, ids, 1u, &agg);
+    CHECK(agg.ops == 0u);
+
+    /* Verify repeated 8ms slices (the guest ICD quantum) trigger timeline_timeout
+     * after >=1s even though no single call reaches 100ms, then reset cleanly. */
+    uint64_t waited_ms = 0u;
+    CHECK(host_wait_stall_should_log_sem(&hd, 0x1234u, 17u, 100000000ull, &waited_ms));
+    CHECK(waited_ms == 100u);
+    CHECK(!host_wait_stall_should_log_sem(&hd, 0x1234u, 17u, 8000000ull, &waited_ms));
+    hd.wait_stall_start_ns -= 1100000000ull;
+    CHECK(host_wait_stall_should_log_sem(&hd, 0x1234u, 17u, 8000000ull, &waited_ms));
+    CHECK(waited_ms >= 1000u);
+    /* Immediate retry is rate-limited */
+    CHECK(!host_wait_stall_should_log_sem(&hd, 0x1234u, 17u, 8000000ull, &waited_ms));
+    /* Advancing past repeat interval logs again up to cap */
+    hd.wait_stall_last_log_ns -= 5100000000ull;
+    CHECK(host_wait_stall_should_log_sem(&hd, 0x1234u, 17u, 8000000ull, &waited_ms));
+    hd.wait_stall_last_log_ns -= 5100000000ull;
+    CHECK(host_wait_stall_should_log_sem(&hd, 0x1234u, 17u, 8000000ull, &waited_ms));
+    hd.wait_stall_last_log_ns -= 5100000000ull;
+    CHECK(!host_wait_stall_should_log_sem(&hd, 0x1234u, 17u, 8000000ull, &waited_ms));
+    /* Success resets stall state cleanly */
+    host_wait_stall_reset_sem(&hd, 0x1234u, 17u);
+    CHECK(hd.wait_stall_reports == 0u && hd.wait_stall_start_ns == 0u);
+
+    pthread_mutex_destroy(&hd.diag_lock);
+    printf("PASS test_host_wait_stall_and_cmd_stats\n");
+}
+
 int main(void) {
     test_quota_basic_and_boundaries();
     test_quota_overflow_single_count_handles_and_clamp();
@@ -1491,6 +1548,7 @@ int main(void) {
     test_proto_buffers_overflow_and_ct_eq();
     test_probe_classification();
     test_spirv_pack_fragment_inputs();
+    test_host_wait_stall_and_cmd_stats();
     test_concurrent_icd_connections();
     test_host_batch_rpc_dispatch();
     test_host_composite_table_and_retire_state_machine();
