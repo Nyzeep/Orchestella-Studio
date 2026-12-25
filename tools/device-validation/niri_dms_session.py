@@ -44,6 +44,16 @@ RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"swapchain=(?:wayland|overlay|headless)|waiting=(?:fence|semaphore)|"
                      r"submit=(?:legacy|sync2) timeline=[01] result=-?[0-9]{1,11}|"
                      r"timeline target=[0-9]{1,20} current=[0-9]{1,20} count=[0-9]{1,10}|"
+                     r"last_ok seq=[0-9]{1,10} kind=(?:legacy|sync2|wsi_rb|wsi_acq) sig=[0-9]{1,20} cmds=[0-9]{1,10}|"
+                     r"first_fail op=[a-z0-9_]{1,23} stage=[a-z0-9_]{1,23} seq=[0-9]{1,10} vr=-?[0-9]{1,11}|"
+                     r"qdetail seq=[0-9]{1,10} kind=(?:legacy|sync2|wsi_rb|wsi_acq) tl=[01] wait=[0-9]{1,20} "
+                     r"sig=[0-9]{1,20} same=[01] cmds=[0-9]{1,10} vr=-?[0-9]{1,11}|"
+                     r"sync seq=[0-9]{1,10} ok=[0-9]{1,10} fail_vr=-?[0-9]{1,11} op=[a-z0-9_]{1,23}|"
+                     r"wsi img=[0-9]{1,3} w=[0-9]{1,5} h=[0-9]{1,5} acq=[01] wl_busy=[01] gpu_busy=[01] "
+                     r"direct=[0-9]{1,10} readback=[0-9]{1,10} vr=-?[0-9]{1,11}|"
+                     r"perf frames=[0-9]{1,10} direct=[0-9]{1,10} readback=[0-9]{1,10} copies=[0-9]{1,10} "
+                     r"rpcs=[0-9]{1,20} bytes=[0-9]{1,20} p50=[0-9]{1,10} p95=[0-9]{1,10} max=[0-9]{1,10} "
+                     r"flat=[0-9]{1,10} same=[0-9]{1,10} resizes=[0-9]{1,10}|"
                      r"descriptors=failed|wayland=(?:flat|mixed|failed))")
 CONFIG = """xwayland-satellite { off; }
 hotkey-overlay { skip-at-startup; }
@@ -134,8 +144,8 @@ def monitor(stream, evidence, delayed=None, fault=None):
             # The bounded startup buffer may already be full. Keep the first
             # terminal failure separately and keep draining the stream.
             if fault is not None and not fault.done():
-                if ((RECEIPT.fullmatch(line) or QUEUE_RECEIPT.fullmatch(line))
-                        and line.endswith(" result=-4")):
+                if (((RECEIPT.fullmatch(line) or QUEUE_RECEIPT.fullmatch(line))
+                        and (line.endswith(" result=-4") or line.endswith(" vr=-4")))):
                     fault.set_result("Vulkan device lost (VK_ERROR_DEVICE_LOST)")
                 elif line in {"[uml-vk] wayland=failed", "[uml-vk] presenter=failed"}:
                     fault.set_result("Vulkan frame presentation failed")
@@ -150,13 +160,20 @@ def monitor(stream, evidence, delayed=None, fault=None):
                     queued = max(queued, int(line.split(" signal=")[1].split()[0]))
                 print(f"Niri {line}", flush=True)
                 continue
+            if RECEIPT.fullmatch(line) and line.startswith(
+                    ("[uml-vk] last_ok ", "[uml-vk] first_fail ", "[uml-vk] qdetail ",
+                     "[uml-vk] sync ", "[uml-vk] wsi ", "[uml-vk] perf ")):
+                print(f"Niri {line}", flush=True)
+                if len(evidence) < 48 and line not in evidence:
+                    evidence.append(line)
+                continue
             if delayed is not None and RECEIPT.fullmatch(line) and line.startswith("[uml-vk] timeline "):
                 if line.endswith(" count=1"):
                     target, current = (int(field.split("=")[1]) for field in line.split()[2:4])
                     if current < target <= queued:
                         delayed.set()
                 queued = 0
-            if len(evidence) >= 32:
+            if len(evidence) >= 48:
                 continue
             if RECEIPT.fullmatch(line) and line not in evidence:
                 evidence.append(line)
