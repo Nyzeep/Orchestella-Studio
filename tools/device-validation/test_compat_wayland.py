@@ -16,6 +16,7 @@ import unittest
 
 
 SOURCE = Path(__file__).resolve().parents[2] / "app/src/debug/cpp/wayland/wlshm.cpp"
+WLCLIENT_SOURCE = Path(__file__).resolve().parents[2] / "app/src/debug/cpp/wayland/wlclient.c"
 WIDTH, HEIGHT = 480, 300
 
 
@@ -143,6 +144,132 @@ class WaylandTest(unittest.TestCase):
         self.assertEqual(len(frames), 2)
         self.assertNotEqual(frames[0], frames[1])
         self.assertEqual(frames[1], 0xfffff6d5)
+
+    def test_real_wlclient_process_against_independent_wlroots_pixman_compositor(self):
+        """Compile wlclient.c and run it as a separate process against wlroots 0.17 Pixman."""
+        if not shutil.which("gcc"):
+            self.skipTest("needs a Linux C compiler")
+        try:
+            wl = c.CDLL("libwayland-server.so.0")
+            wlr = c.CDLL("libwlroots.so.12")
+            pixman = c.CDLL("libpixman-1.so.0")
+        except OSError:
+            self.skipTest("optional reference compositor needs wlroots 0.17 with Pixman")
+
+        with tempfile.TemporaryDirectory() as work:
+            exe = Path(work) / "wlclient"
+            subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            WLCLIENT_SOURCE, "-o", exe], check=True)
+            ptr, num = c.c_void_p, c.c_int
+
+            def bind(function, result, *args):
+                function.restype = result
+                function.argtypes = args
+                return function
+
+            renderer = bind(wlr.wlr_pixman_renderer_create, ptr)()
+            self.assertTrue(renderer)
+            self.addCleanup(bind(wlr.wlr_renderer_destroy, None, ptr), renderer)
+            display = bind(wl.wl_display_create, ptr)()
+            self.assertTrue(display)
+            self.addCleanup(bind(wl.wl_display_destroy, None, ptr), display)
+            self.addCleanup(bind(wl.wl_display_destroy_clients, None, ptr), display)
+            self.assertTrue(bind(wlr.wlr_renderer_init_wl_display, c.c_bool, ptr, ptr)(renderer, display))
+            self.assertTrue(bind(wlr.wlr_compositor_create, ptr, ptr, num, ptr)(display, 4, renderer))
+            self.assertTrue(bind(wlr.wlr_xdg_shell_create, ptr, ptr, num)(display, 1))
+            seat = bind(wlr.wlr_seat_create, ptr, ptr, c.c_char_p)(display, b"seat0")
+            self.assertTrue(seat)
+            bind(wlr.wlr_seat_set_capabilities, None, ptr, num)(seat, 3)  # pointer + keyboard
+            enter = bind(wlr.wlr_seat_pointer_notify_enter, None, ptr, ptr, c.c_double, c.c_double)
+            motion = bind(wlr.wlr_seat_pointer_notify_motion, None, ptr, num, c.c_double, c.c_double)
+            button = bind(wlr.wlr_seat_pointer_notify_button, num, ptr, num, num, num)
+            kbd_enter = bind(wlr.wlr_seat_keyboard_notify_enter, None, ptr, ptr, ptr, num, ptr)
+            kbd_key = bind(wlr.wlr_seat_keyboard_notify_key, None, ptr, num, num, num)
+            loop = bind(wl.wl_display_get_event_loop, ptr, ptr)(display)
+            get_object = bind(wl.wl_client_get_object, ptr, ptr, num)
+            get_class = bind(wl.wl_resource_get_class, c.c_char_p, ptr)
+            frame_done = bind(wlr.wlr_surface_send_frame_done, None, ptr, ptr)
+
+            local, remote = socket.socketpair()
+            os.set_inheritable(local.fileno(), True)
+            with local, remote:
+                client = bind(wl.wl_client_create, ptr, ptr, num)(display, remote.fileno())
+                self.assertTrue(client)
+                remote.detach()
+
+                err_r, err_w = os.pipe()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        if local.fileno() != 3:
+                            os.dup2(local.fileno(), 3)
+                        os.set_inheritable(3, True)
+                        os.dup2(err_w, 2)
+                        devnull = os.open("/dev/null", os.O_RDWR)
+                        os.dup2(devnull, 0)
+                        os.dup2(devnull, 1)
+                        os.closerange(4, 1024)
+                        os.execve(str(exe), [
+                            str(exe), "--bg", "#101624", "--surface", "#1B2438", "--fg", "#E8EEF7",
+                            "--accent", "#3DD6C6", "--muted", "#8FA2BC", "--max-frames", "3",
+                        ], {})
+                    except BaseException:
+                        os._exit(99)
+                os.close(err_w)
+                frames = []
+                last_texture = None
+                sent_ptr = False
+                sent_key = False
+                status = None
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        done_pid, st = os.waitpid(pid, os.WNOHANG)
+                        if done_pid == pid:
+                            status = os.waitstatus_to_exitcode(st)
+                            break
+                        bind(wl.wl_event_loop_dispatch, num, ptr, num)(loop, 20)
+                        resources = {get_class(obj): obj for i in range(1, 64)
+                                     if (obj := get_object(client, i))}
+                        if b"wl_surface" in resources:
+                            surface = bind(wlr.wlr_surface_from_resource, ptr, ptr)(resources[b"wl_surface"])
+                            texture = bind(wlr.wlr_surface_get_texture, ptr, ptr)(surface)
+                            if texture and texture != last_texture:
+                                last_texture = texture
+                                image = bind(wlr.wlr_pixman_texture_get_image, ptr, ptr)(texture)
+                                self.assertTrue(image)
+                                self.assertEqual(bind(pixman.pixman_image_get_width, num, ptr)(image), WIDTH)
+                                self.assertEqual(bind(pixman.pixman_image_get_height, num, ptr)(image), HEIGHT)
+                                stride = bind(pixman.pixman_image_get_stride, num, ptr)(image)
+                                data = bind(pixman.pixman_image_get_data, ptr, ptr)(image)
+                                buf = bytes((c.c_char * (stride * HEIGHT)).from_address(data))
+                                frames.append(buf)
+                                if len(frames) == 1 and not sent_ptr:
+                                    self.assertIn(b"wl_pointer", resources)
+                                    self.assertIn(b"wl_keyboard", resources)
+                                    enter(seat, surface, 240, 148)
+                                    motion(seat, 1001, 100.0, 110.0)
+                                    button(seat, 1002, 0x110, 1)
+                                    button(seat, 1003, 0x110, 0)
+                                    sent_ptr = True
+                                elif len(frames) == 2 and not sent_key:
+                                    kbd_enter(seat, surface, None, 0, None)
+                                    kbd_key(seat, 1004, 15, 1)  # Tab switches telemetry card
+                                    kbd_key(seat, 1005, 15, 0)
+                                    sent_key = True
+                                frame_done(surface, (c.c_long * 2)(1, len(frames) * 16000000))
+                        bind(wl.wl_display_flush_clients, None, ptr)(display)
+                    if status is None:
+                        os.kill(pid, 9)
+                        _, st = os.waitpid(pid, 0)
+                        status = os.waitstatus_to_exitcode(st)
+                    stderr_bytes = os.read(err_r, 4096)
+                    self.assertEqual(status, 0, stderr_bytes)
+                finally:
+                    os.close(err_r)
+                self.assertEqual(len(frames), 3)
+                self.assertNotEqual(frames[0], frames[1])
+                self.assertNotEqual(frames[1], frames[2])
 
 
 if __name__ == "__main__":

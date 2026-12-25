@@ -118,12 +118,20 @@ def check(archive):
     )), "SQL_PAYLOAD")
     for name, imports in (
         ("gzip", ("gzstream",)), ("gunzip", ("gzstream",)), ("crc32", ("zlib",)),
-        ("json", ("sqlite", "gzstream")), ("gzstream", ("zlib",)),
+        ("json", ("sqlite", "gzstream")), ("gzstream", ("zlib",)), ("zlibio", ("zlib",)),
         ("query", ("sqlfuncs", "sqlite")), ("csvsql", ("sqlfuncs", "sqlite")), ("sqlfuncs", ("sqlite",)),
         ("base64", ("sqlfuncs",)), ("unbase64", ("sqlfuncs",)), ("sha3sum", ("sqlfuncs",)),
     ):
         image = archive.read(ABI + f"liborchestella_{name}.so")
-        require(name in ("gzstream", "sqlfuncs") or b"restricted-v1\n" in image, "LINUX_PAYLOAD")
+        require(name in ("gzstream", "sqlfuncs", "zlibio") or b"restricted-v1\n" in image, "LINUX_PAYLOAD")
+        require(all(f"liborchestella_{lib}.so".encode() in image for lib in imports), "LINUX_PAYLOAD")
+    for name, imports in (
+        ("lua54cli", ("lua54",)),
+        ("minigzip", ("zlibio",)),
+        ("wlclient", ()),
+    ):
+        image = archive.read(ABI + f"liborchestella_{name}.so")
+        require(b"/lib/ld-musl-aarch64.so.1" in image, "UPSTREAM_ELF_INTERP")
         require(all(f"liborchestella_{lib}.so".encode() in image for lib in imports), "LINUX_PAYLOAD")
 
 
