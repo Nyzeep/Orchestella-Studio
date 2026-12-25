@@ -102,6 +102,7 @@ public class DesktopActivity extends ComponentActivity
     private final Runnable idleCollapse = () -> {
         AccessibilityManager a11y = getSystemService(AccessibilityManager.class);
         if (hasWindowFocus() && pill != null && !pill.hasFocus() && !pill.pointerInside
+                && !pill.imeOpen
                 && (!pill.side || (pill.shortSide && !pill.showKeys)) && activeHostDialog == null
                 && (a11y == null || !a11y.isTouchExplorationEnabled())) setCollapsed(true, false);
     };
@@ -112,7 +113,7 @@ public class DesktopActivity extends ComponentActivity
         final Oe3GlassLevel level;
         Boolean lastSolid;
         boolean pointerInside;
-        boolean compact, tiny, showKeys, side, shortSide, singleTarget;
+        boolean compact, tiny, showKeys, side, shortSide, singleTarget, imeOpen;
         int insetBottom;
         private android.graphics.drawable.Drawable expandedHud;
         DesktopGlassControlPill() {
@@ -377,6 +378,15 @@ public class DesktopActivity extends ComponentActivity
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
             Insets reserved = insets.getInsets(WindowInsetsCompat.Type.displayCutout()
                     | WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.ime());
+            boolean imeVisible = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom > 0;
+            if (pill != null && pill.imeOpen != imeVisible) {
+                pill.imeOpen = imeVisible;
+                if (imeVisible) {
+                    uiHandler.removeCallbacks(idleCollapse);
+                } else {
+                    resetIdle();
+                }
+            }
             if (!root.safe.equals(reserved)) {
                 root.safe = reserved;
                 root.requestLayout();
@@ -515,20 +525,63 @@ public class DesktopActivity extends ComponentActivity
         return topBarRoot;
     }
 
+    private final class DockScrollView extends ScrollView {
+        private final android.graphics.Paint cuePaint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path cuePath = new android.graphics.Path();
+
+        DockScrollView() {
+            super(DesktopActivity.this);
+            cuePaint.setStyle(android.graphics.Paint.Style.STROKE);
+            cuePaint.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+            cuePaint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+            cuePaint.setStrokeWidth(Math.max(1f, dp(2)));
+        }
+
+        @Override protected void dispatchDraw(android.graphics.Canvas canvas) {
+            super.dispatchDraw(canvas);
+            boolean moreBelow = canScrollVertically(1);
+            boolean moreAbove = canScrollVertically(-1);
+            if (!moreBelow && !moreAbove) return;
+            var palette = new ThemeStore(getContext()).resolve(getContext());
+            cuePaint.setColor(ColorUtils.setAlphaComponent(palette.getText(), 210));
+            float cx = getWidth() / 2f;
+            float half = dp(5);
+            float h = dp(3);
+            if (moreBelow) {
+                float cy = getHeight() - dp(4);
+                cuePath.reset();
+                cuePath.moveTo(cx - half, cy - h);
+                cuePath.lineTo(cx, cy + h);
+                cuePath.lineTo(cx + half, cy - h);
+                canvas.drawPath(cuePath, cuePaint);
+            }
+            if (moreAbove) {
+                float cy = dp(4);
+                cuePath.reset();
+                cuePath.moveTo(cx - half, cy + h);
+                cuePath.lineTo(cx, cy - h);
+                cuePath.lineTo(cx + half, cy + h);
+                canvas.drawPath(cuePath, cuePaint);
+            }
+        }
+    }
+
     private ScrollView buildLandscapeDock() {
-        ScrollView scroll = new ScrollView(this);
+        ScrollView scroll = new DockScrollView();
         scroll.setVisibility(View.GONE);
-        scroll.setScrollbarFadingEnabled(true);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setScrollbarFadingEnabled(false);
         scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         railActions = new DesktopActionRail(this, Boolean.TRUE.equals(pill.lastSolid));
         LinearLayout row = railActions;
         scroll.addView(row, new ScrollView.LayoutParams(
                 ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
+        // Keep "返回终端" first so even a 1-row landscape IME viewport exposes it in 1 tap.
+        dockAction(row, "终端", "返回终端", () -> btnSwitchTerminal.performClick());
         dockAction(row, "键盘", "打开屏幕键盘", () -> inputController.virtualKeyBar().toggleSoftKeyboard());
+        dockAction(row, "工具", "桌面工具与连接状态", this::showMore);
         dockAction(row, "窗口", "排列或切换窗口", this::showWindowLayout);
         dockAction(row, "按键", "显示虚拟按键", this::showGuestKeys);
-        dockAction(row, "工具", "桌面工具与连接状态", this::showMore);
-        dockAction(row, "终端", "返回终端", () -> btnSwitchTerminal.performClick());
         if (waylandMenu != null)
             dockVulkan = dockAction(row, "全屏", "全屏 Vulkan，展开应用控制", this::showWaylandActions);
         dockAction(row, "状态", "桌面状态与恢复详情", this::showDesktopStatus);
@@ -656,6 +709,14 @@ public class DesktopActivity extends ComponentActivity
 
     private void showMore() {
         var options = new java.util.LinkedHashMap<String, Runnable>();
+        // Keep exit-to-terminal and IME dismissal at the top on short/IME viewports.
+        options.put("返回终端", () -> btnSwitchTerminal.performClick());
+        if (pill.imeOpen || pill.singleTarget) {
+            options.put("收起键盘", () -> {
+                var ime = getSystemService(android.view.inputmethod.InputMethodManager.class);
+                if (ime != null) ime.hideSoftInputFromWindow(getWindow().getDecorView().getWindowToken(), 0);
+            });
+        }
         options.put("恢复详情", this::showDesktopStatus);
         options.put("刷新 / 重连", this::requestRecovery);
         options.put("窗口快捷键", this::showWindowLayout);
@@ -680,7 +741,6 @@ public class DesktopActivity extends ComponentActivity
         options.put(clipboard.getText().toString(), this::toggleClipboard);
         if (waylandMenu != null && supportsWaylandActions()) options.put("全屏 Vulkan", this::showWaylandActions);
         options.put("收拢桌面控制", () -> setCollapsed(true, false));
-        options.put("返回终端", () -> btnSwitchTerminal.performClick());
         options.put("安全离开", this::leaveDesktop);
         String[] actions = options.keySet().toArray(new String[0]);
         chooseDesktopAction("桌面控制", actions, which -> options.get(actions[which]).run());
