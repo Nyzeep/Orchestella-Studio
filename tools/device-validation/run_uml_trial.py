@@ -57,6 +57,52 @@ def check_output(output, spec, nonce, number, userspace):
         "Kernel panic" in line or "UM_INIT_ERROR" in line for line in lines)
 
 
+DIAGNOSTIC_TOKENS = (
+    ("missing_dev_fd", ("/dev/fd/",)),
+    ("missing_kexec_sysctl", ("kexec_load_disabled",)),
+    ("missing_yama_sysctl", ("yama.ptrace_scope", "yama/ptrace_scope")),
+    ("missing_perf_sysctl", ("perf_event_paranoid",)),
+    ("dinit_start_timeout", ("start-timeout",)),
+    ("dinit_stop_timeout", ("stop-timeout",)),
+    ("service_timed_out", ("timed out",)),
+    ("stage2_init", ("stage-2-init",)),
+)
+
+
+def parse_timing(output, spec, number, userspace, host_seconds):
+    expected = "oe-trial" if userspace else spec["init"]
+    mode = "userspace" if userspace else "native"
+    pattern = re.compile(
+        rf"^OE_TRIAL_TIMING id={re.escape(spec['os'])} init={re.escape(expected)} "
+        rf"mode={mode} pass={number} "
+        r"start_ms=(-?\d+) tools_ms=(-?\d+) disk_ms=(-?\d+) sync_ms=(-?\d+)$"
+    )
+    matches = [m for line in output.splitlines() if (m := pattern.match(line))]
+    if len(matches) != 1:
+        return None
+    start_ms, tools_ms, disk_ms, sync_ms = (int(v) for v in matches[0].groups())
+    if start_ms < 0 or tools_ms < start_ms or disk_ms < tools_ms or sync_ms < disk_ms:
+        return None
+    sync_s = sync_ms / 1000.0
+    shutdown_s = round(host_seconds - sync_s, 3) if host_seconds >= sync_s else None
+    return {
+        "start_ms": start_ms,
+        "tools_ms": tools_ms,
+        "disk_ms": disk_ms,
+        "sync_ms": sync_ms,
+        "userspace_check_ms": tools_ms - start_ms,
+        "persistence_ms": disk_ms - tools_ms,
+        "sync_wait_ms": sync_ms - disk_ms,
+        "estimated_shutdown_s": shutdown_s,
+    }
+
+
+def extract_diagnostics(output):
+    lowered = output.lower()
+    return [label for label, needles in DIAGNOSTIC_TOKENS
+            if any(needle.lower() in lowered for needle in needles)]
+
+
 class Phone:
     def __init__(self, adb, purpose):
         if purpose not in ("w04", "w0211"):
@@ -136,14 +182,18 @@ class Phone:
         except sp.CalledProcessError as error:
             text = error.stdout.decode("utf8", "replace")
             code = error.returncode
+        elapsed = round(time.monotonic() - before, 3)
         booted = check_output(text, spec, nonce, number, userspace)
         reasons = [word for word in ("Kernel panic", "UM_INIT_ERROR", "Permission denied",
                    "OE_TRIAL_START", "OE_TRIAL_RESULT", "tools=0", "disk=0",
                    "Failed to execute", "No such file")
                    if word in text]
+        timing = parse_timing(text, spec, number, userspace, elapsed)
+        diagnostics = extract_diagnostics(text)
         self.idle()
-        return dict(boot=number, returncode=code, seconds=round(time.monotonic() - before, 3),
-                    markers=reasons, passed=booted and code == 0)
+        return dict(boot=number, returncode=code, seconds=elapsed,
+                    markers=reasons, timing=timing, diagnostics=diagnostics,
+                    passed=booted and code == 0)
 
     def release(self):
         self.idle()

@@ -9,7 +9,14 @@
 #include <sys/statfs.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+static long long monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+}
 
 static int read_line(const char *file, char *line, size_t size) {
     FILE *fp = fopen(file, "r");
@@ -84,15 +91,23 @@ int main(void) {
     setenv("PATH", TRIAL_PATH, 1);
     setenv("HOME", "/root", 1);
     setenv("LC_ALL", "C", 1);
+    long long t_start = monotonic_ms();
     printf("\nOE_TRIAL_START id=%s init=%s pass=%d\n", OS_ID, init, pass);
     fflush(stdout);
     int native = !strcmp(init, INIT_NAME);
     int tools = test_userspace();
+    long long t_tools = monotonic_ms();
     int disk = tools && persistence(nonce, pass);
+    long long t_disk = monotonic_ms();
     printf("\nOE_TRIAL_RESULT id=%s init=%s mode=%s pass=%d tools=%d disk=%d nonce=%s\n",
            OS_ID, init, minimal ? "userspace" : "native", pass, tools, disk, nonce);
     fflush(stdout);
     sync();
+    long long t_sync = monotonic_ms();
+    printf("\nOE_TRIAL_TIMING id=%s init=%s mode=%s pass=%d start_ms=%lld tools_ms=%lld disk_ms=%lld sync_ms=%lld\n",
+           OS_ID, init, minimal ? "userspace" : "native", pass,
+           t_start, t_tools, t_disk, t_sync);
+    fflush(stdout);
     if (minimal) return reboot(RB_POWER_OFF);
     // The native run is accepted only if its own service manager shuts down.
     if (!native) return 4;
