@@ -640,12 +640,14 @@ static void sha256_final_hex(Sha256Ctx *ctx, char out_hex[65]) {
     out_hex[64] = '\0';
 }
 
+#ifdef UML_VK_HOST_TEST
 static void host_sha256_bytes_hex(const uint8_t *data, size_t len, char out_hex[65]) {
     Sha256Ctx ctx;
     sha256_init(&ctx);
     if (len > 0u && data) sha256_update(&ctx, data, len);
     sha256_final_hex(&ctx, out_hex);
 }
+#endif
 
 static bool host_sha256_file_hex(const char *path, char out_hex[65], uint64_t *out_size) {
     memcpy(out_hex, "unknown", 8u);
