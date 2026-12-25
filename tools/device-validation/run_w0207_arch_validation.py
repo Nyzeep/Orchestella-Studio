@@ -12,8 +12,10 @@ import base64
 import gzip
 import hashlib
 import json
+import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,31 @@ MODE_VERDICTS = {
     "packages": "PASS_4K_ARCH_HYBRID_CACHE",
     "offline": "PASS_4K_ARCH_OFFLINE_CACHE",
 }
+
+
+def resolve_adb_path(explicit: str | None) -> str:
+    """Resolve explicit or SDK adb path, refusing Windows' legacy system adb stub."""
+    if explicit:
+        candidate = explicit
+    elif os.environ.get("ADB"):
+        candidate = os.environ["ADB"]
+    elif os.name == "nt":
+        candidates = [
+            Path(root) / "platform-tools" / "adb.exe"
+            for root in (os.environ.get("ANDROID_SDK_ROOT"), os.environ.get("ANDROID_HOME"))
+            if root
+        ]
+        found = next((str(p) for p in candidates if p.is_file()), None)
+        candidate = found or shutil.which("adb") or "adb"
+    else:
+        candidate = shutil.which("adb") or "adb"
+    if os.name == "nt":
+        resolved = candidate if Path(candidate).is_absolute() else (shutil.which(candidate) or candidate)
+        if resolved.replace("/", "\\").lower().endswith("\\windows\\adb.exe"):
+            raise ValueError(
+                "Legacy Windows adb.exe detected; pass --adb <SDK>/platform-tools/adb.exe or set ADB"
+            )
+    return candidate
 
 
 def expected_verdict_for_mode(mode: str) -> str:
@@ -446,7 +473,7 @@ def run(args: argparse.Namespace) -> int:
     apk_proof = qa.verify_qa_apk_pair(args.app_apk, args.test_apk, target)
     payload_gate = verify_profile_payload(args.app_apk)
     cache_files, cache_info = package_cache(args.package_cache, args.sync_db_sha256)
-    adb_path = args.adb or "adb"
+    adb_path = resolve_adb_path(args.adb)
     serial = qa.resolve_unique_device(adb_path, args.serial)
     adb = previous._AdbClient(serial, adb_path=adb_path)
     facts = previous._collect_device_facts(adb, alias)

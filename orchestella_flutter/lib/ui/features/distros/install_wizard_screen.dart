@@ -734,10 +734,16 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
                   : null,
             ),
             Expanded(
-              child: Text(
-                '$value $label',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.titleMedium,
+              child: Semantics(
+                identifier: 'install_${field}_value',
+                container: true,
+                label: '$value $label',
+                excludeSemantics: true,
+                child: Text(
+                  '$value $label',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
               ),
             ),
             GlassStepButton(
