@@ -235,7 +235,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
               _InstanceResources(
                 cores: current.cpuCores,
                 memory: _formatRamMb(current.ramMb),
-                disk: '${current.diskGb}\u00A0GB',
+                disk: '${current.diskGb}\u00A0GiB',
                 color: supportingInk,
               ),
               if (current.statusDetail != null &&
@@ -453,10 +453,10 @@ class PrimaryInstanceDeck extends StatelessWidget {
 
   String _formatRamMb(int ramMb) {
     if (ramMb >= 1024) {
-      final gb = ramMb / 1024.0;
-      return '${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)}\u00A0GB';
+      final gib = ramMb / 1024.0;
+      return '${gib.toStringAsFixed(gib == gib.roundToDouble() ? 0 : 1)}\u00A0GiB';
     }
-    return '$ramMb\u00A0MB';
+    return '$ramMb\u00A0MiB';
   }
 }
 
