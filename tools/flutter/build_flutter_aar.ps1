@@ -26,7 +26,9 @@ try {
     $sha256.Dispose()
 }
 $asciiJunction = Join-Path $localRoot "wt-flutter-$repoHash"
+$usedAsciiJunction = $false
 if ($repoRoot -match "[^\x00-\x7F]") {
+    $usedAsciiJunction = $true
     $normalizedRepoRoot = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
     if (Test-Path -LiteralPath $asciiJunction) {
         $existingItem = Get-Item -LiteralPath $asciiJunction -Force
@@ -96,6 +98,25 @@ try {
         }
     }
 
+    # When building through a Windows NTFS ASCII junction, Gradle canonicalizes
+    # snapshot outputs to the real non-ASCII path while flutter_assets records
+    # the junction path in .dart_tool/flutter_build/<id>/outputs.json. On the
+    # next incremental build after any Dart edit, flutter assemble prunes all
+    # mismatched-prefix entries from the shared physical directory, leaving an
+    # AAR with only isolate/vm_snapshot_data + kernel_blob.bin (the R14 w0211
+    # blank circular icon bug). Clear the build_system cache before assembling.
+    if ($usedAsciiJunction) {
+        foreach ($staleDir in @(
+            (Join-Path $flutterDir ".dart_tool\flutter_build"),
+            (Join-Path $flutterDir ".android\Flutter\build\intermediates\flutter"),
+            (Join-Path $flutterDir ".android\Flutter\build\intermediates\assets")
+        )) {
+            if (Test-Path -LiteralPath $staleDir) {
+                Remove-Item -LiteralPath $staleDir -Recurse -Force
+            }
+        }
+    }
+
     $args = @("build", "aar", "--target-platform", "android-arm64", "--no-tree-shake-icons")
     if ($DebugOnly) {
         $args += @("--no-profile", "--no-release")
@@ -105,6 +126,35 @@ try {
     Write-Host "[orchestella-flutter] Executing: flutter $($args -join ' ')"
     & flutter @args
     if ($LASTEXITCODE -ne 0) { throw "flutter build aar failed" }
+
+    # Guard against partial/empty flutter_assets AARs (e.g., R14 w0211 missing
+    # MaterialIcons and distro SVGs, which rendered blank circular icon stubs).
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $aarBase = Join-Path $flutterDir "build\host\outputs\repo\io\github\nyzeep\orchestella\orchestella_flutter"
+    $modes = if ($DebugOnly) { @("debug") } elseif ($NoRelease) { @("debug", "profile") } else { @("debug", "profile", "release") }
+    $requiredAssets = @(
+        "assets/flutter_assets/fonts/MaterialIcons-Regular.otf",
+        "assets/flutter_assets/assets/icons/oe3_distro_archlinux.svg",
+        "assets/flutter_assets/AssetManifest.bin"
+    )
+    foreach ($mode in $modes) {
+        $aarPath = Join-Path $aarBase "flutter_$mode\1.0\flutter_${mode}-1.0.aar"
+        if (-not (Test-Path -LiteralPath $aarPath)) {
+            throw "Expected Flutter AAR missing after build: $aarPath"
+        }
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($aarPath)
+        try {
+            $entries = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            foreach ($entry in $zip.Entries) { [void]$entries.Add($entry.FullName) }
+            $missing = @($requiredAssets | Where-Object { -not $entries.Contains($_) })
+            if ($missing.Count -gt 0) {
+                throw "Flutter AAR $aarPath is missing required flutter_assets ($($missing -join ', ')); aborting to prevent blank icon placeholders."
+            }
+        } finally {
+            $zip.Dispose()
+        }
+    }
+    Write-Host "[orchestella-flutter] Verified required flutter_assets in $($modes -join ', ') AAR(s)."
 } finally {
     Pop-Location
 }

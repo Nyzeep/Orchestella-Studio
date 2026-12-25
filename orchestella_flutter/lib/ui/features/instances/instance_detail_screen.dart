@@ -25,6 +25,7 @@ import '../../core/theme/optical_tokens.dart';
 import '../hardware/lan_ssh_card.dart';
 import '../settings/docker_engine_card.dart';
 import '../workstation/workstation_view_model.dart';
+import 'arch_recovery_card.dart';
 import 'guest_login_dialog.dart';
 
 enum _DetailSection { overview, hardware, network, diagnostics }
@@ -1459,102 +1460,120 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     InstanceDetailData detail,
     OpticalThemeData theme,
   ) {
-    return OpticalSurfaceCard(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          const OpticalSectionHeading(
-            icon: Icons.monitor_heart_outlined,
-            title: '诊断与支持',
+    final summary = _workspaceLifecycle.$1 ?? detail.summary;
+    final showArchRecovery =
+        summary.distroId.toLowerCase() == 'arch' &&
+        summary.engineId == 'user_mode_kernel';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (showArchRecovery) ...[
+          ArchRecoveryCard(
+            key: ValueKey('arch_recovery_${summary.id}'),
+            instanceId: summary.id,
+            instanceName: summary.name,
+            isRunning: summary.status == InstanceStatus.running,
           ),
-          const SizedBox(height: 10),
-          if (detail.crashSummary != null) ...[
-            OpticalErrorBanner(message: '最近崩溃记录：${detail.crashSummary}'),
-            ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48),
-              child: TextButton(
-                onPressed: _crashLogPath,
-                child: const Text('查看崩溃日志路径'),
-              ),
-            ),
-            const SizedBox(height: 10),
-          ],
-          if (detail.recoveryGuidance != null) ...[
-            Text(
-              '恢复建议：${detail.recoveryGuidance}',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: OpticalSurfaceCard.inkOnCard(context, theme.text),
-              ),
-            ),
-            const SizedBox(height: 10),
-          ] else if (detail.crashSummary == null)
-            Text(
-              '未发现启动回退或崩溃记录。',
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
-              ),
-            ),
           const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+        ],
+        OpticalSurfaceCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: OutlinedButton.icon(
-                  key: const ValueKey('detail_open_logs_btn'),
-                  onPressed:
-                      widget.onOpenLogs ??
-                      () => widget.viewModel.openSettingsSubpage(
-                        'logs',
-                        instanceId: widget.instanceId,
-                      ),
-                  icon: OrchestellaIcon(
-                    OrchestellaIconAssets.icOeLog,
-                    size: 16,
-                    color: theme.primary,
-                  ),
-                  label: Text('查看运行日志', style: TextStyle(color: theme.text)),
-                ),
+              const OpticalSectionHeading(
+                icon: Icons.monitor_heart_outlined,
+                title: '诊断与支持',
               ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: OutlinedButton.icon(
-                  key: const ValueKey('detail_open_guest_features_btn'),
-                  onPressed:
-                      widget.onOpenGuestFeatures ??
-                      () => widget.viewModel.openSettingsSubpage(
-                        'guest_features',
-                        instanceId: widget.instanceId,
+              const SizedBox(height: 10),
+              if (detail.crashSummary != null) ...[
+                OpticalErrorBanner(message: '最近崩溃记录：${detail.crashSummary}'),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: TextButton(
+                    onPressed: _crashLogPath,
+                    child: const Text('查看崩溃日志路径'),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              if (detail.recoveryGuidance != null) ...[
+                Text(
+                  '恢复建议：${detail.recoveryGuidance}',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: OpticalSurfaceCard.inkOnCard(context, theme.text),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ] else if (detail.crashSummary == null)
+                Text(
+                  '未发现启动回退或崩溃记录。',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
+                  ),
+                ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('detail_open_logs_btn'),
+                      onPressed:
+                          widget.onOpenLogs ??
+                          () => widget.viewModel.openSettingsSubpage(
+                            'logs',
+                            instanceId: widget.instanceId,
+                          ),
+                      icon: OrchestellaIcon(
+                        OrchestellaIconAssets.icOeLog,
+                        size: 16,
+                        color: theme.primary,
                       ),
-                  icon: OrchestellaIcon(
-                    OrchestellaGlyphs.features,
-                    size: 16,
-                    color: theme.primary,
+                      label: Text('查看运行日志', style: TextStyle(color: theme.text)),
+                    ),
                   ),
-                  label: Text('访客增强特性', style: TextStyle(color: theme.text)),
-                ),
-              ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: OutlinedButton.icon(
-                  key: const ValueKey('detail_open_compat_btn'),
-                  onPressed:
-                      widget.onOpenCompat ??
-                      () => widget.viewModel.openSettingsSubpage('compat'),
-                  icon: OrchestellaIcon(
-                    OrchestellaIconAssets.icOeShield,
-                    size: 16,
-                    color: theme.primary,
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('detail_open_guest_features_btn'),
+                      onPressed:
+                          widget.onOpenGuestFeatures ??
+                          () => widget.viewModel.openSettingsSubpage(
+                            'guest_features',
+                            instanceId: widget.instanceId,
+                          ),
+                      icon: OrchestellaIcon(
+                        OrchestellaGlyphs.features,
+                        size: 16,
+                        color: theme.primary,
+                      ),
+                      label: Text('访客增强特性', style: TextStyle(color: theme.text)),
+                    ),
                   ),
-                  label: Text('兼容性与引擎说明', style: TextStyle(color: theme.text)),
-                ),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('detail_open_compat_btn'),
+                      onPressed:
+                          widget.onOpenCompat ??
+                          () => widget.viewModel.openSettingsSubpage('compat'),
+                      icon: OrchestellaIcon(
+                        OrchestellaIconAssets.icOeShield,
+                        size: 16,
+                        color: theme.primary,
+                      ),
+                      label: Text('兼容性与引擎说明', style: TextStyle(color: theme.text)),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
