@@ -28,7 +28,22 @@ def profiles():
     data = json.loads(LOCK.read_text("utf8"))
     if (data["format"], data["arch"], data["engine"]) != (1, "aarch64", "full-smp-arm64"):
         raise ValueError("Incompatible UML trial registry")
-    return data["profiles"]
+    result = data["profiles"]
+    # Reuse the signed-source derivation locks for existing QA distributions.
+    # A derived tarball and its upstream archive have different digests.
+    for key, name in (
+        ("fedora", "fedora-45"), ("almalinux", "almalinux-9.9"),
+        ("rocky", "rocky-9.9"), ("opensuse", "opensuse-leap-16.1"),
+    ):
+        lock = HERE / (name + "-uml-arm64-rootfs.lock.json")
+        base = json.loads(lock.read_text("utf8"))
+        if key in result or base["architecture"] != "aarch64" or base["distro_id"] != key:
+            raise ValueError("Mismatched inherited trial profile")
+        root = base["artifact"]
+        result[key] = dict(os="opensuse-leap" if key == "opensuse" else key,
+                           init="systemd", sha256=root["sha256"], size=root["size_bytes"],
+                           display=name, lock=lock.name)
+    return result
 
 
 def check_source(file, spec):

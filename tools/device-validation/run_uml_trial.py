@@ -16,10 +16,14 @@ import re
 import secrets
 import shlex
 import subprocess as sp
+import sys
 import time
 import zipfile
 
 SOURCE = Path(__file__).resolve().parents[1] / "distro"
+sys.path.insert(0, str(SOURCE))
+import prepare_uml_trial as preparation
+
 QA = "io.github.nyzeep.orchestella.qa."
 KERNEL = "libuml_kernel_full.so"
 STUB = "libuml_stub_full.so"
@@ -31,10 +35,9 @@ def digest(path):
 
 
 def validate(directory):
-    registry = json.loads((SOURCE / "uml-trials-v1.json").read_text(encoding="utf8"))
     record = json.loads((directory / "trial.json").read_text(encoding="utf8"))
     image = directory / "root.ext4.gz"
-    spec = registry["profiles"].get(record.get("profile"))
+    spec = preparation.profiles().get(record.get("profile"))
     if (not spec or record.get("input") != spec["sha256"] or
             record.get("probe") != digest(SOURCE / "uml_trial_init.c") or
             not re.fullmatch("[0-9a-f]{64}", record.get("image", "")) or
