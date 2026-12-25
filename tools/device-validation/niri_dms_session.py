@@ -54,7 +54,19 @@ RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"perf frames=[0-9]{1,10} direct=[0-9]{1,10} readback=[0-9]{1,10} copies=[0-9]{1,10} "
                      r"rpcs=[0-9]{1,20} bytes=[0-9]{1,20} p50=[0-9]{1,10} p95=[0-9]{1,10} max=[0-9]{1,10} "
                      r"flat=[0-9]{1,10} same=[0-9]{1,10} resizes=[0-9]{1,10}|"
+                     r"perf2 win_frames=[0-9]{1,10} win_rpcs=[0-9]{1,20} win_bytes=[0-9]{1,20} "
+                     r"cum_rpcs=[0-9]{1,20} cum_bytes=[0-9]{1,20} direct_sampled=[01] "
+                     r"direct=[0-9]{1,10} readback=[0-9]{1,10} copies=[0-9]{1,10} "
+                     r"qp_n=[0-9]{1,10} qp_p50=[0-9]{1,10} qp_p95=[0-9]{1,10} qp_max=[0-9]{1,10} "
+                     r"disp_n=[0-9]{1,10} disp_p50=[0-9]{1,10} disp_p95=[0-9]{1,10} disp_max=[0-9]{1,10} "
+                     r"flat=[0-9]{1,10} same=[0-9]{1,10} resizes=[0-9]{1,10}|"
                      r"descriptors=failed|wayland=(?:flat|mixed|failed))")
+MODES = ("full", "niri-only", "foot-only", "dms-only", "dms-diag")
+ZINK_DESC_MODES = ("auto", "lazy", "db")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+HOME_PATH_RE = re.compile(r"/home/[^/\s'\"]+")
+SECRET_MARKERS = ("ORCHESTELLA_VK_TOKEN", "token=", "hostfs=", "dir=")
 CONFIG = """xwayland-satellite { off; }
 hotkey-overlay { skip-at-startup; }
 layout {
@@ -74,10 +86,17 @@ binds {
 """
 
 
-def ready(windows, layers):
-    """Count only our own nested terminal and the shell's actual named surfaces."""
-    return (any(w.get("app_id") == APP for w in windows)
-            and any(layer.get("namespace") == "dms:bar" for layer in layers))
+def ready(windows, layers, mode="full"):
+    """Count only our own nested terminal and/or the shell's actual named surfaces."""
+    has_term = any(w.get("app_id") == APP for w in windows)
+    has_bar = any(layer.get("namespace") == "dms:bar" for layer in layers)
+    if mode == "niri-only":
+        return True
+    if mode == "foot-only":
+        return has_term
+    if mode in ("dms-only", "dms-diag"):
+        return has_bar
+    return has_term and has_bar
 
 
 def physical_gpu(summary):
@@ -135,28 +154,88 @@ def wait_for_desktop(proc, reader, fault, request, delayed, deadline):
     return proc.returncode
 
 
-def emit_failure_diagnostics(folder, diag_tail=None):
-    """Print bounded, redacted failure cues before TemporaryDirectory cleans up."""
-    for entry in (diag_tail or ())[-12:]:
-        print(f"NiriDiag: {entry}", file=sys.stderr, flush=True)
+def sanitize_log_line(raw_line):
+    line = raw_line.strip()
+    if not line or any(marker in line for marker in SECRET_MARKERS):
+        return None
+    line = HOME_PATH_RE.sub("/home/<user>", line)
+    line = IPV4_RE.sub("<ip>", line)
+    return line[:256]
+
+
+def read_client_log_tail(folder, max_bytes=32768, max_lines=40):
     client_log = folder / "client.log"
     try:
         if not client_log.is_file():
-            return
+            return []
         with client_log.open("rb") as stream:
             size = stream.seek(0, os.SEEK_END)
-            stream.seek(size - 16384 if size > 16384 else 0)
-            tail = stream.read(16384).decode(errors="replace")
+            stream.seek(size - max_bytes if size > max_bytes else 0)
+            tail = stream.read(max_bytes).decode(errors="replace")
     except OSError:
-        return
+        return []
     lines = []
     for raw in tail.splitlines():
-        line = raw.strip()
-        if not line or "ORCHESTELLA_VK_TOKEN" in line or "token=" in line:
-            continue
-        lines.append(line[:256])
-    for entry in lines[-20:]:
+        cleaned = sanitize_log_line(raw)
+        if cleaned is not None:
+            lines.append(cleaned)
+    return lines[-max_lines:]
+
+
+def emit_failure_diagnostics(folder, diag_tail=None, max_client_lines=20):
+    """Print bounded, redacted failure cues before TemporaryDirectory cleans up."""
+    for entry in (diag_tail or ())[-12:]:
+        cleaned = sanitize_log_line(entry)
+        if cleaned is not None:
+            print(f"NiriDiag: {cleaned}", file=sys.stderr, flush=True)
+    for entry in read_client_log_tail(folder, max_lines=max_client_lines):
         print(f"ClientLog: {entry}", file=sys.stderr, flush=True)
+
+
+def emit_dms_diag_report(folder, exit_rc):
+    """Capture sanitized DMS exit status, signal, and optional gdb backtrace."""
+    sig_num = 0
+    if exit_rc is not None:
+        if exit_rc < 0:
+            sig_num = -exit_rc
+        elif exit_rc > 128 and exit_rc <= 192:
+            sig_num = exit_rc - 128
+    sig_name = ""
+    if sig_num:
+        try:
+            sig_name = signal.Signals(sig_num).name
+        except ValueError:
+            sig_name = f"SIG{sig_num}"
+    tail = read_client_log_tail(folder, max_bytes=65536, max_lines=60)
+    crashed = bool(
+        sig_num in (signal.SIGSEGV, signal.SIGABRT, signal.SIGBUS, signal.SIGILL)
+        or any("segmentation fault" in ln.lower() or "ui exited: signal:" in ln.lower() for ln in tail)
+    )
+    bt_lines = []
+    cores = sorted(folder.glob("core*"))
+    gdb = shutil.which("gdb")
+    if cores and gdb:
+        dms_bin = shutil.which("dms")
+        if dms_bin:
+            try:
+                bt = sp.run(
+                    [gdb, "-batch", "-ex", "bt 20", dms_bin, str(cores[0])],
+                    capture_output=True, text=True, errors="replace", timeout=15,
+                )
+                for raw in (bt.stdout or "").splitlines():
+                    cleaned = sanitize_log_line(raw)
+                    if cleaned is not None:
+                        bt_lines.append(cleaned)
+            except (OSError, sp.SubprocessError):
+                pass
+    print(f"[dms-diag] exit_rc={exit_rc} signal={sig_name or 'none'} "
+          f"crashed={1 if crashed else 0} core_present={1 if cores else 0} "
+          f"backtrace_available={1 if bt_lines else 0}", flush=True)
+    for line in bt_lines[:24]:
+        print(f"DmsBt: {line}", flush=True)
+    for line in tail[-30:]:
+        print(f"ClientLog: {line}", flush=True)
+    return crashed
 
 
 def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
@@ -186,7 +265,7 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
                 continue
             if RECEIPT.fullmatch(line) and line.startswith(
                     ("[uml-vk] last_ok ", "[uml-vk] first_fail ", "[uml-vk] qdetail ",
-                     "[uml-vk] sync ", "[uml-vk] wsi ", "[uml-vk] perf ")):
+                     "[uml-vk] sync ", "[uml-vk] wsi ", "[uml-vk] perf ", "[uml-vk] perf2 ")):
                 print(f"Niri {line}", flush=True)
                 if len(evidence) < 48 and line not in evidence:
                     evidence.append(line)
@@ -352,15 +431,29 @@ def acknowledge(request):
         pass
 
 
-def wait_for_clients(alive, request=None):
+def wait_for_clients(alive, request=None, mode="full"):
     # A first Zink shader compile or swap can temporarily stall the IPC loop.
-    # Retry individual queries while both children are live, within one budget.
+    # Retry individual queries while active children are live, within one budget.
     deadline = time.monotonic() + 55
     while alive() and time.monotonic() < deadline:
         if request is not None:
             acknowledge(request)
         try:
-            if ready(query("windows"), query("layers")):
+            if mode == "niri-only":
+                if isinstance(query("outputs"), dict):
+                    print("[session-ipc] outputs_ok=1", flush=True)
+                    return True
+            elif mode == "foot-only":
+                if ready(query("windows"), [], mode=mode):
+                    if isinstance(query("outputs"), dict):
+                        print("[session-ipc] outputs_ok=1", flush=True)
+                    return True
+            elif mode in ("dms-only", "dms-diag"):
+                if ready([], query("layers"), mode=mode):
+                    if isinstance(query("outputs"), dict):
+                        print("[session-ipc] outputs_ok=1", flush=True)
+                    return True
+            elif ready(query("windows"), query("layers"), mode=mode):
                 return True
         except (sp.TimeoutExpired, sp.CalledProcessError):
             pass
@@ -393,10 +486,31 @@ def stop_session(proc, grace=3):
     stop(proc)
 
 
+def _wait_bounded_or_exit(proc_or_check, duration_s, request=None):
+    """Hold a ready nested session up to duration_s (0 = wait until exit)."""
+    deadline = (time.monotonic() + duration_s) if duration_s > 0 else None
+    while True:
+        rc = proc_or_check()
+        if rc is not None:
+            return rc
+        if request is not None:
+            acknowledge(request)
+        if deadline is not None and time.monotonic() >= deadline:
+            return 0
+        time.sleep(0.5)
+
+
 def clients(folder):
     # The parent creates a unique directory inside this user's runtime directory.
     if not os.environ.get("NIRI_SOCKET") or os.environ["WAYLAND_DISPLAY"] == os.environ["OE_PARENT"]:
         return 2
+    mode = os.environ.get("OE_NIRI_MODE", "full")
+    if mode not in MODES:
+        return 2
+    try:
+        duration_s = max(0, min(int(os.environ.get("OE_NIRI_DURATION", "0")), 600))
+    except ValueError:
+        duration_s = 0
     os.environ.pop("OE_NIRI_CLIENT", None)
     os.environ.pop("ORCHESTELLA_VK_DEBUG", None)
     os.environ.pop("ORCHESTELLA_VK_WAYLAND_TRACE", None)
@@ -411,15 +525,86 @@ def clients(folder):
         if request is not None:
             acknowledge(request)
         time.sleep(0.1)
+    if mode == "niri-only":
+        if not wait_for_clients(lambda: True, request, mode="niri-only"):
+            (folder / "clients-failed").touch(exist_ok=False)
+            return 2
+        (folder / "ready").touch(exist_ok=False)
+        hold = duration_s if duration_s > 0 else 10
+        print(f"[session-client] mode=niri-only ready=1 hold_s={hold}", flush=True)
+        return _wait_bounded_or_exit(lambda: None, hold, request)
+    if mode == "foot-only":
+        term = sp.Popen(["foot", "--app-id=" + APP, "--title=Debian · Orchestella",
+                         "--override=main.font=monospace:size=13"])
+        try:
+            if not wait_for_clients(lambda: term.poll() is None, request, mode="foot-only"):
+                (folder / "clients-failed").touch(exist_ok=False)
+                return 2
+            (folder / "ready").touch(exist_ok=False)
+            print(f"[session-client] mode=foot-only foot_alive=1", flush=True)
+            if duration_s > 0:
+                return _wait_bounded_or_exit(term.poll, duration_s, request)
+            return term.wait()
+        finally:
+            stop(term)
+    if mode in ("dms-only", "dms-diag"):
+        dms_env = dms_environment(os.environ)
+        preexec = None
+        if mode == "dms-diag":
+            try:
+                import resource
+
+                def _enable_core():
+                    os.chdir(folder)
+                    limit = 64 * 1024 * 1024
+                    resource.setrlimit(resource.RLIMIT_CORE, (limit, limit))
+
+                preexec = _enable_core
+            except (ImportError, OSError):
+                preexec = None
+        shell = sp.Popen(["dms", "run"], env=dms_env, preexec_fn=preexec)
+        try:
+            if not wait_for_clients(lambda: shell.poll() is None, request, mode=mode):
+                rc = shell.poll()
+                print(f"[session-client] mode={mode} dms_alive={0 if rc is not None else 1} dms_rc={rc}", flush=True)
+                (folder / "clients-failed").touch(exist_ok=False)
+                return rc if (rc is not None and rc != 0) else 2
+            (folder / "ready").touch(exist_ok=False)
+            print(f"[session-client] mode={mode} dms_alive=1", flush=True)
+            if duration_s > 0:
+                rc = _wait_bounded_or_exit(shell.poll, duration_s, request)
+                print(f"[session-client] mode={mode} exit_rc={rc}", flush=True)
+                return rc
+            if request is None:
+                rc = shell.wait()
+                print(f"[session-client] mode={mode} exit_rc={rc}", flush=True)
+                return rc
+            while shell.poll() is None:
+                acknowledge(request)
+                try:
+                    rc = shell.wait(timeout=1)
+                    print(f"[session-client] mode={mode} exit_rc={rc}", flush=True)
+                    return rc
+                except sp.TimeoutExpired:
+                    continue
+            print(f"[session-client] mode={mode} exit_rc={shell.returncode}", flush=True)
+            return shell.returncode
+        finally:
+            stop(shell)
     term = sp.Popen(["foot", "--app-id=" + APP, "--title=Debian · Orchestella",
                      "--override=main.font=monospace:size=13"])
     try:
         shell = sp.Popen(["dms", "run"], env=dms_environment(os.environ))
         try:
-            if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None, request):
+            if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None, request, mode="full"):
                 (folder / "clients-failed").touch(exist_ok=False)
                 return 2
             (folder / "ready").touch(exist_ok=False)
+            if duration_s > 0:
+                return _wait_bounded_or_exit(
+                    lambda: term.poll() if term.poll() is not None else shell.poll(),
+                    duration_s, request,
+                )
             if request is None:
                 return shell.wait()
             while shell.poll() is None:
@@ -449,13 +634,13 @@ def dms_environment(env):
     return env
 
 
-def configured(env, prefix, native, qt_gl=False):
+def configured(env, prefix, native, qt_gl=False, zink_descriptors=None):
     env = dict(env)
     for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET", "NIRI_SOCKET", "WAYLAND_DEBUG",
                 "MESA_GL_VERSION_OVERRIDE", "MESA_GLES_VERSION_OVERRIDE", "MESA_LOADER_DRIVER_OVERRIDE",
                 "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "MESA_VK_DEVICE_SELECT",
                 "ZINK_DESCRIPTORS", "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN",
-                "ORCHESTELLA_VK_WAYLAND_TRACE"):
+                "ORCHESTELLA_VK_WAYLAND_TRACE", "ORCHESTELLA_VK_PERF_TRACE"):
         env.pop(key, None)
     # Winit needs a buffer committed to the parent wl_surface to get its frame
     # callback. An independent Android overlay cannot present that surface.
@@ -471,7 +656,12 @@ def configured(env, prefix, native, qt_gl=False):
         env.update(GALLIUM_DRIVER="zink", MESA_LOADER_DRIVER_OVERRIDE="zink",
                    VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD,
                    ORCHESTELLA_VK_WAYLAND_TRACE="1",
+                   ORCHESTELLA_VK_PERF_TRACE="1",
                    RUST_LOG="niri=info,smithay::backend::winit=debug,smithay::backend::renderer::gles=info")
+        if zink_descriptors:
+            if zink_descriptors not in ZINK_DESC_MODES:
+                raise ValueError(f"Unsupported ZINK_DESCRIPTORS mode: {zink_descriptors}")
+            env["ZINK_DESCRIPTORS"] = zink_descriptors
     else:
         env.update(LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", LP_NUM_THREADS="2")
     if prefix:
@@ -562,10 +752,25 @@ def main():
     parser.add_argument("--icd", type=Path, help="trusted local libvulkan_orchestella.so for --driver only")
     parser.add_argument("--readback", type=Path, help="trusted single-window libniri_shm.so for --driver only")
     parser.add_argument("--probe", action="store_true", help="verify hardware texture output without starting a desktop")
-    parser.add_argument("--check", action="store_true", help="check setup and requested driver without rendering")
+    parser.add_argument("--check", action="store_true", help="preflight setup/driver check only (never renders, NOT L3 pass)")
+    parser.add_argument("--mode", choices=MODES, default="full",
+                        help="session mode: full, niri-only (L3), foot-only (L4), dms-only (L6/L7), dms-diag")
+    parser.add_argument("--duration", type=int, default=0,
+                        help="bounded runtime in seconds after ready (1..600; 0=interactive)")
+    parser.add_argument("--run-id", default="", help="optional run correlation ID [A-Za-z0-9._-]{1,48}")
+    parser.add_argument("--zink-descriptors", choices=ZINK_DESC_MODES, default=None,
+                        help="explicit A/B override for ZINK_DESCRIPTORS with --driver only")
     args = parser.parse_args()
     if (args.icd or args.readback) and not args.driver:
         parser.error("--icd and --readback require --driver")
+    if args.zink_descriptors and not args.driver:
+        parser.error("--zink-descriptors requires --driver")
+    if args.mode == "dms-diag" and (args.driver or args.qt_gl):
+        parser.error("--mode dms-diag runs software DMS independently (omit --driver and --qt-gl)")
+    if args.duration < 0 or args.duration > 600:
+        parser.error("--duration must be between 0 and 600 seconds")
+    if args.run_id and not RUN_ID_RE.fullmatch(args.run_id):
+        parser.error("--run-id must match [A-Za-z0-9._-]{1,48}")
     if args.probe and (args.check or not args.driver):
         parser.error("--probe requires --driver and cannot be combined with --check")
     if args.fallback_software and (not args.driver or args.check or args.probe):
@@ -595,11 +800,30 @@ def main():
     return run_session(parser, args, runtime)
 
 
+def required_tools_for_mode(mode):
+    if mode == "niri-only":
+        return ("niri", "dbus-run-session")
+    if mode == "foot-only":
+        return ("niri", "foot", "dbus-run-session")
+    if mode in ("dms-only", "dms-diag"):
+        return ("niri", "dms", "dbus-run-session")
+    return ("niri", "dms", "foot", "dbus-run-session")
+
+
 def run_session(parser, args, runtime):
-    env = configured(os.environ, args.prefix, args.driver, args.qt_gl)
-    for name in ("niri", "dms", "foot", "dbus-run-session"):
+    mode = getattr(args, "mode", "full")
+    duration_s = getattr(args, "duration", 0)
+    run_id = getattr(args, "run_id", "")
+    zink_desc = getattr(args, "zink_descriptors", None)
+    env = configured(os.environ, args.prefix, args.driver, args.qt_gl, zink_descriptors=zink_desc)
+    env["OE_NIRI_MODE"] = mode
+    env["OE_NIRI_DURATION"] = str(duration_s)
+    for name in required_tools_for_mode(mode):
         if not shutil.which(name, path=env["PATH"]):
             parser.error(f"Missing {name}. Install trusted packages before starting.")
+    if run_id:
+        print(f"[session-meta] run_id={run_id} mode={mode} driver={1 if args.driver else 0} "
+              f"qt_gl={1 if args.qt_gl else 0} zink_descriptors={zink_desc or 'unset'}", flush=True)
     with tempfile.TemporaryDirectory(prefix="oe-niri-", dir=runtime) as temp:
         folder = Path(temp)
         try:
@@ -618,7 +842,7 @@ def run_session(parser, args, runtime):
             else:
                 print("vulkaninfo unavailable. Device verification requires a live Niri session.", flush=True)
         if args.check:
-            print("Configuration accepted. Rendering has not been tested.")
+            print("Configuration accepted. Rendering has not been tested (preflight only, NOT L3 pass).")
             return 0
         if args.driver:
             try:
@@ -690,22 +914,47 @@ def run_session(parser, args, runtime):
                 if status:
                     if fit and len(fit_target(env, fit) or []) == 1:
                         sp.run([fit, "toplevel", "fullscreen", "app_id:niri"], env=env, timeout=4)
-                    print("niri: foot and dms:bar detected on nested Wayland.", flush=True)
+                    if mode == "full":
+                        print("niri: foot and dms:bar detected on nested Wayland.", flush=True)
+                    elif mode == "niri-only":
+                        print("niri: solo compositor IPC ready on nested Wayland.", flush=True)
+                    elif mode == "foot-only":
+                        print("niri: foot detected on nested Wayland.", flush=True)
+                    else:
+                        print("niri: dms:bar detected on nested Wayland.", flush=True)
                     print(status, flush=True)
                     if not args.driver:
-                        return proc.wait()
-                    return wait_for_desktop(proc, reader, fault, request, delayed, deadline)
+                        rc = proc.wait()
+                        if mode == "dms-diag":
+                            crashed = emit_dms_diag_report(folder, rc)
+                            print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={0 if crashed else 1}", flush=True)
+                            return 2 if crashed else rc
+                        if mode == "dms-only":
+                            for entry in read_client_log_tail(folder, max_lines=30):
+                                print(f"ClientLog: {entry}", flush=True)
+                        print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if rc == 0 else 0}", flush=True)
+                        return rc
+                    rc = wait_for_desktop(proc, reader, fault, request, delayed, deadline)
+                    if mode == "dms-only":
+                        for entry in read_client_log_tail(folder, max_lines=30):
+                            print(f"ClientLog: {entry}", flush=True)
+                    print(f"[session-exit] mode={mode} rc={rc} exit_cleanup_ok={1 if rc == 0 else 0}", flush=True)
+                    return rc
                 time.sleep(0.5)
             stage = failure_stage("\n".join(evidence)) if args.driver else "nested terminal and DMS panel"
             raise ValueError(f"Timed out waiting for {stage}")
         except ValueError as exc:
             if args.driver and reader is not None:
                 reader.join(timeout=1)
-            emit_failure_diagnostics(folder, diag_tail)
+            if mode == "dms-diag":
+                emit_dms_diag_report(folder, proc.poll())
+            else:
+                emit_failure_diagnostics(folder, diag_tail)
             if waiting:
                 raise DriverStartupError(str(exc)) from exc
             hint = " Retry with --qt-gl alone for software rendering." if args.driver else ""
             print(f"{exc}.{hint}", file=sys.stderr)
+            print(f"[session-exit] mode={mode} rc=2 exit_cleanup_ok=0", flush=True)
             return 2
         finally:
             stop_session(proc)
