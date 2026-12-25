@@ -6,6 +6,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -58,21 +59,44 @@ class WaylandPanelTest {
     private class FakeClientHandle(
         private val frameCountOnClose: Int = 3,
         private val reaped: Boolean = true,
+        private val exitCode: Int? = 0,
+        private val forcedKill: Boolean = false,
+        private val exitedBeforeReap: Boolean = false,
+        private val sessionZeroed: Boolean = true,
+        private val drained: Boolean = true,
+        val generation: Long = 0L,
+        private val onCloseCallback: (() -> Unit)? = null,
     ) : WaylandClientHandle {
         val closeCalls = AtomicInteger(0)
-        override fun step(timeoutMs: Int): Int = 0
-        override fun movePointer(x: Int, y: Int): Boolean = true
-        override fun buttonPointer(x: Int, y: Int, down: Boolean): Boolean = true
-        override fun sendKey(evdevCode: Int, down: Boolean): Boolean = true
+        val inputCalls = AtomicInteger(0)
+        override fun step(timeoutMs: Int): Int = if (closeCalls.get() == 0) 1 else -1
+        override fun movePointer(x: Int, y: Int): Boolean {
+            if (closeCalls.get() > 0) return false
+            inputCalls.incrementAndGet()
+            return true
+        }
+        override fun buttonPointer(x: Int, y: Int, down: Boolean): Boolean {
+            if (closeCalls.get() > 0) return false
+            inputCalls.incrementAndGet()
+            return true
+        }
+        override fun sendKey(evdevCode: Int, down: Boolean): Boolean {
+            if (closeCalls.get() > 0) return false
+            inputCalls.incrementAndGet()
+            return true
+        }
         override fun closeWithStats(): WaylandCloseStats {
             closeCalls.incrementAndGet()
+            onCloseCallback?.invoke()
             return WaylandCloseStats(
                 hadSession = true,
                 reaped = reaped,
-                sessionZeroed = true,
-                drained = true,
-                exitCode = 0,
+                sessionZeroed = sessionZeroed,
+                drained = drained,
+                exitCode = exitCode,
                 frameCount = frameCountOnClose,
+                forcedKill = forcedKill,
+                exitedBeforeReap = exitedBeforeReap,
             )
         }
     }
@@ -143,7 +167,9 @@ class WaylandPanelTest {
             requestedMode = WaylandMode.LINUX_CLIENT,
             actualMode = WaylandMode.HOST_SAMPLE,
             frameCount = 2,
-            exitReason = "start_failed_fallback",
+            closeReason = WaylandCloseReason.START_FAILED_FALLBACK,
+            firstError = WaylandCloseReason.CLIENT_START_FAILED,
+            userTrigger = WaylandCloseReason.USER_BACK,
             clientStartFailed = true,
             clientReaped = null,
             sessionZeroed = true,
@@ -151,18 +177,21 @@ class WaylandPanelTest {
         assertFalse(fallback.wlClientRedrew)
         assertTrue(fallback.fallbackFromClientFailure)
         assertEquals(1, fallback.terminalExitCode)
+        assertEquals("start_failed_fallback", fallback.exitReason)
         val fallbackText = fallback.formatTerminalLine()
         assertTrue(fallbackText.contains("wlclient 启动失败"))
         assertTrue(fallbackText.contains("wlclient_redrew=false"))
         assertTrue(fallbackText.contains("wlview"))
         assertTrue(fallbackText.contains("frames=2"))
+        assertTrue(fallbackText.contains("reason=start_failed_fallback"))
+        assertTrue(fallbackText.contains("first_error=client_start_failed"))
         assertFalse(fallbackText.contains("独立 Linux 进程 (wlclient) · wl_shm · 480 × 300 · 已重绘"))
 
         val singleFrame = WaylandCloseReceipt(
             requestedMode = WaylandMode.LINUX_CLIENT,
             actualMode = WaylandMode.LINUX_CLIENT,
             frameCount = 1,
-            exitReason = "user_back",
+            closeReason = WaylandCloseReason.USER_BACK,
             clientReaped = true,
             clientExitCode = 0,
             sessionZeroed = true,
@@ -182,6 +211,418 @@ class WaylandPanelTest {
         val unreaped = redrewOk.copy(clientReaped = false)
         assertEquals(1, unreaped.terminalExitCode)
         assertTrue(unreaped.formatTerminalLine().contains("reaped=false"))
+    }
+
+    @Test fun reverseOrderCompletionNeverEvictsNewerSessionAndClosesStaleHandle() {
+        val clock = AtomicLong(0L)
+        val nativeFloor = AtomicLong(0L)
+        val nativeActive = AtomicLong(0L)
+        val coordinator = WaylandSessionCoordinator<FakeClientHandle>(
+            nextGeneration = clock::incrementAndGet,
+            onInvalidate = { gen ->
+                nativeFloor.accumulateAndGet(gen, ::maxOf)
+                if (nativeActive.get() <= gen) nativeActive.set(0L)
+                null
+            },
+        )
+        val genA = coordinator.allocateAttempt()
+        val genB = coordinator.allocateAttempt()
+        assertEquals(1L, genA)
+        assertEquals(2L, genB)
+
+        // Start A first using a dedicated coordinator/clock pair where A actually entered
+        // starter before B was allocated, simulating real in-flight reverse-order completion.
+        val clock2 = AtomicLong(0L)
+        val coord2 = WaylandSessionCoordinator<FakeClientHandle>(
+            nextGeneration = clock2::incrementAndGet,
+        )
+        val handleA = FakeClientHandle(generation = 1L)
+        val handleB = FakeClientHandle(generation = 2L)
+        val aEntered = CountDownLatch(1)
+        val releaseA = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val gA = coord2.allocateAttempt()
+            val futA = pool.submit<FakeClientHandle?> {
+                coord2.start(gA) {
+                    aEntered.countDown()
+                    assertTrue(releaseA.await(2, TimeUnit.SECONDS))
+                    handleA
+                }
+            }
+            assertTrue(aEntered.await(2, TimeUnit.SECONDS))
+            // Allocate & complete B BEFORE A returns.
+            val gB = coord2.allocateAttempt()
+            val startedB = coord2.start(gB) { handleB }
+            assertTrue(startedB === handleB)
+            assertEquals(gB, coord2.activeGeneration())
+            assertTrue(coord2.current(gB) === handleB)
+
+            // Now let stale A finish late.
+            releaseA.countDown()
+            assertNull(futA.get(2, TimeUnit.SECONDS))
+            assertEquals(1, handleA.closeCalls.get())
+            // B must be completely untouched and interactive.
+            assertEquals(0, handleB.closeCalls.get())
+            assertTrue(coord2.current(gB) === handleB)
+            assertTrue(handleB.movePointer(120, 90))
+            assertTrue(handleB.sendKey(15, true))
+            assertEquals(1, handleB.step(16))
+            assertEquals(2, handleB.inputCalls.get())
+
+            // Closing stale genA again must not touch genB.
+            coord2.closeGeneration(gA)
+            assertEquals(0, handleB.closeCalls.get())
+            assertTrue(coord2.current(gB) === handleB)
+
+            // Closing genB reaps handleB once.
+            val (statsB, timedOutB) = coord2.closeGeneration(gB)
+            assertFalse(timedOutB)
+            assertNotNull(statsB)
+            assertEquals(1, handleB.closeCalls.get())
+            assertNull(coord2.current())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun consecutiveRetriesOutOfOrderLeaveOnlyNewestGenerationAlive() {
+        val clock = AtomicLong(0L)
+        val coord = WaylandSessionCoordinator<FakeClientHandle>(clock::incrementAndGet)
+        val handles = (1..4).map { FakeClientHandle(generation = it.toLong()) }
+        val entered = (1..4).map { CountDownLatch(1) }
+        val release = (1..4).map { CountDownLatch(1) }
+        val pool = Executors.newFixedThreadPool(4)
+        try {
+            val gens = (0 until 4).map { idx ->
+                val g = coord.allocateAttempt()
+                val fut = pool.submit<FakeClientHandle?> {
+                    coord.start(g) {
+                        entered[idx].countDown()
+                        assertTrue(release[idx].await(2, TimeUnit.SECONDS))
+                        handles[idx]
+                    }
+                }
+                assertTrue(entered[idx].await(2, TimeUnit.SECONDS))
+                g to fut
+            }
+            // Complete in out-of-order sequence: 4 -> 2 -> 1 -> 3.
+            release[3].countDown()
+            assertTrue(gens[3].second.get(2, TimeUnit.SECONDS) === handles[3])
+            for (idx in listOf(1, 0, 2)) {
+                release[idx].countDown()
+                assertNull(gens[idx].second.get(2, TimeUnit.SECONDS))
+                assertEquals("stale gen ${idx + 1} must be closed once", 1, handles[idx].closeCalls.get())
+            }
+            assertEquals(0, handles[3].closeCalls.get())
+            assertTrue(coord.current(gens[3].first) === handles[3])
+            assertTrue(handles[3].sendKey(57, true))
+            val (stats, timedOut) = coord.closeAll()
+            assertFalse(timedOut)
+            assertTrue(stats?.reaped == true)
+            assertEquals(1, handles[3].closeCalls.get())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun rotationAndExitRecreateRacesNeverCloseNewGeneration() {
+        // Shared monotonic clock + simulated native generation floor/active slot.
+        val processClock = AtomicLong(0L)
+        val nativeLock = Any()
+        var nativeFloor = 0L
+        var nativeActiveGen = 0L
+        var nativeActiveHandle: FakeClientHandle? = null
+
+        fun nativeInvalidate(gen: Long): WaylandCloseStats {
+            val toClose: FakeClientHandle?
+            val zeroed: Boolean
+            synchronized(nativeLock) {
+                if (gen > nativeFloor) nativeFloor = gen
+                if (nativeActiveHandle != null && nativeActiveGen <= gen) {
+                    toClose = nativeActiveHandle
+                    nativeActiveHandle = null
+                    nativeActiveGen = 0L
+                } else {
+                    toClose = null
+                }
+                zeroed = (nativeActiveHandle == null)
+            }
+            return toClose?.closeWithStats() ?: WaylandCloseStats(
+                hadSession = false, reaped = false, sessionZeroed = zeroed,
+                drained = false, exitCode = null, frameCount = 0,
+            )
+        }
+
+        fun nativePublish(gen: Long, h: FakeClientHandle): FakeClientHandle? {
+            synchronized(nativeLock) {
+                if (gen <= nativeFloor) {
+                    h.closeWithStats()
+                    return null
+                }
+                nativeActiveHandle?.closeWithStats()
+                nativeFloor = gen
+                nativeActiveGen = gen
+                nativeActiveHandle = h
+                return h
+            }
+        }
+
+        val oldPanel = WaylandSessionCoordinator<FakeClientHandle>(processClock::incrementAndGet, ::nativeInvalidate)
+        val newPanel = WaylandSessionCoordinator<FakeClientHandle>(processClock::incrementAndGet, ::nativeInvalidate)
+        val oldEntered = CountDownLatch(1)
+        val oldRelease = CountDownLatch(1)
+        val hOld = FakeClientHandle(generation = 1L) {
+            synchronized(nativeLock) {
+                if (nativeActiveGen == 1L) {
+                    nativeActiveHandle = null
+                    nativeActiveGen = 0L
+                }
+            }
+        }
+        val hNew = FakeClientHandle(generation = 2L) {
+            synchronized(nativeLock) {
+                if (nativeActiveGen == 2L) {
+                    nativeActiveHandle = null
+                    nativeActiveGen = 0L
+                }
+            }
+        }
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val gOld = oldPanel.allocateAttempt()
+            val oldStart = pool.submit<FakeClientHandle?> {
+                oldPanel.start(gOld) { gen ->
+                    oldEntered.countDown()
+                    assertTrue(oldRelease.await(2, TimeUnit.SECONDS))
+                    nativePublish(gen, hOld)
+                }
+            }
+            assertTrue(oldEntered.await(2, TimeUnit.SECONDS))
+
+            // Simulate rotation / rapid exit + re-open: newPanel starts gen2 while oldPanel disposes gen1.
+            val gNew = newPanel.allocateAttempt()
+            val startedNew = newPanel.start(gNew) { gen -> nativePublish(gen, hNew) }
+            assertTrue(startedNew === hNew)
+            assertEquals(gNew, synchronized(nativeLock) { nativeActiveGen })
+
+            val oldDispose = pool.submit { oldPanel.closeAll(2000) }
+            oldRelease.countDown()
+            assertNull(oldStart.get(2, TimeUnit.SECONDS))
+            oldDispose.get(2, TimeUnit.SECONDS)
+
+            // Old session closed once; new session completely intact and interactive.
+            assertEquals(1, hOld.closeCalls.get())
+            assertEquals(0, hNew.closeCalls.get())
+            assertEquals(gNew, synchronized(nativeLock) { nativeActiveGen })
+            assertTrue(newPanel.current(gNew) === hNew)
+            assertTrue(hNew.movePointer(200, 120))
+
+            newPanel.closeAll(2000)
+            assertEquals(1, hNew.closeCalls.get())
+            assertEquals(0L, synchronized(nativeLock) { nativeActiveGen })
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun protocolErrorAfterFirstFrameThenBackPreservesProtocolErrorAndNonZeroExit() {
+        val tracker = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        tracker.beginGeneration(WaylandMode.LINUX_CLIENT, 7L)
+        tracker.recordError(WaylandCloseReason.PROTOCOL_ERROR)
+        val cleanClose = WaylandCloseStats(
+            hadSession = true, reaped = true, sessionZeroed = true,
+            drained = true, exitCode = 0, frameCount = 3,
+        )
+        tracker.recordClientClose(cleanClose, timedOut = false, userInitiated = false)
+        val receipt = tracker.resolveReceipt(
+            frameCount = 3,
+            trigger = WaylandCloseReason.USER_BACK,
+            closeStats = cleanClose,
+            sessionZeroed = true,
+        )
+        assertEquals(WaylandCloseReason.PROTOCOL_ERROR, receipt.closeReason)
+        assertEquals(WaylandCloseReason.PROTOCOL_ERROR, receipt.firstError)
+        assertEquals(WaylandCloseReason.USER_BACK, receipt.userTrigger)
+        assertEquals(1, receipt.terminalExitCode)
+        assertFalse(receipt.wlClientRedrew)
+        val line = receipt.formatTerminalLine()
+        assertTrue(line.contains("协议异常"))
+        assertTrue(line.contains("reason=protocol_error"))
+        assertTrue(line.contains("first_error=protocol_error"))
+        assertTrue(line.contains("trigger=user_back"))
+        assertTrue(line.contains("reaped=true"))
+        assertTrue(line.contains("session=0"))
+    }
+
+    @Test fun childNonZeroExitWhenCleanlyReapedReportsFailureAndNonZeroExit() {
+        for (code in listOf(1, 2, 139)) {
+            val tracker = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+            tracker.beginGeneration(WaylandMode.LINUX_CLIENT, 9L)
+            val stats = WaylandCloseStats(
+                hadSession = true, reaped = true, sessionZeroed = true,
+                drained = true, exitCode = code, frameCount = 2,
+                forcedKill = false, exitedBeforeReap = true,
+            )
+            tracker.recordClientClose(stats, timedOut = false, userInitiated = false)
+            val receipt = tracker.resolveReceipt(
+                frameCount = 2,
+                trigger = WaylandCloseReason.USER_BACK,
+                closeStats = stats,
+                sessionZeroed = true,
+            )
+            assertEquals("exit $code must map to CLIENT_UNEXPECTED_EXIT",
+                WaylandCloseReason.CLIENT_UNEXPECTED_EXIT, receipt.closeReason)
+            assertEquals(WaylandCloseReason.CLIENT_UNEXPECTED_EXIT, receipt.firstError)
+            assertEquals(code, receipt.clientExitCode)
+            assertEquals(1, receipt.terminalExitCode)
+            assertFalse(receipt.wlClientRedrew)
+            val line = receipt.formatTerminalLine()
+            assertTrue(line, line.contains("子进程异常退出"))
+            assertTrue(line, line.contains("reason=client_unexpected_exit"))
+            assertTrue(line, line.contains("child_exit=$code"))
+            assertTrue(line, line.contains("reaped=true"))
+            assertTrue(line, line.contains("session=0"))
+        }
+    }
+
+    @Test fun reapTimeoutForcedKillAndTwoErrorLatchPreserveFirstErrorHonestly() {
+        // Forced SIGKILL escalation after SIGTERM timeout.
+        val forced = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        forced.beginGeneration(WaylandMode.LINUX_CLIENT, 10L)
+        val killStats = WaylandCloseStats(
+            hadSession = true, reaped = true, sessionZeroed = true,
+            drained = true, exitCode = 137, frameCount = 4, forcedKill = true,
+        )
+        val forcedReceipt = forced.resolveReceipt(
+            frameCount = 4,
+            trigger = WaylandCloseReason.USER_BACK,
+            closeStats = killStats,
+            sessionZeroed = true,
+        )
+        assertEquals(WaylandCloseReason.REAP_TIMEOUT, forcedReceipt.closeReason)
+        assertEquals(1, forcedReceipt.terminalExitCode)
+        assertTrue(forcedReceipt.formatTerminalLine().contains("forced_kill=true"))
+        assertTrue(forcedReceipt.formatTerminalLine().contains("reason=reap_timeout"))
+
+        // Close await timeout.
+        val timedOutTracker = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        timedOutTracker.beginGeneration(WaylandMode.LINUX_CLIENT, 11L)
+        val timedOutReceipt = timedOutTracker.resolveReceipt(
+            frameCount = 2,
+            trigger = WaylandCloseReason.USER_ESC,
+            closeStats = null,
+            sessionZeroed = false,
+            timedOut = true,
+        )
+        assertEquals(WaylandCloseReason.REAP_TIMEOUT, timedOutReceipt.closeReason)
+        assertEquals(1, timedOutReceipt.terminalExitCode)
+        assertTrue(timedOutReceipt.formatTerminalLine().contains("session=active"))
+
+        // Two-error latch: protocol_error happened first, then reap also failed.
+        // First error MUST remain protocol_error while reaped=false is still reported.
+        val twoErrors = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        twoErrors.beginGeneration(WaylandMode.LINUX_CLIENT, 12L)
+        twoErrors.recordError(WaylandCloseReason.PROTOCOL_ERROR)
+        val badReap = WaylandCloseStats(
+            hadSession = true, reaped = false, sessionZeroed = false,
+            drained = false, exitCode = null, frameCount = 3, forcedKill = true,
+        )
+        val twoReceipt = twoErrors.resolveReceipt(
+            frameCount = 3,
+            trigger = WaylandCloseReason.USER_BACK,
+            closeStats = badReap,
+            sessionZeroed = false,
+            timedOut = true,
+        )
+        assertEquals(WaylandCloseReason.PROTOCOL_ERROR, twoReceipt.firstError)
+        assertEquals(WaylandCloseReason.PROTOCOL_ERROR, twoReceipt.closeReason)
+        assertEquals(false, twoReceipt.clientReaped)
+        assertFalse(twoReceipt.sessionZeroed)
+        assertEquals(1, twoReceipt.terminalExitCode)
+    }
+
+    @Test fun fallbackAfterStartFailureIsDistinguishedFromCleanModeSwitchAndRetryRecovery() {
+        // 1. Start failed -> switch to wlview -> Back (including across simulated rotation).
+        val failFallback = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        failFallback.beginGeneration(WaylandMode.LINUX_CLIENT, 1L)
+        failFallback.recordError(WaylandCloseReason.CLIENT_START_FAILED)
+        failFallback.beginGeneration(WaylandMode.HOST_SAMPLE, 2L)
+        val rotated = WaylandCloseTracker(WaylandMode.LINUX_CLIENT).apply {
+            restoreSavedFailure(failFallback.clientStartFailed, failFallback.firstError?.wire)
+            beginGeneration(WaylandMode.HOST_SAMPLE, 3L)
+        }
+        val fbReceipt = rotated.resolveReceipt(
+            frameCount = 2,
+            trigger = WaylandCloseReason.USER_BACK,
+            closeStats = null,
+            sessionZeroed = true,
+        )
+        assertEquals(WaylandCloseReason.START_FAILED_FALLBACK, fbReceipt.closeReason)
+        assertEquals(WaylandCloseReason.CLIENT_START_FAILED, fbReceipt.firstError)
+        assertTrue(fbReceipt.fallbackFromClientFailure)
+        assertFalse(fbReceipt.wlClientRedrew)
+        assertEquals(1, fbReceipt.terminalExitCode)
+
+        // 2. Healthy wlclient -> clean switch to wlview -> Back -> exitCode 0 & reason=mode_switched.
+        val cleanSwitch = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        cleanSwitch.beginGeneration(WaylandMode.LINUX_CLIENT, 4L)
+        val okStats = WaylandCloseStats(
+            hadSession = true, reaped = true, sessionZeroed = true,
+            drained = true, exitCode = 0, frameCount = 2,
+        )
+        cleanSwitch.recordClientClose(okStats, timedOut = false, userInitiated = true)
+        cleanSwitch.beginGeneration(WaylandMode.HOST_SAMPLE, 5L)
+        val switchReceipt = cleanSwitch.resolveReceipt(
+            frameCount = 1,
+            trigger = WaylandCloseReason.USER_BACK,
+            closeStats = okStats,
+            sessionZeroed = true,
+        )
+        assertEquals(WaylandCloseReason.MODE_SWITCHED, switchReceipt.closeReason)
+        assertNull(switchReceipt.firstError)
+        assertEquals(WaylandCloseReason.USER_BACK, switchReceipt.userTrigger)
+        assertEquals(0, switchReceipt.terminalExitCode)
+        assertTrue(switchReceipt.formatTerminalLine().contains("已从 wlclient 切至 宿主内私有示例 (wlview)"))
+        assertTrue(switchReceipt.formatTerminalLine().contains("reason=mode_switched"))
+
+        // 3. Start failed -> Retry LINUX_CLIENT (new generation) -> succeeds & Esc -> exitCode 0.
+        val retryOk = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        retryOk.beginGeneration(WaylandMode.LINUX_CLIENT, 6L)
+        retryOk.recordError(WaylandCloseReason.CLIENT_START_FAILED)
+        retryOk.beginGeneration(WaylandMode.LINUX_CLIENT, 7L)
+        val retryStats = WaylandCloseStats(
+            hadSession = true, reaped = true, sessionZeroed = true,
+            drained = true, exitCode = 0, frameCount = 5,
+        )
+        val retryReceipt = retryOk.resolveReceipt(
+            frameCount = 5,
+            trigger = WaylandCloseReason.USER_ESC,
+            closeStats = retryStats,
+            sessionZeroed = true,
+        )
+        assertEquals(WaylandCloseReason.USER_ESC, retryReceipt.closeReason)
+        assertNull(retryReceipt.firstError)
+        assertTrue(retryReceipt.wlClientRedrew)
+        assertEquals(0, retryReceipt.terminalExitCode)
+    }
+
+    @Test fun closeStatsFromNativeDecodesForcedKillAndExitedBeforeReapFlags() {
+        val flags = WaylandCloseStats.FLAG_HAD_SESSION or
+            WaylandCloseStats.FLAG_REAPED or
+            WaylandCloseStats.FLAG_SESSION_ZEROED or
+            WaylandCloseStats.FLAG_DRAINED or
+            WaylandCloseStats.FLAG_FORCED_KILL or
+            WaylandCloseStats.FLAG_EXITED_BEFORE_REAP
+        val stats = WaylandCloseStats.fromNative(intArrayOf(flags, 137, 4))
+        assertTrue(stats.hadSession)
+        assertTrue(stats.reaped)
+        assertTrue(stats.sessionZeroed)
+        assertTrue(stats.drained)
+        assertTrue(stats.forcedKill)
+        assertTrue(stats.exitedBeforeReap)
+        assertEquals(137, stats.exitCode)
+        assertEquals(4, stats.frameCount)
     }
 
     @Test fun inputQueueCoalescesConsecutiveMovesAndPreservesOrder() = runBlocking {
