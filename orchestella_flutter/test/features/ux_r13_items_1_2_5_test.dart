@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -313,6 +314,22 @@ void main() {
       expect(find.textContaining('按宿主 st_blocks（512 B 块）统计'), findsOneWidget);
       expect(find.text('来宾内部可用空间'), findsOneWidget);
       expect(find.text('未在宿主端采集，请在来宾终端运行 df -h / 查看'), findsOneWidget);
+      final guestFreeParagraph = tester.renderObject<RenderParagraph>(
+        find.text('来宾内部可用空间'),
+      );
+      expect(
+        guestFreeParagraph.text.toPlainText(),
+        '来宾内部可用空间',
+      );
+      final fullWidth = guestFreeParagraph.size.width;
+      final singleLineBoxes = guestFreeParagraph.getBoxesForSelection(
+        const TextSelection(baseOffset: 0, extentOffset: 8),
+      );
+      expect(
+        singleLineBoxes.map((b) => b.top.round()).toSet().length,
+        1,
+        reason: '来宾内部可用空间 should fit on a single line (width=$fullWidth)',
+      );
       expect(find.textContaining(' GB'), findsNothing);
       expect(find.textContaining(' MB'), findsNothing);
       expect(find.byType(StorageDistribution), findsOneWidget);
