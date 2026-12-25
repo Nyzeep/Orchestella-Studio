@@ -235,7 +235,7 @@ internal class WaylandSessionOwner<H : WaylandClientHandle> {
             }
             throw t
         }
-        val closeAfterReturn: H?
+        val closeAfterReturn: H
         synchronized(lock) {
             if (handle == null) {
                 state = State.CLOSED
