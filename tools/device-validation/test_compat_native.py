@@ -12,8 +12,10 @@ settings. The ELF and reproducibility checks run without executing binaries.
 """
 
 import hashlib
+import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import struct
 import subprocess
 import sys
@@ -40,12 +42,52 @@ def editor_request(name, source=None):
 class CompatSourceTest(unittest.TestCase):
     def test_new_native_sources_carry_the_project_license(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
-        for name in ("compat_loader.c", "compat_sql.c", "compat_app.c", "compat_app.h", "compat_crc32.c",
+        for name in ("compat_loader.c", "compat_interp.c", "compat_sql.c", "compat_app.c", "compat_app.h", "compat_crc32.c",
                      "compat_codec.c", "compat_sqlfuncs.c", "compat_sqlfuncs.h", "compat_csv.h",
-                     "compat_gzip.c", "compat_gzstream.c", "compat_gzstream.h", "compat_json.c", "wayland/wlshm.cpp"):
+                     "compat_gzip.c", "compat_gzstream.c", "compat_gzstream.h", "compat_json.c",
+                     "wayland/wlshm.cpp", "wayland/wlclient.c"):
             with self.subTest(name=name):
                 self.assertIn("SPDX-License-Identifier: GPL-3.0-or-later",
                               (cpp / name).read_text(encoding="utf-8").splitlines()[0])
+
+    def test_manifest_v1_stays_consistent_across_cmake_kotlin_and_release_gates(self):
+        root = Path(__file__).resolve().parents[2]
+        manifest = json.loads((root / "app/src/debug/cpp/compat_manifest_v1.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema"], "orchestella.compat.manifest/v1")
+        self.assertEqual(manifest["abi"], "arm64-v8a")
+        self.assertEqual(manifest["minPageAlign"], 16384)
+        self.assertFalse(manifest["allowDynamicDownload"])
+        self.assertEqual(manifest["lifecycle"], "bundled-immutable")
+
+        cmake = (root / "app/src/debug/cpp/sql.cmake").read_text(encoding="utf-8")
+        kt_apps = (root / "app/src/debug/java/io/github/nyzeep/orchestella/compat/CompatLinuxApps.kt").read_text(encoding="utf-8")
+        release_gate = (root / "tools/release/check_compat_release.py").read_text(encoding="utf-8")
+        preview_gate = (root / "tools/release/check_preview_apk.py").read_text(encoding="utf-8")
+
+        for item in manifest["entries"]:
+            item_id = item["id"]
+            with self.subTest(entry=item_id):
+                self.assertIn(f'"{item_id}"', kt_apps)
+                self.assertIn(f'"{item["soname"]}"', kt_apps)
+                self.assertIn(f'"{item_id}"', release_gate)
+                if item["kind"] == "elf-cli-v1":
+                    self.assertEqual(item["ptInterp"], "/lib/ld-musl-aarch64.so.1")
+                    self.assertEqual(item["rpathPolicy"], "origin-only")
+                    self.assertIn(f"compat_upstream_cli_app({item_id} ", cmake)
+                    self.assertIn(f'"{item_id}"', preview_gate)
+                elif item["kind"] == "wl-client-v1":
+                    self.assertEqual(item["ptInterp"], "/lib/ld-musl-aarch64.so.1")
+                    self.assertIn(f"compat_wl_client_app({item_id} ", cmake)
+                    self.assertIn(f'"{item_id}"', preview_gate)
+                elif item["kind"] == "framed-v1":
+                    self.assertIsNone(item["ptInterp"])
+                    self.assertEqual(item["rpathPolicy"], "none")
+        # Ensure every registered CMake app name appears in manifest.
+        manifest_ids = {e["id"] for e in manifest["entries"]}
+        for cli in re.findall(r"compat_upstream_cli_app\(([a-z0-9]+)\s", cmake):
+            self.assertIn(cli, manifest_ids)
+        for wl in re.findall(r"compat_wl_client_app\(([a-z0-9]+)\s", cmake):
+            self.assertIn(wl, manifest_ids)
 
     def test_sqlite_amalgamation_matches_upstream_release_and_license(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
@@ -96,7 +138,8 @@ class CompatDynamicElfTest(unittest.TestCase):
         self.assertFalse(first.samefile(second))
         for tool in ("compat", "wc", "lua", "wlshm", "musl", "sql", "sqlite", "json",
                      "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
-                     "gzip", "gunzip", "gzstream", "zlib", "crc32"):
+                     "gzip", "gunzip", "gzstream", "zlib", "zlibio", "crc32",
+                     "lua54", "lua54cli", "minigzip", "wlclient"):
             name = f"liborchestella_{tool}.so"
             with self.subTest(tool=tool):
                 self.assertFalse((first / name).samefile(second / name))
@@ -154,6 +197,48 @@ class CompatDynamicElfTest(unittest.TestCase):
                                b"Arm Limited", b"Sun Microsystems", b"Permission is hereby granted",
                                b"zlib 1.3.1", b"Jean-loup Gailly and Mark Adler", b"Altered source versions"):
                     self.assertIn(notice, elf)
+
+        # Verify unmodified upstream CLI ELFs & Wayland client carry real PT_INTERP and 16KB align.
+        for name, soname, needed in (
+                ("zlibio", "liborchestella_zlibio.so", ["liborchestella_zlib.so", "libc.so"]),
+                ("lua54", "liborchestella_lua54.so", ["libc.so"]),
+                ("lua54cli", "liborchestella_lua54cli.so", ["liborchestella_lua54.so", "libc.so"]),
+                ("minigzip", "liborchestella_minigzip.so", ["liborchestella_zlibio.so", "libc.so"]),
+                ("wlclient", "liborchestella_wlclient.so", ["libc.so"])):
+            with self.subTest(upstream=name):
+                elf = (Path(BIN_DIR) / f"liborchestella_{name}.so").read_bytes()
+                self.assertEqual(elf[:6], b"\x7fELF\x02\x01")
+                self.assertEqual(struct.unpack_from("<HH", elf, 16), (3, 183))
+                entry, offset = struct.unpack_from("<QQ", elf, 24)
+                is_exec = name in {"lua54cli", "minigzip", "wlclient"}
+                self.assertEqual(entry != 0, is_exec)
+                stride, count = struct.unpack_from("<HH", elf, 54)
+                segments = [struct.unpack_from("<IIQQQQQQ", elf, offset + i * stride) for i in range(count)]
+                interps = [p for p in segments if p[0] == 3]
+                if is_exec:
+                    self.assertEqual(len(interps), 1)
+                    raw_interp = elf[interps[0][2]:interps[0][2] + interps[0][5]]
+                    self.assertEqual(raw_interp, b"/lib/ld-musl-aarch64.so.1\0")
+                else:
+                    self.assertEqual(len(interps), 0)
+                for seg in segments:
+                    if seg[0] == 1:
+                        self.assertGreaterEqual(seg[7], 16384)
+                        self.assertNotEqual(seg[1] & 3, 3)
+                dynamic = next(p for p in segments if p[0] == 2)
+                records = list(struct.iter_unpack("<QQ", elf[dynamic[2]:dynamic[2] + dynamic[5]]))
+                tags = dict(records)
+                self.assertNotIn(22, tags)  # no TEXTREL
+                load = next(p for p in segments if p[0] == 1 and p[3] <= tags[5] < p[3] + p[5])
+                table = load[2] + tags[5] - load[3]
+
+                def str_at(index):
+                    return elf[table + index:elf.index(b"\0", table + index)].decode()
+
+                self.assertEqual(str_at(tags[14]), soname)
+                self.assertCountEqual([str_at(value) for tag, value in records if tag == 1], needed)
+                if is_exec:
+                    self.assertNotIn(b"restricted-v1\n", elf)
 
 
 @unittest.skipUnless(BIN_DIR and sys.platform == "linux", "needs local arm64 debug ELF targets on Linux")
