@@ -1,0 +1,306 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
+import 'package:orchestella_flutter/ui/features/instances/arch_recovery_card.dart';
+
+import '../helpers/test_font_loader.dart';
+
+const _instId = '393afc86-6632-446d-b54b-31937c5b39b3';
+const _opId = '11111111' '11111111' '11111111' '11111111';
+
+Widget _wrap(Widget child) => MaterialApp(
+  home: OpticalTheme(
+    data: OpticalThemeData.darkDefault(),
+    reduceMotion: true,
+    child: Scaffold(
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: child,
+      ),
+    ),
+  ),
+);
+
+Map<String, Object?> _baseSnapshot({
+  required String category,
+  String stage = 'FAILED',
+  bool dbLock = false,
+  int verified = 0,
+  int planned = 100,
+  int plannedCached = 12,
+  int partials = 3,
+  int? freeKib = 9500000,
+  int? reqKib = 698572,
+  String remainingWork = 'resume download safely',
+  String? refusalReason,
+  String nextStep = '可先清理残片或继续下载升级',
+  List<String> actions = const ['cleanup', 'resume'],
+  bool? lastActionSucceeded,
+  String? lastActionSummary,
+}) => {
+  'instanceId': _instId,
+  'sessionGeneration': 'gen-1',
+  'qaOnly': true,
+  'category': category,
+  'stateValid': true,
+  'operationId': _opId,
+  'stage': stage,
+  'dbLockPresent': dbLock,
+  'verifiedPackages': verified,
+  'plannedPackages': planned,
+  'plannedCachedPackages': plannedCached,
+  'partialFiles': partials,
+  'freeSpaceKib': freeKib,
+  'requiredSpaceKib': reqKib,
+  'remainingWork': remainingWork,
+  'refusalReason': refusalReason,
+  'nextStep': nextStep,
+  'allowedActions': actions,
+  'lastActionSucceeded': lastActionSucceeded,
+  'lastActionSummary': lastActionSummary,
+};
+
+void main() {
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await ensureReadableTestFonts();
+  });
+
+  testWidgets('hides cleanly when channel is absent on non-QA builds', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      archRecoveryChannel,
+      (_) async => throw MissingPluginException(
+        'No implementation found for method inspect on channel orchestella/arch_recovery/v1',
+      ),
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(archRecoveryChannel, null),
+    );
+    await tester.pumpWidget(
+      _wrap(
+        const ArchRecoveryCard(
+          instanceId: _instId,
+          instanceName: 'Arch Linux rolling',
+          isRunning: true,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('arch_recovery_card')), findsNothing);
+  });
+
+  testWidgets(
+    'renders all five categories with verified progress, space, refusal and next step',
+    (tester) async {
+      final messenger = tester.binding.defaultBinaryMessenger;
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(archRecoveryChannel, null),
+      );
+      final cases = [
+        (
+          'DOWNLOAD_RESUMABLE',
+          '下载可继续（同事务安全续跑）',
+          null,
+          ['cleanup', 'resume'],
+        ),
+        (
+          'INSTALL_STATE_UNKNOWN',
+          '安装状态不明（已阻止自动重试）',
+          '检测到 db.lck，禁止自动重试',
+          <String>[],
+        ),
+        (
+          'BACKUP_RESTORABLE',
+          '备份可恢复（需按冷备流程还原）',
+          '已进入安装阶段，禁止重跑 pacman -Su',
+          ['verify_backup'],
+        ),
+        ('COMPLETED', '升级已完成（幂等终态）', null, ['verify_backup']),
+        (
+          'UNSUPPORTED',
+          '当前不支持受控恢复',
+          '未装载 QA 升级恢复脚本',
+          <String>[],
+        ),
+      ];
+      for (final item in cases) {
+        messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+          expect(call.method, 'inspect');
+          return _baseSnapshot(
+            category: item.$1,
+            refusalReason: item.$3,
+            actions: item.$4,
+          );
+        });
+        await tester.pumpWidget(
+          _wrap(
+            ArchRecoveryCard(
+              key: ValueKey('case_${item.$1}'),
+              instanceId: _instId,
+              instanceName: 'Arch Linux rolling',
+              isRunning: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(item.$2), findsOneWidget);
+        expect(find.byKey(const ValueKey('arch_recovery_qa_badge')), findsOneWidget);
+        expect(find.textContaining('已验签 0 / 计划 100 包'), findsOneWidget);
+        expect(find.textContaining('可用空间：'), findsOneWidget);
+        expect(find.byKey(const ValueKey('arch_recovery_next_step')), findsOneWidget);
+        if (item.$3 != null) {
+          expect(
+            find.byKey(const ValueKey('arch_recovery_refusal_banner')),
+            findsOneWidget,
+          );
+        }
+        expect(
+          find.byKey(const ValueKey('arch_recovery_resume_btn')),
+          item.$4.contains('resume') ? findsOneWidget : findsNothing,
+        );
+      }
+    },
+  );
+
+  testWidgets(
+    'requires confirmation before mutating, cancels cleanly, and blocks double-tap/resume duplication',
+    (tester) async {
+      final calls = <MethodCall>[];
+      final resumeGate = Completer<Map<String, Object?>>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+        calls.add(call);
+        if (call.method == 'inspect') {
+          return _baseSnapshot(category: 'DOWNLOAD_RESUMABLE');
+        }
+        if (call.method == 'resume') {
+          return resumeGate.future;
+        }
+        return _baseSnapshot(category: 'DOWNLOAD_RESUMABLE');
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(archRecoveryChannel, null),
+      );
+
+      await tester.pumpWidget(
+        _wrap(
+          const ArchRecoveryCard(
+            instanceId: _instId,
+            instanceName: 'Arch Linux rolling',
+            isRunning: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(calls.map((c) => c.method), ['inspect']);
+
+      // 1. Tap resume -> cancel dialog -> zero mutation sent (reversible before commit).
+      await tester.tap(find.byKey(const ValueKey('arch_recovery_resume_btn')));
+      await tester.pumpAndSettle();
+      expect(find.text('按同一事务继续下载与升级'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(calls.map((c) => c.method), ['inspect']);
+
+      // 2. Confirm resume -> in-flight guard blocks extra taps & lifecycle resume.
+      await tester.tap(find.byKey(const ValueKey('arch_recovery_resume_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认继续'));
+      await tester.pump();
+      expect(calls.map((c) => c.method), ['inspect', 'resume']);
+      expect(calls.last.arguments['expectedOperationId'], _opId);
+
+      // Simulate app resume and repeated taps while in-flight: must NOT duplicate.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.tap(
+        find.byKey(const ValueKey('arch_recovery_resume_btn')),
+        warnIfMissed: false,
+      );
+      await tester.pump();
+      expect(calls.map((c) => c.method), ['inspect', 'resume']);
+
+      // Complete resume -> displays real reuse summary and completed state.
+      resumeGate.complete(
+        _baseSnapshot(
+          category: 'COMPLETED',
+          stage: 'FINALIZED',
+          verified: 100,
+          plannedCached: 100,
+          partials: 0,
+          actions: const ['verify_backup'],
+          lastActionSucceeded: true,
+          lastActionSummary: '同事务续跑完成：复用完整包 12 个、新下载 88 个、验签 100 个，已进入终态。',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('升级已完成（幂等终态）'), findsOneWidget);
+      expect(find.textContaining('复用完整包 12 个'), findsOneWidget);
+      expect(find.byKey(const ValueKey('arch_recovery_resume_btn')), findsNothing);
+    },
+  );
+
+  testWidgets('re-entry or rotation while action is in-flight does not duplicate submission', (
+    tester,
+  ) async {
+    final calls = <MethodCall>[];
+    final resumeGate = Completer<Map<String, Object?>>();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+      calls.add(call);
+      if (call.method == 'inspect') {
+        return _baseSnapshot(category: 'DOWNLOAD_RESUMABLE');
+      }
+      if (call.method == 'resume') {
+        return resumeGate.future;
+      }
+      return _baseSnapshot(category: 'DOWNLOAD_RESUMABLE');
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(archRecoveryChannel, null),
+    );
+
+    await tester.pumpWidget(
+      _wrap(
+        const ArchRecoveryCard(
+          key: ValueKey('mount_1'),
+          instanceId: _instId,
+          instanceName: 'Arch Linux rolling',
+          isRunning: true,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('arch_recovery_resume_btn')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认继续'));
+    await tester.pump();
+    expect(calls.map((c) => c.method), ['inspect', 'resume']);
+
+    // Simulate leaving and re-entering (or widget rebuild under a new key on rotation).
+    await tester.pumpWidget(
+      _wrap(
+        const ArchRecoveryCard(
+          key: ValueKey('mount_2'),
+          instanceId: _instId,
+          instanceName: 'Arch Linux rolling',
+          isRunning: true,
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(calls.map((c) => c.method), ['inspect', 'resume']);
+    expect(find.byKey(const ValueKey('arch_recovery_busy_text')), findsOneWidget);
+
+    resumeGate.complete(_baseSnapshot(category: 'COMPLETED', stage: 'FINALIZED', actions: const []));
+    await tester.pumpAndSettle();
+  });
+}

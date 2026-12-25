@@ -18,6 +18,7 @@ import io.flutter.plugin.common.StandardMethodCodec
 import org.json.JSONArray
 import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
+import io.github.nyzeep.orchestella.ArchRecoveryChannel
 import io.github.nyzeep.orchestella.DockerServiceChannel
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.HeadlessGuestControl
@@ -75,6 +76,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var recentChannel: MethodChannel? = null
     private var lanSshChannel: LanSshServer.Binding? = null
     private var dockerServices: DockerServiceChannel? = null
+    private var archRecoveryChannel: ArchRecoveryChannel? = null
     private var aboutChannel: AboutChannel? = null
     private var guestDesktopChannel: GuestDesktopChannel? = null
     @Volatile
@@ -490,6 +492,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         aboutChannel = AboutChannel(this, messenger)
         lanSshChannel = LanSshServer.attach(applicationContext, messenger)
         dockerServices = DockerServiceChannel.attach(messenger, instanceStore)
+        archRecoveryChannel = ArchRecoveryChannel.attach(messenger, instanceStore)
         InstanceCrashWatchdog.getInstance().configureAndroid(applicationContext)
         // Separate private storage, separate serial IO queue. There is no
         // instance controller or filesystem mutation on this channel.
@@ -573,6 +576,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         lanSshChannel = null
         dockerServices?.detach()
         dockerServices = null
+        archRecoveryChannel?.detach()
+        archRecoveryChannel = null
         aboutChannel?.detach()
         aboutChannel = null
         guestDesktopChannel?.detach()

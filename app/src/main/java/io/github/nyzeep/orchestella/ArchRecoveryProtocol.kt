@@ -1,0 +1,549 @@
+package io.github.nyzeep.orchestella
+
+import java.io.InputStream
+import java.io.OutputStream
+
+/**
+ * Isolated-QA protocol for inspecting and driving the real Arch Linux ARM upgrade
+ * recovery state machine (`w0207_arch_guest.sh`) over a secondary UML PTY.
+ *
+ * Strictly read-only on `inspect`: never modifies guest files, never deletes
+ * `db.lck`, never fabricates recovery state, and reuses the guest script's own
+ * `status` / `recover plan` / `recover cleanup` / `recover execute` /
+ * `rollback_meta verify` commands verbatim.
+ */
+internal object ArchRecoveryProtocol {
+    const val PROBE_DIR = "/var/tmp/orchestella-w0207"
+    const val SCRIPT_PATH = "$PROBE_DIR/arch-guest.sh"
+    const val STATE_FILE = "$PROBE_DIR/upgrade-state.env"
+
+    private val hex32 = Regex("[0-9a-f]{32}")
+    private val hex64 = Regex("[0-9a-f]{64}")
+    private val validModes = setOf("https", "packages", "offline")
+    private val validActions = setOf("inspect", "cleanup", "resume", "verify_backup")
+
+    /** Five user-facing categories required by R15 A2 plus diagnostic-only states. */
+    enum class Category {
+        DOWNLOAD_RESUMABLE,
+        INSTALL_STATE_UNKNOWN,
+        BACKUP_RESTORABLE,
+        COMPLETED,
+        UNSUPPORTED,
+        UNINITIALIZED,
+    }
+
+    data class Snapshot(
+        val instanceId: String,
+        val sessionGeneration: String,
+        val qaOnly: Boolean,
+        val category: Category,
+        val stateValid: Boolean,
+        val operationId: String?,
+        val stage: String,
+        val phaseClass: String,
+        val failureReason: String,
+        val abruptExitVerified: Boolean,
+        val inferredFailureReason: String?,
+        val retrySafe: Boolean,
+        val installStarted: Boolean,
+        val installEverStarted: Boolean,
+        val installCompleted: Boolean,
+        val dbLockPresent: Boolean,
+        val verifiedPackages: Int,
+        val plannedPackages: Int,
+        val cachedPackages: Int,
+        val plannedCachedPackages: Int,
+        val partialFiles: Int,
+        val freeSpaceKib: Long?,
+        val requiredSpaceKib: Long?,
+        val backupReady: Boolean,
+        val backupKind: String,
+        val recoveryAction: String,
+        val remainingWork: String,
+        val refusalReason: String?,
+        val nextStep: String,
+        val allowedActions: List<String>,
+        val lastAction: String?,
+        val lastActionSucceeded: Boolean?,
+        val lastActionSummary: String?,
+    ) {
+        fun toChannelMap(): Map<String, Any?> = mapOf(
+            "instanceId" to instanceId,
+            "sessionGeneration" to sessionGeneration,
+            "qaOnly" to qaOnly,
+            "category" to category.name,
+            "stateValid" to stateValid,
+            "operationId" to operationId,
+            "stage" to stage,
+            "phaseClass" to phaseClass,
+            "failureReason" to failureReason,
+            "abruptExitVerified" to abruptExitVerified,
+            "inferredFailureReason" to inferredFailureReason,
+            "retrySafe" to retrySafe,
+            "installStarted" to installStarted,
+            "installEverStarted" to installEverStarted,
+            "installCompleted" to installCompleted,
+            "dbLockPresent" to dbLockPresent,
+            "verifiedPackages" to verifiedPackages,
+            "plannedPackages" to plannedPackages,
+            "cachedPackages" to cachedPackages,
+            "plannedCachedPackages" to plannedCachedPackages,
+            "partialFiles" to partialFiles,
+            "freeSpaceKib" to freeSpaceKib,
+            "requiredSpaceKib" to requiredSpaceKib,
+            "backupReady" to backupReady,
+            "backupKind" to backupKind,
+            "recoveryAction" to recoveryAction,
+            "remainingWork" to remainingWork,
+            "refusalReason" to refusalReason,
+            "nextStep" to nextStep,
+            "allowedActions" to allowedActions,
+            "lastAction" to lastAction,
+            "lastActionSucceeded" to lastActionSucceeded,
+            "lastActionSummary" to lastActionSummary,
+        )
+    }
+
+    private const val PREPARE = "exec /bin/sh -c 'stty -echo || exit; " +
+        "printf \"\\n%s%s\\n\" OE_ARCH_REC: READY; " +
+        "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/sh -s 2>/dev/null'\r"
+
+    fun validate(action: String, expectedOpId: String?) {
+        require(action in validActions) { "unsupported arch recovery action: $action" }
+        if (action == "inspect") {
+            require(expectedOpId == null) { "inspect must not carry expectedOperationId" }
+        } else if (expectedOpId != null) {
+            require(hex32.matches(expectedOpId)) { "invalid expectedOperationId" }
+        }
+    }
+
+    fun unsupportedSnapshot(
+        instanceId: String,
+        generation: String,
+        reason: String,
+    ): Snapshot = Snapshot(
+        instanceId = instanceId,
+        sessionGeneration = generation,
+        qaOnly = true,
+        category = Category.UNSUPPORTED,
+        stateValid = false,
+        operationId = null,
+        stage = "UNSUPPORTED",
+        phaseClass = "none",
+        failureReason = "UNSUPPORTED",
+        abruptExitVerified = false,
+        inferredFailureReason = null,
+        retrySafe = false,
+        installStarted = false,
+        installEverStarted = false,
+        installCompleted = false,
+        dbLockPresent = false,
+        verifiedPackages = 0,
+        plannedPackages = 0,
+        cachedPackages = 0,
+        plannedCachedPackages = 0,
+        partialFiles = 0,
+        freeSpaceKib = null,
+        requiredSpaceKib = null,
+        backupReady = false,
+        backupKind = "none",
+        recoveryAction = "NONE",
+        remainingWork = "none",
+        refusalReason = reason,
+        nextStep = "仅隔离 QA 通道的 Arch Linux UML 完整档实例提供受控升级恢复。",
+        allowedActions = emptyList(),
+        lastAction = null,
+        lastActionSucceeded = null,
+        lastActionSummary = null,
+    )
+
+    internal fun buildReadOnlyInspectCommand(): String = """
+        set -u
+        P='$PROBE_DIR'
+        S='$SCRIPT_PATH'
+        E='$STATE_FILE'
+        echo OE_ARCH_REC:BEGIN
+        if [ ! -f "${'$'}S" ] || [ -L "${'$'}S" ]; then
+            echo 'OE_ARCH_REC:KV SCRIPT_PRESENT=0'
+            echo 'OE_ARCH_REC:END 0'
+            exit 0
+        fi
+        echo 'OE_ARCH_REC:KV SCRIPT_PRESENT=1'
+        avail=${'$'}(df -Pk / 2>/dev/null | awk 'NR==2{print ${'$'}4}')
+        case "${'$'}avail" in ''|*[!0-9]*) ;; *) echo "OE_ARCH_REC:KV HOST_DF_AVAIL_KIB=${'$'}avail" ;; esac
+        if [ -f "${'$'}P/plan" ] && [ ! -L "${'$'}P/plan" ]; then
+            echo "OE_ARCH_REC:KV PLAN_LINE_COUNT=${'$'}(wc -l < "${'$'}P/plan" | tr -d ' ')"
+        fi
+        if [ ! -f "${'$'}E" ] || [ -L "${'$'}E" ]; then
+            echo 'OE_ARCH_REC:KV STATE_FILE_PRESENT=0'
+            echo "OE_ARCH_REC:KV DB_LOCK_PRESENT=${'$'}(test -e /var/lib/pacman/db.lck && echo 1 || echo 0)"
+            echo 'OE_ARCH_REC:END 0'
+            exit 0
+        fi
+        echo 'OE_ARCH_REC:KV STATE_FILE_PRESENT=1'
+        tok=${'$'}(awk -F= '/^RUN_TOKEN=/{print ${'$'}2; exit}' "${'$'}E")
+        md=${'$'}(awk -F= '/^MODE=/{print ${'$'}2; exit}' "${'$'}E")
+        cdig=${'$'}(awk -F= '/^CACHE_DIGEST=/{print ${'$'}2; exit}' "${'$'}E")
+        echo "OE_ARCH_REC:KV META_RUN_TOKEN=${'$'}tok"
+        echo "OE_ARCH_REC:KV META_MODE=${'$'}md"
+        echo "OE_ARCH_REC:KV META_CACHE_DIGEST=${'$'}cdig"
+        out=${'$'}(sh "${'$'}S" "${'$'}tok" "${'$'}md" "${'$'}cdig" recover plan 2>&1); rc=${'$'}?
+        printf '%s\n' "${'$'}out" | while IFS= read -r l; do
+            case "${'$'}l" in [A-Z0-9_]*=*) printf 'OE_ARCH_REC:KV %s\n' "${'$'}l" ;; esac
+        done
+        echo "OE_ARCH_REC:END ${'$'}rc"
+    """.trimIndent() + "\n"
+
+    internal fun buildActionCommand(
+        action: String,
+        runToken: String,
+        mode: String,
+        cacheDigest: String,
+    ): String {
+        require(hex32.matches(runToken)) { "invalid runToken" }
+        require(mode in validModes) { "invalid mode" }
+        require(cacheDigest == "none" || hex64.matches(cacheDigest)) { "invalid cacheDigest" }
+        val subcmd = when (action) {
+            "cleanup" -> "recover cleanup"
+            "resume" -> "recover execute"
+            "verify_backup" -> "rollback_meta verify"
+            else -> throw IllegalArgumentException("unsupported action: $action")
+        }
+        return """
+            set -u
+            S='$SCRIPT_PATH'
+            echo OE_ARCH_REC:ACT_BEGIN
+            out=${'$'}(sh "${'$'}S" '$runToken' '$mode' '$cacheDigest' $subcmd </dev/null 2>&1); rc=${'$'}?
+            printf '%s\n' "${'$'}out" | while IFS= read -r l; do
+                case "${'$'}l" in [A-Z0-9_]*=*) printf 'OE_ARCH_REC:AKV %s\n' "${'$'}l" ;; esac
+            done
+            echo "OE_ARCH_REC:ACT_END ${'$'}rc"
+        """.trimIndent() + "\n"
+    }
+
+    /**
+     * Runs read-only inspection first; if [action] is a mutation (`cleanup`, `resume`,
+     * `verify_backup`), validates that the live state still allows it and matches
+     * [expectedOpId] before invoking the real `w0207_arch_guest.sh` subcommand, then
+     * re-reads live state so UI always reflects truth from disk.
+     */
+    fun exchange(
+        input: InputStream,
+        output: OutputStream,
+        instanceId: String,
+        generation: String,
+        action: String,
+        expectedOpId: String?,
+        current: () -> Boolean,
+    ): Snapshot {
+        validate(action, expectedOpId)
+        val reader = input.buffered()
+        var remaining = 256 * 1024
+        fun readLine(): String {
+            val sb = StringBuilder()
+            while (--remaining >= 0 && sb.length < 2048) {
+                when (val b = reader.read()) {
+                    -1 -> error("pty closed")
+                    10 -> return sb.toString()
+                    13 -> Unit
+                    else -> sb.append(b.toChar())
+                }
+            }
+            error("pty reply overflow")
+        }
+        fun send(cmd: String) {
+            check(!Thread.currentThread().isInterrupted && current())
+            output.write(cmd.toByteArray(Charsets.US_ASCII))
+            output.flush()
+        }
+        fun runInspect(): Pair<Int, Map<String, String>> {
+            send(buildReadOnlyInspectCommand())
+            while (readLine() != "OE_ARCH_REC:BEGIN") {
+                // Skip shell prompt chatter.
+            }
+            val kv = linkedMapOf<String, String>()
+            while (true) {
+                val line = readLine()
+                when {
+                    line.startsWith("OE_ARCH_REC:END ") -> {
+                        val rc = line.removePrefix("OE_ARCH_REC:END ").trim().toIntOrNull() ?: 1
+                        return rc to kv
+                    }
+                    line.startsWith("OE_ARCH_REC:KV ") -> {
+                        val body = line.removePrefix("OE_ARCH_REC:KV ")
+                        val eq = body.indexOf('=')
+                        if (eq > 0) kv[body.substring(0, eq)] = body.substring(eq + 1)
+                    }
+                }
+            }
+        }
+
+        send(PREPARE)
+        while (readLine() != "OE_ARCH_REC:READY") {
+            // Skip login banner before stty -echo.
+        }
+
+        val (inspectRc, preKv) = runInspect()
+        val preSnapshot = classifySnapshot(instanceId, generation, inspectRc, preKv, null, null, null)
+        if (action == "inspect") {
+            return preSnapshot
+        }
+
+        // Fail-closed revalidation before mutating: never blindly execute on stale UI state.
+        if (action !in preSnapshot.allowedActions) {
+            return preSnapshot.copy(
+                lastAction = action,
+                lastActionSucceeded = false,
+                lastActionSummary = preSnapshot.refusalReason
+                    ?: "当前状态不允许执行该操作，已保持只读未改动。",
+            )
+        }
+        if (expectedOpId != null && preSnapshot.operationId != expectedOpId) {
+            return preSnapshot.copy(
+                lastAction = action,
+                lastActionSucceeded = false,
+                lastActionSummary = "事务标识已变化（当前为 ${preSnapshot.operationId ?: "无"}），已拒绝重复提交。",
+            )
+        }
+        val runToken = preKv["META_RUN_TOKEN"] ?: ""
+        val mode = preKv["META_MODE"] ?: ""
+        val cacheDigest = preKv["META_CACHE_DIGEST"] ?: "none"
+        if (!hex32.matches(runToken) || mode !in validModes || (cacheDigest != "none" && !hex64.matches(cacheDigest))) {
+            return preSnapshot.copy(
+                lastAction = action,
+                lastActionSucceeded = false,
+                lastActionSummary = "事务元数据缺少有效身份凭据，已保持只读。",
+            )
+        }
+
+        send(buildActionCommand(action, runToken, mode, cacheDigest))
+        while (readLine() != "OE_ARCH_REC:ACT_BEGIN") {
+            // Wait for action header.
+        }
+        val actKv = linkedMapOf<String, String>()
+        var actRc = 1
+        while (true) {
+            val line = readLine()
+            when {
+                line.startsWith("OE_ARCH_REC:ACT_END ") -> {
+                    actRc = line.removePrefix("OE_ARCH_REC:ACT_END ").trim().toIntOrNull() ?: 1
+                    break
+                }
+                line.startsWith("OE_ARCH_REC:AKV ") -> {
+                    val body = line.removePrefix("OE_ARCH_REC:AKV ")
+                    val eq = body.indexOf('=')
+                    if (eq > 0) actKv[body.substring(0, eq)] = body.substring(eq + 1)
+                }
+            }
+        }
+        val (postRc, postKv) = runInspect()
+        val summary = summarizeActionResult(action, actRc, actKv)
+        return classifySnapshot(instanceId, generation, postRc, postKv, action, actRc == 0, summary)
+    }
+
+    internal fun summarizeActionResult(action: String, rc: Int, kv: Map<String, String>): String = when (action) {
+        "cleanup" -> if (rc == 0) {
+            val cleaned = kv["CLEANED_PART_FILES"] ?: "0"
+            val preserved = kv["PRESERVED_CACHE_PACKAGES"] ?: "0"
+            "仅清理了 $cleaned 个残片文件，保留 $preserved 个完整缓存包（未执行升级）。"
+        } else {
+            "残片清理失败（${kv["FAILURE_REASON"] ?: "PART_CLEANUP_FAILED"}），未改动系统。"
+        }
+        "resume" -> if (rc == 0) {
+            val reused = kv["DOWNLOAD_REUSED_CACHED_PACKAGES"] ?: "0"
+            val added = kv["DOWNLOAD_ADDED_PACKAGES"] ?: "0"
+            val verified = kv["VERIFIED_PACKAGES"] ?: "0"
+            "同事务续跑完成：复用完整包 $reused 个、新下载 $added 个、验签 $verified 个，已进入终态。"
+        } else {
+            "续跑未完成（${kv["FAILURE_REASON"] ?: "rc=$rc"}），请查看最新状态与恢复建议。"
+        }
+        "verify_backup" -> {
+            val status = kv["ROLLBACK_STATUS"] ?: "UNKNOWN"
+            if (rc == 0) "只读校验通过（$status），未改动任何状态文件。"
+            else "备份校验未通过（$status），请使用宿主侧完整冷备恢复。"
+        }
+        else -> "操作退出码 $rc"
+    }
+
+    internal fun classifySnapshot(
+        instanceId: String,
+        generation: String,
+        inspectRc: Int,
+        kv: Map<String, String>,
+        lastAction: String?,
+        lastActionSucceeded: Boolean?,
+        lastActionSummary: String?,
+    ): Snapshot {
+        if (kv["SCRIPT_PRESENT"] == "0") {
+            return unsupportedSnapshot(
+                instanceId,
+                generation,
+                "此 Arch 实例未装载 QA 升级恢复脚本（$SCRIPT_PATH）。",
+            )
+        }
+        val freeKib = kv["FREE_SPACE_AVAILABLE_KIB"]?.toLongOrNull()
+            ?: kv["HOST_DF_AVAIL_KIB"]?.toLongOrNull()
+        val reqKib = kv["FREE_SPACE_REQUIRED_KIB"]?.toLongOrNull()
+        val plannedPkgs = kv["PLANNED_PACKAGE_COUNT"]?.toIntOrNull()
+            ?: kv["PLAN_LINE_COUNT"]?.toIntOrNull() ?: 0
+        val dbLock = kv["DB_LOCK_PRESENT"] == "1"
+
+        if (kv["STATE_FILE_PRESENT"] == "0" || kv["UPGRADE_STATE_STAGE"] == "UNINITIALIZED") {
+            return Snapshot(
+                instanceId = instanceId,
+                sessionGeneration = generation,
+                qaOnly = true,
+                category = Category.UNINITIALIZED,
+                stateValid = false,
+                operationId = null,
+                stage = "UNINITIALIZED",
+                phaseClass = "init",
+                failureReason = "NONE",
+                abruptExitVerified = false,
+                inferredFailureReason = null,
+                retrySafe = false,
+                installStarted = false,
+                installEverStarted = false,
+                installCompleted = false,
+                dbLockPresent = dbLock,
+                verifiedPackages = 0,
+                plannedPackages = plannedPkgs,
+                cachedPackages = 0,
+                plannedCachedPackages = 0,
+                partialFiles = 0,
+                freeSpaceKib = freeKib,
+                requiredSpaceKib = reqKib,
+                backupReady = false,
+                backupKind = "none",
+                recoveryAction = if (dbLock) "INSPECT_LOCK_AND_PROCESS" else "NONE",
+                remainingWork = "none",
+                refusalReason = if (dbLock) "检测到 /var/lib/pacman/db.lck，禁止盲目删除锁文件。" else null,
+                nextStep = if (dbLock) "请先在终端确认无存活 pacman 进程并排查事务状态。"
+                else "当前无进行中的 Arch 升级事务。",
+                allowedActions = emptyList(),
+                lastAction = lastAction,
+                lastActionSucceeded = lastActionSucceeded,
+                lastActionSummary = lastActionSummary,
+            )
+        }
+
+        val stateValid = kv["STATE_VALID"] == "1"
+        val stage = kv["UPGRADE_STATE_STAGE"] ?: "INVALID"
+        val phaseClass = kv["UPGRADE_PHASE_CLASS"] ?: "unknown"
+        val failure = kv["FAILURE_REASON"] ?: if (inspectRc == 0) "NONE" else "CORRUPT_STATE"
+        val abruptVerified = kv["ABRUPT_EXIT_VERIFIED"] == "1"
+        val inferred = kv["INFERRED_FAILURE_REASON"]?.takeIf { it.isNotBlank() && it != "NONE" }
+        val retrySafe = kv["RETRY_SAFE"] == "1"
+        val installStarted = kv["INSTALL_STARTED"] == "1"
+        val installEverStarted = kv["INSTALL_EVER_STARTED"] == "1"
+        val installCompleted = kv["INSTALL_COMPLETED"] == "1"
+        val verifiedPkgs = kv["VERIFIED_PACKAGES"]?.toIntOrNull() ?: 0
+        val cachedPkgs = kv["CACHED_PACKAGE_COUNT"]?.toIntOrNull() ?: 0
+        val plannedCachedPkgs = kv["PLANNED_CACHED_PACKAGES"]?.toIntOrNull() ?: 0
+        val partialFiles = kv["PARTIAL_FILE_COUNT"]?.toIntOrNull() ?: 0
+        val backupReady = kv["BACKUP_READY"] == "1"
+        val backupKind = kv["BACKUP_KIND"] ?: "none"
+        val recoveryAction = kv["RECOVERY_ACTION"] ?: "INSPECT_STATE"
+        val remainingWork = kv["REMAINING_WORK"] ?: "none"
+        val opId = kv["OPERATION_ID"]?.takeIf { hex32.matches(it) }
+
+        val category: Category
+        val refusal: String?
+        val nextStep: String
+        val actions = mutableListOf<String>()
+
+        when {
+            !stateValid -> {
+                category = Category.INSTALL_STATE_UNKNOWN
+                refusal = "状态校验失败（$failure）：已只读中止，未修改任何文件。"
+                nextStep = "请先在终端只读检查状态文件，或通过宿主侧完整冷备恢复。"
+            }
+            stage == "FINALIZED" || stage == "CONFIG_RESTORED" || stage == "ROLLED_BACK" -> {
+                category = Category.COMPLETED
+                refusal = null
+                nextStep = if (stage == "FINALIZED") {
+                    "本轮升级事务已安全完成，重复执行恢复为幂等空操作。"
+                } else {
+                    "配置已恢复至终态（$stage），无需重复恢复。"
+                }
+                if (backupReady) actions += "verify_backup"
+            }
+            dbLock -> {
+                category = Category.INSTALL_STATE_UNKNOWN
+                refusal = "检测到 pacman 数据库锁（db.lck），禁止自动重试或强删 db.lck。"
+                nextStep = "先确认 pacman 进程已完全退出并核对系统状态，必要时通过宿主冷备还原。"
+                if (backupReady) actions += "verify_backup"
+            }
+            installStarted || installEverStarted || phaseClass == "transaction" -> {
+                category = if (backupReady) Category.BACKUP_RESTORABLE else Category.INSTALL_STATE_UNKNOWN
+                refusal = "已进入安装阶段（$stage），禁止盲目重跑 pacman -Su。"
+                nextStep = if (backupReady) {
+                    "已检测到升级前备份记录（$backupKind）；请先只读校验备份，再按提示停机并从宿主外部冷备恢复。"
+                } else {
+                    "安装阶段状态不明且缺少备份标记，请停机并通过宿主外部冷备恢复。"
+                }
+                if (backupReady) actions += "verify_backup"
+            }
+            retrySafe && !installStarted && !installEverStarted && !installCompleted -> {
+                category = Category.DOWNLOAD_RESUMABLE
+                refusal = null
+                nextStep = if (abruptVerified) {
+                    "已只读核验异常消失前未修改系统（$inferred）；可先清理残片或直接按同事务继续下载与升级。"
+                } else {
+                    "已验证未触及安装阶段；可清理 $partialFiles 个残片或按同一事务标识继续下载并完成升级。"
+                }
+                if (partialFiles > 0) actions += "cleanup"
+                actions += "resume"
+                if (backupReady) actions += "verify_backup"
+            }
+            backupReady -> {
+                category = Category.BACKUP_RESTORABLE
+                refusal = "当前故障（$failure）不支持自动续跑下载。"
+                nextStep = "请先只读核验元数据备份，必要时停机并从宿主外部冷备恢复。"
+                actions += "verify_backup"
+            }
+            else -> {
+                category = Category.INSTALL_STATE_UNKNOWN
+                refusal = "当前状态（$stage / $failure）不满足安全续跑条件，已拒绝自动继续。"
+                nextStep = remainingWork.takeIf { it.isNotBlank() && it != "none" }
+                    ?: "请在终端排查失败日志，或从宿主外部冷备恢复。"
+            }
+        }
+
+        return Snapshot(
+            instanceId = instanceId,
+            sessionGeneration = generation,
+            qaOnly = true,
+            category = category,
+            stateValid = stateValid,
+            operationId = opId,
+            stage = stage,
+            phaseClass = phaseClass,
+            failureReason = failure,
+            abruptExitVerified = abruptVerified,
+            inferredFailureReason = inferred,
+            retrySafe = retrySafe,
+            installStarted = installStarted,
+            installEverStarted = installEverStarted,
+            installCompleted = installCompleted,
+            dbLockPresent = dbLock,
+            verifiedPackages = verifiedPkgs,
+            plannedPackages = plannedPkgs,
+            cachedPackages = cachedPkgs,
+            plannedCachedPackages = plannedCachedPkgs,
+            partialFiles = partialFiles,
+            freeSpaceKib = freeKib,
+            requiredSpaceKib = reqKib,
+            backupReady = backupReady,
+            backupKind = backupKind,
+            recoveryAction = recoveryAction,
+            remainingWork = remainingWork,
+            refusalReason = refusal,
+            nextStep = nextStep,
+            allowedActions = actions,
+            lastAction = lastAction,
+            lastActionSucceeded = lastActionSucceeded,
+            lastActionSummary = lastActionSummary,
+        )
+    }
+}
