@@ -83,9 +83,9 @@ class CompatConsoleActivity : ComponentActivity() {
     }
 
     internal fun handleTerminalInput(event: CompatLineEditor.Event) {
-        if (event is CompatLineEditor.Submit && event.command == "wlview") {
+        if (event is CompatLineEditor.Submit && (event.command == "wlview" || event.command == "wlclient")) {
             WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
-            console.openWayland()
+            console.openWayland(if (event.command == "wlclient") WaylandMode.LINUX_CLIENT else WaylandMode.HOST_SAMPLE)
             return
         }
         val command = (event as? CompatLineEditor.Submit)?.command?.trim()
@@ -108,7 +108,7 @@ class CompatConsoleActivity : ComponentActivity() {
             Surface(Modifier.fillMaxSize()) {
                 Box(Modifier.safeDrawingPadding().imePadding()) {
                     if (console.viewingWayland) {
-                        WaylandPanel(console::closeWayland)
+                        WaylandPanel(console.waylandMode, console::closeWayland)
                     } else if (console.editing) {
                         ScriptEditor(console)
                     } else {
@@ -149,6 +149,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         private set
     var viewingWayland by mutableStateOf(false)
         private set
+    var waylandMode by mutableStateOf(WaylandMode.LINUX_CLIENT)
+        private set
     var draft by mutableStateOf(CompatScript.EXAMPLE)
     var draftPath by mutableStateOf(CompatScript.PATH)
         private set
@@ -172,18 +174,22 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         frame++
     }
 
-    fun openWayland() {
+    fun openWayland(mode: WaylandMode = WaylandMode.LINUX_CLIENT) {
         if (!ready || editing) return
-        buffer.begin("wlview")
+        waylandMode = mode
+        buffer.begin(mode.command)
         viewingWayland = true
     }
 
     fun closeWayland(presented: Boolean) {
         if (!viewingWayland) return
         viewingWayland = false
-        val result = CompatResult(if (presented) 0 else 1,
-            if (presented) "Wayland · wl_shm · 480 × 300 · 已重绘" else "未显示 Wayland 窗口。",
-            0, lastCommand?.cwd ?: "/home")
+        val label = if (waylandMode == WaylandMode.LINUX_CLIENT) {
+            if (presented) "Wayland · 独立 Linux 进程 (wlclient) · wl_shm · 480 × 300 · 已重绘" else "未启动 Linux Wayland 客户端。"
+        } else {
+            if (presented) "Wayland · 宿主内私有示例 (wlview) · wl_shm · 480 × 300 · 已重绘" else "未显示 Wayland 窗口。"
+        }
+        val result = CompatResult(if (presented) 0 else 1, label, 0, lastCommand?.cwd ?: "/home")
         lastCommand = result
         buffer.finish(result)
         redraw()
@@ -478,8 +484,9 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                             "\nedit [文件] 编辑文本、.lua、.sh 或 .sql 脚本" +
                             "\napps 查看查询、压缩、编码与校验命令" +
                             "\n试试 printf abc | base64 | unbase64 | wc -c" +
-                            "\napps --check 检查动态库与运行限制" +
-                            "\nwlview 打开 Wayland 示例 · vkview 打开 Vulkan 视图" +
+                            "\napps --check 检查动态库、PT_INTERP、RPATH 与运行限制" +
+                            "\napps --manifest 查看随包清单 · apps --sample 查看示例流程" +
+                            "\nwlclient 独立 Linux Wayland 窗口 · wlview 宿主示例 · vkview Vulkan 视图" +
                             "\nclear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result
