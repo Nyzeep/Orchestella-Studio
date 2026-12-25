@@ -226,6 +226,81 @@ class NestedDesktopTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "VK_ERROR_DEVICE_LOST"):
             session.wait_for_desktop(process, reader, fault, None, threading.Event(), None)
 
+    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups")
+    def test_duration_terminates_compositor_and_propagates_client_rc(self):
+        import time
+        for ignore_sigterm, client_rc, write_marker in (
+            (False, 0, True),
+            (True, 0, True),
+            (False, 2, True),
+            (False, 2, False),
+        ):
+            with self.subTest(ignore_sigterm=ignore_sigterm, client_rc=client_rc, write_marker=write_marker):
+                with tempfile.TemporaryDirectory() as temp:
+                    folder = Path(temp)
+                    code = (
+                        "import signal, time\n"
+                        + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_sigterm else "")
+                        + "time.sleep(30)\n"
+                    )
+                    proc = subprocess.Popen(
+                        [sys.executable, "-c", code],
+                        start_new_session=True,
+                    )
+                    try:
+                        if write_marker:
+                            session._write_duration_done(folder, client_rc)
+                            t0 = time.monotonic()
+                            rc, cleanup_ok = session.wait_for_software_desktop(
+                                proc, folder, duration_s=1, grace=0.2,
+                            )
+                        else:
+                            t0 = time.monotonic()
+                            rc, cleanup_ok = session.finish_bounded_session(
+                                proc, folder, grace=0.2,
+                            )
+                        elapsed = time.monotonic() - t0
+                        self.assertLess(elapsed, 5.0)
+                        self.assertEqual(rc, client_rc)
+                        self.assertEqual(cleanup_ok, write_marker and client_rc == 0)
+                        self.assertIsNotNone(proc.poll())
+                        self.assertTrue(session._group_gone(proc.pid))
+                    finally:
+                        if proc.poll() is None:
+                            try:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            proc.wait(2)
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "POSIX process groups")
+    def test_wait_for_desktop_duration_stops_compositor_and_preserves_late_fault(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                start_new_session=True,
+            )
+            reader = Mock()
+            fault = session.Future()
+            try:
+                session._write_duration_done(folder, 0)
+                rc = session.wait_for_desktop(
+                    proc, reader, fault, None, threading.Event(), None,
+                    folder=folder, duration_s=1, grace=0.2,
+                )
+                self.assertEqual(rc, 0)
+                self.assertIsNotNone(proc.poll())
+                self.assertTrue(session._group_gone(proc.pid))
+                reader.join.assert_called_once_with(timeout=1)
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(2)
+
     def test_submitted_wait_requires_unresponsive_ipc_before_recovery(self):
         waiting = b"[uml-vk] waiting=semaphore\n"
         submit = b"[uml-vk] queue seq=53 wait=0 signal=53 same=1 commands=2 result=0\n"
