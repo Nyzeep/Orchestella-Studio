@@ -12,6 +12,7 @@ import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.RfbDisplaySession
+import io.github.nyzeep.orchestella.RootVolumeUsage
 import io.github.nyzeep.orchestella.UmlDisplaySession
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
@@ -21,7 +22,6 @@ import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule
 import java.io.IOException
-import java.nio.file.Files
 import java.time.Clock
 
 /**
@@ -235,11 +235,7 @@ class InstanceDetailViewModel(
         val distroDisplayName = distroId.replaceFirstChar { it.uppercase() }
         val hw = instance.hardwareConfig() ?: VmHardwareConfig.defaultConfig()
 
-        val diskPhysicalBytes = try {
-            if (Files.exists(instance.rootVolume())) Files.size(instance.rootVolume()) else 0L
-        } catch (_: Exception) {
-            0L
-        }
+        val diskPhysicalBytes = RootVolumeUsage.physicalBytes(instance)
 
         val diskGb = (hw.diskCapacityBytes() / (1024L * 1024L * 1024L)).toInt()
 
