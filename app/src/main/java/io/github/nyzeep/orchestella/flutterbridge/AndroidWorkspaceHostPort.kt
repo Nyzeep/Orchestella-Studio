@@ -1171,7 +1171,7 @@ class AndroidWorkspaceHostPort(
             GuestFeatureItemData(
                 profileId = "code-server",
                 title = "实例内代码编辑器",
-                description = "用「本地编辑器」连接实例中的 code-server。打开时会检查认证与转发；当前页面暂未内置一键启停按钮，若未运行请按提示在实例终端启动后重试。",
+                description = "用「本地编辑器」连接实例中的 code-server。QEMU Debian 13 / Ubuntu 24.04 可在上方组件卡片「切换组件 → code-server」中安装、启动与停止；打开时会检查认证与转发。",
                 statusLabel = if (running) "打开时检查" else "需启动实例",
                 available = running,
                 recommendedCommand = null,
