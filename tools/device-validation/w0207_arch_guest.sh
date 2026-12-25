@@ -539,6 +539,9 @@ fail_with() {
     reason=$1
     message=$2
     code=${3-1}
+    if [ "$code" -eq 0 ]; then
+        code=1
+    fi
     if [ "$in_failure" = 0 ]; then
         in_failure=1
         if [ "$install_started" = 1 ] && [ "$reason" != "BAD_SIGNATURE" ] && [ "$reason" != "CONFIG_CHANGED" ]; then
@@ -722,14 +725,20 @@ planned_download_kib() {
     ' "$probe_dir/plan-info.log"
 }
 
+# Match diagnostic patterns only on non-debug lines so package filenames such as
+# `libgpg-error` inside `debug: checking signature for ...` never trip failure rules.
+non_debug_match() {
+    { grep -v '^debug:' "$1" 2>/dev/null || :; } | grep -Eiq "$2"
+}
+
 classify_pacman_failure() {
     stage_name=$1
     exit_code=$2
     log_path=$3
     if [ "$install_started" = 1 ] || [ "$stage_name" = INSTALL_UPGRADE ] || [ "$stage_name" = INSTALL ]; then
-        if grep -Eiq 'invalid|corrupt|signature.*(unknown|missing|failed|error)|unknown trust' "$log_path" 2>/dev/null; then
+        if non_debug_match "$log_path" 'invalid|corrupt|signature.*(unknown|missing|failed|error)|unknown trust'; then
             printf 'BAD_SIGNATURE\n'
-        elif grep -Eiq 'no space left' "$log_path" 2>/dev/null; then
+        elif non_debug_match "$log_path" 'no space left'; then
             printf 'LOW_DISK_SPACE\n'
         else
             printf 'INTERRUPTED_TRANSACTION\n'
@@ -740,19 +749,19 @@ classify_pacman_failure() {
         printf 'USER_CANCELLED\n'
     elif [ "$exit_code" -eq 129 ] || [ "$exit_code" -eq 137 ]; then
         printf 'PROCESS_KILLED\n'
-    elif [ "$(db_lock_present)" = 1 ] || grep -Eiq 'unable to lock database' "$log_path" 2>/dev/null; then
+    elif [ "$(db_lock_present)" = 1 ] || non_debug_match "$log_path" 'unable to lock database'; then
         printf 'DB_LOCK_ACTIVE\n'
-    elif grep -Eiq 'no space left' "$log_path" 2>/dev/null; then
+    elif non_debug_match "$log_path" 'no space left'; then
         printf 'LOW_DISK_SPACE\n'
-    elif grep -Eiq 'invalid|corrupt|signature.*(unknown|missing|failed|error)|unknown trust' "$log_path" 2>/dev/null; then
+    elif non_debug_match "$log_path" 'invalid|corrupt|signature.*(unknown|missing|failed|error)|unknown trust'; then
         printf 'BAD_SIGNATURE\n'
-    elif grep -Eiq 'returned error: 404|404 not found' "$log_path" 2>/dev/null; then
+    elif non_debug_match "$log_path" 'returned error: 404|404 not found'; then
         printf 'REPOSITORY_DRIFT\n'
-    elif grep -Eiq 'could not resolve host|failed to connect|certificate|ssl|returned error: (429|50[0234])' "$log_path" 2>/dev/null; then
+    elif non_debug_match "$log_path" 'could not resolve host|failed to connect|certificate|ssl|returned error: (429|50[0234])'; then
         printf 'MIRROR_UNREACHABLE\n'
-    elif [ "$exit_code" -eq 124 ] || grep -Eiq 'timed out|timeout was reached|operation too slow|connection reset|partial' "$log_path" 2>/dev/null; then
+    elif [ "$exit_code" -eq 124 ] || non_debug_match "$log_path" 'timed out|timeout was reached|operation too slow|connection reset|partial'; then
         printf 'DOWNLOAD_INTERRUPTED\n'
-    elif grep -Eiq 'permission denied|sandbox.*fail' "$log_path" 2>/dev/null; then
+    elif non_debug_match "$log_path" 'permission denied|sandbox.*fail'; then
         printf 'POLICY_VIOLATION\n'
     else
         printf 'UNKNOWN\n'
@@ -764,11 +773,23 @@ classify_pacman_failure() {
 retryable_download() {
     case "$1" in SYNC|DOWNLOAD) ;; *) return 1 ;; esac
     test ! -e "$db_lock" && test ! -L "$db_lock" || return 1
-    if grep -Eiq 'invalid|corrupt|signature.*(unknown|missing|failed|error)|unknown trust|sandbox.*fail|no space left|permission denied|certificate|unable to lock database' "$log"; then
+    if non_debug_match "$log" 'invalid|corrupt|signature.*(unknown|missing|failed|error)|unknown trust|sandbox.*fail|no space left|permission denied|certificate|unable to lock database'; then
         return 1
     fi
     [ "$2" -eq 124 ] || { [ "$2" -eq 1 ] &&
-        grep -Eiq 'timed out|timeout was reached|operation too slow|could not resolve host|failed to connect|connection reset|ssl connection timeout|returned error: (429|50[0234])' "$log"; }
+        non_debug_match "$log" 'timed out|timeout was reached|operation too slow|could not resolve host|failed to connect|connection reset|ssl connection timeout|returned error: (429|50[0234])'; }
+}
+
+transient_mirror_errors_only() {
+    case "$1" in SYNC|DOWNLOAD) ;; *) return 1 ;; esac
+    log_path=$2
+    if grep '^error:' "$log_path" | grep -Evq '^error: failed retrieving file '; then
+        return 1
+    fi
+    if grep '^error:' "$log_path" | grep -Eiq 'certificate|invalid|corrupt|signature|unknown trust|no space left|permission denied|sandbox'; then
+        return 1
+    fi
+    return 0
 }
 
 run_pacman() {
@@ -790,17 +811,25 @@ run_pacman() {
         timeout -s INT -k 30 "$cap" pacman --config "$config" --debug --noconfirm --noprogressbar "$@" > "$log" 2>&1 &
         pacman_pid=$!
         (
+            hb_sleep=
+            trap 'if [ -n "$hb_sleep" ]; then kill "$hb_sleep" 2>/dev/null || :; fi; exit 0' TERM INT
             if [ "$name" = DOWNLOAD ]; then
                 while kill -0 "$pacman_pid" 2>/dev/null; do
                     if test -n "$(find "$cache" -mindepth 1 -maxdepth 1 -type d -name 'download-*' -user alpm -print -quit 2>/dev/null)"; then
                         printf 'alpm\n' > "$log.temp-owner"
                         break
                     fi
-                    sleep 0.2
+                    sleep 0.2 &
+                    hb_sleep=$!
+                    wait "$hb_sleep" 2>/dev/null || :
+                    hb_sleep=
                 done
             fi
             while kill -0 "$pacman_pid" 2>/dev/null; do
-                sleep 60
+                sleep 60 &
+                hb_sleep=$!
+                wait "$hb_sleep" 2>/dev/null || :
+                hb_sleep=
                 kill -0 "$pacman_pid" 2>/dev/null || break
                 printf 'PACMAN_%s_CACHE_KB=%s\n' "$name" "$(du -sk "$cache" | cut -f1)"
             done
@@ -813,11 +842,23 @@ run_pacman() {
         wait "$heartbeat" 2>/dev/null || :
         heartbeat=
         printf 'PACMAN_%s_RC_%s=%s\n' "$name" "$attempt" "$rc"
-        if [ "$rc" -eq 0 ] && ! grep -q '^error:' "$log"; then break; fi
+        if [ "$rc" -eq 0 ]; then
+            if ! grep -q '^error:' "$log"; then
+                break
+            fi
+            if transient_mirror_errors_only "$name" "$log"; then
+                transient_count=$(grep -c '^error: failed retrieving file ' "$log" || :)
+                printf 'PACMAN_%s_TRANSIENT_MIRROR_ERRORS=%s\n' "$name" "$transient_count"
+                grep -E '^(error:|warning:)' "$log" | tail -n 6 || :
+                break
+            fi
+        fi
         grep -E '^(error:|warning:)' "$log" | tail -n 6 || :
         if [ "$attempt" -ge "$attempts" ] || ! retryable_download "$name" "$rc"; then
             reason=$(classify_pacman_failure "$name" "$rc" "$log")
-            fail_with "$reason" "pacman $name attempt=$attempt rc=$rc" "$rc"
+            fail_rc=$rc
+            [ "$fail_rc" -ne 0 ] || fail_rc=1
+            fail_with "$reason" "pacman $name attempt=$attempt rc=$rc" "$fail_rc"
         fi
         sleep 5
         attempt=$((attempt + 1))

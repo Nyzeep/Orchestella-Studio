@@ -755,6 +755,110 @@ df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/ubd
         self.assertIn("CACHED_PLANNED_KIB=4", space_res.stdout)
         self.assertIn("REMAINING_DOWNLOAD_KIB=0", space_res.stdout)
 
+    def test_16_debug_libgpg_error_and_transient_mirror_failover_rc0(self):
+        # Regression from R14 real-device capture: `libgpg-error` in a `debug: checking signature`
+        # line must never trigger BAD_SIGNATURE, and transient per-mirror `failed retrieving file`
+        # errors where pacman fell back and exited 0 must proceed to verify_downloads.
+        log = self.root / "mirror-reset.log"
+        log.write_text(
+            "error: failed retrieving file 'linux-firmware-nvidia-20261124-1-any.pkg.tar.xz' "
+            "from ca.us.mirror.archlinuxarm.org : Recv failure: Connection reset by peer\n"
+            "debug: checking signature for /var/cache/pacman/pkg/libgpg-error-1.62-1-aarch64.pkg.tar.xz\n",
+            encoding="utf-8",
+        )
+        cls_res = self.sh(f"classify_pacman_failure DOWNLOAD 1 '{log}'")
+        self.assertEqual(cls_res.stdout.strip(), "DOWNLOAD_INTERRUPTED", cls_res.stderr)
+        retry_res = self.sh(f"log='{log}'; retryable_download DOWNLOAD 1")
+        self.assertEqual(retry_res.returncode, 0, retry_res.stderr)
+
+        # Real signature failures MUST still classify BAD_SIGNATURE and refuse retry.
+        for bad_line in (
+            'error: foo: signature from "Arch Linux ARM Build System" is unknown trust\n',
+            "error: foo: invalid or corrupted package (PGP signature)\n",
+        ):
+            bad_log = self.root / "bad-sig.log"
+            bad_log.write_text(
+                "debug: checking signature for /var/cache/pacman/pkg/libgpg-error-1.62-1-aarch64.pkg.tar.xz\n"
+                + bad_line,
+                encoding="utf-8",
+            )
+            self.assertEqual(self.sh(f"classify_pacman_failure DOWNLOAD 1 '{bad_log}'").stdout.strip(), "BAD_SIGNATURE")
+            self.assertNotEqual(self.sh(f"log='{bad_log}'; retryable_download DOWNLOAD 1").returncode, 0)
+
+        # run_pacman DOWNLOAD with transient mirror error + libgpg-error debug line + rc=0 succeeds.
+        fake_pacman = self.bin_dir / "pacman-failover"
+        fake_pacman.write_text(
+            "#!/bin/sh\n"
+            f"printf 'alpm\\n' > '{self.probe_dir}/DOWNLOAD.1.log.temp-owner'\n"
+            "echo \"error: failed retrieving file 'linux-firmware-nvidia-20261124-1-any.pkg.tar.xz' "
+            "from ca.us.mirror.archlinuxarm.org : Recv failure: Connection reset by peer\"\n"
+            "echo 'debug: checking signature for /var/cache/pacman/pkg/libgpg-error-1.62-1-aarch64.pkg.tar.xz'\n"
+            "echo 'debug: filesystem access has been restricted to /, Landlock ABI is 10'\n"
+            "echo 'debug: successfully restricted 12 syscalls via seccomp'\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_pacman, 0o755)
+        pacman_bin = self.root / "bin-failover"
+        pacman_bin.mkdir(exist_ok=True)
+        shutil_copy = pacman_bin / "pacman"
+        shutil_copy.write_bytes(fake_pacman.read_bytes())
+        os.chmod(shutil_copy, 0o755)
+        ok_res = self.sh(
+            f"""
+export PATH='{pacman_bin}':"$PATH"
+stat() {{
+    if [ "$1" = -c ] && [ "$2" = %U ]; then echo root; return 0; fi
+    command stat "$@"
+}}
+find() {{
+    if [ "$*" = "{self.cache} -maxdepth 1 -type f -name *.pkg.tar.* -printf %u\\n" ]; then
+        echo root
+        return 0
+    fi
+    command find "$@"
+}}
+resume_mode=1
+run_pacman DOWNLOAD 1 12 -Suw
+""",
+            interpreter="bash",
+        )
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + "\n" + ok_res.stderr)
+        self.assertIn("PACMAN_DOWNLOAD_RC_1=0", ok_res.stdout)
+        self.assertIn("PACMAN_DOWNLOAD_TRANSIENT_MIRROR_ERRORS=1", ok_res.stdout)
+
+        # Non-mirror ^error: or certificate error with rc=0 MUST still fail closed.
+        for label, err_line, expected in (
+            ("non_mirror", "error: target not found: missingpkg", "UNKNOWN"),
+            ("cert_fail", "error: failed retrieving file 'a.pkg.tar.xz' from m.example : SSL certificate problem", "MIRROR_UNREACHABLE"),
+            ("sig_fail", "error: failed retrieving file 'a.pkg.tar.xz' : invalid signature", "BAD_SIGNATURE"),
+        ):
+            with self.subTest(label=label):
+                fail_bin = self.root / f"bin-{label}"
+                fail_bin.mkdir(exist_ok=True)
+                p = fail_bin / "pacman"
+                p.write_text(
+                    "#!/bin/sh\n"
+                    f"echo \"{err_line}\"\n"
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                os.chmod(p, 0o755)
+                fail_res = self.sh(
+                    f"export PATH='{fail_bin}':\"$PATH\"\nresume_mode=1\nrun_pacman DOWNLOAD 1 12 -Suw\n",
+                    interpreter="bash",
+                )
+                self.assertNotEqual(fail_res.returncode, 0)
+                self.assertIn(f"FAILURE_REASON={expected}", fail_res.stdout)
+
+        # INSTALL_UPGRADE with rc=0 and a mirror ^error: line MUST still fail closed.
+        inst_res = self.sh(
+            f"export PATH='{pacman_bin}':\"$PATH\"\ninstall_started=1\ninstall_ever_started=1\nrun_pacman INSTALL_UPGRADE 1 12 -Su\n",
+            interpreter="bash",
+        )
+        self.assertNotEqual(inst_res.returncode, 0)
+        self.assertIn("FAILURE_REASON=INTERRUPTED_TRANSACTION", inst_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
