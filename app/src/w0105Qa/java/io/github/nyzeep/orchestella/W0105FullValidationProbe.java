@@ -3735,6 +3735,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
         require(verified.contains("W0207_CHECKED"), "Arch guest input digest mismatch");
     }
 
+    private static final long MAX_GUEST_FIXTURE_BYTES = 131_072L;
+
     /**
      * Copies one bounded fixture to {@code probeDir} through the console and compares digests
      * guest-side. {@code tag} changes the console markers; {@code label} only shapes diagnostics.
@@ -3743,7 +3745,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
             ExecutionSessionRegistry.LiveSession live, Path source, String probeDir, String tag, String label)
             throws Exception {
         String path = probeDir + "/" + source.getFileName();
-        require(Files.isRegularFile(source) && Files.size(source) <= 65_536, "invalid " + label + " guest fixture");
+        long size = Files.isRegularFile(source) ? Files.size(source) : -1L;
+        require(size > 0 && size <= MAX_GUEST_FIXTURE_BYTES,
+                "invalid " + label + " guest fixture (" + size + " B, limit " + MAX_GUEST_FIXTURE_BYTES + " B)");
         byte[] bytes = Files.readAllBytes(source);
         String expectedDigest = sha256Bytes(bytes);
         String base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP);

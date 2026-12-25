@@ -67,6 +67,23 @@ class ArchValidationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "LF line endings"):
                 validation.check_guest_script(script)
 
+    def test_guest_script_fits_within_probe_fixture_cap(self) -> None:
+        probe_java = (
+            validation.ROOT
+            / "app/src/w0105Qa/java/io/github/nyzeep/orchestella/W0105FullValidationProbe.java"
+        ).read_text(encoding="utf-8")
+        match = re.search(r"MAX_GUEST_FIXTURE_BYTES\s*=\s*([0-9_]+)L?", probe_java)
+        self.assertIsNotNone(match, "Missing MAX_GUEST_FIXTURE_BYTES constant in W0105FullValidationProbe.java")
+        cap = int(match.group(1).replace("_", ""))
+        validation.check_guest_script(validation.PROBE_SCRIPT)
+        script_size = validation.PROBE_SCRIPT.stat().st_size
+        self.assertGreater(script_size, 0)
+        self.assertLessEqual(
+            script_size,
+            cap,
+            f"w0207_arch_guest.sh ({script_size} B) exceeds probe cap ({cap} B)",
+        )
+
     def test_resolve_adb_refuses_legacy_windows_stub(self) -> None:
         legacy_adb = "\\".join(("C:", "Windows", "adb.exe"))
         sdk_adb = "\\".join(("C:", "Sdk", "platform-tools", "adb.exe"))
