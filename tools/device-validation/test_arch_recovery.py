@@ -1194,6 +1194,33 @@ reconcile_download_cache_reuse "$probe_dir/pre" "$probe_dir/exists" "$probe_dir/
         self.assertIn("DOWNLOAD_REUSED_CACHED_PACKAGES=0", result.stdout)
         self.assertIn("DOWNLOAD_SIGNATURE_ONLY=1", result.stdout)
 
+    def test_23_pacman7_curl_result_requires_exact_filename_and_successful_response(self):
+        # W0211 real response grammar. A colon inside an epoch is part of the basename.
+        pkg = "lz4-1:1.11.1-1-aarch64.pkg.tar.xz"
+        log = self.probe_dir / "transfers"
+        for name, result, status, expected in (
+            (pkg, 0, 200, True), (pkg, 0, 206, True),
+            (pkg + ".sig", 0, 200, False), ("lib" + pkg, 0, 200, False),
+            (pkg, 28, 200, False), (pkg, 0, 404, False), (pkg, 0, 0, False),
+        ):
+            with self.subTest(name=name, result=result, status=status):
+                log.write_text(f"debug: {name}: url is https://example.invalid/{name}\n"
+                               f"debug: {name}: curl returned result {result} from transfer\n"
+                               f"debug: {name}: response code {status}\n"
+                               f"debug: checking signature for /var/cache/pacman/pkg/{pkg}\n")
+                probe = self.sh(f"package_transferred_in_log '{pkg}' '{log}'")
+                self.assertEqual(probe.returncode == 0, expected)
+        log.write_text(f"debug: {pkg}: curl returned result 0 from transfer\n"
+                       f"debug: {pkg}.sig: response code 200\n"
+                       f"debug: {pkg}: url is https://example.invalid/{pkg}\n"
+                       f"debug: {pkg}: response code 200\n")
+        self.assertNotEqual(self.sh(f"package_transferred_in_log '{pkg}' '{log}'").returncode, 0)
+        log.write_text(f"debug: {pkg}: curl returned result 0 from transfer\n"
+                       f"debug: {pkg}.sig: curl returned result 28 from transfer\n"
+                       f"debug: {pkg}.sig: response code 503\n"
+                       f"debug: {pkg}: response code 200\n")
+        self.assertEqual(self.sh(f"package_transferred_in_log '{pkg}' '{log}'").returncode, 0)
+
     def test_19_verify_restored_boot_binds_user_rw_boot_id_op_id_pkgs_and_exit_zero(self):
         before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
         self.sh(
