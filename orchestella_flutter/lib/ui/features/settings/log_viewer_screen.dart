@@ -34,6 +34,8 @@ class LogViewerScreen extends StatefulWidget {
 
 class _LogViewerScreenState extends State<LogViewerScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
+  // Keep the editable state and IME connection when moving into the toolbar.
+  final _searchKey = GlobalKey();
   late String _kind;
   String? _instanceId;
   bool get _hasGuest =>
@@ -149,7 +151,15 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
     final filtered = _filteredEntries;
     final ready = _snapshot != null;
 
-    final filters = Column(
+    final search = CatalogSearch(
+      key: _searchKey,
+      fieldKey: const ValueKey('log_search_field'),
+      controller: _searchCtrl,
+      hint: '搜索日志',
+      onQueryChanged: (v) => setState(() => _query = v),
+      filters: const [],
+    );
+    Widget buildFilters(bool inlineSearch) => Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Row(
@@ -189,12 +199,9 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
           ],
         ),
         const SizedBox(height: 8),
-        CatalogSearch(
-          fieldKey: const ValueKey('log_search_field'),
-          controller: _searchCtrl,
-          hint: '搜索日志',
-          onQueryChanged: (v) => setState(() => _query = v),
-          filters: [
+        if (!inlineSearch) ...[search, const SizedBox(height: 8)],
+        CatalogFilterBar(
+          children: [
             for (final lv in const [
               ('ALL', '全部'),
               ('E', '错误'),
@@ -374,6 +381,11 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                   // screen the filters and actions scroll with the log list.
                   final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
                   final compact = bounds.maxHeight < 460 * scale;
+                  // The 54 dp bar and a full search target may not fit above
+                  // a landscape keyboard, even with the header scrolled away.
+                  final inlineSearch =
+                      bounds.maxHeight < 54 + 48 * scale.clamp(1, 2);
+                  final filters = buildFilters(inlineSearch);
                   final toolbar = OpticalPageBar(
                     backKey: const ValueKey('log_viewer_back_btn'),
                     onBack: widget.onClose,
@@ -405,14 +417,34 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      toolbar,
+                      if (inlineSearch)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: Row(
+                            key: const ValueKey('detail_navigation_panel'),
+                            spacing: 8,
+                            children: [
+                              IconButton(
+                                key: toolbar.backKey,
+                                tooltip: toolbar.backLabel,
+                                onPressed: toolbar.onBack,
+                                icon: const Icon(Icons.chevron_left_rounded),
+                              ),
+                              Expanded(child: search),
+                              toolbar.action!,
+                            ],
+                          ),
+                        )
+                      else
+                        toolbar,
                       if (compact)
                         Expanded(
                           child: NestedScrollView(
                             headerSliverBuilder: (context, _) => [
                               SliverToBoxAdapter(
                                 child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
                                   children: [
                                     Padding(
                                       padding: const EdgeInsets.symmetric(

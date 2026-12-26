@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/ui/core/surfaces/catalog_view.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -408,6 +409,79 @@ void main() {
     await tap(tester, 'settings_nav_logs');
     expect(bridge.calls.last, ('read:guest', 'inst-debian'));
   });
+
+  for (final left in [true, false]) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('landscape IME with left cutout=$left, scale=$scale', (
+        tester,
+      ) async {
+        await launch(tester);
+        await tap(tester, 'dock_item_config');
+        await tap(tester, 'settings_nav_logs');
+        await tester.binding.setSurfaceSize(null);
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final view = tester.view;
+        view.devicePixelRatio = 3;
+        view.physicalSize = const Size(2400, 1080);
+        view.padding = FakeViewPadding(
+          top: 90,
+          left: left ? 90 : 0,
+          right: left ? 0 : 90,
+        );
+        addTearDown(view.resetDevicePixelRatio);
+        addTearDown(view.resetPhysicalSize);
+        addTearDown(view.resetPadding);
+        addTearDown(view.resetViewInsets);
+        await tester.pumpAndSettle();
+        await tester.tap(workspaceTarget('log_level_E'));
+        await tester.pumpAndSettle();
+        final field = workspaceTarget('log_search_field');
+        await tester.tap(field);
+        await tester.enterText(field, 'UML');
+        await tester.pumpAndSettle();
+        view.viewInsets = const FakeViewPadding(bottom: 694);
+        await tester.pumpAndSettle();
+
+        void checkSearch() {
+          expect(tester.takeException(), isNull);
+          expect(find.text('UML'), findsOneWidget);
+          final input = tester.widget<EditableText>(find.byType(EditableText));
+          expect(input.focusNode.hasFocus, isTrue);
+          final bars = tester.widgetList<CatalogFilterBar>(
+            find.byType(CatalogFilterBar),
+          );
+          final level = bars
+              .expand((bar) => bar.children)
+              .singleWhere((item) => item.key == const ValueKey('log_level_E'));
+          expect(level.selected, isTrue);
+        }
+
+        checkSearch();
+        for (final target in [
+          field,
+          workspaceTarget('log_viewer_back_btn'),
+          workspaceTarget('log_viewer_refresh_btn'),
+        ]) {
+          final rect = tester.getRect(target);
+          expect(rect.shortestSide, greaterThanOrEqualTo(48));
+          expect(rect.top, greaterThanOrEqualTo(30));
+          expect(rect.bottom, lessThanOrEqualTo(386 / 3));
+          expect(rect.left, greaterThanOrEqualTo(left ? 30 : 0));
+          expect(rect.right, lessThanOrEqualTo(left ? 800 : 770));
+          for (final y in [-.98, .98]) {
+            expect(target.hitTestable(at: Alignment(0, y)), findsOneWidget);
+          }
+        }
+        view.resetViewInsets();
+        await tester.pumpAndSettle();
+        checkSearch();
+        expect(field.hitTestable(), findsOneWidget);
+        await tap(tester, 'log_viewer_back_btn');
+        expect(workspaceTarget('settings_hub_scroll_view'), findsOneWidget);
+      });
+    }
+  }
 
   testWidgets('short landscape log search, actions and back survive the IME', (
     tester,
