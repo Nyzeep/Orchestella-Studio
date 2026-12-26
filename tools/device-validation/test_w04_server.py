@@ -189,7 +189,8 @@ class ServiceReceiptTest(unittest.TestCase):
                 "--require-screen-off"]
         for checks, expected in ((13, 0), (12, 1)):
             phases["service"]["wake_lock_checks"] = checks
-            process.communicate.return_value = ("INSTRUMENTATION_RESULT: w04_desktop_result=" + json.dumps(payload), "")
+            process.communicate.return_value = ("INSTRUMENTATION_RESULT: w04_desktop_result=" + json.dumps(payload)
+                                                + "\nINSTRUMENTATION_CODE: -1\n", "")
             with patch("sys.argv", argv), patch("run_w04_server.uuid.uuid4", return_value=token):
                 self.assertEqual(expected, main())
             command = launch.call_args.args[0]
@@ -200,6 +201,40 @@ class ServiceReceiptTest(unittest.TestCase):
             if expected:
                 self.assertTrue(report["error"])
             self.assertEqual("cancel", lease.call_args.args[-1])
+
+    @patch("builtins.print")
+    @patch("run_w04_server.checkpoint", return_value={})
+    @patch("run_w04_server.owner")
+    @patch("run_w04_server.subprocess.Popen")
+    def test_success_payload_does_not_override_instrumentation_failure(self, launch, lease, read, output):
+        instance, token = str(uuid.uuid4()), uuid.uuid4()
+        process = launch.return_value.__enter__.return_value
+        phases = self.screen_off_phases(seconds=60, count=6)
+        payload = dict(phase="server", instance_id=instance, run_token=token.hex, status="ok", phases=phases)
+        result = "INSTRUMENTATION_RESULT: w04_desktop_result=" + json.dumps(payload) + "\r\n"
+        finish = "INSTRUMENTATION_CODE: -1\r\n"
+        argv = ["probe", "--instance-id", instance, "--service-reboot", "--background-seconds", "60",
+                "--require-screen-off"]
+        for label, raw, adb_rc, accepted in (
+                ("ok", result + finish, 0, True),
+                ("truncated", result, 0, False),
+                ("cancelled", result + "INSTRUMENTATION_CODE: 0\n", 0, False),
+                ("crash", result + "INSTRUMENTATION_RESULT: shortMsg=Process crashed.\n" + finish, 0, False),
+                ("failure", result + "INSTRUMENTATION_FAILED: aborted\n" + finish, 0, False),
+                ("duplicate", result + result + finish, 0, False),
+                ("conflicting", result + "INSTRUMENTATION_CODE: 0\n" + finish, 0, False),
+                ("out_of_order", finish + result, 0, False),
+                ("adb_error", result + finish, 1, False)):
+            with self.subTest(label=label), patch("sys.argv", argv), \
+                    patch("run_w04_server.uuid.uuid4", return_value=token):
+                process.returncode = adb_rc
+                process.communicate.return_value = (raw, "")
+                self.assertEqual(0 if accepted else 1, main())
+                report = json.loads(output.call_args.args[0])
+                self.assertIs(accepted, report["passed"])
+                self.assertNotIn(token.hex, output.call_args.args[0])
+                if not accepted:
+                    self.assertTrue(report["error"])
 
     @patch("run_w04_server.subprocess.check_output")
     def test_mismatched_checkpoints_are_never_reported_as_current(self, read):
@@ -226,7 +261,8 @@ class ServiceReceiptTest(unittest.TestCase):
         process = launch.return_value.__enter__.return_value
         process.returncode = 0
         for stale in (old, dict(old, status="error", run_token=token.hex, instance_id=str(uuid.uuid4()))):
-            process.communicate.return_value = ("INSTRUMENTATION_RESULT: w04_desktop_result=" + json.dumps(stale), "")
+            process.communicate.return_value = ("INSTRUMENTATION_RESULT: w04_desktop_result=" + json.dumps(stale)
+                                                + "\nINSTRUMENTATION_CODE: -1\n", "")
             with patch("sys.argv", ["probe", "--instance-id", instance, "--service-reboot",
                                     "--background-seconds", "3660", "--require-screen-off"]), \
                     patch("run_w04_server.uuid.uuid4", return_value=token):
