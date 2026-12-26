@@ -40,14 +40,29 @@ Map<String, Object?> _baseSnapshot({
   List<String> actions = const ['cleanup', 'resume'],
   bool? lastActionSucceeded,
   String? lastActionSummary,
+  String sessionGeneration = 'gen-1',
+  String? operationId = _opId,
+  String phaseClass = 'download',
+  String recoveryAction = 'RETRY_DOWNLOAD',
+  bool installStarted = false,
+  bool installEverStarted = false,
+  int? cacheDirKib = 524288,
+  String? refreshedAtUtc = '2026-12-26T06:00:00Z',
+  bool inFlight = false,
+  String? activeAction,
+  bool staleSnapshot = false,
+  bool cancellable = true,
 }) => {
   'instanceId': _instId,
-  'sessionGeneration': 'gen-1',
+  'sessionGeneration': sessionGeneration,
   'qaOnly': true,
   'category': category,
   'stateValid': true,
-  'operationId': _opId,
+  'operationId': operationId,
   'stage': stage,
+  'phaseClass': phaseClass,
+  'installStarted': installStarted,
+  'installEverStarted': installEverStarted,
   'dbLockPresent': dbLock,
   'verifiedPackages': verified,
   'plannedPackages': planned,
@@ -55,12 +70,19 @@ Map<String, Object?> _baseSnapshot({
   'partialFiles': partials,
   'freeSpaceKib': freeKib,
   'requiredSpaceKib': reqKib,
+  'cacheDirKib': cacheDirKib,
+  'recoveryAction': recoveryAction,
   'remainingWork': remainingWork,
   'refusalReason': refusalReason,
   'nextStep': nextStep,
   'allowedActions': actions,
   'lastActionSucceeded': lastActionSucceeded,
   'lastActionSummary': lastActionSummary,
+  'refreshedAtUtc': refreshedAtUtc,
+  'inFlight': inFlight,
+  'activeAction': activeAction,
+  'staleSnapshot': staleSnapshot,
+  'cancellable': cancellable,
 };
 
 void main() {
@@ -320,4 +342,213 @@ void main() {
     expect(find.text('升级已完成'), findsOneWidget);
     expect(calls.where((call) => call.method == 'resume'), hasLength(1));
   });
+
+  testWidgets(
+    'localizes raw English remainingWork, marks stale counts during resume, avoids fake percentages, and separates cancel vs non-cancellable install',
+    (tester) async {
+      final resumeGate = Completer<Map<String, Object?>>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+        if (call.method == 'inspect') {
+          return _baseSnapshot(
+            category: 'DOWNLOAD_RESUMABLE',
+            stage: 'DOWNLOAD',
+            verified: 0,
+            planned: 100,
+            plannedCached: 1,
+            partials: 5,
+            remainingWork:
+                'abrupt pre-install exit verified unmodified; clean owned partials and resume download safely',
+            refreshedAtUtc: '2026-12-26T06:00:00Z',
+          );
+        }
+        return resumeGate.future;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(archRecoveryChannel, null),
+      );
+
+      await tester.pumpWidget(
+        _wrap(
+          const ArchRecoveryCard(
+            key: ValueKey('honesty_1'),
+            instanceId: _instId,
+            instanceName: 'Arch Linux rolling',
+            isRunning: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Raw English remainingWork must never leak into the UI.
+      expect(find.textContaining('abrupt pre-install exit'), findsNothing);
+      expect(find.textContaining('clean owned partials'), findsNothing);
+      expect(find.byKey(const ValueKey('arch_recovery_remaining_work')), findsOneWidget);
+      expect(find.textContaining('剩余 100 包'), findsOneWidget);
+      expect(find.textContaining('缓存占用'), findsOneWidget);
+      expect(find.byKey(const ValueKey('arch_recovery_last_refresh')), findsOneWidget);
+      expect(find.textContaining('下载阶段 · 可安全中止'), findsOneWidget);
+      expect(find.textContaining('%'), findsNothing);
+
+      // Confirm dialog separates abortable download vs non-cancellable install.
+      await tester.tap(find.byKey(const ValueKey('arch_recovery_resume_btn')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('可安全中止阶段'), findsOneWidget);
+      expect(find.textContaining('不可取消阶段'), findsOneWidget);
+      await tester.tap(find.text('确认继续'));
+      await tester.pump();
+
+      // During in-flight resume, prior numbers are explicitly marked 上次确认.
+      expect(find.textContaining('上次确认：'), findsWidgets);
+      expect(find.textContaining('进行中，未核定最终计数'), findsOneWidget);
+      expect(find.textContaining('%'), findsNothing);
+
+      resumeGate.complete(
+        _baseSnapshot(
+          category: 'COMPLETED',
+          stage: 'FINALIZED',
+          verified: 100,
+          planned: 100,
+          plannedCached: 100,
+          partials: 0,
+          actions: const [],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('升级已完成'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'reads progressing stages during a pending resume and rejects foreign receipts',
+    (tester) async {
+      final gate = Completer<Map<String, Object?>>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var reads = 0;
+      var starts = 0;
+      messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+        if (call.method == 'resume') {
+          starts++;
+          return gate.future;
+        }
+        if (++reads == 1) return _baseSnapshot(category: 'DOWNLOAD_RESUMABLE');
+        expect(call.arguments['expectedOperationId'], _opId);
+        expect(call.arguments['sessionGeneration'], 'gen-1');
+        return _baseSnapshot(
+          category: 'DOWNLOAD_RESUMABLE',
+          stage: reads == 2 ? 'DOWNLOAD' : reads == 3 ? 'VERIFY' : 'INSTALL_UPGRADE',
+          verified: reads == 2 ? 0 : 100,
+          sessionGeneration: reads == 4 ? 'gen-2' : 'gen-1',
+          operationId: reads == 5 ? 'other' : _opId,
+          installStarted: reads >= 4,
+          inFlight: true,
+          activeAction: 'resume',
+          actions: const [],
+        );
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(archRecoveryChannel, null));
+      await tester.pumpWidget(_wrap(const ArchRecoveryCard(
+        instanceId: _instId, instanceName: 'Arch', isRunning: true,
+      )));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('arch_recovery_resume_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认继续'));
+      await tester.pumpAndSettle();
+      for (final stage in ['DOWNLOAD', 'VERIFY', 'VERIFY', 'VERIFY', 'INSTALL_UPGRADE']) {
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(find.textContaining('（$stage）'), findsOneWidget);
+        expect(find.textContaining('可安全中止'), findsNothing);
+      }
+      expect(find.textContaining('安装阶段 · 不可取消'), findsOneWidget);
+      expect(starts, 1);
+      gate.complete(_baseSnapshot(category: 'COMPLETED', stage: 'FINALIZED', actions: const []));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 3));
+      expect(reads, 6);
+    },
+  );
+
+  testWidgets(
+    'shows non-cancellable install badge and rejects stale sessionGeneration or operationId replies',
+    (tester) async {
+      final resumeGate = Completer<Map<String, Object?>>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var inspectCount = 0;
+      messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+        if (call.method == 'inspect') {
+          inspectCount++;
+          if (inspectCount == 1) {
+            return _baseSnapshot(
+              category: 'METADATA_ONLY',
+              stage: 'INSTALL_UPGRADE',
+              phaseClass: 'transaction',
+              installStarted: true,
+              installEverStarted: true,
+              cancellable: false,
+              planned: 0,
+              remainingWork: 'completely unknown custom english text',
+              recoveryAction: 'RESTORE_BACKUP',
+              actions: const ['verify_backup'],
+            );
+          }
+          return _baseSnapshot(
+            category: 'DOWNLOAD_RESUMABLE',
+            sessionGeneration: 'gen-2',
+            operationId: _opId,
+          );
+        }
+        return resumeGate.future;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(archRecoveryChannel, null),
+      );
+
+      await tester.pumpWidget(
+        _wrap(
+          const ArchRecoveryCard(
+            key: ValueKey('non_cancel_1'),
+            instanceId: _instId,
+            instanceName: 'Arch Linux rolling',
+            isRunning: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('安装阶段 · 不可取消'), findsOneWidget);
+      expect(find.textContaining('custom english'), findsNothing);
+      expect(find.textContaining('正在核对'), findsWidgets);
+      expect(find.textContaining('%'), findsNothing);
+
+      // Re-mount with a new inspection returning gen-2, then simulate a mismatched opId response.
+      await tester.pumpWidget(
+        _wrap(
+          const ArchRecoveryCard(
+            key: ValueKey('gen_2_mount'),
+            instanceId: _instId,
+            instanceName: 'Arch Linux rolling',
+            isRunning: true,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('arch_recovery_resume_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认继续'));
+      await tester.pump();
+      resumeGate.complete(
+        _baseSnapshot(
+          category: 'COMPLETED',
+          stage: 'FINALIZED',
+          sessionGeneration: 'gen-2',
+          operationId: '22222222' '22222222' '22222222' '22222222',
+          actions: const [],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('arch_recovery_error_banner')), findsOneWidget);
+      expect(find.textContaining('拒绝套用旧数据'), findsOneWidget);
+    },
+  );
 }

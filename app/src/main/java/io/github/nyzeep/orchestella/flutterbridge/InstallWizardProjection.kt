@@ -7,6 +7,7 @@ import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.ui.screens.wizard.HardwareBadge
@@ -53,9 +54,18 @@ internal fun WizardUiState.installationSnapshot(
     val candidate = choice?.takeIf { ExecutionStrategy.USER_MODE_KERNEL in it.selectableStrategies }
         ?.let {
             UmlDistroCapabilityCatalog.evaluate(
-                disk.selectedDistroId, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                disk.selectedDistroId,
+                distroVersion,
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
             )
         }?.takeIf { it.status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE }
+    val candidateIsUbuntu2604 = candidate != null &&
+        OfficialUbuntuCatalog.isUbuntu2604(candidate.distroId(), candidate.version())
+    val selectedDistroChipId = if (OfficialUbuntuCatalog.isUbuntu2604(disk.selectedDistroId, distroVersion)) {
+        OfficialUbuntuCatalog.UBUNTU_2604_ALIAS
+    } else {
+        disk.selectedDistroId
+    }
     val assessment = gpu?.assessment
     val verdict = if (assessment != null && selected == ExecutionStrategy.USER_MODE_KERNEL) {
         when {
@@ -73,7 +83,7 @@ internal fun WizardUiState.installationSnapshot(
         "step" to WizardDecisionFlow.steps.indexOf(step),
         "labels" to WizardDecisionFlow.labels,
         "canBack" to canGoBack,
-        "distro" to disk.selectedDistroId,
+        "distro" to selectedDistroChipId,
         "name" to (disk.selectedDistro?.name ?: disk.selectedDistroId),
         "version" to distroVersion,
         "description" to disk.selectedDistro?.desc,
@@ -86,6 +96,13 @@ internal fun WizardUiState.installationSnapshot(
         "pending" to (strategy?.awaitingDefaultPreflight == true),
         "strategies" to choice?.selectableStrategies.orEmpty().map { it.name },
         "umlCandidateVersion" to candidate?.version(),
+        "umlCandidateCodename" to candidate?.let {
+            if (it.distroId() == "ubuntu") {
+                runCatching { OfficialUbuntuCatalog.resolveCodename(it.version()) }.getOrNull()
+            } else null
+        },
+        "umlCandidateArchiveFormat" to if (candidateIsUbuntu2604) "tar.xz" else null,
+        "umlCandidateLocalImportOnly" to candidateIsUbuntu2604,
         "strategyNotice" to choice?.notice,
         "unsupported" to choice?.takeIf {
             selected == ExecutionStrategy.USER_MODE_KERNEL && it.resolvedUmlKernelProfile == null

@@ -431,6 +431,22 @@ public final class StandaloneUmlPreflightProbeTest {
                 ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
                 public4kArch.status());
         assertTrue(public4kArch.detail().contains("QA"));
+
+        // 4. Ubuntu 26.04.1 QA selector stays isolated to w0211/w03/w04 QA builds only.
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                true, "io.github.nyzeep.orchestella.qa.w0211", "ubuntu-26.04"));
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                true, "io.github.nyzeep.orchestella.qa.w0211", "ubuntu", "26.04.1"));
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                true, "io.github.nyzeep.orchestella.qa.w04", "ubuntu-26.04.1"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                false, "io.github.nyzeep.orchestella.qa.w0211", "ubuntu-26.04"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                true, "io.github.nyzeep.orchestella", "ubuntu-26.04"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                true, "io.github.nyzeep.orchestella.qa.w0211", "ubuntu", "24.04"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                true, "io.github.nyzeep.orchestella.qa.w0207", "ubuntu-26.04"));
     }
 
     @Test

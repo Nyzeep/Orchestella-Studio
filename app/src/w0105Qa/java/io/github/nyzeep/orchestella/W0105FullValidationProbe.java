@@ -232,6 +232,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 case "w0206_alpine_fault_and_compat" -> runW0206AlpineFaultAndCompat(target, result);
                 case "w0207_arch_lifecycle_v2", "w0211_arch_recovery_seed" -> runW0207ArchLifecycle(target, result);
                 case "w0211_arch_recovery_sample" -> runArchRecoverySample(target, result);
+                case "w0211_ubuntu_sample" -> runUbuntuSample(target, result);
                 case "w0208_rpm_lifecycle" -> runRpmLifecycle(target, result, w0208Profile(w0208Distro), w0208Distro);
                 case "w0209_fedora_lifecycle" -> {
                     require("fedora".equals(w0208Distro),
@@ -3358,6 +3359,94 @@ public final class W0105FullValidationProbe extends Instrumentation {
         evidence.put("verified", true);
         Files.write(evidenceFile, (evidence.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
         out.putString("w0105_summary", "w0207_arch_lifecycle_ok");
+    }
+
+    /** Exercise a wizard-created disposable instance, never a caller-supplied volume or command. */
+    private void runUbuntuSample(Context target, Bundle out) throws Exception {
+        String token = w0208RunToken;
+        require(W0211_QA_PACKAGE.equals(target.getPackageName()) && token.matches("[0-9a-f]{32}")
+                        && android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) == 4096
+                        && List.of("first", "online", "reboot", "restore").contains(variant)
+                        && List.of("24.04", "26.04.1").contains(w0208Distro),
+                "invalid isolated Ubuntu sample");
+        boolean resolute = w0208Distro.equals("26.04.1");
+        DistroManifest manifest = resolute ? OfficialUbuntuCatalog.ubuntu2604CloudImg()
+                : OfficialUbuntuCatalog.ubuntuUmlFull();
+        Path files = target.getFilesDir().toPath();
+        Path root = files.resolve("w0211-ubuntu").resolve(token);
+        Path fixture = root.resolve("check.sh");
+        Path record = root.resolve(variant + "-" + iteration + ".json");
+        require(Files.notExists(record) && Files.isRegularFile(fixture, java.nio.file.LinkOption.NOFOLLOW_LINKS),
+                "missing Ubuntu fixture or duplicate receipt");
+        Path storeDir = files.resolve("instances");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(storeDir);
+        String hostname = "w0211-" + token.substring(0, 12);
+        List<String> matches = new ArrayList<>();
+        for (String id : w0204ListInstanceIds(storeDir)) {
+            if (hostname.equals(store.load(id).hostname())) matches.add(id);
+        }
+        require(matches.size() == 1, "requires exactly one new Ubuntu QA guest");
+        InstanceLifecycle.Instance instance = store.load(matches.get(0));
+        boolean first = "first".equals(variant);
+        require("ubuntu".equals(instance.distro().id()) && manifest.version().equals(instance.distro().version())
+                        && W0204_USERNAME.equals(instance.defaultUser()) && "full-smp-arm64".equals(instance.kernelProfile())
+                        && instance.executionIdentity().strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                        && ExecutionSessionRegistry.get(instance.id()) == null
+                        && (instance.state() == InstanceLifecycle.State.STOPPED || instance.state() == InstanceLifecycle.State.CREATED)
+                        && (first ? !instance.isProvisioned() : instance.isProvisionedFor(manifest.sha256())),
+                "wrong Ubuntu instance, profile, state or seed");
+        org.json.JSONObject evidence = new org.json.JSONObject().put("version", manifest.version())
+                .put("fixture_sha256", sha256File(fixture)).put("seed_sha256", manifest.sha256())
+                .put("sample", variant).put("verified", false);
+        UiDeviceRef ui = new UiDeviceRef(this);
+        try {
+            if (first) {
+                String mirror = new String(Files.readAllBytes(storeDir.resolve(instance.id() + ".mirror")),
+                        StandardCharsets.UTF_8);
+                require(mirror.contains(resolute ? "Suites: resolute" : " noble ")
+                                && mirror.contains(resolute ? "Signed-By:" : "signed-by=")
+                                && !mirror.contains(resolute ? "noble" : "resolute"), "wrong Ubuntu suite");
+                evidence.put("mirror", mirror);
+                require(manifest.sha256().equals(sha256File(files.resolve("distro-inputs")
+                        .resolve(manifest.rootfsFileName()))), "wrong staged input");
+            } else if ("restore".equals(variant)) {
+                InstanceLifecycle.Instance copy = restoreThroughSaf(target, instance, files.resolve("root-volumes"),
+                        store, evidence, "w0211-ubuntu");
+                require(!copy.id().equals(instance.id()) && !Files.isSameFile(copy.rootVolume(), instance.rootVolume())
+                                && copy.isProvisionedFor(manifest.sha256()) && hostname.equals(copy.hostname())
+                                && manifest.version().equals(copy.distro().version())
+                                && evidence.getString("saf_root_volume_sha256").equals(sha256File(copy.rootVolume())),
+                        "restored Ubuntu root or identity mismatch");
+                instance = copy;
+            }
+            long start = SystemClock.elapsedRealtime();
+            UmlInstanceLauncher.Session session = w0207OpenDetailAndStartUi(
+                    target, ui, store, instance.id(), "w0211_ubuntu_" + variant);
+            evidence.put("ready_ms", SystemClock.elapsedRealtime() - start);
+            evidence.put("root_allocated_bytes", android.system.Os.stat(instance.rootVolume().toString()).st_blocks * 512L);
+            evidence.put("boot", session.launchTimeline().credentialsOnlyOutcome().name());
+            require(evidence.getString("boot").equals(first ? "FIRST_PROVISION" : "HIT")
+                            && store.load(instance.id()).isProvisionedFor(manifest.sha256()), "wrong provisioning path");
+            ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(instance.id());
+            String guestDir = "/var/tmp/orchestella-w0211-" + token;
+            stageGuestFile(live, fixture, guestDir, "W0211", "Ubuntu");
+            org.json.JSONObject fields = runGuestCheck(live, guestDir,
+                    "check.sh " + token + (resolute ? " resolute" : " noble"), "W0211", "Ubuntu",
+                    variant, "ORC_W0211_UBUNTU_OK", 900_000L, evidence, null);
+            require(token.equals(fields.getString("RUN_TOKEN")), "wrong sample token");
+            stopViaDetailUi(target, ui, store, instance.id(), "w0211_ubuntu_stop");
+            assertZeroState(instance.id(), instance.rootVolume());
+            var stop = session.supervisor().lastEvidence();
+            require(stop != null && !stop.forced() && stop.exitCode() == 0 && stop.reaped()
+                            && stop.rootReleased() && stop.resourcesReleased() && stop.channelsReleased()
+                            && stop.result() != UmlRuntimeSupervisor.StopResult.UNCONFIRMED, "unclean Ubuntu shutdown");
+            evidence.put("shutdown", stop.result().name()).put("exit_code", stop.exitCode()).put("verified", true);
+            out.putString("w0105_summary", "w0211_ubuntu_" + variant + "_ok");
+        } finally {
+            w0204BestEffortStopAndReconcile(target, store, instance.id());
+            Files.write(record, evidence.toString(2).getBytes(StandardCharsets.UTF_8),
+                    java.nio.file.StandardOpenOption.CREATE_NEW);
+        }
     }
 
     /** Separate bounded boots of only the new, instrumented W0211 disposable copy. */

@@ -572,6 +572,112 @@ public final class UmlDistroCapabilityCatalogTest {
     }
 
     @Test
+    public void ubuntu2604IsIsolatedQaCandidateWithResoluteIdentityAndNeverPublicCreatable() {
+        UmlDistroCapabilityCatalog.DistroGateVerdict fast =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, fast.status());
+        assertEquals("ubuntu", fast.distroId());
+        assertEquals("26.04.1", fast.version());
+        assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", fast.expectedFileName());
+        assertEquals(
+                "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",
+                fast.expectedSha256());
+        assertEquals(241_502_076L, fast.expectedSizeBytes());
+        assertTrue(fast.missingRequirements().contains(
+                UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_CGROUP_PIDS));
+
+        UmlDistroCapabilityCatalog.DistroGateVerdict full =
+                UmlDistroCapabilityCatalog.evaluate(
+                        "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, full.status());
+        assertEquals("ubuntu", full.distroId());
+        assertEquals("26.04.1", full.version());
+        assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", full.expectedFileName());
+        assertEquals(
+                "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",
+                full.expectedSha256());
+        assertEquals(241_502_076L, full.expectedSizeBytes());
+        assertFalse(full.isCreatable());
+        assertFalse(full.canRunInQa(false));
+        assertTrue(full.canRunInQa(true));
+        assertTrue(full.allowsHostPageSize(4096));
+        assertFalse(full.allowsHostPageSize(16384));
+        assertThrows(
+                UmlDistroCapabilityCatalog.DistroNotCreatableException.class,
+                () -> UmlDistroCapabilityCatalog.requireCreatable(
+                        "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
+        assertThrows(
+                UmlDistroCapabilityCatalog.DistroNotCreatableException.class,
+                () -> UmlDistroCapabilityCatalog.requireProvisionable(
+                        "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, false));
+
+        // Alias and short version resolve to the same isolated QA verdict.
+        assertEquals(full, UmlDistroCapabilityCatalog.evaluate(
+                "ubuntu", "26.04", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
+        assertEquals(full, UmlDistroCapabilityCatalog.evaluate(
+                "ubuntu-26.04", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
+        assertEquals(full, UmlDistroCapabilityCatalog.evaluate(
+                "ubuntu-26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
+
+        // Legacy versionless Ubuntu stays pinned to 24.04 (noble, TAR_GZ, CREATABLE).
+        for (String legacyVersion : new String[] {null, "", "latest", "24.04", "24.04.5"}) {
+            UmlDistroCapabilityCatalog.DistroGateVerdict legacy =
+                    UmlDistroCapabilityCatalog.evaluate(
+                            "ubuntu", legacyVersion, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+            assertEquals("24.04", legacy.version());
+            assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE, legacy.status());
+            assertEquals("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz", legacy.expectedFileName());
+        }
+
+        // Unknown Ubuntu versions MUST be refused, never mapped to 24.04 (noble).
+        for (String badVersion : List.of("26.10", "25.04", "99.04", "unknown")) {
+            UmlDistroCapabilityCatalog.DistroGateVerdict refused =
+                    UmlDistroCapabilityCatalog.evaluate(
+                            "ubuntu", badVersion, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+            assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED, refused.status());
+            assertFalse(refused.isCreatable());
+            assertFalse(refused.canRunInQa(true));
+            assertTrue(refused.missingRequirements().contains(
+                    UmlDistroCapabilityCatalog.KernelRequirementGap.UNVERIFIED_ON_PROFILE));
+        }
+
+        UmlDistroRuntimeProfile runtime = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertEquals(UmlDistroRuntimeProfile.ArchiveFormat.TAR_XZ, runtime.archiveFormat());
+        assertEquals("/sbin/init", runtime.nativeInitPath());
+        assertTrue(runtime.usesNativeSystemdInit());
+        assertTrue(runtime.requiresGuestAgent());
+        assertEquals("qa-uml-ubuntu26", runtime.defaultQaHostname());
+        assertEquals(1024, runtime.provisionMemMb());
+        assertEquals(
+                UmlInstanceRootfsProvisioner.DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS,
+                runtime.provisionTimeoutMs());
+        assertTrue(runtime.requiresIsolatedQaChannel());
+
+        UmlDistroCapabilityCatalog.PackageManagerSpec pm =
+                UmlDistroCapabilityCatalog.packageManagerSpecFor("ubuntu", "26.04.1");
+        assertEquals("ubuntu-apt-deb822", pm.id());
+        assertEquals("apt-get", pm.commandName());
+        assertEquals("/etc/apt/sources.list.d/ubuntu.sources", pm.configPath());
+        assertEquals("http://archive.ubuntu.com/ubuntu/", pm.expectedPrimaryRepository());
+        assertTrue(pm.defaultSignatureVerificationRequired());
+
+        // Legacy 24.04 APT spec stays unchanged.
+        UmlDistroCapabilityCatalog.PackageManagerSpec pm24 =
+                UmlDistroCapabilityCatalog.packageManagerSpecFor("ubuntu", "24.04");
+        assertEquals("/etc/apt/sources.list", pm24.configPath());
+        assertEquals("http://ports.ubuntu.com/ubuntu-ports/", pm24.expectedPrimaryRepository());
+
+        List<UmlDistroCapabilityCatalog.DistroGateVerdict> qaVersions =
+                UmlDistroCapabilityCatalog.listQaVersionCandidatesForProfile(
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        assertTrue(qaVersions.contains(full));
+        assertTrue(UmlDistroCapabilityCatalog.listQaVersionCandidatesForProfile(
+                UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64).isEmpty());
+    }
+
+    @Test
     public void listKnownForProfileCoversAllEightDistrosExactlyOnceWithStrictProfileGates() {
         Set<String> expectedIds = new LinkedHashSet<>(
                 DistroCatalogRegistry.getInstance().supportedDistroIds());

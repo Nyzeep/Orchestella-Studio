@@ -414,6 +414,7 @@ class IsolatedQaExecutionEntry @JvmOverloads constructor(
             }
             val provisionTimeoutMs = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
                 instance.distro().id(),
+                instance.distro().version(),
                 profile,
             ).provisionTimeoutMs()
             val request = UmlInstanceRootfsProvisioner.ProvisionRequest(
@@ -588,7 +589,9 @@ class IsolatedQaExecutionEntry @JvmOverloads constructor(
                 .descriptorFor(candidate)
                 .profileId() == instance.kernelProfile()
         } ?: throw IllegalStateException("Missing kernelProfile on UML instance ${instance.id()}")
-        val runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(instance.distro().id(), kernelProfile)
+        val runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+            instance.distro().id(), instance.distro().version(), kernelProfile,
+        )
         check(runtimeProfile.usesNativeSystemdInit()) {
             "Guest component upgrade requires native-systemd UML runtime profile, got ${instance.distro().id()}"
         }

@@ -40,6 +40,7 @@ state_snapshot_id=
 state_input_snapshot=
 state_db_lock_present=0
 state_backup_dir=
+state_updated_at_utc=
 state_error=NONE
 state_detail=
 current_stage=INIT
@@ -336,6 +337,7 @@ reset_state_vars() {
     state_input_snapshot=
     state_db_lock_present=0
     state_backup_dir=
+    state_updated_at_utc=
     state_error=NONE
     state_detail=
     current_stage=INIT
@@ -537,7 +539,7 @@ load_state() {
             BACKUP_READY) backup_ready=$v ;;
             BACKUP_KIND) backup_kind=$v ;;
             BACKUP_DIR) state_backup_dir=$v ;;
-            UPDATED_AT_UTC) ;;
+            UPDATED_AT_UTC) state_updated_at_utc=$v ;;
             *) state_fail CORRUPT_STATE "unknown key $k in state file"; return 1 ;;
         esac
     done < "$target_state"
@@ -698,6 +700,7 @@ emit_recovery_summary() {
     printf 'PARTIAL_FILE_COUNT=%s\n' "$part_count"
     printf 'BACKUP_READY=%s\n' "$backup_ready"
     printf 'BACKUP_KIND=%s\n' "$backup_kind"
+    printf 'STATE_UPDATED_AT_UTC=%s\n' "${state_updated_at_utc:-unknown}"
     printf 'RECOVERY_LAYER=qa_guest_shell\n'
 }
 
@@ -707,16 +710,30 @@ emit_recovery_summary() {
 evaluate_abrupt_exit_recovery() {
     abrupt_exit_verified=0
     inferred_failure_reason=NONE
-    if [ "$last_failure" != NONE ]; then
-        return 1
-    fi
-    if [ "$phase_class" != download ]; then
-        return 1
-    fi
+    [ "$last_failure" = NONE ] && [ "$phase_class" = download ] || return 1
     case "$current_stage" in
         PREFLIGHT | KEYRING | SYNC | PLAN | DOWNLOAD | VERIFY | BACKUP) ;;
         *) return 1 ;;
     esac
+    verify_retry_inputs abrupt || return 2
+    abrupt_exit_verified=1
+    inferred_failure_reason=ABRUPT_PROCESS_EXIT
+    last_retry_safe=1
+    last_recovery=RETRY_DOWNLOAD
+    last_remaining='abrupt pre-install exit verified unmodified; clean owned partials and resume download safely'
+    return 0
+}
+
+# Trapped failures clear the PID marker, unlike a SIGKILL. A surviving marker
+# must still identify this transaction and a dead runner before any mutation.
+verify_retry_inputs() {
+    if [ "$phase_class" != download ] || [ -L "$probe_dir/transaction" ]; then
+        last_failure=STATE_CONTRADICTION
+        last_retry_safe=0
+        last_recovery=INSPECT_STATE
+        last_remaining='invalid recovery phase or transaction directory'
+        return 2
+    fi
     if [ "$install_started" != 0 ] || [ "$install_ever_started" != 0 ] || [ "$install_completed" != 0 ] || [ "$state_db_lock_present" != 0 ]; then
         last_failure=STATE_CONTRADICTION
         last_retry_safe=0
@@ -731,7 +748,8 @@ evaluate_abrupt_exit_recovery() {
         last_remaining='db.lck present after abrupt exit; never remove db.lck blindly'
         return 2
     fi
-    if ! runner_marker_valid; then
+    if { [ "$1" = abrupt ] || [ -e "$probe_dir/transaction/active.pid" ] ||
+         [ -L "$probe_dir/transaction/active.pid" ]; } && ! runner_marker_valid; then
         last_failure=STATE_CONTRADICTION
         last_retry_safe=0
         last_recovery=INSPECT_STATE
@@ -798,11 +816,17 @@ evaluate_abrupt_exit_recovery() {
             return 2
         fi
     fi
+    # An interrupted initial sync has no plan to reuse. Execution must replan.
+    if [ "$current_stage" = FAILED ] && [ "$plan_sha256" = none ] &&
+       [ "$sync_db_sha256" = none ] && [ "$payloads_sha256" = none ]; then
+        return 0
+    fi
     case "$current_stage" in
-        DOWNLOAD | VERIFY | BACKUP)
+        DOWNLOAD | VERIFY | BACKUP | FAILED)
             if [ ! -f "$probe_dir/plan" ] || [ -L "$probe_dir/plan" ] || [ ! -s "$probe_dir/plan" ] || \
                [ ! -f "$probe_dir/payloads" ] || [ -L "$probe_dir/payloads" ] || [ ! -s "$probe_dir/payloads" ] || \
-               [ "$(digest "$probe_dir/payloads")" != "$payloads_sha256" ] || ! sync_files_match || \
+               [ "$(digest "$probe_dir/payloads")" != "$payloads_sha256" ] || \
+               { [ "$last_failure" != REPOSITORY_DRIFT ] && ! sync_files_match; } || \
                [ "$(digest "$probe_dir/plan")" != "$plan_sha256" ]; then
                 last_failure=STATE_CONTRADICTION
                 last_retry_safe=0
@@ -812,11 +836,6 @@ evaluate_abrupt_exit_recovery() {
             fi
             ;;
     esac
-    abrupt_exit_verified=1
-    inferred_failure_reason=ABRUPT_PROCESS_EXIT
-    last_retry_safe=1
-    last_recovery=RETRY_DOWNLOAD
-    last_remaining='abrupt pre-install exit verified unmodified; clean owned partials and resume download safely'
     return 0
 }
 
@@ -1193,6 +1212,7 @@ run_pacman() {
 
 verify_downloads() {
     write_state VERIFY download NONE
+    printf 'UPGRADE_STATE_STAGE=VERIFY\n'
     partials=$(find "$cache" -maxdepth 2 -type f -name '*.part' 2>/dev/null || :)
     if [ -n "$partials" ]; then
         fail_with TRUNCATED_DOWNLOAD 'incomplete .part download files remain in cache'
@@ -1216,6 +1236,7 @@ verify_downloads() {
             fail_with BAD_SIGNATURE "signature verification failed for $filename"
         fi
         count=$((count + 1))
+        if [ "$resume_mode" = 1 ]; then printf 'VERIFIED_PACKAGES=%s\n' "$count"; fi
     done < "$probe_dir/payloads"
     test "$count" -gt 0 || fail_with TRUNCATED_DOWNLOAD 'no verified packages'
     verified_packages=$count
@@ -1490,30 +1511,45 @@ package_transferred_in_log() {
     [ -n "$log_path" ] && [ -f "$log_path" ] || return 1
     # libalpm 7 prefixes curl records with "debug: <file>: ". Compare the entire
     # literal basename (including epoch colons). A signature or failed mirror
-    # cannot supply the HTTP result for a different transfer.
+    # cannot supply the HTTP result for a different transfer. Once libalpm 7
+    # debug transfer lines exist for this exact filename, a bare "downloading"
+    # progress line must never override a failed or truncated curl transfer.
     awk -v name="$fname" '
         BEGIN { prefix="debug: " name ": " }
         index($0,prefix)==1 {
             event=substr($0,length(prefix)+1)
-            if (event ~ /^url is /) pending=0
+            if (event ~ /^(url is |maxsize |opened tempfile |curl returned result |response code )/) {
+                saw_curl_debug=1
+            }
+            if (event ~ /^(url is |maxsize |opened tempfile )/) pending=0
             if (event ~ /^curl returned result /) {
                 pending=(event=="curl returned result 0 from transfer")
             }
             if (event ~ /^response code /) {
-                if (pending && event ~ /^response code (200|206)$/) found=1
+                if (pending && event ~ /^response code (200|206)$/) curl_found=1
                 pending=0
             }
             next
         }
         /^[[:space:]]*(downloading|retrieving)[[:space:]]/ {
-            start=index($0,name)
-            if (!start) next
-            suffix=substr($0,start+length(name))
-            if (suffix ~ /^\.sig/) next
-            if (start > 1 && substr($0,start-1,1) ~ /[A-Za-z0-9@._+:-]/) next
-            if (suffix == "" || suffix ~ /^\.\.\./ || suffix ~ /^[^A-Za-z0-9@._+:-]/) found=1
+            rest=$0
+            offset=0
+            while ((rel=index(rest,name)) > 0) {
+                start=offset+rel
+                suffix=substr($0,start+length(name))
+                prev_ok=(start == 1 || substr($0,start-1,1) !~ /[A-Za-z0-9@._+:-]/)
+                sig_hit=(suffix ~ /^\.sig/)
+                next_ok=(suffix == "" || suffix ~ /^\.\.\./ || suffix ~ /^[^A-Za-z0-9@._+:-]/)
+                if (prev_ok && !sig_hit && next_ok) {
+                    fallback_found=1
+                    break
+                }
+                step=rel+length(name)
+                offset+=step
+                rest=substr(rest,step+1)
+            }
         }
-        END { exit !found }
+        END { exit !(saw_curl_debug ? curl_found : fallback_found) }
     ' "$log_path"
 }
 
@@ -1543,7 +1579,7 @@ reconcile_download_cache_reuse() {
         if package_transferred_in_log "$filename" "$dl_log"; then
             added_pkgs=$((added_pkgs + 1))
             added_bytes=$((added_bytes + after_sz))
-            if grep -Fq -- "$filename|" "$pre_existed"; then
+            if awk -F'|' -v f="$filename" '$1 == f { found=1; exit } END { exit !found }' "$pre_existed"; then
                 replaced_pkgs=$((replaced_pkgs + 1))
             fi
         elif [ -f "$dl_log" ] && grep -Fxq -- "$expected_row" "$pre_verified"; then
@@ -1574,6 +1610,7 @@ reconcile_download_cache_reuse() {
     if [ $((reused_pkgs + added_pkgs + signature_only + uncertain_pkgs)) -ne "$planned_pkgs" ]; then
         fail_with POLICY_VIOLATION 'download reuse accounting does not sum to planned package count'
     fi
+    added_new_pkgs=$((added_pkgs - replaced_pkgs))
 
     mkdir -p -m 700 "$probe_dir/attempts"
     attempt_receipt=$(mktemp "$probe_dir/attempts/${operation_id}-XXXXXXXX.env")
@@ -1586,10 +1623,13 @@ reconcile_download_cache_reuse() {
         printf 'DOWNLOAD_REUSED_CACHED_PACKAGES=%s\n' "$reused_pkgs"
         printf 'DOWNLOAD_REUSED_BYTES=%s\n' "$reused_bytes"
         printf 'DOWNLOAD_ADDED_PACKAGES=%s\n' "$added_pkgs"
+        printf 'DOWNLOAD_ADDED_NEW_PACKAGES=%s\n' "$added_new_pkgs"
         printf 'DOWNLOAD_ADDED_BYTES=%s\n' "$added_bytes"
         printf 'DOWNLOAD_REPLACED_PACKAGES=%s\n' "$replaced_pkgs"
+        printf 'DOWNLOAD_REPLACED_SUBSET_OF_ADDED=1\n'
         printf 'DOWNLOAD_SIGNATURE_ONLY=%s\nDOWNLOAD_UNCONFIRMED_PACKAGES=%s\n' "$signature_only" "$uncertain_pkgs"
         printf 'UNRELATED_CACHE_PACKAGES=%s\n' "$unrelated_pkgs"
+        printf 'BYTE_RANGE_RESUME_VERIFIED=0\n'
     } > "$attempt_receipt"
     chmod 600 "$attempt_receipt"
 
@@ -1597,10 +1637,13 @@ reconcile_download_cache_reuse() {
     printf 'DOWNLOAD_REUSED_CACHED_PACKAGES=%s\n' "$reused_pkgs"
     printf 'DOWNLOAD_REUSED_BYTES=%s\n' "$reused_bytes"
     printf 'DOWNLOAD_ADDED_PACKAGES=%s\n' "$added_pkgs"
+    printf 'DOWNLOAD_ADDED_NEW_PACKAGES=%s\n' "$added_new_pkgs"
     printf 'DOWNLOAD_ADDED_BYTES=%s\n' "$added_bytes"
     printf 'DOWNLOAD_REPLACED_PACKAGES=%s\n' "$replaced_pkgs"
+    printf 'DOWNLOAD_REPLACED_SUBSET_OF_ADDED=1\n'
     printf 'DOWNLOAD_SIGNATURE_ONLY=%s\nDOWNLOAD_UNCONFIRMED_PACKAGES=%s\n' "$signature_only" "$uncertain_pkgs"
     printf 'UNRELATED_CACHE_PACKAGES=%s\n' "$unrelated_pkgs"
+    printf 'BYTE_RANGE_RESUME_VERIFIED=0\n'
 }
 
 complete_upgrade_pipeline() {
@@ -1817,6 +1860,11 @@ recover_upgrade() {
         hint=$(recovery_hint_for "$last_failure")
         last_recovery=${hint%%|*}
         last_remaining=${hint#*|}
+        if [ "$last_retry_safe" = 1 ] && ! verify_retry_inputs trapped; then
+            emit_recovery_summary
+            printf 'READ_ONLY=1\nSAFE_RETRY_EXECUTED=0\nRETRY_RESUMED=0\n'
+            return 1
+        fi
     fi
     emit_recovery_summary
     if [ "$action" = plan ]; then
