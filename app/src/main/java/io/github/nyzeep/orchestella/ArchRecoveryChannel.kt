@@ -276,7 +276,10 @@ internal class ArchRecoveryChannel private constructor(
                     }
                     progressKv["VERIFIED_PACKAGES"]?.toIntOrNull()?.let {
                         slot.inFlightVerifiedPackages = it
-                        if (!slot.inFlightInstallStarted) slot.inFlightStage = "VERIFY"
+                        if (it > 0 && !slot.inFlightInstallStarted) slot.inFlightStage = "VERIFY"
+                    }
+                    if (progressKv["UPGRADE_STATE_STAGE"] == "VERIFY" && !slot.inFlightInstallStarted) {
+                        slot.inFlightStage = "VERIFY"
                     }
                     if (progressKv.containsKey("PACMAN_SYNC_ATTEMPT")) {
                         slot.inFlightStage = "SYNC"

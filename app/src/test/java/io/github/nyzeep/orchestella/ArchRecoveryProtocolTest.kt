@@ -347,6 +347,8 @@ class ArchRecoveryProtocolTest {
         )
         val stream = ready + inspectBlock(pre) + actionBlock(
             listOf(
+                "VERIFIED_PACKAGES=0",
+                "PACMAN_DOWNLOAD_ATTEMPT=1",
                 "PACMAN_DOWNLOAD_CACHE_KB=600000",
                 "VERIFIED_PACKAGES=100",
                 "BACKUP_READY=1",
@@ -369,6 +371,8 @@ class ArchRecoveryProtocolTest {
         assertFalse(snap.cancellable)
         assertTrue(seen.any { it["PACMAN_DOWNLOAD_CACHE_KB"] == "600000" })
         assertTrue(seen.any { it["BACKUP_READY"] == "1" })
+        assertTrue(seen.all { it.size <= 1 })
+        assertEquals(listOf("0", "100"), seen.mapNotNull { it["VERIFIED_PACKAGES"] })
 
         val downloadSnap = ArchRecoveryProtocol.classifySnapshot(
             instId, gen, 0,

@@ -373,8 +373,12 @@ internal object ArchRecoveryProtocol {
                     val body = line.removePrefix("OE_ARCH_REC:AKV ")
                     val eq = body.indexOf('=')
                     if (eq > 0) {
-                        actKv[body.substring(0, eq)] = body.substring(eq + 1)
-                        onProgress?.invoke(actKv.toMap())
+                        val key = body.substring(0, eq)
+                        val value = body.substring(eq + 1)
+                        actKv[key] = value
+                        // Preserve the aggregate for final verification only. Replaying
+                        // old attempts here can move the live stage backwards.
+                        onProgress?.invoke(mapOf(key to value))
                     }
                 }
             }
