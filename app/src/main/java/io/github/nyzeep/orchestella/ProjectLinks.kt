@@ -8,8 +8,9 @@ import java.io.IOException
 
 internal data class ProjectLink(val uri: Uri, val name: String, val digest: String)
 
-/** Only the SAF grant, folder leaf and last common digest survive a session.
- * Do not revoke another instance's grant when it shares the same tree. */
+internal data class PendingWrite(val link: ProjectLink, val backup: String, val expected: String)
+
+/** Keep recovery metadata, never file contents. Do not revoke another instance's shared grant. */
 internal class ProjectLinks(context: Context) {
     private val prefs = context.getSharedPreferences("project_directories_v1", Context.MODE_PRIVATE)
     private val resolver = context.contentResolver
@@ -26,6 +27,51 @@ internal class ProjectLinks(context: Context) {
     fun get(target: ProjectTarget) = decode(prefs.getString("link." + target.bindingKey, null))
     fun last(target: ProjectTarget) = prefs.getString("last." + target.bindingKey, null)
 
+    fun pending(target: ProjectTarget): PendingWrite? {
+        val raw = prefs.getString("pending." + target.bindingKey, null) ?: return null
+        val item = JSONObject(raw)
+        return PendingWrite(
+            ProjectLink(Uri.parse(item.getString("uri")), item.getString("name"), item.getString("digest")),
+            item.getString("backup"), item.getString("expected"),
+        )
+    }
+
+    fun acknowledge(target: ProjectTarget, record: PendingWrite) = synchronized(lock) {
+        if (!target.current() || pending(target) != record ||
+            !prefs.edit().remove("pending." + target.bindingKey).commit()) throw IOException()
+    }
+
+    /** Store the verified backup before the first provider write. Keep it on
+     * cancellation, re-entry, permission loss or a concurrent Linux edit. */
+    fun writeBack(target: ProjectTarget, link: ProjectLink, backup: String, old: ProjectFiles,
+                  files: ProjectFiles, phone: AndroidProjectTree) {
+        val expected = ProjectRules.digest(files)
+        val record = PendingWrite(link, backup, expected)
+        fun verify() {
+            if (!target.current() || Thread.currentThread().isInterrupted || get(target) != link ||
+                ProjectRules.digest(target.snapshot(link.name)) != expected) {
+                throw ProjectProblem("Linux 项目或会话已变化，请重新比较。")
+            }
+        }
+        verify()
+        if (pending(target) != null) throw ProjectProblem("请先核对上次写回的备份。")
+        target.publish(backup, old)
+        if (ProjectRules.digest(target.snapshot(backup)) != link.digest) throw ProjectProblem("备份校验失败，未写回。")
+        val data = JSONObject().put("uri", link.uri.toString()).put("name", link.name)
+            .put("digest", link.digest).put("backup", backup).put("expected", expected).toString()
+        synchronized(lock) {
+            if (pending(target) != null || !target.current() || get(target) != link ||
+                !prefs.edit().putString("pending." + target.bindingKey, data).commit()) throw IOException()
+        }
+        phone.update(link.digest, files, ::verify)
+        verify()
+        synchronized(lock) {
+            if (pending(target) != record || get(target) != link) throw IOException()
+            set(target, link.copy(digest = expected))
+            acknowledge(target, record)
+        }
+    }
+
     fun remember(target: ProjectTarget, name: String) {
         prefs.edit().putString("last." + target.bindingKey, name).apply()
     }
@@ -34,7 +80,7 @@ internal class ProjectLinks(context: Context) {
 
     fun deleted(instanceId: String) = synchronized(lock) {
         val link = decode(prefs.getString("link." + instanceId, null))
-        prefs.edit().remove("link." + instanceId).remove("last." + instanceId).apply()
+        prefs.edit().remove("link." + instanceId).remove("last." + instanceId).remove("pending." + instanceId).apply()
         if (link != null) releaseUnused(link.uri)
     }
 

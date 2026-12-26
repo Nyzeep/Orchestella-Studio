@@ -452,23 +452,25 @@ class CompatSession(context: Context) : Closeable {
             return result(122, "${error.message}。输入 apps --check 检查随包应用。")
         }
         return withWatchdog(15) {
-            CompatChunkedStream.execute(
-                brokerIn = DataInputStream(broker.inputStream),
-                brokerOut = DataOutputStream(broker.outputStream.buffered()),
-                request = streamRequest,
-                spoolDir = app.cacheDir,
-                cancelled = { closed.get() || Thread.currentThread().isInterrupted },
-                startChild = { cli, args ->
-                    val cmd = listOf(install.loader.absolutePath, "--elf-run", cli.manifestId, "--") + args
-                    ProcessBuilder(cmd)
-                        .directory(install.loader.parentFile)
-                        .apply { environment().clear() }
-                        .start()
-                        .also { toolProcess.set(it) }
-                },
-                onCwd = { cwd = it },
-            ).also {
-                toolProcess.set(null)
+            try {
+                CompatChunkedStream.execute(
+                    brokerIn = DataInputStream(broker.inputStream),
+                    brokerOut = DataOutputStream(broker.outputStream.buffered()),
+                    request = streamRequest,
+                    spoolDir = app.cacheDir,
+                    cancelled = { closed.get() || Thread.currentThread().isInterrupted },
+                    startChild = { cli, args ->
+                        val cmd = listOf(install.loader.absolutePath, "--elf-run", cli.manifestId, "--") + args
+                        ProcessBuilder(cmd)
+                            .directory(install.loader.parentFile)
+                            .apply { environment().clear() }
+                            .start()
+                            .also { toolProcess.set(it) }
+                    },
+                    onCwd = { cwd = it },
+                )
+            } finally {
+                toolProcess.getAndSet(null)?.let { if (it.isAlive) it.destroyForcibly() }
             }
         }
     }
@@ -556,6 +558,7 @@ class CompatSession(context: Context) : Closeable {
         var stdinWriteError: String? = null
         var stdoutBytes = ByteArray(0)
         var stdoutOverflow = false
+        var stdoutReadFailed = false
         var childExitCode: Int? = null
         var interrupted = false
         try {
@@ -570,6 +573,7 @@ class CompatSession(context: Context) : Closeable {
             val out = try {
                 readBounded(child.inputStream, CompatScript.MAX_BYTES)
             } catch (_: IOException) {
+                stdoutReadFailed = true
                 ByteArray(0)
             }
             if (out == null) {
@@ -598,6 +602,7 @@ class CompatSession(context: Context) : Closeable {
             manifestId = manifestId,
             stdinWriteError = stdinWriteError,
             stdoutOverflow = stdoutOverflow,
+            stdoutReadFailed = stdoutReadFailed,
             outputLimitBytes = CompatScript.MAX_BYTES,
             exitCode = childExitCode,
             stderrBytes = stderrBytes,
@@ -651,11 +656,11 @@ class CompatSession(context: Context) : Closeable {
             input.readFully(header)
             if (marker.contentEquals(header)) {
                 restricted = true
-                // Guard against EPIPE when a framed tool exits early with an error message.
-                try {
+                val sent = try {
                     child.outputStream.use { it.write(data) }
+                    true
                 } catch (_: IOException) {
-                    // Proceed to read the tool's real stdout error message and exit code.
+                    false // Keep a real failure from the tool, but refuse a partial success.
                 }
                 val bytes = ByteArray(CompatScript.MAX_BYTES + 1)
                 var size = 0
@@ -673,6 +678,10 @@ class CompatSession(context: Context) : Closeable {
                         code !in 0..2 -> {
                             exitCode = 124
                             payload = "${tool.command} · 执行中断或超时。".toByteArray()
+                        }
+                        code == 0 && !sent -> {
+                            exitCode = 1
+                            payload = "${tool.command} · 输入未完整送达。".toByteArray()
                         }
                         code != 0 && size == 0 -> {
                             exitCode = code

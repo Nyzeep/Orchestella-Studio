@@ -101,15 +101,19 @@ internal class AndroidProjectTree(
     }
 
     private fun create(parent: Uri, leaf: String, directory: Boolean, known: Collection<Uri>): Uri {
+        val siblings = rows(parent, true)
+        if (siblings.any { it.name.equals(leaf, ignoreCase = true) }) throw PhoneDocuments.Occupied()
         valid()
         val raw = DocumentsContract.createDocument(
             resolver, parent, if (directory) Document.MIME_TYPE_DIR else "application/octet-stream", leaf,
         ) ?: throw IOException()
         if (raw.scheme != tree.scheme || raw.authority != tree.authority) throw IOException()
         val child = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getDocumentId(raw))
-        if (child in known) throw ProjectProblem("文件提供方返回了已有路径，已停止写入。")
+        if (child in known || siblings.any { it.uri == child }) throw ProjectProblem("文件提供方返回了已有路径，已停止写入。")
         val info = rows(child, false).single()
-        if (info.name != leaf || info.directory != directory || (!directory && (info.length ?: 0) > 0)) {
+        val match = rows(parent, true).singleOrNull { it.name.equals(leaf, ignoreCase = true) }
+        if (match?.uri != child || info.name != leaf || info.directory != directory ||
+            (if (directory) rows(child, true).isNotEmpty() else read(info, 1).isNotEmpty())) {
             throw ProjectProblem("目标名称已占用或被系统更改，请检查目标文件夹。")
         }
         return child
@@ -149,9 +153,10 @@ internal class AndroidProjectTree(
         populate(directory, Scan(emptyMap(), mapOf("" to directory)), files)
     }
 
-    fun update(expected: String, entries: ProjectFiles) {
+    fun update(expected: String, entries: ProjectFiles, beforeWrite: () -> Unit = {}) {
         val before = scan(root)
         if (ProjectRules.digest(before.files) != expected) throw ProjectProblem("手机目录已变化，请重新比较。")
+        beforeWrite()
         populate(root, before, entries)
     }
 }

@@ -47,6 +47,8 @@ class ProjectRoundTripTest {
     private val fileToId = mutableMapOf<File, String>()
     private var rootName = "synth-proj"
     private var extraCaseConflict = false
+    private var racedName: String? = null
+    private var beforeSecondWrite: (() -> Unit)? = null
 
     private fun idOf(file: File): String = fileToId.getOrPut(file) {
         val id = if (file == backingRoot) "root" else "doc-${nextDocId++}"
@@ -81,6 +83,7 @@ class ProjectRoundTripTest {
                 if (child.exists()) return null
                 val ok = if (mime == Document.MIME_TYPE_DIR) child.mkdir() else child.createNewFile()
                 if (!ok) return null
+                if (name == racedName) child.writeText("other writer")
                 val created = DocumentsContract.buildDocumentUriUsingTree(tree, idOf(child))
                 return android.os.Bundle().apply { putParcelable("uri", created) }
             }
@@ -116,7 +119,7 @@ class ProjectRoundTripTest {
                 } else {
                     val name = if (target == backingRoot) rootName else target.name
                     val mime = if (target.isDirectory) Document.MIME_TYPE_DIR else "application/octet-stream"
-                    val size: Long? = if (target.isDirectory) null else target.length()
+                    val size: Long? = if (target.isDirectory || name == racedName) null else target.length()
                     cursor.addRow(arrayOf(id, name, mime, size))
                 }
                 return cursor
@@ -127,6 +130,7 @@ class ProjectRoundTripTest {
                 val id = DocumentsContract.getDocumentId(uri)
                 val target = idToFile[id] ?: throw IOException("missing")
                 if (mode.contains("w")) {
+                    if (target.name == "b.md") beforeSecondWrite?.invoke()
                     if (failWriteOnName == target.name) {
                         throw IOException(failWriteError)
                     }
@@ -224,6 +228,64 @@ class ProjectRoundTripTest {
         linuxCopy.forEach { (path, bytes) -> assertArrayEquals(path, bytes, reimported[path]) }
         // Originals in backingRoot remain untouched!
         assertEquals(srcNotes, File(backingRoot, "notes.md").readText())
+    }
+
+    @Test fun denseLargeTextShowsBytesWithoutBuildingMillionsOfLines() {
+        val dense = ByteArray(ProjectRules.EACH) { 10 }
+        val phone = mapOf("dense.md" to dense)
+        val linux = mapOf("dense.md" to dense.copyOf().also { it[it.lastIndex] = 65 })
+        val report = ProjectDiff.compare("source", "/home/copy", ProjectRules.digest(phone), phone, linux)
+        assertTrue(report.entries.single().linePreview.isEmpty())
+        assertTrue(report.formatPreview().contains("4194304"))
+        assertTrue(report.formatPreview().contains("仅显示字节差异"))
+    }
+
+    @Test fun concurrentEditAndCancellationKeepVerifiedBackupAcrossRecreation() {
+        for (cancel in listOf(false, true)) {
+            val copies = mutableMapOf<String, ProjectFiles>()
+            val target = object : ProjectTarget {
+                override val bindingKey = "lite-$cancel"
+                override val basePath = "/home"
+                override fun current() = true
+                override fun publish(name: String, entries: ProjectFiles) { copies[name] = entries }
+                override fun snapshot(name: String) = copies.getValue(name)
+            }
+            for (file in listOf("a.md", "b.md")) File(backingRoot, file).writeText("original")
+            val old = safTree().snapshot()
+            val edited = old.mapValues { "edited".toByteArray() }
+            copies["copy"] = edited
+            val store = ProjectLinks(app)
+            val link = ProjectLink(tree, "copy", ProjectRules.digest(old))
+            store.set(target, link)
+            beforeSecondWrite = {
+                assertEquals("edited", File(backingRoot, "a.md").readText())
+                if (cancel) throw IOException("cancelled")
+                copies["copy"] = edited + ("a.md" to "later edit".toByteArray())
+            }
+            assertThrows(IOException::class.java) {
+                store.writeBack(target, link, "backup", old, edited, safTree())
+            }
+            val reopened = ProjectLinks(app)
+            val pending = requireNotNull(reopened.pending(target))
+            assertEquals(link, reopened.get(target))
+            assertEquals(ProjectRules.digest(edited), pending.expected)
+            assertEquals(link.digest, ProjectRules.digest(copies.getValue(pending.backup)))
+            assertEquals(if (cancel) "original" else "edited", File(backingRoot, "b.md").readText())
+            assertThrows(ProjectProblem::class.java) {
+                reopened.writeBack(target, link, "backup2", old, edited, safTree())
+            }
+            reopened.acknowledge(target, pending)
+            assertEquals(null, ProjectLinks(app).pending(target))
+            beforeSecondWrite = null
+        }
+    }
+
+    @Test fun unknownLengthDoesNotAuthorizeOverwritingNewContent() {
+        racedName = "other.md"
+        assertThrows(IOException::class.java) {
+            safTree().export("dst", mapOf("other.md" to "mine".toByteArray()))
+        }
+        assertEquals("other writer", File(backingRoot, "dst/other.md").readText())
     }
 
     @Test fun boundaries65535To8MiBDepthCaseConflictRevokeOutOfSpaceAndInterrupt() {

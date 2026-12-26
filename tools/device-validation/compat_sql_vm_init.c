@@ -767,7 +767,35 @@ static int run_elf_cli_large(const char *manifest_id, char *const extra[],
     return 1;
 }
 
+static int check_interrupted_stream(void) {
+    const char *work = "/work-kill";
+    int pid, other, status;
+    FILE *in, *out, *second_in, *second_out;
+    if (!start_broker_pipe(work, &pid, &in, &out)) return 0;
+    uint32_t req[] = {htonl(0x4f435731), htonl(9), htonl(1024)};
+    unsigned rc, size;
+    char cwd_buf[128], slot[128];
+    snprintf(slot, sizeof slot, "%s/compat-stream-v1/.compat-%d", work, pid);
+    if (!fwrite(req, sizeof req, 1, in) || fputs("/home/out", in) < 0 || fflush(in) ||
+        !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc || size) return 0;
+    uint32_t chunk[] = {htonl(4), 0};
+    if (!fwrite(chunk, sizeof chunk, 1, in) || fflush(in)) return 0;
+    if (!start_broker_pipe(work, &other, &second_in, &second_out) || access(slot, F_OK)) return 0;
+    if (kill(pid, SIGKILL) || waitpid(pid, &status, 0) != pid || !WIFSIGNALED(status)) return 0;
+    fclose(in); fclose(out);
+    fclose(second_in); fclose(second_out);
+    if (waitpid(other, &status, 0) != other || status || access(slot, F_OK)) return 0;
+    if (!start_broker_pipe(work, &pid, &in, &out) || !access(slot, F_OK)) return 0;
+    if (!send_cmd_expect(in, out, "ls /home", 0, "/home", "")) return 0;
+    if (!ocw1_write_buf(in, out, "/home/out", (const unsigned char *)"ok", 2, 0, NULL)) return 0;
+    fclose(in); fclose(out);
+    if (waitpid(pid, &status, 0) != pid || status) return 0;
+    puts("STREAM_RECONNECT_OK active_preserved=1 abandoned_removed=1 retry=1");
+    return 1;
+}
+
 static int check_chunked_streams(void) {
+    if (!check_interrupted_stream()) return 0;
     int pid = 0, status = 0;
     FILE *in = NULL, *out = NULL;
     if (!start_broker_pipe("/work-stream", &pid, &in, &out)) return 0;
@@ -788,6 +816,8 @@ static int check_chunked_streams(void) {
     // Duplicate destination refused with code 4 (File exists).
     unsigned want_exists = 4;
     if (!ocw1_write_buf(in, out, "/home/s65536", src, 65536, 0, &want_exists)) return 0;
+    if (!ocw1_write_buf(in, out, "/home/S65536", src, 1, 0, &want_exists)) return 0;
+    if (!ocr1_read_verify(in, out, "/home/s65536", src, 65536)) return 0;
     // Cancel mid-stream via chunkLen == 0 leaves no target file and keeps session alive.
     unsigned want_cancel = 1;
     if (!ocw1_write_buf(in, out, "/home/cancelled", src, 256 * 1024, 65536, &want_cancel)) return 0;

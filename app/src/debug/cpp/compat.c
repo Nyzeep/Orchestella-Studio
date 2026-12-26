@@ -879,6 +879,7 @@ static int run(int argc, char **argv) {
         return 1;
     }
     if (!rc) rc = init_root();
+    if (!rc) recover_streams();
     if (!rc) rc = uname_command("-srm");
     if (rc < 0) {
         respond(describe_error(rc));

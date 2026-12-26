@@ -120,6 +120,55 @@ static int stream_read_request(void) {
     return respond_bytes(0, output, 0) ? 0 : 1;
 }
 
+// Keep incomplete writes outside the mapped project tree. A killed broker
+// releases its staging lock. Only the next broker removes its abandoned slot.
+#define STREAM_STAGE "compat-stream-v1"
+
+static int stream_slot(const char *name) {
+    if (!starts_with(name, ".compat-")) return 0;
+    const char *p = name + 8;
+    if (*p < '1' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') ++p;
+    return !*p;
+}
+
+static void recover_streams(void) {
+    int stage = sys(openat, AT_FDCWD, STREAM_STAGE, DIR_FLAGS, 0);
+    if (stage < 0) return;
+    if (!sys(flock, root_fd, LOCK_EX, 0, 0)) {
+        struct Directory d;
+        d.pos = d.count = 0;
+        const char *name;
+        while (next_name(stage, &d, &name) > 0) {
+            if (!stream_slot(name)) continue;
+            int fd = sys(openat, stage, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+            if (fd < 0) continue;
+            struct stat st;
+            if (!sys(fstat, fd, &st, 0, 0) && !check_regular(&st) &&
+                !sys(flock, fd, LOCK_EX | LOCK_NB, 0, 0)) sys(unlinkat, stage, name, 0, 0);
+            close_fd(fd);
+        }
+        sys(flock, root_fd, LOCK_UN, 0, 0);
+    }
+    close_fd(stage);
+}
+
+// One fresh directory descriptor per scan. Repeat under the publication
+// lock because another session can create a case alias during the transfer.
+static int stream_destination(char *path, const char **leaf) {
+    int dir = open_parent(path, leaf, 0);
+    if (dir < 0) return dir;
+    struct Directory d;
+    d.pos = d.count = 0;
+    const char *name;
+    int n;
+    while ((n = next_name(dir, &d, &name)) > 0) {
+        if (same_leaf(name, *leaf)) { n = -EEXIST; break; }
+    }
+    if (n < 0) { close_fd(dir); return n; }
+    return dir;
+}
+
 static int stream_write_request(void) {
     uint32_t fields[2];
     char name[PATH_CAP], path[PATH_CAP];
@@ -136,118 +185,76 @@ static int stream_write_request(void) {
     if (rc) return respond(stream_error(rc)) ? 0 : 1;
 
     const char *leaf = NULL;
-    char copy[PATH_CAP];
-    for (unsigned i = 0; (copy[i] = path[i]); ++i) {}
-    int dir = -1, fd = -1;
-    char temp[64] = ".compat-";
-    static unsigned serial;
+    char temp[32] = ".compat-";
+    temp[8 + decimal(temp + 8, sys(getpid, 0, 0, 0, 0))] = 0;
+    int stage = ensure_dir(AT_FDCWD, STREAM_STAGE);
+    if (stage < 0) return respond(stream_error(stage)) ? 0 : 1;
+    int fd = -1, fatal = 0, cancelled = 0;
+    struct stat parent;
 
-    rc = sys(flock, root_fd, LOCK_SH, 0, 0);
-    if (rc < 0) return respond(stream_error(rc)) ? 0 : 1;
-    dir = mutation_parent(copy, path, &leaf);
-    if (dir < 0) rc = dir;
-    else {
-        struct stat existing;
-        int st_rc = sys(newfstatat, dir, leaf, &existing, AT_SYMLINK_NOFOLLOW);
-        if (st_rc == 0) rc = -EEXIST;
-        else if (st_rc != -ENOENT) rc = st_rc;
-    }
+    rc = sys(flock, root_fd, LOCK_EX, 0, 0);
     if (!rc) {
-        unsigned prefix = 8 + decimal(temp + 8, sys(getpid, 0, 0, 0, 0));
-        temp[prefix++] = '-';
-        rc = -EEXIST;
-        for (int i = 0; i < 16 && rc == -EEXIST; ++i) {
-            unsigned len = decimal(temp + prefix, ++serial);
-            temp[prefix + len] = 0;
-            if (equal(temp, leaf)) continue;
-            fd = sys(openat, dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            rc = fd < 0 ? fd : 0;
+        int dir = stream_destination(path, &leaf);
+        if (dir < 0) rc = dir;
+        else {
+            rc = sys(fstat, dir, &parent, 0, 0);
+            close_fd(dir);
         }
+        if (!rc) {
+            fd = sys(openat, stage, temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            rc = fd < 0 ? fd : sys(flock, fd, LOCK_EX | LOCK_NB, 0, 0);
+        }
+        if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) fatal = 1;
     }
-    if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) {
-        if (fd >= 0) { close_fd(fd); sys(unlinkat, dir, temp, 0, 0); }
-        if (dir >= 0) close_fd(dir);
-        return 1;
-    }
-    if (rc) {
-        if (fd >= 0) { close_fd(fd); sys(unlinkat, dir, temp, 0, 0); }
-        if (dir >= 0) close_fd(dir);
-        return respond(stream_error(rc)) ? 0 : 1;
-    }
-
-    // Phase 1 succeeded: exclusive hidden staging file created. Tell caller ready.
-    if (!respond_bytes(0, output, 0)) {
-        close_fd(fd);
-        sys(unlinkat, dir, temp, 0, 0);
-        close_fd(dir);
-        return 1;
-    }
+    if (rc || fatal) goto cleanup;
+    if (!respond_bytes(0, output, 0)) { fatal = 1; goto cleanup; }
 
     unsigned remaining = total;
-    int write_err = 0;
-    int cancelled = 0;
-    while (remaining > 0) {
+    while (remaining) {
         uint32_t chunk_be;
-        if (!read_all((char *)&chunk_be, sizeof(chunk_be))) {
-            close_fd(fd);
-            sys(unlinkat, dir, temp, 0, 0);
-            close_fd(dir);
-            return 2;
-        }
+        if (!read_all((char *)&chunk_be, sizeof(chunk_be))) { fatal = 2; goto cleanup; }
         unsigned chunk = __builtin_bswap32(chunk_be);
-        if (chunk == 0) {
-            cancelled = 1;
-            break;
-        }
+        if (!chunk) { cancelled = 1; goto cleanup; }
         if (chunk > STREAM_CHUNK_CAP || chunk > remaining || !read_all(output, chunk)) {
-            close_fd(fd);
-            sys(unlinkat, dir, temp, 0, 0);
-            close_fd(dir);
-            return 2;
+            fatal = 2;
+            goto cleanup;
         }
-        if (!write_err) {
-            int wrc = write_all(fd, output, chunk);
-            if (wrc) write_err = wrc;
-        }
+        // Drain the whole request even after ENOSPC.
+        if (!rc) rc = write_all(fd, output, chunk);
         remaining -= chunk;
     }
-
-    if (cancelled) {
-        close_fd(fd);
-        sys(unlinkat, dir, temp, 0, 0);
-        close_fd(dir);
-        used = 0;
-        append("Stream cancelled");
-        return respond(1) ? 0 : 1;
-    }
-
     struct stat staged;
-    int close_rc = 0;
-    if (!write_err) {
-        write_err = sys(fstat, fd, &staged, 0, 0);
-        if (!write_err && (check_regular(&staged) || staged.st_size != (long)total))
-            write_err = -ESTALE;
-    }
-    close_rc = sys(close, fd, 0, 0, 0);
-    if (!write_err) write_err = close_rc;
-
-    if (!write_err) {
-        int lk = sys(flock, root_fd, LOCK_SH, 0, 0);
-        if (lk < 0) write_err = lk;
-        else {
-            write_err = sys5(renameat2, dir, temp, dir, leaf, RENAME_NOREPLACE);
-            if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) {
-                if (write_err) sys(unlinkat, dir, temp, 0, 0);
+    if (!rc) rc = sys(fstat, fd, &staged, 0, 0);
+    if (!rc && (check_regular(&staged) || staged.st_size != (long)total)) rc = -ESTALE;
+    if (!rc) rc = sys(flock, root_fd, LOCK_EX, 0, 0);
+    if (!rc) {
+        // Close under the same lock as recovery, before making bytes visible.
+        rc = sys(close, fd, 0, 0, 0);
+        fd = -1;
+        struct stat named, now;
+        if (!rc) rc = sys(newfstatat, stage, temp, &named, AT_SYMLINK_NOFOLLOW);
+        if (!rc && !unchanged(&staged, &named)) rc = -ESTALE;
+        if (!rc) {
+            int dir = stream_destination(path, &leaf);
+            if (dir < 0) rc = dir;
+            else {
+                rc = sys(fstat, dir, &now, 0, 0);
+                if (!rc && (parent.st_ino != now.st_ino || parent.st_dev != now.st_dev)) rc = -ESTALE;
+                if (!rc) rc = sys5(renameat2, stage, temp, dir, leaf, RENAME_NOREPLACE);
                 close_fd(dir);
-                return 1;
             }
         }
+        if (rc) sys(unlinkat, stage, temp, 0, 0);
+        if (sys(flock, root_fd, LOCK_UN, 0, 0) < 0) fatal = 1;
     }
-    if (write_err) {
-        sys(unlinkat, dir, temp, 0, 0);
-        close_fd(dir);
-        return respond(stream_error(write_err)) ? 0 : 1;
+cleanup:
+    if (fd >= 0) {
+        sys(unlinkat, stage, temp, 0, 0);
+        close_fd(fd);
     }
-    close_fd(dir);
+    close_fd(stage);
+    if (fatal) return fatal;
+    if (rc) return respond(stream_error(rc)) ? 0 : 1;
+    if (cancelled) { used = 0; append("Stream cancelled"); return respond(1) ? 0 : 1; }
     return respond_bytes(0, output, 0) ? 0 : 1;
 }

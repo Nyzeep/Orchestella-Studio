@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,6 +122,9 @@ class CompatChunkedStreamTest {
         ).resolve()
         assertEquals(1, brokenOk.exitCode)
         assertEquals("stdin_pipe", brokenOk.firstErrorStage)
+        val failedRead = CliRunDiagnostic("md2html", exitCode = 0, stdoutReadFailed = true).resolve()
+        assertEquals(1, failedRead.exitCode)
+        assertEquals("stdout_pipe", failedRead.firstErrorStage)
 
         // Loader / timeout / start / args precedence.
         assertEquals("start", CliRunDiagnostic("md2html", startError = "no exec", exitCode = 1).resolve().firstErrorStage)
@@ -216,6 +220,49 @@ class CompatChunkedStreamTest {
         assertEquals(CompatChunkedStream.CHUNK_BYTES, firstChunk)
         cIn.skipBytes(firstChunk)
         assertEquals(0, cIn.readInt()) // abort sentinel!
+    }
+
+    @Test fun localReadFailureAbortsAndDrainsBeforeReusingBroker() {
+        val ack = DataInputStream((ocs1(0) + ocs1(1) + ocs1(0, "ok".toByteArray())).inputStream())
+        val wire = ByteArrayOutputStream()
+        val bad = object : java.io.InputStream() {
+            override fun read(): Int = throw IOException("cache read failure")
+        }
+        val result = CompatChunkedStream.writeFrom(ack, DataOutputStream(wire), "/home/x", 128, bad)
+        assertEquals(1, result.exitCode)
+        assertEquals("ok", CompatProtocol.readReply(ack, 0).text().output)
+        assertArrayEquals(intBytes(0), wire.toByteArray().takeLast(4).toByteArray())
+        wire.reset()
+        assertEquals(1, CompatChunkedStream.writeFrom(
+            ack, DataOutputStream(wire), "/home/empty", 0, byteArrayOf().inputStream(), { true },
+        ).exitCode)
+        assertEquals(0, wire.size())
+    }
+
+    @Test fun malformedAcksAndTruncatedInputMustDisconnectEvenAfterBrokenStdin() {
+        val wire = ByteArrayOutputStream()
+        assertThrows(IOException::class.java) {
+            CompatChunkedStream.writeFrom(
+                DataInputStream((ocs1(0, byteArrayOf(1)) + ocs1(0)).inputStream()),
+                DataOutputStream(wire), "/home/x", 0, byteArrayOf().inputStream(),
+            )
+        }
+        val temp = Files.createTempDirectory("compat-truncated").toFile()
+        val request = CompatStreamRequest(UpstreamCliApp.MD2HTML, listOf("--nope"), "/home/x", "/home/y")
+        try {
+            val truncated = ocs1(0, intBytes(65537)) + ocs1(0, ByteArray(65536))
+            assertThrows(IOException::class.java) {
+                CompatChunkedStream.execute(
+                    DataInputStream(truncated.inputStream()), DataOutputStream(wire), request, temp, { false },
+                    { _, _ -> ProcessBuilder(
+                        File(System.getProperty("java.home"), "bin/java").absolutePath, "-version",
+                    ).start().also { it.waitFor() } }, {},
+                )
+            }
+            assertTrue(temp.listFiles()!!.isEmpty())
+        } finally {
+            temp.deleteRecursively()
+        }
     }
 
     @Test fun spoolBoundedStopsAtLimitAndLeavesNoTempFileAfterExecuteFailure() {

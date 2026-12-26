@@ -155,6 +155,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
     var draftPath by mutableStateOf(CompatScript.PATH)
         private set
     private var lastLoaded = draft
+    val hasUnsavedChanges get() = draft != lastLoaded
     private data class Draft(val loaded: String, val text: String)
     private val drafts = mutableMapOf<String, Draft>()
     private var lastCommand: CompatResult? = null
@@ -515,31 +516,39 @@ private fun ScriptEditor(model: CompatConsoleModel) {
     val size = remember(model.draft) { model.draft.toByteArray().size }
     val valid = remember(model.draft) { CompatScript.sourceBytes(model.draft) != null }
     val runnable = CompatScript.runCommand(model.draftPath) != null
+    var rejected by remember(model.draftPath) { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Oe3BackButton(onBack = model::leaveEditor, contentDescription = "返回终端")
             Spacer(Modifier.weight(1f))
-            Oe3Button(text = "保存", onClick = { model.saveDraft(false) }, enabled = valid,
+            Oe3Button(text = "保存", onClick = { model.saveDraft(false) }, enabled = valid && !rejected,
                 size = Oe3ButtonSize.Compact, style = if (runnable) Oe3ButtonStyle.Text else Oe3ButtonStyle.Pill)
             if (runnable) {
                 Oe3Button(text = "保存并运行", onClick = { model.saveDraft(true) },
-                    enabled = valid && model.draft.isNotBlank(), size = Oe3ButtonSize.Compact)
+                    enabled = valid && !rejected && model.draft.isNotBlank(), size = Oe3ButtonSize.Compact)
             }
         }
         OutlinedTextField(
             value = model.draft,
-            onValueChange = { if (it.length <= 65536) model.draft = it },
+            onValueChange = {
+                rejected = it.length > CompatScript.MAX_BYTES
+                if (!rejected) model.draft = it
+            },
             label = { Text(model.draftPath, maxLines = 1, overflow = TextOverflow.Ellipsis) },
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = OeFonts.JetBrainsMono),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
-            isError = !valid && model.draft.isNotEmpty(),
+            isError = rejected || !valid,
             modifier = Modifier.fillMaxWidth().weight(1f),
         )
         Text(
-            "$size / " + CompatScript.MAX_BYTES + " 字节 · 保存会覆盖此文件。" +
-                if (runnable) "仅运行可信脚本。" else "",
+            buildString {
+                if (rejected) append("输入超过 64 KiB，未接收此次更改。")
+                if (model.hasUnsavedChanges) append("未保存，进程结束后草稿会丢失。")
+                append("$size / ${CompatScript.MAX_BYTES} 字节 · 保存会覆盖此文件。")
+                if (runnable) append("仅运行可信脚本。")
+            },
             style = MaterialTheme.typography.bodySmall,
-            color = if (!valid) MaterialTheme.colorScheme.error
+            color = if (rejected || !valid) MaterialTheme.colorScheme.error
                 else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(vertical = 8.dp),
         )

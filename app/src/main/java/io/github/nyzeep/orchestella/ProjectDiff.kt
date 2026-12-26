@@ -4,6 +4,7 @@ import java.util.Locale
 
 /** Pure diff and conflict summary between a phone SAF tree snapshot and a Linux workspace copy. */
 internal object ProjectDiff {
+    private const val TEXT_LIMIT = 64 * 1024
     enum class Kind(val marker: String, val label: String) {
         ADDED("+", "新增"),
         MODIFIED("~", "修改"),
@@ -74,7 +75,9 @@ internal object ProjectDiff {
                     break
                 }
                 appendLine(entry.formatSummary())
-                if (entry.isBinary && entry.kind == Kind.MODIFIED) {
+                if (maxOf(entry.phoneBytes ?: 0, entry.linuxBytes ?: 0) > TEXT_LIMIT) {
+                    appendLine("  [超过 64 KiB，仅显示字节差异]")
+                } else if (entry.isBinary && entry.kind == Kind.MODIFIED) {
                     appendLine("  [二进制内容已变化，仅显示字节差异]")
                 } else {
                     for (line in entry.linePreview) {
@@ -121,7 +124,8 @@ internal object ProjectDiff {
                     entries += Entry(path, Kind.REMOVED_OR_TYPE_CHANGED, pBytes?.size, lBytes?.size, lBytes == null, false, emptyList())
                 }
                 !inPhone && inLinux -> {
-                    val binary = lBytes != null && !isPlainText(lBytes)
+                    val preview = lBytes?.takeIf { it.size <= TEXT_LIMIT }
+                    val binary = preview != null && !isPlainText(preview)
                     entries += Entry(
                         path = path,
                         kind = Kind.ADDED,
@@ -129,11 +133,12 @@ internal object ProjectDiff {
                         linuxBytes = lBytes?.size,
                         isDirectory = lBytes == null,
                         isBinary = binary,
-                        linePreview = if (lBytes != null && !binary) addedPreview(lBytes) else emptyList(),
+                        linePreview = if (preview != null && !binary) addedPreview(preview) else emptyList(),
                     )
                 }
                 inPhone && inLinux && pBytes != null && lBytes != null && !pBytes.contentEquals(lBytes) -> {
-                    val binary = !isPlainText(pBytes) || !isPlainText(lBytes)
+                    val preview = maxOf(pBytes.size, lBytes.size) <= TEXT_LIMIT
+                    val binary = preview && (!isPlainText(pBytes) || !isPlainText(lBytes))
                     entries += Entry(
                         path = path,
                         kind = Kind.MODIFIED,
@@ -141,7 +146,7 @@ internal object ProjectDiff {
                         linuxBytes = lBytes.size,
                         isDirectory = false,
                         isBinary = binary,
-                        linePreview = if (!binary) textDiffPreview(pBytes, lBytes) else emptyList(),
+                        linePreview = if (preview && !binary) textDiffPreview(pBytes, lBytes) else emptyList(),
                     )
                 }
             }
@@ -186,15 +191,16 @@ internal object ProjectDiff {
         bytes.toString(Charsets.UTF_8).lineSequence().take(2).map { "+ ${clip(it)}" }.toList()
 
     private fun textDiffPreview(before: ByteArray, after: ByteArray): List<String> {
-        val oldLines = before.toString(Charsets.UTF_8).lines()
-        val newLines = after.toString(Charsets.UTF_8).lines()
+        val oldLines = before.toString(Charsets.UTF_8).lineSequence().iterator()
+        val newLines = after.toString(Charsets.UTF_8).lineSequence().iterator()
         var idx = 0
-        val limit = minOf(oldLines.size, newLines.size)
-        while (idx < limit && oldLines[idx] == newLines[idx]) idx++
-        val out = mutableListOf<String>()
-        if (idx < oldLines.size) out += "- L${idx + 1}: ${clip(oldLines[idx])}"
-        if (idx < newLines.size) out += "+ L${idx + 1}: ${clip(newLines[idx])}"
-        return out
+        while (oldLines.hasNext() || newLines.hasNext()) {
+            val a = if (oldLines.hasNext()) oldLines.next() else null
+            val b = if (newLines.hasNext()) newLines.next() else null
+            idx++
+            if (a != b) return listOfNotNull(a?.let { "- L$idx: ${clip(it)}" }, b?.let { "+ L$idx: ${clip(it)}" })
+        }
+        return listOf("换行格式有变化")
     }
 
     private fun clip(line: String, max: Int = 72): String =
