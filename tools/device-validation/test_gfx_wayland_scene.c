@@ -251,13 +251,16 @@ static void test_xdg_shell_full_lifecycle(void) {
 
     /* Simulate mapping + frame callback + output enter. */
     win.mapped = true;
-    xdg_window_request_frame_callback(&win);
+    xdg_window_request_frame_callback(&win, 11);
+    xdg_window_request_frame_callback(&win, 12);
+    assert(win.frame_cb_seq == 11);
     assert(win.frame_cb_pending);
     assert(win.api.flush(dpy) >= 0);
     for (int i = 0; i < 20 && win.frame_cb_pending; ++i) {
         assert(xdg_window_pump_events(&win, 20));
     }
     assert(!win.frame_cb_pending && win.frame_callbacks == 1 && win.disp_cb_n == 1);
+    assert(win.frame_cb_seq == 0);
     assert(atomic_load(&srv.seen_frame_reqs) == 1u);
 
     /* Client binds wl_output so compositor can deliver a valid wl_surface.enter(output) event. */

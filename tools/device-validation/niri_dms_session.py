@@ -37,6 +37,9 @@ import time
 APP = "orchestella-nested"
 ICD = "/etc/orchestella/vulkan/orchestella_icd.json"
 BRIDGE = "Orchestella Virtual Vulkan GPU (Host NDK)"
+PRESENTER_COMMIT = re.compile(r"\[uml-vk\] presenter_commit surface=([1-9][0-9]{0,9}) seq=([1-9][0-9]?) "
+                              r"width=[1-9][0-9]{0,3} height=[1-9][0-9]{0,3} hash=([a-f0-9]{16})")
+PRESENTER_DONE = re.compile(r"\[uml-vk\] presenter_done surface=([1-9][0-9]{0,9}) seq=([1-9][0-9]?)")
 QUEUE_RECEIPT = re.compile(r"\[uml-vk\] queue seq=[0-9]{1,10} wait=[0-9]{1,20} signal=[0-9]{1,20} "
                            r"same=[01] commands=[0-9]{1,10} result=-?[0-9]{1,11}")
 RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
@@ -63,7 +66,7 @@ RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"wsi_stats submitted=[0-9]{1,10} wl_released=[0-9]{1,10} readback=[0-9]{1,10} "
                      r"slow_presents=[0-9]{1,10} max_submit_us=[0-9]{1,10} max_fence_us=[0-9]{1,10} "
                      r"max_read_us=[0-9]{1,10} max_wl_us=[0-9]{1,10}|"
-                     r"wsi_slow img=[0-9]{1,3} total_us=[0-9]{1,10} submit_us=[0-9]{1,10} "
+                     r"wsi_slow (?:frame|img)=[0-9]{1,10} total_us=[0-9]{1,10} submit_us=[0-9]{1,10} "
                      r"fence_us=[0-9]{1,10} read_us=[0-9]{1,10} wl_us=[0-9]{1,10}|"
                      r"descriptors=failed|wayland=(?:flat|mixed|failed))")
 MODES = ("full", "niri-only", "foot-only", "dms-only", "dms-diag")
@@ -390,6 +393,9 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
     with stream:
         for raw in iter(lambda: stream.readline(8192), b""):
             line = raw.decode(errors="replace").strip()
+            if PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line):
+                print(f"Niri {line}", flush=True)
+                continue
             # The bounded startup buffer may already be full. Keep the first
             # terminal failure separately and keep draining the stream.
             if fault is not None and not fault.done():
@@ -411,7 +417,8 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
                 continue
             if RECEIPT.fullmatch(line) and line.startswith(
                     ("[uml-vk] last_ok ", "[uml-vk] first_fail ", "[uml-vk] qdetail ",
-                     "[uml-vk] sync ", "[uml-vk] wsi ", "[uml-vk] perf ", "[uml-vk] perf2 ")):
+                     "[uml-vk] sync ", "[uml-vk] wsi ", "[uml-vk] wsi_stats ", "[uml-vk] wsi_slow ",
+                     "[uml-vk] perf ", "[uml-vk] perf2 ")):
                 print(f"Niri {line}", flush=True)
                 if len(evidence) < 48 and line not in evidence:
                     evidence.append(line)

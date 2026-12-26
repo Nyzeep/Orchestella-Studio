@@ -83,9 +83,7 @@ typedef struct WlClientApi {
     int (*prepare_read_queue)(struct wl_display *, struct wl_event_queue *);
     int (*read_events)(struct wl_display *);
     void (*cancel_read)(struct wl_display *);
-#ifdef ORCHESTELLA_QA_WINDOW
     uint32_t (*proxy_id)(struct wl_proxy *);
-#endif
     const struct wl_interface                 *registry_interface;
     const struct wl_interface                 *shm_interface;
     const struct wl_interface                 *shm_pool_interface;
@@ -133,9 +131,7 @@ static bool wl_api_ensure_loaded(void) {
     WL_SYM(prepare_read_queue, wl_display_prepare_read_queue);
     WL_SYM(read_events, wl_display_read_events);
     WL_SYM(cancel_read, wl_display_cancel_read);
-#ifdef ORCHESTELLA_QA_WINDOW
     WL_SYM(proxy_id, wl_proxy_get_id);
-#endif
     WL_SYM(registry_interface, wl_registry_interface);
     WL_SYM(shm_interface, wl_shm_interface);
     WL_SYM(shm_pool_interface, wl_shm_pool_interface);
@@ -300,6 +296,8 @@ typedef struct IcdSwapchainImage {
     bool              wl_busy;
     bool              gpu_busy;
     uint32_t          wl_release_count;
+    uint32_t          trace_seq;
+    uint64_t          trace_commit_ns;
 } IcdSwapchainImage;
 
 typedef struct IcdRetiredWsi {
@@ -543,9 +541,15 @@ static void wsi_trace_commit(IcdSwapchain *sc, const IcdSwapchainImage *im) {
 }
 
 static void wsi_buffer_release_cb(void *data, struct wl_buffer *wl_buffer) {
-    (void)wl_buffer;
     IcdSwapchainImage *im = (IcdSwapchainImage *)data;
-    if (im) {
+    if (im && im->wl_busy && im->wl_buffer == wl_buffer) {
+        if (im->trace_seq) {
+            uint64_t now = wait_now_ns();
+            fprintf(stderr, "[uml-vk] scene_release seq=%u buffer=%u elapsed_us=%llu\n",
+                    im->trace_seq, g_wl.proxy_id((struct wl_proxy *)wl_buffer),
+                    (unsigned long long)((now - im->trace_commit_ns) / 1000u));
+            im->trace_seq = 0;
+        }
         im->wl_busy = false;
         im->wl_release_count++;
     }
@@ -1840,6 +1844,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_QueuePresentKHR(
                                    (int32_t)0, (int32_t)0, (int32_t)sc->width, (int32_t)sc->height);
             }
             g_wl.proxy_marshal(ws, WL_SURFACE_COMMIT_OP);
+            if (dev->scene_trace && im->shm_size >= 4u && im->shm_pixels) {
+                /* Recover the tag from the actual BGRA staging readback, not
+                 * from a guessed present ordinal (which resets on resize). */
+                const uint8_t *p = im->shm_pixels;
+                uint32_t seq = (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+                if (seq && seq <= 2000u && p[2] == (uint8_t)((seq * 17u) ^ 0x5au)) {
+                    im->trace_seq = seq;
+                    im->trace_commit_ns = wait_now_ns();
+                    fprintf(stderr, "[uml-vk] scene_commit seq=%u window_id=%u img=%u buffer=%u\n",
+                            seq, g_wl.proxy_id(ws), img_idx, g_wl.proxy_id((struct wl_proxy *)im->wl_buffer));
+                }
+            }
             int flushed = g_wl.display_flush(sc->wl.display);
             if (flushed < 0 && errno != EAGAIN) vr = VK_ERROR_SURFACE_LOST_KHR;
             if (dev->trace_wayland && flushed >= 0) wsi_trace_commit(sc, im);

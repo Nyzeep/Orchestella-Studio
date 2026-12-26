@@ -179,11 +179,20 @@ class WindowTest(unittest.TestCase):
             with peer, client:
                 peer.settimeout(10)
                 env["WAYLAND_SOCKET"] = str(client.fileno())
-                with subprocess.Popen([*cmd, "-B", __file__, "--draw"], env=env, pass_fds=[client.fileno()]) as proc:
+                with subprocess.Popen([*cmd, "-B", __file__, "--draw"], env=env, pass_fds=[client.fileno()],
+                                      stderr=subprocess.PIPE) as proc:
                     client.close()
                     try:
                         frames = receive_frames(peer)
                         self.assertEqual(proc.wait(timeout=5), 0)
+                        trace = proc.stderr.read().decode()
+                        swaps = [line for line in trace.splitlines() if "presenter_commit " in line]
+                        self.assertEqual(len(swaps), 5, trace)
+                        self.assertIn("seq=1 ", swaps[0])
+                        self.assertIn("seq=5 ", swaps[-1])
+                        self.assertNotEqual(swaps[0].split("hash=")[1], swaps[1].split("hash=")[1])
+                        self.assertEqual(swaps[0].split("hash=")[1], swaps[2].split("hash=")[1])
+                        self.assertIn("presenter_done ", trace)
                     finally:
                         if proc.poll() is None:
                             proc.kill()

@@ -134,7 +134,6 @@ SUBMIT_OK_RE = re.compile(r"^\[uml-vk\] submit=(?:legacy|sync2) timeline=[01] re
 TIMELINE_RE = re.compile(
     r"^\[uml-vk\] timeline target=(?P<target>\d+) current=(?P<current>\d+) count=(?P<count>\d+)$"
 )
-APP_WINDOW_RE = re.compile(r"(?:app_id[=:]\s*[\"']?orchestella-nested[\"']?|niri:\s+foot\s+(?:and\s+dms:bar\s+)?detected)")
 DMS_BAR_RE = re.compile(r"(?:namespace[=:]\s*[\"']?dms:bar[\"']?|\bdms:bar\b)")
 DMS_DIAG_RE = re.compile(
     r"^\[dms-diag\]\s+exit_rc=(?P<rc>-?\d+|None)\s+signal=(?P<sig>[A-Z0-9a-z]+)\s+"
@@ -229,6 +228,7 @@ class LayerReport:
     window_role: str = ""
     window_mapped: bool | None = None
     window_output_entered: bool | None = None
+    presenter_surface: str = ""
     window_visible: bool | None = None
     dms_frames_verified: int | None = None
     dms_input_ok: bool | None = None
@@ -622,12 +622,15 @@ def parse_layer_log(
     presenter_mixed = False
     presenter_flat = False
     presenter_readback = False
+    target_commits = {}
+    target_callbacks = set()
     has_single_summary = False
     single_exit_ok = False
     single_frames = 0
     single_distinct = 0
     scene_window_acked = False
     scene_identity = False
+    scene_denoms_ok = None
     scene_readback_verified: int | None = None
     scene_readback_distinct: int | None = None
     scene_readback_mismatch = 0
@@ -668,7 +671,7 @@ def parse_layer_log(
         nonlocal max_probe, probe_clear_ok, probe_bridge_ok, probe_exit_ok, probe_elapsed_ms, last_texture
         nonlocal overlay_active, wayland_mixed, wayland_flat, presenter_mixed, presenter_flat
         nonlocal presenter_readback, has_single_summary, single_exit_ok, single_frames, single_distinct
-        nonlocal scene_window_acked, scene_identity, scene_readback_verified, scene_readback_distinct
+        nonlocal scene_window_acked, scene_identity, scene_denoms_ok, scene_readback_verified, scene_readback_distinct
         nonlocal scene_readback_mismatch, scene_present_submitted, scene_frame_callbacks
         nonlocal has_app_window, has_dms_bar, has_ipc_response, has_keyboard_ok, has_output_readback_ok
         nonlocal has_session_exit_ok, has_session_exit_fail, sigterm_exit, l5_ok
@@ -702,6 +705,10 @@ def parse_layer_log(
 
             if line.startswith(("[uml-vk]", "[uml-vk-host]")) and re.search(r"\b(?:result|vr|fail_vr)=-4\b", line):
                 _add_fail(report, "device_lost")
+            if line.startswith(("[uml-vk-host] isolated_exit ", "[uml-vk-host] session_quarantined_devs ")):
+                _add_fail(report, "host_isolated_exit")
+            if line.startswith("GFX_FAIL_"):
+                _add_fail(report, "scene_failure")
             if (mr := SESSION_META_RE.fullmatch(line)) is not None:
                 if not is_host_stream:
                     session_metadata.add((mr["run_id"], mr["mode"], mr["driver"], mr["qt_gl"], mr["zink"]))
@@ -873,6 +880,8 @@ def parse_layer_log(
                     seen_windows.add(kv["window_id"])
             elif not is_host_stream and (gsw := GFX_SCENE_WINDOW_RE.fullmatch(line)) is not None:
                 kv = _parse_kv_fields(gsw.group("body"))
+                if kv.get("closed") == "1" or kv.get("close_requested") == "1":
+                    _add_fail(report, "scene_closed")
                 scene_identity = (kv.get("run_id", "") not in ("", "unset", "none")
                                   and bool(nds.RUN_ID_RE.fullmatch(kv["run_id"]))
                                   and (_parse_opt_int(kv.get("window_id")) or 0) > 0)
@@ -905,6 +914,14 @@ def parse_layer_log(
                 fc = _parse_opt_int(kv.get("frame_callbacks"))
                 qa = _parse_opt_int(kv.get("queue_accepted"))
                 gc = _parse_opt_int(kv.get("gpu_completed"))
+                if scene_denoms_ok is not None:
+                    _add_fail(report, "multiple_scene_summaries")
+                scene_denoms_ok = None not in (qa, gc, rv, rd, rm, ps, fc)
+                if scene_denoms_ok:
+                    if not (0 <= rd <= rv and 0 <= rm and rv + rm <= gc <= qa and 0 <= fc <= ps <= gc):
+                        _add_fail(report, "scene_count_conflict")
+                else:
+                    report.notes.append("Incomplete scene denominators.")
                 report.perf.queue_accepted = qa
                 report.perf.gpu_completed = gc
                 if rv is not None:
@@ -1022,6 +1039,19 @@ def parse_layer_log(
                 _add_fail(report, "wayland_failed")
             elif not is_host_stream and line == "[uml-vk] presenter=readback":
                 presenter_readback = True
+            elif not is_host_stream and (pc := nds.PRESENTER_COMMIT.fullmatch(line)):
+                surface, seq, digest = pc.groups()
+                if report.presenter_surface and surface != report.presenter_surface:
+                    _add_fail(report, "presenter_surface_changed")
+                if seq in target_commits:
+                    _add_fail(report, "presenter_duplicate_sequence")
+                report.presenter_surface = surface
+                target_commits[seq] = digest
+            elif not is_host_stream and (done := nds.PRESENTER_DONE.fullmatch(line)):
+                if done[1] != report.presenter_surface or done[2] not in target_commits:
+                    _add_fail(report, "presenter_callback_mismatch")
+                else:
+                    target_callbacks.add(done[2])
             elif not is_host_stream and line == "[uml-vk] presenter=mixed":
                 presenter_mixed = True
                 has_present_commit = True
@@ -1141,6 +1171,8 @@ def parse_layer_log(
         emb_rc = emb_l1.get("exit_code")
         if isinstance(emb_rc, int) and not isinstance(emb_rc, bool):
             report.exit_code_sources["embedded_json"] = emb_rc
+        elif emb_rc is not None:
+            _add_fail(report, "embedded_exit_malformed")
         if isinstance(emb_l1.get("exit_code_sources"), dict):
             for key, value in emb_l1["exit_code_sources"].items():
                 if type(value) is int and value:
@@ -1165,6 +1197,8 @@ def parse_layer_log(
             report.stages.queue_accept = "ok"
         if isinstance(raw_lines, list) and raw_lines:
             _scan_main_lines([str(x) for x in raw_lines], is_host_stream=False)
+            if emb_l1.get("device_kind") not in (None, "unknown", report.device_kind):
+                _add_fail(report, "device_kind_conflict")
             # Old archives retained probe lines but omitted individual submits.
             if type(emb_submits) is int:
                 report.submit_count = max(report.submit_count, emb_submits)
@@ -1420,6 +1454,16 @@ def parse_layer_log(
                 estimated_distinct = min(estimated_distinct, 1)
             report.distinct_frames = max(report.distinct_frames, estimated_distinct)
 
+    if presenter_readback and layer in ("L3", "L4", "L5"):
+        # The EGL swapchain is roleless. Count only the original Winit surface.
+        report.frames_verified = len(target_commits)
+        report.distinct_frames = len(set(target_commits.values()))
+        report.window_mapped = True if target_callbacks else None
+        report.perf.frame_callbacks = len(target_callbacks) or None
+        report.perf.submitted_frames = len(target_commits) or None
+        has_present_commit = bool(target_commits)
+        if not target_callbacks:
+            report.notes.append("Missing frame callback from the Winit target.")
     parse_host_metrics(host_metrics, report.perf)
     if report.perf.exit_cleanup_ok is False:
         _add_fail(report, "exit_cleanup_failed")
@@ -1439,10 +1483,11 @@ def parse_layer_log(
     if report.submit_count > 0 or report.last_ok or (scene_readback_verified or 0) > 0:
         if report.stages.queue_accept == "unverified":
             report.stages.queue_accept = "ok"
-    if host_timeline_stall or guest_timeline_stall:
+    if host_timeline_stall or guest_timeline_stall or "device_lost" in report.failure_reasons:
         report.stages.gpu_complete = "fail"
     elif (
         (probe_clear_ok and max_probe >= 1)
+        or bool(target_commits)
         or ((scene_readback_verified or 0) >= 1 and scene_readback_mismatch == 0)
         or (report.perf.readback_frames >= 1 and not report.timeline_stalls)
         or (report.perf.frames >= 1 and not report.timeline_stalls)
@@ -1462,7 +1507,8 @@ def parse_layer_log(
         report.stages.present_submit = "unverified"
     elif layer == "L2":
         l2_readback_ok = (
-            (report.perf.readback_verified_frames or 0) >= min_frames
+            scene_denoms_ok is True
+            and (report.perf.readback_verified_frames or 0) >= min_frames
             and (report.perf.readback_distinct_frames or 0) >= 2
             and (report.perf.queue_accepted or 0) >= min_frames
             and (report.perf.gpu_completed or 0) >= min_frames
@@ -1488,7 +1534,8 @@ def parse_layer_log(
         else:
             report.stages.actual_pixels = "unverified"
     else:
-        if display_changes and report.frames_verified >= 2 and report.distinct_frames >= 2 and (wayland_mixed or presenter_mixed or report.perf.frames >= 2):
+        target_ok = bool(target_callbacks) if presenter_readback else (wayland_mixed or report.perf.frames >= 2)
+        if display_changes and target_ok and report.frames_verified >= 2 and report.distinct_frames >= 2:
             report.stages.actual_pixels = "ok"
         elif wayland_flat and not wayland_mixed and report.frames_verified >= 2:
             report.stages.actual_pixels = "fail"
@@ -1643,6 +1690,7 @@ def parse_layer_log(
             and report.session_mode == "foot-only"
             and report.niri_present_mode in ("wayland_shm", "direct_present", "copy_readback")
             and frames_ok
+            and has_ipc_response
             and has_app_window
             and report.stages.input_response == "ok"
             and report.stages.exit_cleanup == "ok"
@@ -1668,6 +1716,8 @@ def parse_layer_log(
             and report.session_mode == "foot-only"
             and report.niri_present_mode in ("wayland_shm", "direct_present", "copy_readback")
             and frames_ok
+            and has_ipc_response
+            and has_app_window
             and l5_ok
             and report.stages.input_response == "ok"
             and report.stages.exit_cleanup == "ok"

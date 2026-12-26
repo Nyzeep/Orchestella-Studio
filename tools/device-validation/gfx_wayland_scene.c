@@ -299,6 +299,7 @@ typedef struct XdgWindowState {
     bool     output_entered;
 
     bool     frame_cb_pending;
+    int      frame_cb_seq;
     uint64_t frame_cb_submit_ns;
     int      frame_callbacks;
     uint64_t *disp_cb_us;
@@ -387,11 +388,14 @@ static void wl_frame_callback_done(void *data, struct wl_proxy *cb, uint32_t cb_
     uint64_t done_ns = now_ns();
     if (w->frame_cb_pending && done_ns >= w->frame_cb_submit_ns) {
         uint64_t delta_us = (done_ns - w->frame_cb_submit_ns) / 1000ull;
+        printf("[gfx-scene] callback seq=%d window_id=%u elapsed_us=%" PRIu64 "\n",
+               w->frame_cb_seq, w->window_id, delta_us);
         if (w->disp_cb_us && w->disp_cb_n < w->disp_cb_cap) {
             w->disp_cb_us[w->disp_cb_n++] = delta_us;
         }
     }
     w->frame_callbacks++;
+    w->frame_cb_seq = 0;
     w->frame_cb_pending = false;
     if (w->frame_cb == cb) {
         w->frame_cb = NULL;
@@ -419,7 +423,7 @@ static bool xdg_window_pump_events(XdgWindowState *w, int timeout_ms) {
     return true;
 }
 
-static void xdg_window_request_frame_callback(XdgWindowState *w) {
+static void xdg_window_request_frame_callback(XdgWindowState *w, int seq) {
     if (!w || !w->wl_surface || w->frame_cb_pending) return;
     static void (*cb_listener[])(void) = {(void (*)(void))wl_frame_callback_done};
     struct wl_proxy *cb = w->api.construct(w->wl_surface, WL_SURFACE_FRAME_OP, w->api.callback_if, NULL);
@@ -429,6 +433,7 @@ static void xdg_window_request_frame_callback(XdgWindowState *w) {
         return;
     }
     w->frame_cb = cb;
+    w->frame_cb_seq = seq;
     w->frame_cb_pending = true;
     w->frame_cb_submit_ns = now_ns();
 }
@@ -822,6 +827,9 @@ static int run_single_window(int target_frames, int width, int height,
     CHECK(width >= 128 && height >= 72 && width <= 4096 && height <= 4096, "dimensions");
     char run_id[64], app_id[64], title[128];
     sanitize_token(run_id_raw, run_id, sizeof(run_id), "unset");
+    CHECK(run_id_raw && !strcmp(run_id_raw, run_id) && strcmp(run_id, "unset") &&
+          strcmp(run_id, "none"), "run_id");
+    CHECK(setenv("ORCHESTELLA_VK_SCENE_TRACE", "1", 1) == 0, "scene_trace");
     sanitize_token(app_id_raw, app_id, sizeof(app_id), "orchestella-gfx-scene");
     snprintf(title, sizeof(title), "Orchestella L2 Scene (%s)", run_id);
 
@@ -985,8 +993,9 @@ static int run_single_window(int target_frames, int width, int height,
     CHECK(qp_samples && acq_samples && gpu_samples, "oom");
     int qp_n = 0, acq_n = 0, gpu_n = 0;
 
-    printf("[gfx-scene] mode=single start run_id=%s role=xdg_toplevel window_id=%u width=%d height=%d target_frames=%d\n",
-           run_id, win.window_id, win.width, win.height, target_frames);
+    printf("[gfx-scene] mode=single start run_id=%s role=xdg_toplevel window_id=%u width=%d height=%d "
+           "target_frames=%d format=%u buffers=%u\n", run_id, win.window_id, win.width, win.height,
+           target_frames, (unsigned)VK_FORMAT_B8G8R8A8_UNORM, bufs.image_count);
 
     int queue_accepted = 0;
     int gpu_completed = 0;
@@ -1001,7 +1010,7 @@ static int run_single_window(int target_frames, int width, int height,
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
 
     for (int f = 1; f <= target_frames; ++f) {
-        (void)xdg_window_pump_events(&win, 0);
+        CHECK(xdg_window_pump_events(&win, 0), "wayland_dispatch");
         if (win.close_requested) break;
         if (win.resize_pending) {
             single_vk_create_buffers(device, queue, surface, &mp, &fns, win.width, win.height, &bufs);
@@ -1105,7 +1114,7 @@ static int run_single_window(int target_frames, int width, int height,
         }
 
         /* Attach wl_surface.frame callback before QueuePresent triggers wl_surface.commit. */
-        xdg_window_request_frame_callback(&win);
+        xdg_window_request_frame_callback(&win, f);
 
         uint64_t qp_t0 = now_ns();
         VkPresentInfoKHR present = {
@@ -1129,22 +1138,22 @@ static int run_single_window(int target_frames, int width, int height,
         }
 
         int pump_ms = (win.frame_cb_pending && (f <= 5 || (f % 20) == 0 || f == target_frames)) ? 35 : 0;
-        (void)xdg_window_pump_events(&win, pump_ms);
+        CHECK(xdg_window_pump_events(&win, pump_ms), "wayland_dispatch");
 
+        printf("[gfx-scene] frame_trace seq=%d img=%u generation=%d input_hash=%016" PRIx64
+               " readback_hash=%016" PRIx64 " match=%d accepted=1 completed=1 present_vr=%d "
+               "acq_us=%" PRIu64 " gpu_us=%" PRIu64 " qp_us=%" PRIu64 "\n",
+               f, idx, resizes, input_hash, rb_hash, rb_match ? 1 : 0, (int)pvr, acq_us, gpu_us, qp_us);
         if (f == 1 || f == 2 || f == 10 || (f % 50) == 0 || f == target_frames) {
-            printf("[gfx-scene] frame_trace seq=%d input_hash=%016" PRIx64 " readback_hash=%016" PRIx64
-                   " match=%d acq_us=%" PRIu64 " gpu_us=%" PRIu64 " qp_us=%" PRIu64 " cb=%d\n",
-                   f, input_hash, rb_hash, rb_match ? 1 : 0, acq_us, gpu_us, qp_us, win.frame_callbacks);
             printf("[gfx-scene] mode=single frame=%d distinct=%d\n", f, readback_distinct);
         }
     }
 
     /* Drain any final compositor frame callbacks / output-enter events. */
     for (int i = 0; i < 4 && win.frame_cb_pending; ++i) {
-        if (!xdg_window_pump_events(&win, 20)) break;
+        CHECK(xdg_window_pump_events(&win, 20), "wayland_drain");
     }
     int64_t elapsed = now_ms() - t0;
-    bool visible = win.mapped && (win.output_entered || win.frame_callbacks > 0);
 
     uint64_t qp_p50 = 0u, qp_p95 = 0u, qp_max = 0u;
     uint64_t acq_p95 = 0u, gpu_p95 = 0u;
@@ -1177,12 +1186,13 @@ static int run_single_window(int target_frames, int width, int height,
     dlclose(lib);
 
     const char *exit_state = (readback_mismatch > 0) ? "readback_mismatch"
-                             : (win.close_requested ? "closed" : "ok");
+                             : win.close_requested ? "closed"
+                             : present_submitted != target_frames ? "incomplete" : "ok";
     printf("[gfx-scene] window run_id=%s role=xdg_toplevel window_id=%u app_id=%s "
-           "width=%d height=%d acked=%d mapped=%d output_entered=%d visible=%d resizes=%d closed=%d\n",
+           "width=%d height=%d acked=%d mapped=%d output_entered=%d visible=null resizes=%d closed=%d\n",
            run_id, win.window_id, app_id, win.width, win.height,
            win.acked_count > 0 ? 1 : 0, win.mapped ? 1 : 0,
-           win.output_entered ? 1 : 0, visible ? 1 : 0, resizes,
+           win.output_entered ? 1 : 0, resizes,
            win.close_requested ? 1 : 0);
     printf("[gfx-scene] denoms queue_accepted=%d gpu_completed=%d readback_verified=%d "
            "readback_distinct=%d readback_mismatch=%d present_submitted=%d "
@@ -1199,7 +1209,7 @@ static int run_single_window(int target_frames, int width, int height,
            "pattern=moving_bars elapsed_ms=%" PRId64 " exit=%s\n",
            readback_verified, readback_distinct, win.width, win.height, elapsed, exit_state);
 
-    bool ok = (readback_mismatch == 0 && win.acked_count > 0 && win.mapped && readback_verified > 0);
+    bool ok = (!strcmp(exit_state, "ok") && win.acked_count > 0 && win.mapped && readback_verified == target_frames);
     if (ok) {
         printf("GFX_SINGLE_OK %d\n", readback_verified);
     }

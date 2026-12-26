@@ -14,7 +14,7 @@ fi
 mkdir -p "$(dirname "$out")"
 "$compiler" -std=c11 -O2 -pipe -Wall -Wextra -Werror \
     -fPIC -shared -s -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
-    -Wl,-z,now,-z,relro,-z,noexecstack,-Bsymbolic-functions \
+    -Wl,-z,now,-z,relro,-z,noexecstack,-z,max-page-size=16384,-Bsymbolic-functions \
     -idirafter "$headers" tools/device-validation/niri_shm_present.c -ldl -lpthread -o "$out"
 if [[ "${1:-}" == --test ]]; then
     export NIRI_SHM_TEST_LIBRARY="$PWD/$out"

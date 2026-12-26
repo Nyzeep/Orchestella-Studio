@@ -145,6 +145,7 @@ struct IcdDevice {
     bool             async_present_enabled;
     bool             trace_wayland;
     bool             perf_trace;
+    bool             scene_trace;
     atomic_bool      descriptor_failed;
     atomic_uint      traced_submits;
     atomic_ullong    submit_epoch;
@@ -1759,6 +1760,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             const char *perf_env = getenv("ORCHESTELLA_VK_PERF_TRACE");
             dev->trace_wayland = trace && !strcmp(trace, "1");
             dev->perf_trace = perf_env && !strcmp(perf_env, "1");
+            const char *scene = getenv("ORCHESTELLA_VK_SCENE_TRACE");
+            dev->scene_trace = dev->trace_wayland && scene && !strcmp(scene, "1");
             atomic_init(&dev->traced_submits, 0u);
             atomic_init(&dev->submit_epoch, 1u);
             atomic_init(&dev->perf_rpc_count, 0u);
