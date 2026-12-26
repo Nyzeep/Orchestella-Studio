@@ -23,6 +23,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 interface WorkspaceHostPort {
     fun listInstances(): List<HostInstanceRecord>
+    // Listing can omit unreadable metadata. Absence alone is not proof of deletion.
+    fun confirmedMissing(instanceId: String): Boolean = false
     fun readTelemetry(): TelemetrySnapshot
     fun readTelemetry(activeInstanceId: String?): TelemetrySnapshot = readTelemetry()
     fun readCapabilities(): HostCapabilities
@@ -396,6 +398,7 @@ class FlutterWorkspaceController(
             return deduplicatedResult(request.requestId)
         }
 
+        val previousSelection = settingsManager.lastActiveInstanceId
         pendingCommand = PendingCommandInfo(
             requestId = request.requestId,
             instanceId = record.id,
@@ -420,7 +423,7 @@ class FlutterWorkspaceController(
                 pendingCommand = null
             }
             lastError = null
-            settingsManager.lastActiveInstanceId = record.id
+            settingsManager.replaceLastActiveInstanceIfUnchanged(previousSelection, record.id)
             val snap = buildAndPublishSnapshot()
             // Accepted start stays ACCEPTED (preparing), NEVER optimistically RUNNING.
             CommandResult(
@@ -760,7 +763,11 @@ class FlutterWorkspaceController(
         if (record.status != InstanceStatus.RUNNING && record.status != InstanceStatus.DISCONNECTED) {
             return rejectedResult(request.requestId, "INSTANCE_NOT_RUNNING", "仅运行中或会话断开的实例支持重启")
         }
+        val previousSelection = settingsManager.lastActiveInstanceId
         val outcome = hostPort.requestRestartInstance(record.id)
+        if (outcome.accepted || outcome.completed) {
+            settingsManager.replaceLastActiveInstanceIfUnchanged(previousSelection, record.id)
+        }
         return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "RESTART_FAILED")
     }
 
@@ -817,9 +824,7 @@ class FlutterWorkspaceController(
             )
         }
         val outcome = hostPort.deleteInstance(record.id)
-        if (outcome.completed && settingsManager.lastActiveInstanceId == record.id) {
-            settingsManager.lastActiveInstanceId = null
-        }
+        if (outcome.completed) settingsManager.replaceLastActiveInstanceIfUnchanged(record.id, null)
         return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = true, defaultError = "DELETE_FAILED")
     }
 
@@ -1038,9 +1043,10 @@ class FlutterWorkspaceController(
             )
         }
 
+        val previousSelection = settingsManager.lastActiveInstanceId
         val result = hostPort.createInstance(request)
         if (result.status == CommandStatus.COMPLETED && !result.createdInstanceId.isNullOrBlank()) {
-            settingsManager.lastActiveInstanceId = result.createdInstanceId
+            settingsManager.replaceLastActiveInstanceIfUnchanged(previousSelection, result.createdInstanceId)
             buildAndPublishSnapshot()
         }
         return result
@@ -1114,7 +1120,7 @@ class FlutterWorkspaceController(
     }
 
     override fun getGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData =
-        hostPort.readGuestFeatures(instanceId ?: settingsManager.lastActiveInstanceId)
+        hostPort.readGuestFeatures(readTarget(instanceId)?.id)
 
     override fun dockerEngine(
         instanceId: String,
@@ -1129,20 +1135,34 @@ class FlutterWorkspaceController(
         hostPort.readAppAboutInfo()
 
     override fun readLogs(kind: String, instanceId: String?): LogSnapshotData {
-        val safeKind = if (kind == "app") "app" else "guest"
-        return hostPort.readLogs(safeKind, instanceId ?: settingsManager.lastActiveInstanceId)
+        if (kind == "app") return hostPort.readLogs("app", null)
+        val target = readTarget(instanceId)
+            ?: return LogSnapshotData("guest", "实例不可用，请重新选择", "", emptyList(), 0L)
+        return hostPort.readLogs("guest", target.id)
     }
 
-    override fun clearLogs(kind: String, instanceId: String?): CommandResult {
-        val safeKind = if (kind == "app") "app" else "guest"
-        val outcome = hostPort.clearLogs(safeKind, instanceId ?: settingsManager.lastActiveInstanceId)
-        return mapMutationOutcome("logs:clear:$safeKind", outcome, refreshOnSuccess = false, defaultError = "LOG_CLEAR_FAILED")
-    }
+    override fun clearLogs(kind: String, instanceId: String?): CommandResult =
+        logAction("clear", kind, instanceId, "LOG_CLEAR_FAILED", hostPort::clearLogs)
 
-    override fun exportLogs(kind: String, instanceId: String?): CommandResult {
-        val safeKind = if (kind == "app") "app" else "guest"
-        val outcome = hostPort.exportLogs(safeKind, instanceId ?: settingsManager.lastActiveInstanceId)
-        return mapMutationOutcome("logs:export:$safeKind", outcome, refreshOnSuccess = false, defaultError = "LOG_EXPORT_FAILED")
+    override fun exportLogs(kind: String, instanceId: String?): CommandResult =
+        logAction("export", kind, instanceId, "LOG_EXPORT_FAILED", hostPort::exportLogs)
+
+    private fun logAction(
+        action: String,
+        kind: String,
+        instanceId: String?,
+        defaultError: String,
+        perform: (String, String?) -> HostActionOutcome,
+    ): CommandResult {
+        val request = "logs:$action:$kind"
+        // Only a pinned, still registered guest may be cleared or shared.
+        val target = when (kind) {
+            "app" -> null
+            "guest" -> instanceId?.let(::findRecord)?.id
+                ?: return rejectedResult(request, "INSTANCE_NOT_FOUND", "实例不可用，请重新选择")
+            else -> return rejectedResult(request, "INVALID_LOG_KIND", "请选择日志来源")
+        }
+        return mapMutationOutcome(request, perform(kind, target), refreshOnSuccess = false, defaultError)
     }
 
     override fun getServerPowerStatus(): ServerPowerStatusData =
@@ -1194,12 +1214,29 @@ class FlutterWorkspaceController(
         }
     }
 
+    private fun readTarget(instanceId: String?): HostInstanceRecord? {
+        if (instanceId != null) return findRecord(instanceId)
+        return activeRecord(hostPort.listInstances())
+    }
+
+    private fun activeRecord(records: List<HostInstanceRecord>): HostInstanceRecord? {
+        val savedId = settingsManager.lastActiveInstanceId
+        if (savedId != null) {
+            records.firstOrNull { it.id == savedId }?.let { return it }
+            if (hostPort.confirmedMissing(savedId)) {
+                settingsManager.replaceLastActiveInstanceIfUnchanged(savedId, null)
+            }
+            val latest = settingsManager.lastActiveInstanceId
+            if (latest != savedId) records.firstOrNull { it.id == latest }?.let { return it }
+        }
+        // A display fallback is not a user selection.
+        return records.firstOrNull { it.status == InstanceStatus.RUNNING && it.liveSessionAlive }
+            ?: records.firstOrNull()
+    }
+
     fun buildAndPublishSnapshot(): WorkspaceSnapshot = synchronized(snapshotLock) {
         val records = hostPort.listInstances()
-        val savedId = settingsManager.lastActiveInstanceId
-        val active = records.firstOrNull { it.id == savedId }
-            ?: records.firstOrNull { it.status == InstanceStatus.RUNNING && it.liveSessionAlive }
-            ?: records.firstOrNull()
+        val active = activeRecord(records)
         val telemetry = hostPort.readTelemetry(active?.id)
         val capabilities = hostPort.readCapabilities()
         val theme = buildThemeTokens(capabilities)

@@ -148,9 +148,13 @@ internal class AndroidLaunchBindings(
         return assessment.performanceBadge()
     }
 
-    fun coordinator(launchFeedback: InstanceLaunchCoordinator.LaunchUi): InstanceLaunchCoordinator = InstanceLaunchCoordinator(
+    @JvmOverloads
+    fun coordinator(
+        launchFeedback: InstanceLaunchCoordinator.LaunchUi,
+        rememberSelection: Boolean = true,
+    ): InstanceLaunchCoordinator = InstanceLaunchCoordinator(
         store = instanceStore,
-        settings = launchSettings,
+        settings = launchSettings(rememberSelection),
         foreground = launchForeground,
         ui = launchFeedback,
         copy = launchCopy,
@@ -230,9 +234,11 @@ internal class AndroidLaunchBindings(
         umlAtomicFallbackEnabled = BooleanSupplier(::explicitUmlPayloadAvailable),
     )
 
-    private val launchSettings = object : InstanceLaunchCoordinator.CompanionSettings {
+    internal fun launchSettings(rememberSelection: Boolean) = object : InstanceLaunchCoordinator.CompanionSettings {
         override fun setLastActiveInstanceId(instanceId: String) {
-            settingsManager.lastActiveInstanceId = instanceId
+            // Flutter remembers the accepted request. A delayed launch worker
+            // must not undo a newer explicit switch while boot was in flight.
+            if (rememberSelection) settingsManager.lastActiveInstanceId = instanceId
         }
         override fun batteryPolicy(): BatteryPolicy = settingsManager.batteryPolicy
         override fun isAcceleratorLaneEnabled(): Boolean = settingsManager.isAcceleratorLaneEnabled()

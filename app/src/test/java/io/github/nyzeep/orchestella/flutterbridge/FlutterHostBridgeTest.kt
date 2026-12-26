@@ -4,8 +4,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Bundle
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import io.github.nyzeep.orchestella.AndroidLaunchBindings
 import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
@@ -173,10 +175,27 @@ class FlutterHostBridgeTest {
         val startedInstances = mutableListOf<String>()
         val legacyRoutes = mutableListOf<String>()
         val telemetryInstanceIds = mutableListOf<String?>()
+        val logTargets = mutableListOf<Pair<String, String?>>()
         var deferStartStatusTransition = false
         var asyncStop = false
 
+        override fun readLogs(kind: String, instanceId: String?): LogSnapshotData {
+            logTargets.add("read:$kind" to instanceId)
+            return super.readLogs(kind, instanceId)
+        }
+
+        override fun clearLogs(kind: String, instanceId: String?): HostActionOutcome {
+            logTargets.add("clear:$kind" to instanceId)
+            return super.clearLogs(kind, instanceId)
+        }
+
+        override fun exportLogs(kind: String, instanceId: String?): HostActionOutcome {
+            logTargets.add("export:$kind" to instanceId)
+            return super.exportLogs(kind, instanceId)
+        }
+
         override fun listInstances(): List<HostInstanceRecord> = records.toList()
+        override fun confirmedMissing(instanceId: String) = records.none { it.id == instanceId }
         override fun readTelemetry(): TelemetrySnapshot = telemetry
         override fun readTelemetry(activeInstanceId: String?): TelemetrySnapshot {
             telemetryInstanceIds.add(activeInstanceId)
@@ -442,6 +461,118 @@ class FlutterHostBridgeTest {
         )
         assertEquals(CommandStatus.REJECTED, term.status)
         assertEquals("INSTANCE_NOT_RUNNING", term.errorCode)
+    }
+
+    @Test
+    fun staleTaskCannotReplacePersistentSelection() {
+        val activity = Robolectric.buildActivity(OrchestellaFlutterActivity::class.java).get()
+        val settings = SettingsManager(activity)
+        settings.lastActiveInstanceId = "inst-debian"
+        val task = Bundle().apply { putString("flutter_active_instance_id", "deleted-clone") }
+        activity.restoreHostState(task)
+        assertEquals("inst-debian", settings.lastActiveInstanceId)
+        settings.lastActiveInstanceId = null
+        activity.restoreHostState(task)
+        assertNull(settings.lastActiveInstanceId)
+    }
+
+    @Test
+    fun recreatedWorkspaceUsesRegisteredSelectionAndPreservesUnreadableMetadata() {
+        val activity = Robolectric.buildActivity(OrchestellaFlutterActivity::class.java).get()
+        val root = activity.filesDir.toPath()
+        val directory = root.resolve("instances")
+        val store = InstanceLifecycle.FileStore(directory)
+        val lifecycle = InstanceLifecycle.Controller(store, Clock.systemUTC())
+        fun create(name: String) = lifecycle.create(
+            InstanceLifecycle.DistroReference("debian", "13"), root.resolve("$name.raw"),
+        ).id()
+        val first = create("first")
+        val second = create("second")
+        val settings = SettingsManager(activity)
+        settings.lastActiveInstanceId = second
+        val task = Bundle().apply { putString("flutter_active_instance_id", first) }
+        activity.restoreHostState(task)
+        val port = AndroidWorkspaceHostPort(activity, store, { error("no start") }, { _, _ -> error("no stop") })
+        val api = FlutterWorkspaceController(port, settings, ThemeStore(activity))
+        assertEquals(second, api.getWorkspaceSnapshot().activeInstanceId)
+        assertEquals(second, api.getGuestFeatures(null).instanceId)
+
+        val worker = AndroidLaunchBindings(activity, store, settings) { null }.launchSettings(false)
+        worker.setLastActiveInstanceId(first)
+        assertEquals(second, settings.lastActiveInstanceId)
+        val unreadable = directory.resolve("$second.properties")
+        Files.write(unreadable, byteArrayOf(0))
+        assertEquals(first, api.refreshWorkspace().activeInstanceId)
+        assertEquals(second, settings.lastActiveInstanceId)
+        Files.delete(unreadable)
+        assertEquals(first, api.refreshWorkspace().activeInstanceId)
+        assertNull(SettingsManager(activity).lastActiveInstanceId)
+        assertNull(api.getGuestFeatures(second).instanceId)
+        assertEquals("INSTANCE_NOT_FOUND", api.exportLogs("guest", null).errorCode)
+        assertEquals("INSTANCE_NOT_FOUND", api.clearLogs("guest", null).errorCode)
+        assertEquals(CommandStatus.COMPLETED, api.selectActiveInstance(first).status)
+        assertEquals(first, SettingsManager(activity).lastActiveInstanceId)
+    }
+
+    @Test
+    fun staleReconciliationDoesNotClearConcurrentExplicitSelection() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        settings.lastActiveInstanceId = "gone"
+        val port = object : WorkspaceHostPort by FakeHostPort() {
+            override fun confirmedMissing(instanceId: String): Boolean {
+                settings.lastActiveInstanceId = "inst-debian"
+                return true
+            }
+        }
+        val controller = FlutterWorkspaceController(port, settings, ThemeStore(InMemorySharedPreferences()))
+        assertEquals("inst-debian", controller.refreshWorkspace().activeInstanceId)
+        assertEquals("inst-debian", settings.lastActiveInstanceId)
+    }
+
+    @Test
+    fun staleSelectionUsesSameLiveTargetForHomeFeaturesAndGuestLogReads() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        settings.lastActiveInstanceId = "deleted-clone"
+        val port = FakeHostPort()
+        port.records.reverse()
+        val controller = FlutterWorkspaceController(port, settings, ThemeStore(InMemorySharedPreferences()))
+        assertEquals("inst-ubuntu", controller.getWorkspaceSnapshot().activeInstanceId)
+        assertEquals("inst-ubuntu", controller.getGuestFeatures(null).instanceId)
+        controller.readLogs("guest", null)
+        assertEquals(listOf("read:guest" to "inst-ubuntu"), port.logTargets)
+        assertNull(settings.lastActiveInstanceId)
+    }
+
+    @Test
+    fun removedGuestCannotRedirectLogActionsOrLeakOrphanLogs() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        val port = FakeHostPort()
+        val controller = FlutterWorkspaceController(port, settings, ThemeStore(InMemorySharedPreferences()))
+        controller.selectActiveInstance("inst-debian")
+        port.records.removeAll { it.id == "inst-debian" }
+        controller.selectActiveInstance("inst-ubuntu")
+        assertTrue(controller.readLogs("guest", "inst-debian").entries.isEmpty())
+        assertEquals("INSTANCE_NOT_FOUND", controller.clearLogs("guest", "inst-debian").errorCode)
+        assertEquals("INSTANCE_NOT_FOUND", controller.exportLogs("guest", "inst-debian").errorCode)
+        controller.readLogs("app", "inst-debian")
+        assertEquals(listOf("read:app" to null), port.logTargets)
+        assertEquals("inst-ubuntu", settings.lastActiveInstanceId)
+    }
+
+    @Test
+    fun noGuestsAllowsAppLogsButDoesNotSupplyAnImplicitGuest() {
+        val settings = SettingsManager(InMemorySharedPreferences())
+        settings.lastActiveInstanceId = "deleted-clone"
+        val port = FakeHostPort().apply { records.clear() }
+        val controller = FlutterWorkspaceController(port, settings, ThemeStore(InMemorySharedPreferences()))
+        assertNull(controller.getWorkspaceSnapshot().activeInstanceId)
+        assertNull(settings.lastActiveInstanceId)
+        assertNull(controller.getGuestFeatures(null).instanceId)
+        assertTrue(controller.readLogs("guest", null).rawText.isEmpty())
+        assertEquals("INSTANCE_NOT_FOUND", controller.clearLogs("guest", null).errorCode)
+        assertEquals("INVALID_LOG_KIND", controller.exportLogs("unknown", null).errorCode)
+        assertEquals(CommandStatus.COMPLETED, controller.exportLogs("app", "deleted-clone").status)
+        assertEquals(listOf("export:app" to null), port.logTargets)
     }
 
     @Test

@@ -36,6 +36,7 @@ object WorkstationRoute {
         val entry = pending ?: return null
         if (intent?.getStringExtra(EXTRA) != entry.ticket) return null
         pending = null
+        if (FlutterShellConfig.fromHistory(intent)) return null
         return listOf(entry.page, entry.id)
     }
 

@@ -176,6 +176,22 @@ public final class SettingsManagerTest {
     }
 
     @Test
+    public void clearingSelectionDoesNotReimportLegacyGuestOrTouchOtherPreferences() {
+        FakeSharedPreferences legacy = new FakeSharedPreferences();
+        legacy.edit().putString(SettingsManager.KEY_LAST_ACTIVE_INSTANCE_ID, "previous").apply();
+        FakeSharedPreferences current = new FakeSharedPreferences();
+        current.edit().putString(SettingsManager.KEY_LAST_ACTIVE_INSTANCE_ID, "deleted")
+                .putBoolean(SettingsManager.KEY_BOOT_AUTO_START, true).apply();
+        SettingsManager.migrateFromLegacy(legacy, current);
+        SettingsManager manager = new SettingsManager(current);
+        manager.setLastActiveInstanceId(null);
+        SettingsManager.migrateFromLegacy(legacy, current);
+        assertNull(new SettingsManager(current).getLastActiveInstanceId());
+        assertTrue(manager.isBootAutoStartEnabled());
+        assertEquals("previous", legacy.getString(SettingsManager.KEY_LAST_ACTIVE_INSTANCE_ID, null));
+    }
+
+    @Test
     public void onboardingCompletedDefaultsToFalseAndPersists() {
         assertFalse("onboarding must default to false on clean install", settings.isOnboardingCompleted());
 

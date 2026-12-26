@@ -186,6 +186,14 @@ class AndroidWorkspaceHostPort(
             ?.let { "$it。实例与原盘已保留，可导出冷备份并在兼容设备上恢复。" }
     }
 
+    override fun confirmedMissing(instanceId: String): Boolean = synchronized(instanceStore.stateMonitor()) {
+        // A failed list or corrupt record must not erase a valid user choice.
+        // Only check the app-private store and never resolve an arbitrary path.
+        val directory = appContext.filesDir.toPath().resolve("instances")
+        if (runCatching { UUID.fromString(instanceId) }.isFailure) return@synchronized true
+        Files.isDirectory(directory) && Files.notExists(directory.resolve("$instanceId.properties"))
+    }
+
     override fun listInstances(): List<HostInstanceRecord> {
         val instances = try {
             instanceStore.list()
@@ -1115,8 +1123,7 @@ class AndroidWorkspaceHostPort(
     override fun readGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData {
         // An explicit selection must never silently resolve to another guest.
         val target = try {
-            if (instanceId == null) instanceStore.list().firstOrNull()
-            else instanceStore.load(instanceId).takeIf { it.id() == instanceId }
+            instanceId?.let { id -> instanceStore.load(id).takeIf { it.id() == id } }
         } catch (_: Exception) {
             null
         }
