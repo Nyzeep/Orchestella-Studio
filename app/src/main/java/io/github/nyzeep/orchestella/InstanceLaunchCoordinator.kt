@@ -301,7 +301,8 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
                 FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION,
             ).apply {
-                if (OfficialUbuntuCatalog.isUbuntu2604(instance.distro().id(), instance.distro().version())) {
+                if (instance.distro().id() == "void" ||
+                    OfficialUbuntuCatalog.isUbuntu2604(instance.distro().id(), instance.distro().version())) {
                     clear()
                 }
                 if (explicitUmlLaunchAllowed.asBoolean && standaloneUmlLaunch != null) {
@@ -369,10 +370,9 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 }
                 resolvedUmlRuntimeProfile = runtimeProfile
             }
-            if (OfficialUbuntuCatalog.isUbuntu2604(instance.distro().id(), instance.distro().version())) {
-                DistroResourceRequirements.requireBootRam(
-                    OfficialUbuntuCatalog.ubuntu2604CloudImg().sizeBytes(), instance.hardwareConfig().ramMegabytes(),
-                )
+            val isolated = UmlDistroCapabilityCatalog.isolatedSeed(instance.distro().id(), instance.distro().version())
+            if (isolated != null) {
+                DistroResourceRequirements.requireBootRam(isolated.sizeBytes(), instance.hardwareConfig().ramMegabytes())
             } else if (preflight.resolvedStrategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 && DistroCatalogRegistry.getInstance().get(instance.distro().id()) == null
             ) {
@@ -761,7 +761,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                     val volumeFormatCompatible = UmlDiskWriteProbe.isVolumeFormatCompatibleForQemuFallback(
                         instance.rootVolume(),
                         instance.executionIdentity().volumeFormat(),
-                        !OfficialUbuntuCatalog.isUbuntu2604(
+                        instance.distro().id() != "void" && !OfficialUbuntuCatalog.isUbuntu2604(
                             instance.distro().id(), instance.distro().version(),
                         ) && qemuFallbackDistroSupport.supportsDistro(instance.distro().id()),
                     )

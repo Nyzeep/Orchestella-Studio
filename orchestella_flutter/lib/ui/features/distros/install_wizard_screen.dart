@@ -15,6 +15,8 @@ import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../settings/compat_explanation_screen.dart' show HostPreflight;
 
+import 'distro_collections.dart' show distroTitle;
+
 const _channel = MethodChannel('orchestella/install/v1');
 
 /// Only the host advances a step, approves a configuration or starts a job.
@@ -234,7 +236,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       _confirm(
         'archive',
         '选用本地镜像并部署？',
-        _yes('umlCandidateLocalImportOnly')
+        _text('umlCandidateArchiveName').isNotEmpty
             ? '${_summary()}\n\n请选择 ${_text('umlCandidateArchiveName')}。'
                   '将核验文件大小和完整 SHA-256（前缀 ${_text('umlCandidateShaPrefix')}）。'
             : '${_summary()}\n\n选择文件后立即核验大小与 SHA-256。仅匹配发行版目录的镜像才能部署。',
@@ -246,6 +248,10 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
         '创建 ${_text('name')}？',
         _yes('umlCandidateLocalImportOnly')
             ? '${_summary()}\n\n将重新校验本版本的本地镜像。校验失败时请重新导入。'
+            : _text('umlCandidateArchiveName').isNotEmpty
+            ? '${_summary()}\n\n${_yes('umlCandidateCacheReady') ? '重新校验本版本缓存' : '从官方 HTTPS 源下载'}'
+                  ' ${_text('umlCandidateArchiveName')}。将核对大小和完整 SHA-256'
+                  '（前缀 ${_text('umlCandidateShaPrefix')}）。'
             : '${_summary()}\n\n优先使用通过校验的本地镜像。缺少镜像时会联网下载。',
         '确认部署',
       );
@@ -637,7 +643,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
   ]);
 
   List<Widget> _distributions() => [
-    _section(Icons.layers_outlined, '${_text('name')} ${_text('version')}', [
+    _section(Icons.layers_outlined, distroTitle(_text('name'), _text('version')), [
       _note(_text('description')),
       Wrap(
         spacing: 6,
@@ -693,6 +699,8 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
                     ' 仅限隔离 QA 本地导入'
                     '${_text('umlCandidateArchiveFormat').isEmpty ? '' : '（${_text('umlCandidateArchiveFormat')}）'}，'
                     '无公开下载资源。'
+              : _text('umlCandidateArchiveName').isNotEmpty
+              ? '仅限 UML 完整档。可下载官方镜像，也可导入同一份 ${_text('umlCandidateArchiveFormat')} 归档。'
               : 'UML 测试镜像 $candidate 仅供隔离验证。切换引擎会改变所用镜像。',
         ),
       if (_text('strategyNotice').isNotEmpty) _note(_text('strategyNotice')),
@@ -901,7 +909,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       if (_yes('editor')) 'code-server',
     ];
     return [
-      '${_text('name')} ${_text('version')}',
+      distroTitle(_text('name'), _text('version')),
       if (_data['engine'] != null) _text('engine'),
       "${_text('cpu')} vCPU · ${_text('ram')} MiB RAM",
       "稀疏磁盘 ${_text('diskGb')} GiB",

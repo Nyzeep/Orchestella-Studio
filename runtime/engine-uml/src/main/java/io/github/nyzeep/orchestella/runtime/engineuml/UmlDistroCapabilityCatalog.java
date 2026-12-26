@@ -7,6 +7,7 @@ import io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
@@ -126,6 +127,9 @@ public final class UmlDistroCapabilityCatalog {
     }
 
     private static final Map<String, PackageManagerSpec> PACKAGE_MANAGER_SPECS = Map.of(
+            "void",
+            new PackageManagerSpec("void-xbps", "xbps-install", "Void XBPS (musl)",
+                    OfficialVoidCatalog.CONFIG, OfficialVoidCatalog.REPOSITORY, true),
             "alpine",
             new PackageManagerSpec(
                     "alpine-apk",
@@ -189,7 +193,7 @@ public final class UmlDistroCapabilityCatalog {
                     "apt-get",
                     "Ubuntu 26.04.1 APT (Deb822)",
                     "/etc/apt/sources.list.d/ubuntu.sources",
-                    "http://archive.ubuntu.com/ubuntu/",
+                    "https://archive.ubuntu.com/ubuntu/",
                     true);
 
     public static PackageManagerSpec packageManagerSpecFor(String distroId) {
@@ -472,7 +476,7 @@ public final class UmlDistroCapabilityCatalog {
             DistroProfileStatus.QA_CANDIDATE,
             4096,
             List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE),
-            "Ubuntu 26.04.1 LTS (resolute) upstream cloudimg .tar.xz with native systemd /sbin/init and Deb822 Signed-By APT is an isolated 4 KB full-profile QA candidate requiring local QA import (no redistributable release asset).");
+            "Ubuntu 26.04.1 LTS (resolute) upstream cloudimg .tar.xz with native systemd /sbin/init and Deb822 Signed-By APT is an isolated 4 KB full-profile QA candidate using the signed Canonical release-20261212 digest.");
 
     private static final DistroRuntimeSpec UBUNTU_2604_RUNTIME_SPEC = new DistroRuntimeSpec(
             UmlDistroRuntimeProfile.ArchiveFormat.TAR_XZ,
@@ -482,7 +486,23 @@ public final class UmlDistroCapabilityCatalog {
             1024,
             UmlInstanceRootfsProvisioner.DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS);
 
+    private static final DistroGateVerdict VOID_FULL = manifestVerdict(
+            OfficialVoidCatalog.musl(), KernelProfile.FULL_SMP_ARM64, DistroProfileStatus.QA_CANDIDATE,
+            4096, List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE),
+            "Void Linux musl uses runit and XBPS on isolated full-profile QA only.");
+
     private UmlDistroCapabilityCatalog() {}
+
+    /** QA-only seeds have no interchangeable QEMU image. */
+    public static DistroManifest isolatedSeed(String id, String version) {
+        if (OfficialUbuntuCatalog.isUbuntu2604(id, version)) {
+            return OfficialUbuntuCatalog.ubuntu2604CloudImg();
+        }
+        if ("void".equals(id) && (version == null || OfficialVoidCatalog.VERSION.equals(version))) {
+            return OfficialVoidCatalog.musl();
+        }
+        return null;
+    }
 
     public static DistroGateVerdict evaluate(String distroId, KernelProfile profile) {
         Objects.requireNonNull(profile, "profile");
@@ -491,6 +511,9 @@ public final class UmlDistroCapabilityCatalog {
             return profile == KernelProfile.FULL_SMP_ARM64
                     ? UBUNTU_2604_FULL_VERDICT
                     : UBUNTU_2604_FAST_VERDICT;
+        }
+        if ("void".equals(normalized) && profile == KernelProfile.FULL_SMP_ARM64) {
+            return VOID_FULL;
         }
         Map<String, DistroGateVerdict> verdicts =
                 profile == KernelProfile.FULL_SMP_ARM64 ? FULL_SMP_VERDICTS : FAST_UP_VERDICTS;
@@ -522,6 +545,11 @@ public final class UmlDistroCapabilityCatalog {
             return profile == KernelProfile.FULL_SMP_ARM64
                     ? UBUNTU_2604_FULL_VERDICT
                     : UBUNTU_2604_FAST_VERDICT;
+        }
+        if ("void".equals(normalized) && isolatedSeed(normalized, version) == null) {
+            return new DistroGateVerdict(normalized, version.isBlank() ? "unknown" : version, profile,
+                    DistroProfileStatus.REFUSED, null, null, -1L,
+                    List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE), "Unverified Void release or libc.");
         }
         if ("ubuntu".equals(normalized) || OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
             if ("ubuntu".equals(normalized) && OfficialUbuntuCatalog.isLegacyUbuntu2404Version(version)) {
@@ -592,7 +620,7 @@ public final class UmlDistroCapabilityCatalog {
     public static List<DistroGateVerdict> listQaVersionCandidatesForProfile(KernelProfile profile) {
         Objects.requireNonNull(profile, "profile");
         if (profile == KernelProfile.FULL_SMP_ARM64) {
-            return List.of(UBUNTU_2604_FULL_VERDICT);
+            return List.of(UBUNTU_2604_FULL_VERDICT, VOID_FULL);
         }
         return List.of();
     }
@@ -629,6 +657,9 @@ public final class UmlDistroCapabilityCatalog {
             UmlInstanceRootfsProvisioner.DEFAULT_PROVISION_TIMEOUT_MS);
 
     private static final Map<String, DistroRuntimeSpec> DISTRO_RUNTIME_SPECS = Map.of(
+            "void",
+            new DistroRuntimeSpec(UmlDistroRuntimeProfile.ArchiveFormat.TAR_XZ,
+                    "/sbin/init", false, true, 768, UmlInstanceRootfsProvisioner.DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS),
             "alpine",
             new DistroRuntimeSpec(
                     UmlDistroRuntimeProfile.ArchiveFormat.TAR_GZ,

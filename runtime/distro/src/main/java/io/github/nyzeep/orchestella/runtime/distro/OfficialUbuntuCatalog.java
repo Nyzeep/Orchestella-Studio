@@ -11,8 +11,7 @@ import java.util.regex.Pattern;
  *
  * <p>Legacy {@link #ubuntu()} and {@link #ubuntuUmlFull()} stay pinned to 24.04 ({@code noble}).
  * Ubuntu 26.04.1 carries its own separate identity, upstream cloudimg {@code .tar.xz} digest,
- * and {@code resolute} codename, and requires local QA import because no redistributable release
- * asset exists.
+ * and {@code resolute} codename, and uses a dated Canonical release with an optional local import.
  */
 public final class OfficialUbuntuCatalog {
     public static final String UBUNTU_2404_VERSION = "24.04";
@@ -23,7 +22,7 @@ public final class OfficialUbuntuCatalog {
     public static final String UBUNTU_2604_CODENAME = "resolute";
     public static final String UBUNTU_2604_ALIAS = "ubuntu-26.04";
     public static final String UBUNTU_2604_CLOUDIMG_URL =
-            "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-arm64-root.tar.xz";
+            "https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-arm64-root.tar.xz";
     public static final String UBUNTU_2604_CLOUDIMG_FILE_NAME =
             "ubuntu-26.04-server-cloudimg-arm64-root.tar.xz";
     public static final String UBUNTU_2604_CLOUDIMG_SHA256 =
@@ -158,7 +157,7 @@ public final class OfficialUbuntuCatalog {
                 qa.sha256(),
                 qa.sizeBytes(),
                 qa.source(),
-                true);
+                false);
     }
 
     /**
@@ -211,7 +210,8 @@ public final class OfficialUbuntuCatalog {
             return false;
         }
         String normalized = version.trim().toLowerCase(Locale.ROOT);
-        return UBUNTU_2604_CODENAME.equals(normalized) || VERSION_2604.matcher(normalized).matches();
+        return UBUNTU_2604_CODENAME.equals(normalized) || "26.04".equals(normalized)
+                || UBUNTU_2604_VERSION.equals(normalized);
     }
 
     public static boolean isLegacyUbuntu2404Version(String version) {

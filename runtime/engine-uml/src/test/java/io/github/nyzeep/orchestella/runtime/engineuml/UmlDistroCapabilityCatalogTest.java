@@ -631,7 +631,7 @@ public final class UmlDistroCapabilityCatalogTest {
         }
 
         // Unknown Ubuntu versions MUST be refused, never mapped to 24.04 (noble).
-        for (String badVersion : List.of("26.10", "25.04", "99.04", "unknown")) {
+        for (String badVersion : List.of("26.04.2", "26.10", "25.04", "99.04", "unknown")) {
             UmlDistroCapabilityCatalog.DistroGateVerdict refused =
                     UmlDistroCapabilityCatalog.evaluate(
                             "ubuntu", badVersion, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
@@ -660,7 +660,7 @@ public final class UmlDistroCapabilityCatalogTest {
         assertEquals("ubuntu-apt-deb822", pm.id());
         assertEquals("apt-get", pm.commandName());
         assertEquals("/etc/apt/sources.list.d/ubuntu.sources", pm.configPath());
-        assertEquals("http://archive.ubuntu.com/ubuntu/", pm.expectedPrimaryRepository());
+        assertEquals("https://archive.ubuntu.com/ubuntu/", pm.expectedPrimaryRepository());
         assertTrue(pm.defaultSignatureVerificationRequired());
 
         // Legacy 24.04 APT spec stays unchanged.
@@ -675,6 +675,32 @@ public final class UmlDistroCapabilityCatalogTest {
         assertTrue(qaVersions.contains(full));
         assertTrue(UmlDistroCapabilityCatalog.listQaVersionCandidatesForProfile(
                 UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64).isEmpty());
+    }
+
+    @Test
+    public void voidUsesItsOwnDatedMuslSeedAndRunitOnlyOnIsolatedFull4k() {
+        var full = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64;
+        var fast = UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64;
+        var profile = UmlDistroCapabilityCatalog.resolveRuntimeProfile("void", "20250202-musl", full);
+        var gate = profile.verdict();
+        assertFalse(gate.isCreatable());
+        assertFalse(gate.canRunInQa(false));
+        assertTrue(gate.canRunInQa(true));
+        assertTrue(gate.allowsHostPageSize(4096));
+        assertFalse(gate.allowsHostPageSize(16384));
+        assertFalse(UmlDistroCapabilityCatalog.evaluate("void", fast).canRunInQa(true));
+        assertFalse(UmlDistroCapabilityCatalog.evaluate("void", "20250202-glibc", full).canRunInQa(true));
+        assertEquals("void-aarch64-musl-ROOTFS-20250202.tar.xz", gate.expectedFileName());
+        assertEquals(35_854_920L, gate.expectedSizeBytes());
+        assertEquals("8f66e05401a953d151b3e82d132437840e0b24a51edff27f13202c9010dfa27d", gate.expectedSha256());
+        assertFalse(profile.usesNativeSystemdInit());
+        assertTrue(profile.requiresGuestAgent());
+        assertEquals("/sbin/init", profile.nativeInitPath());
+        assertEquals("xbps-install", profile.packageManagerSpec().commandName());
+        assertTrue(profile.packageManagerSpec().defaultSignatureVerificationRequired());
+        assertFalse(DistroCatalogRegistry.getInstance().supportsQemuMigration("void", "20250202-musl"));
+        assertEquals("ubuntu-apt-deb822",
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile("ubuntu", "26.04.1", full).packageManagerSpec().id());
     }
 
     @Test

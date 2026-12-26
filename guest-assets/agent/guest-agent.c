@@ -366,6 +366,7 @@ struct power_jobs {
 enum power_init {
     POWER_INIT_SYSTEMD,
     POWER_INIT_TRADITIONAL,
+    POWER_INIT_RUNIT,
     POWER_INIT_RECOVERY
 };
 
@@ -428,6 +429,8 @@ static int detect_power_init(enum power_init *init) {
 #endif
     if (strcmp(name, "systemd") == 0) {
         *init = POWER_INIT_SYSTEMD;
+    } else if (strcmp(name, "runit") == 0) {
+        *init = POWER_INIT_RUNIT;
     } else if (strcmp(name, "init") == 0) {
         *init = POWER_INIT_TRADITIONAL;
     } else {
@@ -438,7 +441,10 @@ static int detect_power_init(enum power_init *init) {
 
 static struct power_command select_power_command(enum power_init init, enum power_action action) {
     struct power_command command = {"/sbin/poweroff", {"poweroff", NULL}};
-    if (init == POWER_INIT_RECOVERY) {
+    if (init == POWER_INIT_RUNIT && action == POWEROFF_GRACEFUL) {
+        /* Void's runit-init requests stage 3, including service stop and filesystem sync. */
+        command = (struct power_command){"/sbin/init", {"init", "0", NULL}};
+    } else if (init == POWER_INIT_RECOVERY || init == POWER_INIT_RUNIT) {
         command = (struct power_command){"/usr/lib/orchestella/busybox", {"busybox", "poweroff", "-f", NULL}};
     } else if (action == POWEROFF_FORCE && init == POWER_INIT_SYSTEMD) {
         /* One --force skips service shutdown but still allows systemd to unmount filesystems. */
@@ -559,7 +565,9 @@ static int dispatch_power_request(int write_fd, enum power_action action, struct
         return 70;
     }
     const char *command = "/sbin/poweroff\n";
-    if (mode != NULL && strcmp(mode, "recovery") == 0) {
+    if (mode != NULL && strcmp(mode, "runit") == 0 && action == POWEROFF_GRACEFUL) {
+        command = "/sbin/init 0\n";
+    } else if (mode != NULL && (strcmp(mode, "recovery") == 0 || strcmp(mode, "runit") == 0)) {
         command = "/usr/lib/orchestella/busybox poweroff -f\n";
     } else if (action == POWEROFF_FORCE) {
         command = mode != NULL && strcmp(mode, "init") == 0

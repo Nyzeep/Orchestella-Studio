@@ -598,13 +598,13 @@ class WizardController internal constructor(
         val strategyUi = hardwareUi.executionStrategy
         val umlSelected = strategyUi?.selectedStrategy ==
             FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
-        if (OfficialUbuntuCatalog.isUbuntu2604(manifest.id(), manifest.version()) &&
+        if (UmlDistroCapabilityCatalog.isolatedSeed(manifest.id(), manifest.version()) != null &&
             (!isolatedQaFullProfileEnabled || !StandaloneUmlPreflightProbe.isDistroValidationBuild(
                 manifest.id(), manifest.version(),
             ) || !umlSelected || strategyUi?.umlSelectable != true ||
                 strategyUi.resolvedUmlKernelProfile != UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
         ) {
-            toast("Ubuntu 26.04.1 仅支持通过预检的隔离 QA UML 完整档。")
+            toast("此镜像仅支持通过预检的隔离 QA UML 完整档。")
             return
         }
         val umlRootMinimum = if (umlSelected) {
@@ -733,11 +733,6 @@ class WizardController internal constructor(
                         }
                     }
                 } else if (!alreadyStagedVerified && !bundledAlpineStaged) {
-                    if (OfficialUbuntuCatalog.isUbuntu2604(manifest.id(), manifest.version())) {
-                        throw IllegalStateException(
-                            "Ubuntu 26.04.1 LTS (resolute) 仅支持 QA 本地导入（tar.xz），请点击「选用本地镜像并部署」导入已校验归档。",
-                        )
-                    }
                     liveCreationPhase = CreationPhase.Fetching
                     liveCreationStatus = CreationStatusFacts(
                         statusLine = context.getString(
@@ -751,7 +746,7 @@ class WizardController internal constructor(
                     render()
                     val mirrors = DistroMirrorCatalog.mirrorsFor(manifest)
                     // 先排序后拉第一字节：目录是 CN-first，VPN 用户不该陪死节点耗时间。
-                    val ranked = attempt.rankMirrors(mirrors)
+                    val ranked = if (mirrors.size == 1) mirrors else attempt.rankMirrors(mirrors)
                     attempt.checkpoint()
                     liveCreationStatus = liveCreationStatus?.copy(
                         speedEtaLine = context.getString(R.string.wizard_download_probing, mirrors.size),
@@ -806,8 +801,8 @@ class WizardController internal constructor(
                     return@launch
                 }
                 liveCreationPhase = CreationPhase.Failed
-                val detail = if (failure is WizardRootfsImport.IncompatibleArchive && manifest.id() == "ubuntu") {
-                    "所选镜像与 Ubuntu ${manifest.version()} 不匹配。请选择 ${manifest.rootfsFileName()}，" +
+                val detail = if (failure is WizardRootfsImport.IncompatibleArchive) {
+                    "所选镜像与 ${manifest.id()} ${manifest.version()} 不匹配。请选择 ${manifest.rootfsFileName()}，" +
                         "SHA-256 应以 ${manifest.sha256().take(12)} 开头。原缓存未替换。"
                 } else ErrorCopy.detailMessage(context, failure)
                 liveCreationStatus = CreationStatusFacts(
@@ -1385,6 +1380,7 @@ class WizardController internal constructor(
             val versions = WizardDistroCatalog.all.mapNotNull { item ->
                 baseManifestFor(item.id)?.let { item.id to it.version() }
             }.toMap().toMutableMap()
+            baseManifestFor("void")?.let { versions["void"] = it.version() }
             val draftUbuntu2604 = draft["distro"] == "ubuntu" &&
                 OfficialUbuntuCatalog.isUbuntu2604Version(draft["version"]) &&
                 isolatedQaFullProfileEnabled &&
@@ -1456,7 +1452,7 @@ class WizardController internal constructor(
             if (DistroCatalogRegistry.getInstance().get(normalized)?.id() == distroId) {
                 return true
             }
-            if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)
+            if ((OfficialUbuntuCatalog.isUbuntu2604Selector(normalized) || normalized == "void")
                 && isolatedQaFullProfileEnabled
                 && StandaloneUmlPreflightProbe.isDistroValidationBuild(normalized)
             ) {
@@ -1467,8 +1463,8 @@ class WizardController internal constructor(
 
         private fun baseManifestFor(distroId: String): DistroManifest? {
             val normalized = distroId.trim().lowercase(Locale.ROOT)
-            if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
-                return OfficialUbuntuCatalog.ubuntu2604CloudImg().takeIf { isKnownWizardDistro(normalized) }
+            UmlDistroCapabilityCatalog.isolatedSeed(normalized, null)?.let { seed ->
+                return seed.takeIf { isKnownWizardDistro(normalized) }
             }
             return DistroCatalogRegistry.getInstance().get(normalized)
                 ?: if (normalized == "alpine") OfficialAlpineCatalog.alpineUmlFast() else null
@@ -1562,8 +1558,9 @@ class WizardController internal constructor(
                 }
                 return mapOf(alpine.rootfsFileName() to state)
             }
-            val candidates = if (OfficialUbuntuCatalog.isUbuntu2604(normalized, version)) {
-                listOf(OfficialUbuntuCatalog.ubuntu2604CloudImg())
+            val isolated = UmlDistroCapabilityCatalog.isolatedSeed(normalized, version)
+            val candidates = if (isolated != null) {
+                listOf(isolated)
             } else {
                 listOfNotNull(
                     DistroCatalogRegistry.getInstance().get(normalized),
@@ -1652,9 +1649,8 @@ class WizardController internal constructor(
             strategyUi: ExecutionStrategyUi?,
             distroVersion: String? = null,
         ): DistroManifest? {
-            if (OfficialUbuntuCatalog.isUbuntu2604(distroId, distroVersion)) {
-                return OfficialUbuntuCatalog.ubuntu2604CloudImg()
-            }
+            UmlDistroCapabilityCatalog.isolatedSeed(distroId, distroVersion)?.let { return it }
+            if (distroId == "ubuntu" && !OfficialUbuntuCatalog.isLegacyUbuntu2404Version(distroVersion)) return null
             if (distroId.equals("alpine", ignoreCase = true)) {
                 return if (strategyUi == null ||
                     strategyUi.selectedStrategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL

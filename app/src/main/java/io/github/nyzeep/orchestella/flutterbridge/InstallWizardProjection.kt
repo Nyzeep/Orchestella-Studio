@@ -59,8 +59,7 @@ internal fun WizardUiState.installationSnapshot(
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
             )
         }?.takeIf { it.status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE }
-    val candidateIsUbuntu2604 = candidate != null &&
-        OfficialUbuntuCatalog.isUbuntu2604(candidate.distroId(), candidate.version())
+    val isolated = candidate?.let { UmlDistroCapabilityCatalog.isolatedSeed(it.distroId(), it.version()) }
     val selectedDistroChipId = if (OfficialUbuntuCatalog.isUbuntu2604(disk.selectedDistroId, distroVersion)) {
         OfficialUbuntuCatalog.UBUNTU_2604_ALIAS
     } else {
@@ -101,11 +100,11 @@ internal fun WizardUiState.installationSnapshot(
                 runCatching { OfficialUbuntuCatalog.resolveCodename(it.version()) }.getOrNull()
             } else null
         },
-        "umlCandidateArchiveFormat" to if (candidateIsUbuntu2604) "tar.xz" else null,
-        "umlCandidateLocalImportOnly" to candidateIsUbuntu2604,
-        "umlCandidateCacheReady" to (candidateIsUbuntu2604 && localArchiveVerified),
-        "umlCandidateArchiveName" to if (candidateIsUbuntu2604) OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME else null,
-        "umlCandidateShaPrefix" to if (candidateIsUbuntu2604) OfficialUbuntuCatalog.ubuntu2604CloudImg().sha256().take(12) else null,
+        "umlCandidateArchiveFormat" to if (isolated != null) "tar.xz" else null,
+        "umlCandidateLocalImportOnly" to false,
+        "umlCandidateCacheReady" to (isolated != null && localArchiveVerified),
+        "umlCandidateArchiveName" to isolated?.rootfsFileName(),
+        "umlCandidateShaPrefix" to isolated?.sha256()?.take(12),
         "strategyNotice" to choice?.notice,
         "unsupported" to choice?.takeIf {
             selected == ExecutionStrategy.USER_MODE_KERNEL && it.resolvedUmlKernelProfile == null

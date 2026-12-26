@@ -5,6 +5,7 @@ import android.os.Build;
 import android.system.Os;
 import android.system.OsConstants;
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract;
 import java.io.File;
@@ -229,6 +230,17 @@ public final class StandaloneUmlPreflightProbe {
                 fullEnabled && network && present.test(full.kernelLibName()) && present.test(full.stubLibName()));
     }
 
+    public static boolean hasVoidAgent(java.nio.file.Path files) {
+        var agent = files.resolve("distro-inputs").resolve(OfficialVoidCatalog.AGENT);
+        try {
+            return java.nio.file.Files.isRegularFile(agent, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    && java.nio.file.Files.size(agent) == OfficialVoidCatalog.AGENT_SIZE
+                    && OfficialVoidCatalog.AGENT_SHA256.equals(UmlKernelAssets.sha256Hex(agent.toFile()));
+        } catch (java.io.IOException unavailable) {
+            return false;
+        }
+    }
+
     public static boolean isDistroValidationBuild(String distroId) {
         return allowsDistroValidation(BuildConfig.IS_ISOLATED_QA_BUILD, BuildConfig.APPLICATION_ID, distroId);
     }
@@ -254,6 +266,9 @@ public final class StandaloneUmlPreflightProbe {
         if ("io.github.nyzeep.orchestella.qa.w0211".equals(applicationId)
                 || "io.github.nyzeep.orchestella.qa.w03".equals(applicationId)
                 || "io.github.nyzeep.orchestella.qa.w04".equals(applicationId)) {
+            if ("void".equals(normalized)) {
+                return UmlDistroCapabilityCatalog.isolatedSeed(normalized, distroVersion) != null;
+            }
             if (ubuntu2604) {
                 return true;
             }
@@ -317,6 +332,11 @@ public final class StandaloneUmlPreflightProbe {
             if (distroCheck != null) {
                 return distroCheck;
             }
+        }
+        if ("void".equals(distroId) && !requireRootfsSeed && !hasVoidAgent(appContext.getFilesDir().toPath())) {
+            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
+                    pageSize, 0L, "缺少校验通过的 Void QA 关机代理，暂不能创建。");
         }
         String nativeDir = appContext.getApplicationInfo().nativeLibraryDir;
         if (nativeDir == null || nativeDir.isBlank()) {

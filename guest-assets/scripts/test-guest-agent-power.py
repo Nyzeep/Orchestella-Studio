@@ -125,6 +125,10 @@ def run_checks(fixture):
         for action, invocation in (("shutdown", graceful), ("poweroff", graceful), ("POWEROFF_FORCE", force)):
             check(f"{prefix.lower()}_{action}_fixed_argv", hello + f"{prefix}/POWER {action}\n", 0,
                   ready + ok, [invocation])
+    check("runit_shutdown_uses_native_stage_three", hello + "ORCHESTELLA/POWER poweroff\n", 0,
+          ready + ok, ["/sbin/init 0" if record_only else "init 0"], mode="runit")
+    check("runit_explicit_force_is_separate", hello + "ORCHESTELLA/POWER POWEROFF_FORCE\n", 0,
+          ready + ok, [recovery], mode="runit")
     check("recovery_dispatch_uses_private_busybox", hello + "ORCHESTELLA/POWER shutdown\n", 0,
           ready + ok, [recovery], mode="recovery")
     check("force_with_traditional_init_uses_native_poweroff", hello + "ORCHESTELLA/POWER POWEROFF_FORCE\n", 0,

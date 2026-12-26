@@ -42,9 +42,9 @@ class _CreateInstanceWizardScreenState
 
   String _installHint(DistroCatalogEntryData entry) {
     if (entry.umlCandidateVersion != null) {
-      if (!entry.supportsQemu) {
-        return 'UML ${entry.umlCandidateVersion} 仅供隔离测试，需通过设备检查。'
-            '请选用本地 ${entry.rootfsFileName}，核对 SHA-256 前缀 ${entry.sha256Prefix}。';
+      if (entry.isolatedUmlSeed) {
+        return 'UML 完整档仅供隔离测试，需通过设备检查。'
+            '可从官方源下载或导入 ${entry.rootfsFileName}，SHA-256 前缀 ${entry.sha256Prefix}。';
       }
       return 'UML ${entry.umlCandidateVersion} 仅供隔离测试，需在下一步通过设备检查。'
           '目录中的版本和缓存信息对应 QEMU 镜像。';
@@ -541,7 +541,7 @@ class _CreateInstanceWizardScreenState
                         spacing: 3,
                         children: [
                           Text(
-                            '${entry.displayName} ${entry.version}',
+                            entry.imageTitle,
                             style: type.titleMedium?.copyWith(
                               color: OpticalSurfaceCard.inkOnCard(
                                 context,
@@ -553,8 +553,11 @@ class _CreateInstanceWizardScreenState
                           Text(
                             [
                               entry.architecture,
-                              if (entry.localAssetReady) '镜像已缓存',
-                              if (!open && entry.umlCandidateVersion != null)
+                              if (entry.localAssetReady)
+                                entry.umlCandidateVersion != null && !entry.isolatedUmlSeed
+                                    ? 'QEMU 镜像已缓存'
+                                    : '镜像已缓存',
+                              if (!open && entry.umlCandidateVersion != null && !entry.isolatedUmlSeed)
                                 'UML 测试版 ${entry.umlCandidateVersion}',
                             ].join(' · '),
                             style: type.bodySmall?.copyWith(color: ink),

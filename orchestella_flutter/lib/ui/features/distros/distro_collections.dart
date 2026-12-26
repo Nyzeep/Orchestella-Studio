@@ -2,6 +2,20 @@ import '../../../data/bridge/orchestella_bridge.g.dart';
 
 part 'distro_collections.g.dart';
 
+String distroTitle(String name, String version) {
+  if (version.isEmpty || name.split(' ').contains(version)) return name;
+  return '$name $version';
+}
+
+extension DistroImageIdentity on DistroCatalogEntryData {
+  bool get isolatedUmlSeed =>
+      umlCandidateVersion != null && !supportsQemu && version == umlCandidateVersion;
+
+  String get imageTitle => umlCandidateVersion != null && !isolatedUmlSeed
+      ? '$displayName · QEMU $version'
+      : distroTitle(displayName, version);
+}
+
 enum DistroGroup {
   primary('主推'),
   community('社区'),
