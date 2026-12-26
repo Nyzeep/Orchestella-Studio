@@ -1343,6 +1343,16 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     bad_dci.ppEnabledExtensionNames = &unsupported;
     assert(fn_create_dev(pd, &bad_dci, NULL, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     assert(dev == VK_NULL_HANDLE);
+    const char *unforwarded[] = {
+        "VK_EXT_inline_uniform_block",
+        "VK_EXT_blend_operation_advanced",
+        "VK_EXT_sample_locations",
+    };
+    for (size_t i = 0; i < sizeof(unforwarded) / sizeof(unforwarded[0]); ++i) {
+        bad_dci.ppEnabledExtensionNames = &unforwarded[i];
+        assert(fn_create_dev(pd, &bad_dci, NULL, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
+        assert(dev == VK_NULL_HANDLE);
+    }
     assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_SUCCESS);
     assert(valid_loader_magic_value(dev));
     assert(!mock.saw_wsi_dev_ext);

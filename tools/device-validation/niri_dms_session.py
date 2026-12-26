@@ -42,6 +42,11 @@ BRIDGE = "Orchestella Virtual Vulkan GPU (Host NDK)"
 PRESENTER_COMMIT = re.compile(r"\[uml-vk\] presenter_commit surface=([1-9][0-9]{0,9}) seq=([1-9][0-9]?) "
                               r"width=[1-9][0-9]{0,3} height=[1-9][0-9]{0,3} hash=([a-f0-9]{16})")
 PRESENTER_DONE = re.compile(r"\[uml-vk\] presenter_done surface=([1-9][0-9]{0,9}) seq=([1-9][0-9]?)")
+PRESENTER_DIAG = re.compile(
+    r"\[uml-vk\] presenter_diag seq=[1-9][0-9]? w=[1-9][0-9]{0,3} h=[1-9][0-9]{0,3} hash=[0-9a-f]{16}"
+    + "".join(rf" c_{color}=[0-9]{{1,8}}" for color in
+              ("2626ff", "132613", "a626a6", "dc5cdc", "dcefdc", "bf40bf", "36267e", "f5e53e"))
+    + r" chroma=[0-9]{1,8} first_xy=-?[0-9]{1,4},-?[0-9]{1,4}")
 QUEUE_RECEIPT = re.compile(r"\[uml-vk\] queue seq=[0-9]{1,10} wait=[0-9]{1,20} signal=[0-9]{1,20} "
                            r"same=[01] commands=[0-9]{1,10} result=-?[0-9]{1,11}")
 RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
@@ -395,7 +400,7 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
     with stream:
         for raw in iter(lambda: stream.readline(8192), b""):
             line = raw.decode(errors="replace").strip()
-            if PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line):
+            if PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line) or PRESENTER_DIAG.fullmatch(line):
                 print(f"Niri {line}", flush=True)
                 continue
             # The bounded startup buffer may already be full. Keep the first
@@ -594,7 +599,7 @@ def acknowledge(request):
         pass
 
 
-def wait_for_clients(alive, request=None, mode="full"):
+def wait_for_clients(alive, request=None, mode="full", foot_pid=None):
     # A first Zink shader compile or swap can temporarily stall the IPC loop.
     # Retry individual queries while active children are live, within one budget.
     deadline = time.monotonic() + 55
@@ -609,11 +614,13 @@ def wait_for_clients(alive, request=None, mode="full"):
                     return True
             elif mode == "foot-only":
                 windows = query("windows")
-                if ready(windows, [], mode=mode):
+                if ready(windows, [], mode=mode) and (
+                        foot_pid is None or find_close_window_target(windows, foot_pid)[0] is not None):
                     outputs = query("outputs")
                     if isinstance(outputs, dict):
                         print(f"[session-ipc] request=outputs outputs_ok=1 count={len(outputs)}", flush=True)
                     print(f"[session-ipc] request=windows app_id={APP} ok=1 count={len(windows)}", flush=True)
+                    _log_window_focus(windows)
                     return True
             elif mode in ("dms-only", "dms-diag"):
                 layers = query("layers")
@@ -626,9 +633,11 @@ def wait_for_clients(alive, request=None, mode="full"):
             else:
                 windows = query("windows")
                 layers = query("layers")
-                if ready(windows, layers, mode=mode):
+                if ready(windows, layers, mode=mode) and (
+                        foot_pid is None or find_close_window_target(windows, foot_pid)[0] is not None):
                     print(f"[session-ipc] request=windows app_id={APP} ok=1 count={len(windows)}", flush=True)
                     print(f"[session-ipc] request=layers namespace=dms:bar ok=1 count={len(layers)}", flush=True)
+                    _log_window_focus(windows)
                     return True
         except (sp.TimeoutExpired, sp.CalledProcessError):
             pass
@@ -723,13 +732,78 @@ def _request_foot_eof(child):
         return False
 
 
+def _log_window_focus(windows):
+    matches = [w for w in (windows if isinstance(windows, list) else [])
+               if isinstance(w, dict) and w.get("app_id") == APP]
+    focused = any(w.get("is_focused") is True for w in matches)
+    unique_pid = matches[0].get("pid", 0) if len(matches) == 1 and isinstance(matches[0].get("pid"), int) else 0
+    print(f"[session-ipc] request=focus app_id={APP} count={len(matches)} "
+          f"focused={int(focused)} unique_pid={unique_pid}", flush=True)
+
+
+def find_close_window_target(windows, expected_pid, require_focus=True):
+    """Return (window_id, 'ok') only for a single unambiguously matched target window."""
+    if not isinstance(windows, list) or type(expected_pid) is not int or expected_pid <= 0:
+        return (None, "invalid_target_query")
+    matches = [w for w in windows
+               if isinstance(w, dict) and w.get("app_id") == APP
+               and type(w.get("pid")) is int and w["pid"] == expected_pid]
+    if not matches:
+        return (None, "target_missing")
+    if len(matches) != 1:
+        return (None, "target_ambiguous")
+    win = matches[0]
+    win_id = win.get("id")
+    if not isinstance(win_id, int) or isinstance(win_id, bool) or win_id < 0:
+        return (None, "target_id_invalid")
+    if require_focus and win.get("is_focused") is not True:
+        return (None, "target_unfocused")
+    return (win_id, "ok")
+
+
+def _request_close_foot_window(child, require_focus=True):
+    """Close only an unambiguously confirmed foot window via Niri IPC."""
+    try:
+        windows = query("windows")
+        win_id, reason = find_close_window_target(windows, child.pid, require_focus=require_focus)
+        if win_id is None:
+            return (False, reason)
+        if child.poll() is not None:
+            return (False, "already_exited")
+        if not _foreground_bash(child.pid):
+            return (False, "shell_not_idle")
+        sp.run(["niri", "msg", "action", "close-window", "--id", str(win_id)],
+               check=True, timeout=2, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        child.wait(timeout=2)
+        return (True, "ok")
+    except (sp.SubprocessError, ValueError, OSError):
+        return (False, "ipc_close_failed")
+
+
+def _request_desktop_quit():
+    try:
+        sp.run(["niri", "msg", "action", "quit", "--skip-confirmation"],
+               check=True, timeout=3, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        return True
+    except (sp.SubprocessError, ValueError, OSError):
+        return False
+
+
 def _finish_clients(folder, mode, rc, **children):
     # Reap the real children BEFORE publishing the atomic duration marker.
     # A successfully terminated helper cannot hide an earlier application exit.
+    # Never mask foot exit 230 or SIGKILL (-9/137) as success.
+    close_ipc = os.environ.get("OE_CLOSE_FOOT_VIA_IPC") == "1"
+    quit_ipc = os.environ.get("OE_NIRI_QUIT_ON_EXIT") == "1"
     for name, child in children.items():
         live = child.poll() is None
         logout = name == "foot" and os.environ.get("OE_QA_FOOT_EOF") == "1"
-        closed = logout and live and rc == 0 and _request_foot_eof(child)
+        closed = False
+        close_reason = ""
+        if logout and live and rc == 0:
+            closed = _request_foot_eof(child)
+        elif name == "foot" and close_ipc and live and rc == 0:
+            closed, close_reason = _request_close_foot_window(child, require_focus=True)
         stop(child)
         raw = child.returncode
         print(f"[session-client] mode={mode} {name}_rc={raw} requested_stop={int(live)}", flush=True)
@@ -737,8 +811,19 @@ def _finish_clients(folder, mode, rc, **children):
             print(f"[session-client] mode={mode} foot_eof_completed={int(closed)}", flush=True)
             if not closed or raw != 0:
                 rc = rc or (raw if raw not in (0, -15, 143) else 2)
+        elif name == "foot" and close_ipc:
+            print(f"[session-client] mode={mode} foot_close_confirmed={int(closed)} "
+                  f"foot_close_reason={close_reason or 'skipped'}", flush=True)
+            if not closed or raw != 0:
+                rc = rc or (raw if raw not in (0, -15, 143) else 2)
         elif not live or raw not in (0, -15, 143):
+            # Explicitly preserve exit 230 (Debian foot on SIGTERM) and SIGKILL as failure.
             rc = rc or raw or 2
+    if quit_ipc and rc == 0:
+        quit_ok = _request_desktop_quit()
+        print(f"[session-client] mode={mode} niri_quit_requested={int(quit_ok)}", flush=True)
+        if not quit_ok:
+            rc = 2
     print(f"[session-client] mode={mode} exit_rc={rc}", flush=True)
     _write_duration_done(folder, rc)
     return rc
@@ -797,7 +882,7 @@ def clients(folder):
         term = sp.Popen(["foot", "--app-id=" + APP, "--title=Debian · Orchestella",
                          "--override=main.font=monospace:size=13"])
         try:
-            if not wait_for_clients(lambda: term.poll() is None, request, mode="foot-only"):
+            if not wait_for_clients(lambda: term.poll() is None, request, mode="foot-only", foot_pid=term.pid):
                 (folder / "clients-failed").touch(exist_ok=False)
                 return 2
             (folder / "ready").touch(exist_ok=False)
@@ -856,7 +941,8 @@ def clients(folder):
     try:
         shell = sp.Popen(["dms", "run"], env=dms_environment(os.environ))
         try:
-            if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None, request, mode="full"):
+            if not wait_for_clients(lambda: term.poll() is None and shell.poll() is None,
+                                    request, mode="full", foot_pid=term.pid):
                 (folder / "clients-failed").touch(exist_ok=False)
                 return 2
             (folder / "ready").touch(exist_ok=False)
@@ -899,6 +985,9 @@ def dms_environment(env):
 def configured(env, prefix, native, qt_gl=False, zink_descriptors=None):
     env = dict(env)
     for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET", "NIRI_SOCKET", "WAYLAND_DEBUG",
+                "PS1", "PROMPT_COMMAND", "BASH_ENV", "ENV", "PROMPT_DIRTRIM",
+                "OE_CLOSE_FOOT_VIA_IPC", "OE_NIRI_QUIT_ON_EXIT", "OE_QA_FOOT_EOF",
+                "OE_PRESENT_GL_FINISH", "OE_PRESENT_TRACE_REGIONS",
                 "MESA_GL_VERSION_OVERRIDE", "MESA_GLES_VERSION_OVERRIDE", "MESA_LOADER_DRIVER_OVERRIDE",
                 "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "MESA_VK_DEVICE_SELECT",
                 "ZINK_DESCRIPTORS", "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN",
@@ -1022,6 +1111,11 @@ def main():
     parser.add_argument("--run-id", default="", help="optional run correlation ID [A-Za-z0-9._-]{1,48}")
     parser.add_argument("--qa-foot-eof", action="store_true",
                         help="timed software QA only: log out the owned focused Bash shell using Ctrl+D")
+    parser.add_argument("--qa-close-foot", action="store_true",
+                        help="timed software QA only: close the owned idle terminal by window ID")
+    parser.add_argument("--qa-quit", action="store_true", help="request quit on the nested QA desktop")
+    parser.add_argument("--trace-regions", action="store_true", help="trace isolated readback colors")
+    parser.add_argument("--gl-finish", action="store_true", help="finish draws before isolated readback")
     parser.add_argument("--zink-descriptors", choices=ZINK_DESC_MODES, default=None,
                         help="explicit A/B override for ZINK_DESCRIPTORS with --driver only")
     args = parser.parse_args()
@@ -1033,9 +1127,15 @@ def main():
         parser.error("--mode dms-diag runs software DMS independently (omit --driver and --qt-gl)")
     if args.duration < 0 or args.duration > 600:
         parser.error("--duration must be between 0 and 600 seconds")
-    if args.qa_foot_eof and (not args.run_id or not args.duration or args.driver or args.check
+    if args.qa_foot_eof and args.qa_close_foot:
+        parser.error("choose a single QA terminal exit method")
+    if (args.trace_regions or args.gl_finish) and (
+            not args.readback or not args.run_id or not args.duration or args.check or args.probe):
+        parser.error("presenter diagnostics require a timed, named --driver --readback session")
+    if (args.qa_foot_eof or args.qa_close_foot or args.qa_quit) and (
+                             not args.run_id or not args.duration or args.driver or args.check
                              or args.mode not in ("full", "foot-only")):
-        parser.error("--qa-foot-eof requires a timed, named software foot-only or full session")
+        parser.error("QA exit requires a timed, named software foot-only or full session")
     if args.run_id and not RUN_ID_RE.fullmatch(args.run_id):
         parser.error("--run-id must match [A-Za-z0-9._-]{1,48}")
     if args.probe and (args.check or not args.driver):
@@ -1109,7 +1209,15 @@ def run_session(parser, args, runtime):
     env = configured(os.environ, args.prefix, args.driver, args.qt_gl, zink_descriptors=zink_desc)
     env["OE_NIRI_MODE"] = mode
     env["OE_NIRI_DURATION"] = str(duration_s)
-    env.pop("OE_QA_FOOT_EOF", None)
+    if getattr(args, "qa_close_foot", False):
+        env["OE_CLOSE_FOOT_VIA_IPC"] = "1"
+    if getattr(args, "qa_quit", False):
+        env["OE_NIRI_QUIT_ON_EXIT"] = "1"
+    if args.driver and args.readback:
+        if getattr(args, "trace_regions", False):
+            env["OE_PRESENT_TRACE_REGIONS"] = "1"
+        if getattr(args, "gl_finish", False):
+            env["OE_PRESENT_GL_FINISH"] = "1"
     if getattr(args, "qa_foot_eof", False):
         if not shutil.which("wtype", path=env["PATH"]):
             parser.error("Missing wtype for the optional terminal logout")

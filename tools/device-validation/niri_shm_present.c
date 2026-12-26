@@ -193,13 +193,20 @@ EGLSurface eglCreateWindowSurface(EGLDisplay d, EGLConfig c, EGLNativeWindowType
     return win.surface;
 }
 
+static bool env_flag_on(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
 static bool read_pixels(uint8_t *data, int w, int h) {
 #define GL(name) __typeof__(&name) name = (void *)get_proc(#name)
     GL(glGetIntegerv); GL(glBindFramebuffer); GL(glPixelStorei); GL(glBindBuffer);
-    GL(glReadPixels); GL(glGetError);
+    GL(glReadPixels); GL(glGetError); GL(glFinish);
 #undef GL
     if (!glGetIntegerv || !glBindFramebuffer || !glPixelStorei || !glBindBuffer ||
         !glReadPixels || !glGetError) return false;
+    /* Isolated L3 diagnostic only (default OFF): flush queued Zink draws before readback. */
+    if (env_flag_on("OE_PRESENT_GL_FINISH") && glFinish) glFinish();
     GLint previous[6];
     const GLenum params[] = {GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS, GL_PACK_SKIP_ROWS};
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previous[0]);
@@ -278,6 +285,41 @@ static EGLBoolean draw_window(EGLDisplay d, EGLSurface surface, const EGLint *da
             hash = (hash ^ (pixels[i] & 0xffffffu)) * 1099511628211ull;
             if ((pixels[i] ^ pixels[0]) & 0xffffffu) mixed = true;
         }
+    }
+    if (ok && env_flag_on("OE_PRESENT_TRACE_REGIONS") && win.seq < 64u) {
+        const uint32_t *pixels = data;
+        unsigned c_2626ff = 0, c_132613 = 0, c_a626a6 = 0, c_dc5cdc = 0;
+        unsigned c_dcefdc = 0, c_bf40bf = 0, c_36267e = 0, c_f5e53e = 0, chroma = 0;
+        int first_x = -1, first_y = -1;
+        for (int y = 0; y < h; ++y) {
+            const uint32_t *row = pixels + (size_t)y * (size_t)w;
+            for (int x = 0; x < w; ++x) {
+                uint32_t rgb = row[x] & 0xffffffu;
+                unsigned r = (rgb >> 16) & 255u, g = (rgb >> 8) & 255u, b = rgb & 255u;
+                if (r != g || g != b) {
+                    ++chroma;
+                    if (first_x < 0) { first_x = x; first_y = y; }
+                }
+                switch (rgb) {
+                case 0x2626ffu: ++c_2626ff; break;
+                case 0x132613u: ++c_132613; break;
+                case 0xa626a6u: ++c_a626a6; break;
+                case 0xdc5cdcu: ++c_dc5cdc; break;
+                case 0xdcefdcu: ++c_dcefdc; break;
+                case 0xbf40bfu: ++c_bf40bf; break;
+                case 0x36267eu: ++c_36267e; break;
+                case 0xf5e53eu: ++c_f5e53e; break;
+                default: break;
+                }
+            }
+        }
+        fprintf(stderr,
+                "[uml-vk] presenter_diag seq=%u w=%d h=%d hash=%016llx "
+                "c_2626ff=%u c_132613=%u c_a626a6=%u c_dc5cdc=%u c_dcefdc=%u "
+                "c_bf40bf=%u c_36267e=%u c_f5e53e=%u chroma=%u first_xy=%d,%d\n",
+                win.seq + 1u, w, h, (unsigned long long)hash,
+                c_2626ff, c_132613, c_a626a6, c_dc5cdc, c_dcefdc,
+                c_bf40bf, c_36267e, c_f5e53e, chroma, first_x, first_y);
     }
     if (data != MAP_FAILED) munmap(data, bytes);
     if (ok && !win.reported) fprintf(stderr, "[uml-vk] presenter=swapping\n");
