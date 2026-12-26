@@ -1411,19 +1411,15 @@ internal fun WaylandPanel(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (mode == WaylandMode.LINUX_CLIENT) {
-                    Oe3Button("切卡 (Tab)", { tapLinuxKey(15) }, style = Oe3ButtonStyle.Tonal)
-                    Oe3Button("网格 (Space)", { tapLinuxKey(57) }, style = Oe3ButtonStyle.Tonal)
-                    Oe3Button("重置 (R)", { tapLinuxKey(19) }, style = Oe3ButtonStyle.Text)
-                } else {
-                    val home = x == 322 && y == 82
-                    Oe3Button(
-                        if (home) "移动月亮" else "恢复初始位置",
-                        { if (home) move(117, 61) else move(322, 82) },
-                        style = Oe3ButtonStyle.Tonal,
-                    )
-                }
+            if (mode == WaylandMode.LINUX_CLIENT) {
+                WaylandClientActions(::tapLinuxKey)
+            } else {
+                val home = x == 322 && y == 82
+                Oe3Button(
+                    if (home) "移动月亮" else "恢复初始位置",
+                    { if (home) move(117, 61) else move(322, 82) },
+                    style = Oe3ButtonStyle.Tonal,
+                )
             }
         } else {
             Text("正在启动 Wayland 会话并等待首帧…")
@@ -1459,6 +1455,20 @@ internal fun WaylandPanel(
                 controls()
             }
         }
+    }
+}
+
+@Composable
+internal fun WaylandClientActions(tapLinuxKey: (Int) -> Unit) {
+    // The landscape rail can be only 208 dp wide. Wrap whole touch targets
+    // into its scrolling column instead of clipping the final action.
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Oe3Button("切卡 (Tab)", { tapLinuxKey(15) }, style = Oe3ButtonStyle.Tonal)
+        Oe3Button("网格 (Space)", { tapLinuxKey(57) }, style = Oe3ButtonStyle.Tonal)
+        Oe3Button("重置 (R)", { tapLinuxKey(19) }, style = Oe3ButtonStyle.Text)
     }
 }
 
