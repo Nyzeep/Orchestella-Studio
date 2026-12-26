@@ -103,6 +103,9 @@ internal fun WizardUiState.installationSnapshot(
         },
         "umlCandidateArchiveFormat" to if (candidateIsUbuntu2604) "tar.xz" else null,
         "umlCandidateLocalImportOnly" to candidateIsUbuntu2604,
+        "umlCandidateCacheReady" to (candidateIsUbuntu2604 && localArchiveVerified),
+        "umlCandidateArchiveName" to if (candidateIsUbuntu2604) OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME else null,
+        "umlCandidateShaPrefix" to if (candidateIsUbuntu2604) OfficialUbuntuCatalog.ubuntu2604CloudImg().sha256().take(12) else null,
         "strategyNotice" to choice?.notice,
         "unsupported" to choice?.takeIf {
             selected == ExecutionStrategy.USER_MODE_KERNEL && it.resolvedUmlKernelProfile == null

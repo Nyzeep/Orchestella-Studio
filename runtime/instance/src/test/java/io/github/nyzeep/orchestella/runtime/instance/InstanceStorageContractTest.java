@@ -56,6 +56,7 @@ public final class InstanceStorageContractTest {
         rejectsTruncatedMetadataJsonArchiveWithoutLeavingFiles(testDirectory);
         roundTripsKernelProfileThroughSafArchive(testDirectory);
         inspectsSparseMigrationCancelAndDuplicateCandidates(testDirectory);
+        separatesUbuntuBackupIdentities(testDirectory);
 
         System.out.println("INSTANCE_STORAGE_CONTRACT_TEST_OK");
     }
@@ -868,6 +869,40 @@ public final class InstanceStorageContractTest {
             });
         }
         Files.createDirectories(directory);
+    }
+
+    private static void separatesUbuntuBackupIdentities(Path testDirectory) throws Exception {
+        Path dir = Files.createDirectories(testDirectory.resolve("ubuntu-versions"));
+        InstanceLifecycle.FileStore source = new InstanceLifecycle.FileStore(dir.resolve("source"));
+        InstanceLifecycle.FileStore restored = new InstanceLifecycle.FileStore(dir.resolve("restored"));
+        InstanceLifecycle.Controller from = new InstanceLifecycle.Controller(source, CLOCK);
+        InstanceLifecycle.Controller to = new InstanceLifecycle.Controller(restored, CLOCK);
+        // Deliberately identical root bytes. A digest alone cannot identify the release.
+        for (String version : new String[]{"24.04", "26.04.1"}) {
+            Path volume = Files.write(dir.resolve(version + ".raw"), new byte[4096]);
+            InstanceLifecycle.Instance original = from.create(
+                    new InstanceLifecycle.DistroReference("ubuntu", version), volume,
+                    VmHardwareConfig.defaultConfig(), new InstanceUserConfig("tester", "fixture-pass", true, "test-host"),
+                    ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                            FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                            StorageContract.RootVolumeFormat.RAW_SPARSE), "full-smp-arm64");
+            Path archive = dir.resolve(version + ".zip");
+            StorageContract.InstanceExportMetadata metadata;
+            try (java.io.OutputStream output = Files.newOutputStream(archive)) {
+                metadata = InstanceStorageManager.exportToArchive(source.load(original.id()), output, CLOCK);
+            }
+            assertEquals(version, metadata.distroVersion(), "backup keeps version");
+            assertTrue(InstanceStorageManager.findDuplicateImportCandidate(restored, metadata) == null,
+                    "another Ubuntu version with identical bytes is not a duplicate");
+            try (java.io.InputStream input = Files.newInputStream(archive)) {
+                InstanceLifecycle.Instance copy = to.importFromArchive(input, dir.resolve(version + "-copy.raw"));
+                assertEquals(version, restored.load(copy.id()).distro().version(), "restore keeps version");
+                assertFalse(Files.isSameFile(volume, copy.rootVolume()), "separate volume");
+                assertEquals(copy.id(), InstanceStorageManager.findDuplicateImportCandidate(restored, metadata).id(),
+                        "exact reimport detected");
+            }
+        }
+        assertEquals(2, restored.list().size(), "both releases coexist");
     }
 
     private static void inspectsSparseMigrationCancelAndDuplicateCandidates(Path testDirectory) throws Exception {

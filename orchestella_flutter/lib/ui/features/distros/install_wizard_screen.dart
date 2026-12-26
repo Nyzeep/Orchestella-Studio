@@ -169,6 +169,8 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
     _confirming = true;
     final step = _step;
     final summary = _summary();
+    final distro = _text('distro');
+    final cacheReady = _yes('umlCandidateCacheReady');
     FocusManager.instance.primaryFocus?.unfocus();
     try {
       final result = await OpticalConfirmDialog.show(
@@ -180,7 +182,8 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       );
       if (!mounted || result == null || step != _step) return;
       if ((command == 'create' || command == 'archive') &&
-          summary != _summary()) {
+          (summary != _summary() || distro != _text('distro') ||
+              cacheReady != _yes('umlCandidateCacheReady'))) {
         setState(() => _error = '配置已更新，请重新核对后提交。');
         return;
       }
@@ -227,12 +230,13 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       _send('return', 1);
     } else if (local ||
         (_yes('umlCandidateLocalImportOnly') &&
-            _text('strategy') == 'USER_MODE_KERNEL')) {
+            !_yes('umlCandidateCacheReady'))) {
       _confirm(
         'archive',
         '选用本地镜像并部署？',
         _yes('umlCandidateLocalImportOnly')
-            ? '${_summary()}\n\n此版本仅支持本地导入（${_text('umlCandidateArchiveFormat')}）。选择文件后将核验大小与 SHA-256。'
+            ? '${_summary()}\n\n请选择 ${_text('umlCandidateArchiveName')}。'
+                  '将核验文件大小和完整 SHA-256（前缀 ${_text('umlCandidateShaPrefix')}）。'
             : '${_summary()}\n\n选择文件后立即核验大小与 SHA-256。仅匹配发行版目录的镜像才能部署。',
         '选择镜像',
       );
@@ -240,7 +244,9 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       _confirm(
         'create',
         '创建 ${_text('name')}？',
-        '${_summary()}\n\n优先使用通过校验的本地镜像。缺少镜像时会联网下载。',
+        _yes('umlCandidateLocalImportOnly')
+            ? '${_summary()}\n\n将重新校验本版本的本地镜像。校验失败时请重新导入。'
+            : '${_summary()}\n\n优先使用通过校验的本地镜像。缺少镜像时会联网下载。',
         '确认部署',
       );
     }

@@ -203,10 +203,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                     inspected.kernelProfile(), inspected.distroId(),
                     StandaloneUmlPreflightProbe.installedProfiles(this),
                     StandaloneUmlPreflightProbe.detectHostPageSizeBytes().toLong(),
+                    inspected.distroVersion(),
                 )
             } else null
             val canMigrateToQemu = blocker != null &&
-                DistroCatalogRegistry.getInstance().get(inspected.distroId()) != null &&
+                DistroCatalogRegistry.getInstance().supportsQemuMigration(inspected.distroId(), inspected.distroVersion()) &&
                 CatalogPayloadFacts.installed(this) == CatalogPayloadStatus.VERIFIED
             if (blocker != null || duplicate != null) {
                 mainHandler.post {

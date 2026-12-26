@@ -54,6 +54,7 @@ Map<String, Object?> _baseSnapshot({
   bool cancellable = true,
 }) => {
   'instanceId': _instId,
+  'inspectionId': 'read-1',
   'sessionGeneration': sessionGeneration,
   'qaOnly': true,
   'category': category,
@@ -89,6 +90,122 @@ void main() {
   setUpAll(() async {
     TestWidgetsFlutterBinding.ensureInitialized();
     await ensureReadableTestFonts();
+  });
+
+  testWidgets('installation supersedes stale download and folds diagnostics', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(archRecoveryChannel, (_) async => _baseSnapshot(
+      category: 'DOWNLOAD_RESUMABLE',
+      stage: 'INSTALL_UPGRADE',
+      verified: 100,
+      plannedCached: 1,
+      partials: 5,
+      installStarted: true,
+      activeAction: 'resume',
+      inFlight: true,
+      staleSnapshot: true,
+    ));
+    addTearDown(() => messenger.setMockMethodCallHandler(archRecoveryChannel, null));
+    await tester.pumpWidget(_wrap(const ArchRecoveryCard(
+      instanceId: _instId, instanceName: 'Arch', isRunning: true,
+    )));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('下载可继续'), findsNothing);
+    expect(find.text('正在安装 · 不可取消'), findsOneWidget);
+    expect(find.textContaining('已验签 100 / 计划 100 包'), findsOneWidget);
+    expect(find.textContaining('强杀'), findsOneWidget);
+    expect(find.textContaining('缓存'), findsNothing);
+    expect(find.textContaining('上次确认'), findsNothing);
+    expect(find.text('继续下载与升级'), findsNothing);
+    await tester.tap(find.text('展开详情'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('残片 5'), findsOneWidget);
+    expect(find.textContaining('INSTALL_UPGRADE'), findsOneWidget);
+    expect(find.textContaining('上次刷新'), findsOneWidget);
+  });
+
+  testWidgets('native progress after re-entry polls through completion across viewports', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var done = false;
+    messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+      expect(call.method, 'inspect');
+      return _baseSnapshot(
+        category: done ? 'COMPLETED' : 'DOWNLOAD_RESUMABLE',
+        stage: done ? 'FINALIZED' : 'INSTALL_UPGRADE',
+        verified: 100,
+        installEverStarted: true,
+        staleSnapshot: !done,
+        inFlight: !done,
+        activeAction: done ? null : 'resume',
+        actions: const [],
+      );
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(archRecoveryChannel, null));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    for (final width in [320, 360, 412, 680, 820]) {
+      await tester.binding.setSurfaceSize(Size(width.toDouble(), width == 680 ? 320 : 900));
+      for (final scale in [1.0, 1.3, 2.0]) {
+        tester.platformDispatcher.textScaleFactorTestValue = scale;
+        await tester.pumpWidget(_wrap(const ArchRecoveryCard(
+          instanceId: _instId, instanceName: 'Arch', isRunning: true,
+        )));
+        await tester.pumpAndSettle();
+        expect(find.text('正在安装 · 不可取消'), findsOneWidget);
+        expect(find.textContaining('可安全中止'), findsNothing);
+        expect(tester.getSize(find.byKey(const ValueKey('arch_recovery_details_btn'))).height,
+            greaterThanOrEqualTo(48));
+        expect(tester.takeException(), isNull);
+      }
+    }
+    done = true;
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(find.text('升级已完成'), findsOneWidget);
+  });
+
+  testWidgets('stale snapshots cannot authorize a new action', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(archRecoveryChannel, (_) async => _baseSnapshot(
+      category: 'DOWNLOAD_RESUMABLE', staleSnapshot: true,
+    ));
+    addTearDown(() => messenger.setMockMethodCallHandler(archRecoveryChannel, null));
+    await tester.pumpWidget(_wrap(const ArchRecoveryCard(
+      instanceId: _instId, instanceName: 'Arch', isRunning: true,
+    )));
+    await tester.pumpAndSettle();
+    expect(find.text('继续下载与升级'), findsNothing);
+    expect(find.text('仅清理残片'), findsNothing);
+  });
+
+  testWidgets('background retires the confirmation and requires the refreshed receipt', (tester) async {
+    final calls = <MethodCall>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+      calls.add(call);
+      return _baseSnapshot(category: 'DOWNLOAD_RESUMABLE')
+        ..['inspectionId'] = 'read-${calls.length}';
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(archRecoveryChannel, null));
+    await tester.pumpWidget(_wrap(const ArchRecoveryCard(
+      instanceId: _instId, instanceName: 'Arch', isRunning: true,
+    )));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续下载与升级'));
+    await tester.pumpAndSettle();
+    expect(find.text('确认继续'), findsOneWidget);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpAndSettle();
+    expect(find.text('确认继续'), findsNothing);
+    expect(find.textContaining('原确认已过期'), findsOneWidget);
+    expect(calls.map((c) => c.method), ['inspect', 'inspect']);
+    await tester.tap(find.text('继续下载与升级'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认继续'));
+    await tester.pumpAndSettle();
+    expect(calls.last.method, 'resume');
+    expect(calls.last.arguments['inspectionId'], 'read-2');
   });
 
   testWidgets('hides cleanly when channel is absent on non-QA builds', (
@@ -188,8 +305,9 @@ void main() {
         );
         expect(find.byKey(const ValueKey('arch_recovery_qa_badge')), findsOneWidget);
         expect(find.textContaining('已验签 0 / 计划 100 包'), findsOneWidget);
-        expect(find.textContaining('可用空间：'), findsOneWidget);
-        expect(find.byKey(const ValueKey('arch_recovery_next_step')), findsOneWidget);
+        expect(find.textContaining('可用空间：'), findsNothing);
+        expect(find.byKey(const ValueKey('arch_recovery_next_step')),
+            item.$1 == 'COMPLETED' ? findsNothing : findsOneWidget);
         if (item.$3 != null) {
           expect(
             find.byKey(const ValueKey('arch_recovery_refusal_banner')),
@@ -251,15 +369,13 @@ void main() {
       await tester.pump();
       expect(calls.map((c) => c.method), ['inspect', 'resume']);
       expect(calls.last.arguments['expectedOperationId'], _opId);
+      expect(calls.last.arguments['inspectionId'], 'read-1');
 
       // Simulate app resume and repeated taps while in-flight: must NOT duplicate.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
-      await tester.tap(
-        find.byKey(const ValueKey('arch_recovery_resume_btn')),
-        warnIfMissed: false,
-      );
+      expect(find.byKey(const ValueKey('arch_recovery_resume_btn')), findsNothing);
       await tester.pump();
       expect(calls.map((c) => c.method), ['inspect', 'resume']);
 
@@ -381,13 +497,15 @@ void main() {
       await tester.pumpAndSettle();
 
       // Raw English remainingWork must never leak into the UI.
+      await tester.tap(find.text('展开详情'));
+      await tester.pumpAndSettle();
       expect(find.textContaining('abrupt pre-install exit'), findsNothing);
       expect(find.textContaining('clean owned partials'), findsNothing);
       expect(find.byKey(const ValueKey('arch_recovery_remaining_work')), findsOneWidget);
-      expect(find.textContaining('剩余 100 包'), findsOneWidget);
+      expect(find.textContaining('已验签 0 / 计划 100 包'), findsOneWidget);
       expect(find.textContaining('缓存占用'), findsOneWidget);
       expect(find.byKey(const ValueKey('arch_recovery_last_refresh')), findsOneWidget);
-      expect(find.textContaining('下载阶段 · 可安全中止'), findsOneWidget);
+      expect(find.textContaining('可用空间：'), findsOneWidget);
       expect(find.textContaining('%'), findsNothing);
 
       // Confirm dialog separates abortable download vs non-cancellable install.
@@ -399,8 +517,9 @@ void main() {
       await tester.pump();
 
       // During in-flight resume, prior numbers are explicitly marked 上次确认.
-      expect(find.textContaining('上次确认：'), findsWidgets);
-      expect(find.textContaining('进行中，未核定最终计数'), findsOneWidget);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('上次确认：'), findsOneWidget);
+      expect(find.textContaining('下载可继续'), findsNothing);
       expect(find.textContaining('%'), findsNothing);
 
       resumeGate.complete(
@@ -455,13 +574,13 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('确认继续'));
       await tester.pumpAndSettle();
-      for (final stage in ['DOWNLOAD', 'VERIFY', 'VERIFY', 'VERIFY', 'INSTALL_UPGRADE']) {
+      for (final stage in ['正在下载', '正在验签', '正在验签', '正在验签', '正在安装 · 不可取消']) {
         await tester.pump(const Duration(seconds: 2));
         await tester.pump();
-        expect(find.textContaining('（$stage）'), findsOneWidget);
+        expect(find.text(stage), findsOneWidget);
         expect(find.textContaining('可安全中止'), findsNothing);
       }
-      expect(find.textContaining('安装阶段 · 不可取消'), findsOneWidget);
+      expect(find.textContaining('下载可继续'), findsNothing);
       expect(starts, 1);
       gate.complete(_baseSnapshot(category: 'COMPLETED', stage: 'FINALIZED', actions: const []));
       await tester.pumpAndSettle();
@@ -471,7 +590,7 @@ void main() {
   );
 
   testWidgets(
-    'shows non-cancellable install badge and rejects stale sessionGeneration or operationId replies',
+    'interrupted install requires backup and rejects stale sessionGeneration or operationId replies',
     (tester) async {
       final resumeGate = Completer<Map<String, Object?>>();
       final messenger = tester.binding.defaultBinaryMessenger;
@@ -516,9 +635,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('安装阶段 · 不可取消'), findsOneWidget);
+      expect(find.textContaining('整盘冷备未核实'), findsOneWidget);
       expect(find.textContaining('custom english'), findsNothing);
-      expect(find.textContaining('正在核对'), findsWidgets);
+      expect(find.text('继续下载与升级'), findsNothing);
       expect(find.textContaining('%'), findsNothing);
 
       // Re-mount with a new inspection returning gen-2, then simulate a mismatched opId response.

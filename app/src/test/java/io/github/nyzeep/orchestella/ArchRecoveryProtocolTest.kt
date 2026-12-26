@@ -81,6 +81,26 @@ class ArchRecoveryProtocolTest {
         assertFalse(wire.toString().contains("recover cleanup"))
     }
 
+    @Test fun previouslyAllowedDownloadCannotAuthorizeAnInstallStageOrAnInsufficientDisk() {
+        val fields = mapOf(
+            "STATE_VALID" to "1", "OPERATION_ID" to opId, "UPGRADE_STATE_STAGE" to "DOWNLOAD",
+            "UPGRADE_PHASE_CLASS" to "download", "DB_LOCK_PRESENT" to "0", "RETRY_SAFE" to "1",
+            "INSTALL_STARTED" to "0", "INSTALL_EVER_STARTED" to "0", "INSTALL_COMPLETED" to "0",
+            "FAILURE_REASON" to "DOWNLOAD_INTERRUPTED", "PARTIAL_FILE_COUNT" to "3",
+        )
+        for (change in listOf(
+            mapOf("UPGRADE_STATE_STAGE" to "INSTALL_UPGRADE"),
+            mapOf("UPGRADE_STATE_STAGE" to "INSTALL_PROBE"),
+            mapOf("UPGRADE_STATE_STAGE" to "FINALIZED"),
+            mapOf("FREE_SPACE_AVAILABLE_KIB" to "25", "FREE_SPACE_REQUIRED_KIB" to "26"),
+            mapOf("RECOVERY_ACTION" to "REFRESH_AND_REPLAN"),
+            mapOf("RECOVERY_ACTION" to "CHECK_MIRROR_OR_TLS"),
+        )) {
+            val snap = ArchRecoveryProtocol.classifySnapshot(instId, gen, 0, fields + change, null, null, null)
+            assertTrue(change.toString(), snap.allowedActions.isEmpty())
+        }
+    }
+
     @Test fun cleanupActionIsReversibleAndPreservesDownloadResumableState() {
         val preLines = listOf(
             "SCRIPT_PRESENT=1", "STATE_FILE_PRESENT=1", "PLAN_LINE_COUNT=100",
@@ -233,6 +253,25 @@ class ArchRecoveryProtocolTest {
         assertEquals(false, staleSnap.lastActionSucceeded)
         assertFalse(staleWire.toString().contains("recover execute"))
 
+        val inspection = ArchRecoveryProtocol.exchange(
+            (ready + inspectBlock(preLines)).byteInputStream(),
+            ByteArrayOutputStream(), instId, gen, "inspect", null,
+        ) { true }
+        for (expired in listOf(
+            inspection.copy(partialFiles = 4), inspection.copy(plannedCachedPackages = 2),
+            inspection.copy(stateUpdatedAtUtc = "previous"), inspection.copy(sessionGeneration = "other"),
+            inspection.copy(staleSnapshot = true), inspection.copy(installEverStarted = true),
+        )) {
+            val rejected = ByteArrayOutputStream()
+            val result = ArchRecoveryProtocol.exchange(
+                (ready + inspectBlock(preLines)).byteInputStream(), rejected, instId, gen, "resume", opId,
+                confirmedSnapshot = expired,
+            ) { true }
+            assertEquals(false, result.lastActionSucceeded)
+            assertTrue(result.allowedActions.isEmpty())
+            assertFalse(rejected.toString().contains("recover execute"))
+        }
+
         // Matching operationId executes real `recover execute` and re-reads FINALIZED state.
         val postLines = listOf(
             "SCRIPT_PRESENT=1", "STATE_FILE_PRESENT=1", "PLAN_LINE_COUNT=100",
@@ -254,7 +293,7 @@ class ArchRecoveryProtocolTest {
             rc = 0,
         ) + inspectBlock(postLines)
         val okSnap = ArchRecoveryProtocol.exchange(
-            fullReply.byteInputStream(), okWire, instId, gen, "resume", opId,
+            fullReply.byteInputStream(), okWire, instId, gen, "resume", opId, confirmedSnapshot = inspection,
         ) { true }
         assertTrue(okWire.toString().contains("recover execute"))
         assertTrue(okWire.toString().contains("W0207_EXPECTED_OP_ID='$opId'"))
@@ -262,6 +301,12 @@ class ArchRecoveryProtocolTest {
         assertEquals(ArchRecoveryProtocol.Category.COMPLETED, okSnap.category)
         assertTrue(okSnap.lastActionSummary!!.contains("复用完整包 15 个"))
         assertTrue(okSnap.lastActionSummary!!.contains("新下载 85 个"))
+        assertTrue(okSnap.lastActionSummary!!.contains("未确认 待核实"))
+        val replay = ArchRecoveryProtocol.summarizeActionResult("resume", 0, mapOf(
+            "DOWNLOAD_REUSED_CACHED_PACKAGES" to "1", "DOWNLOAD_ADDED_PACKAGES" to "99",
+            "DOWNLOAD_UNCONFIRMED_PACKAGES" to "0", "DOWNLOAD_SIGNATURE_ONLY" to "0",
+        ))
+        assertEquals("复用完整包 1 个，新下载 99 个，仅补签名 0 个，未确认 0 个。", replay)
         for (bad in listOf(
             fullReply.replaceFirst("OE_ARCH_REC:END 0", "OE_ARCH_REC:END 1"),
             fullReply.dropLast(3) + "1\r\n",

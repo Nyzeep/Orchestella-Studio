@@ -15,6 +15,8 @@ import io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager;
+import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -177,6 +179,46 @@ public class AndroidSafImportAdapterTest {
         assertEquals("", restored.guestPassword());
         assertFalse(restored.bridgeToken().equals(original.bridgeToken()));
         assertEquals(512L * 1024L, Files.size(targetVolume));
+    }
+
+    @Test
+    public void qemuMigrationChecksTheActualArchiveReleaseBeforePublishingAnyVolume() throws Exception {
+        DistroCatalogRegistry registry = DistroCatalogRegistry.getInstance();
+        for (String legacy : new String[]{null, "", "latest", "24.04", "24.04.5", "noble"}) {
+            assertTrue(registry.supportsQemuMigration("ubuntu", legacy));
+        }
+        for (String version : new String[]{"26.04", "26.04.1", "resolute", "unknown"}) {
+            assertFalse(registry.supportsQemuMigration("ubuntu", version));
+        }
+        Path volume = workDir.resolve("resolute.raw");
+        createSparseFile(volume, 512L * 1024L, new byte[]{1});
+        try (RandomAccessFile file = new RandomAccessFile(volume.toFile(), "rw")) {
+            file.seek(1080L);
+            file.write(new byte[]{0x53, (byte) 0xef});
+        }
+        InstanceLifecycle.Instance source = controller.create(
+                new InstanceLifecycle.DistroReference("ubuntu", "26.04.1"), volume,
+                VmHardwareConfig.defaultConfig(), new InstanceUserConfig("tester", "fixture-pass", true, "qa-host"),
+                ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                        FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                        StorageContract.RootVolumeFormat.RAW_SPARSE), "full-smp-arm64");
+        ByteArrayOutputStream archive = new ByteArrayOutputStream();
+        new AndroidSafExportAdapter(uri -> archive, CLOCK).exportToDocumentUri(source, dummyUri());
+        AndroidSafImportAdapter adapter = new AndroidSafImportAdapter(
+                uri -> new ByteArrayInputStream(archive.toByteArray()), CLOCK);
+        Path destination = Files.createDirectory(workDir.resolve("restore"));
+        IOException refusal = org.junit.Assert.assertThrows(IOException.class, () ->
+                adapter.importArchiveToStorage(dummyUri(), destination,
+                        InstanceStorageManager.ImportOptions.of(null, true, null, 0), controller));
+        assertTrue(refusal.getMessage().contains("QEMU"));
+        try (var files = Files.list(destination)) {
+            assertEquals(0, files.count());
+        }
+        var copy = adapter.importArchiveToStorage(dummyUri(), destination,
+                InstanceStorageManager.ImportOptions.of(null, false, null, 0), controller);
+        assertEquals("26.04.1", copy.distro().version());
+        assertEquals("full-smp-arm64", copy.kernelProfile());
+        assertSameFileBytes(volume, copy.rootVolume());
     }
 
     @Test

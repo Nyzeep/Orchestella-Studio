@@ -83,6 +83,8 @@ class InstallWizardProjectionTest {
         assertEquals("resolute", qa26Snapshot["umlCandidateCodename"])
         assertEquals("tar.xz", qa26Snapshot["umlCandidateArchiveFormat"])
         assertEquals(true, qa26Snapshot["umlCandidateLocalImportOnly"])
+        assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", qa26Snapshot["umlCandidateArchiveName"])
+        assertEquals("ba571e764a70", qa26Snapshot["umlCandidateShaPrefix"])
 
         val legacy24State = base.copy(
             storage = base.storage.copy(selectedDistroId = "ubuntu"),
@@ -93,6 +95,8 @@ class InstallWizardProjectionTest {
         assertNull(legacy24Snapshot["umlCandidateVersion"])
         assertNull(legacy24Snapshot["umlCandidateCodename"])
         assertEquals(false, legacy24Snapshot["umlCandidateLocalImportOnly"])
+        assertNull(legacy24Snapshot["umlCandidateArchiveName"])
+        assertEquals(false, legacy24Snapshot["umlCandidateCacheReady"])
     }
 
     @Test fun ubuntu2604WizardStateProjectsOptInQaCandidateAndFourGibMinimum() {
@@ -107,6 +111,13 @@ class InstallWizardProjectionTest {
             distroCandidateValidationEnabled = true,
         )
         val state = WizardUiState.of(model26, qaFacts)
+        val ready = io.github.nyzeep.orchestella.DistroCreatabilityProjection.VerificationState.VERIFIED_READY
+        val ubuntu = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu2604CloudImg()
+        val noble = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntuUmlFull()
+        for (file in listOf(noble.rootfsFileName(), ubuntu.rootfsFileName())) {
+            val cached = WizardUiState.of(model26, qaFacts.copy(inputs = mapOf(file to ready)))
+            assertEquals(file == ubuntu.rootfsFileName(), cached.snapshot()["umlCandidateCacheReady"])
+        }
         val strategy = state.hardware.executionStrategy!!
         assertEquals(
             io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN,
