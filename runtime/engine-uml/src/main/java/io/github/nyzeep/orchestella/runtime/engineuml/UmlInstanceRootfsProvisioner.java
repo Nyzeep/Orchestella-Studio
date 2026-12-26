@@ -1538,7 +1538,7 @@ public final class UmlInstanceRootfsProvisioner {
         String safeSeedTar = shellQuote("/mnt/seed/" + tarFileName);
         if (runtimeProfile.requiresGuestAgent()) {
             return buildNativeProvisionGuestScript(
-                    okLine, safeParent, safeSeedTar, tarFileName, runtimeProfile, guestSpec);
+                    okLine, safeParent, safeSeedTar, tarFileName, rootfsSha256, runtimeProfile, guestSpec);
         }
         return buildAlpineProvisionGuestScript(okLine, safeParent, safeSeedTar, guestSpec);
     }
@@ -1598,12 +1598,16 @@ public final class UmlInstanceRootfsProvisioner {
             String safeParent,
             String safeSeedTar,
             String tarFileName,
+            String rootfsSha256,
             UmlDistroRuntimeProfile runtimeProfile,
             GuestProvisionSpec guestSpec) {
         boolean arch = "arch".equals(runtimeProfile.distroId());
         boolean rpmFamily = isRpmFamily(runtimeProfile.distroId());
         boolean runit = "void".equals(runtimeProfile.distroId());
         boolean ubuntu2604 = isUbuntu2604(runtimeProfile);
+        boolean pinnedResolute = ubuntu2604
+                && runtimeProfile.verdict().profile() == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+                && rootfsSha256.equals(runtimeProfile.verdict().expectedSha256());
         String lower = tarFileName.toLowerCase(Locale.ROOT);
         String decompCmd;
         if (lower.endsWith(".tar.xz") || lower.endsWith(".txz")) {
@@ -1645,6 +1649,7 @@ public final class UmlInstanceRootfsProvisioner {
                 .append(arch || runit || ubuntu2604
                         ? "\"$BB\" umount /mnt/seed || fail_prov unmount_seed $?\n"
                         : "\"$BB\" umount /mnt/seed || :\n")
+                .append(pinnedResolute ? prepareResoluteHardware() : "")
                 .append("\"$BB\" mkdir -p /mnt/target/etc/orchestella /mnt/target/usr/lib/orchestella ")
                 .append("/mnt/target/usr/local/lib/orchestella /mnt/target/var/lib/orchestella/provision ")
                 .append("/mnt/target/var/lib/orchestella/features ")
@@ -1828,6 +1833,35 @@ public final class UmlInstanceRootfsProvisioner {
         return guestSpec != null
                 && (guestSpec.hasOrdinaryUser() || (arch && "root".equals(guestSpec.defaultUser())))
                 && guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty();
+    }
+
+    // Fresh cloudimg only. Static /dev nodes exist even without the corresponding UML drivers.
+    // The two trigger conditions are ORed: outside a UML disk boot keep the vendor behaviour.
+    static String prepareResoluteHardware() {
+        return """
+                etc=/mnt/target/etc
+                for dir in "$etc" "$etc/systemd" "$etc/systemd/system"; do
+                    [ ! -L "$dir" ] && [ -d "$dir" ] || fail_prov unsafe_systemd_path 1
+                done
+                [ ! -L "$etc/fstab" ] || fail_prov unsafe_fstab 1
+                if [ -s "$etc/fstab" ]; then
+                    [ -f "$etc/fstab" ] || fail_prov unsafe_fstab 1
+                    root_row='^([[:blank:]]*)LABEL=cloudimg-rootfs([[:blank:]]+/[[:blank:]]+ext4[[:blank:]]+)'
+                    if "$BB" grep -Eq "$root_row" "$etc/fstab"; then
+                        "$BB" chroot /mnt/target /usr/bin/sed -E -i "s@${root_row}@\\\\1/dev/ubda\\\\2@" /etc/fstab || fail_prov fix_fstab $?
+                    fi
+                fi
+                hardware_condition() {
+                    dir="$etc/systemd/system/$1.service.d"
+                    [ ! -L "$dir" ] || fail_prov unsafe_unit_dir 1
+                    "$BB" mkdir -p "$dir" || fail_prov mkdir_unit_dir $?
+                    conf="$dir/orchestella-uml-hardware.conf"
+                    [ ! -L "$conf" ] && [ ! -e "$conf" ] || fail_prov unsafe_unit_conf 1
+                    "$BB" printf '[Unit]\\nConditionPathExists=|!/sys/block/ubda\\nConditionPathExists=|%s\\n' "$2" > "$conf" || fail_prov write_unit_conf $?
+                }
+                hardware_condition multipathd /sys/class/misc/device-mapper
+                hardware_condition setvtrgb /sys/class/tty/tty0/active
+                """;
     }
 
     private static String voidTarExtraction() {
