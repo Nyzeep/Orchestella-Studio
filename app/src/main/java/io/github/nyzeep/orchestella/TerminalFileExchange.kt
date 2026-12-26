@@ -94,7 +94,10 @@ private const val INTERRUPTED = "文件交换已中断。请先检查目标位�
 private const val NAME_RULE = "文件名限 60 个字符，以英文字母或数字开头，可含点、下划线和连字符。不能包含连续的点或以点结尾。"
 
 /** Keep the launch and tab, never an Activity, a visible terminal stream or a reusable PTY. */
-internal class TerminalProjectTarget(internal val bound: TerminalFileTarget) : ProjectTarget {
+internal class TerminalProjectTarget(
+    internal val bound: TerminalFileTarget,
+    internal val server: ServerWorkspacePolicy? = null,
+) : ProjectTarget {
     override val bindingKey = bound.instanceId
     override val basePath = DIRECTORY
     override fun current() = bound.current()

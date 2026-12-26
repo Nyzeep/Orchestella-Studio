@@ -18,7 +18,20 @@ public class DebianSetupTest {
 
     private DebianSetup guest(String replies) {
         String wire = "login\r\nOE_ENV:READY\r\nOE_ENV:BASE 2048\r\n" + replies;
-        return new DebianSetup(new ByteArrayInputStream(wire.getBytes(US_ASCII)), sent, () -> true);
+        return new DebianSetup(new ByteArrayInputStream(wire.getBytes(US_ASCII)), sent, () -> true,
+                ServerWorkspacePolicy.DEBIAN);
+    }
+
+    @Test public void workspaceMatchesOnlyRecordedFullImages() {
+        String full = "full-smp-arm64";
+        assertEquals(ServerWorkspacePolicy.DEBIAN, ServerWorkspacePolicy.select(full, "debian", "13"));
+        assertEquals(ServerWorkspacePolicy.NOBLE, ServerWorkspacePolicy.select(full, "ubuntu", "24.04"));
+        assertEquals(ServerWorkspacePolicy.RESOLUTE, ServerWorkspacePolicy.select(full, "ubuntu", "26.04.1"));
+        assertNull(ServerWorkspacePolicy.select(full, "ubuntu", "26.04"));
+        assertNull(ServerWorkspacePolicy.select(full, "ubuntu", "13"));
+        assertNull(ServerWorkspacePolicy.select(full, "fedora", "45"));
+        assertNull(ServerWorkspacePolicy.select(null, "debian", "13"));
+        assertNull(ServerWorkspacePolicy.select("fast", "ubuntu", "24.04"));
     }
 
     @Test public void readyDeveloperChecksLocallyWithoutApt() throws Exception {
@@ -66,12 +79,13 @@ public class DebianSetupTest {
     }
 
     @Test public void notesHealthIsIndependentOfOptionalDiagnosticsAndManagedServices() throws Exception {
-        DebianSetup.Report state = guest("OE_ENV:TOOLS 110\nOE_ENV:SERVICES UP 10\nOE_ENV:PLAN unknown\n")
+        DebianSetup.Report state = guest("OE_ENV:TOOLS 110\nOE_ENV:SERVICES UP AIA\nOE_ENV:PLAN unknown\n")
                 .inspect(DebianSetup.Profile.SERVER);
         assertEquals(List.of("iproute2"), state.missing);
         assertEquals(DebianSetup.Api.UP, state.api);
-        assertTrue(state.dockerActive);
-        assertFalse(state.sshActive);
+        assertEquals(DebianSetup.UnitState.ACTIVE, state.docker);
+        assertEquals(DebianSetup.UnitState.INACTIVE, state.ssh);
+        assertEquals(DebianSetup.UnitState.ACTIVE, state.sshSocket);
         String wire = sent.toString(US_ASCII);
         assertTrue(wire.contains("127.0.0.1"));
         assertFalse(wire.contains("systemctl start"));
@@ -80,12 +94,15 @@ public class DebianSetupTest {
 
     @Test public void onlyOfferRecoveryForAnIdlePortAndWorkingPython() throws Exception {
         for (String state : List.of("UP", "OTHER", "UNKNOWN", "CLOSED")) {
-            var report = guest("OE_ENV:TOOLS 100\nOE_ENV:SERVICES " + state + " 01\nOE_ENV:PLAN unknown\n")
+            var report = guest("OE_ENV:TOOLS 100\nOE_ENV:SERVICES " + state + " SFU\nOE_ENV:PLAN unknown\n")
                     .inspect(DebianSetup.Profile.SERVER);
+            assertEquals(DebianSetup.UnitState.STARTING, report.docker);
+            assertEquals(DebianSetup.UnitState.FAILED, report.ssh);
+            assertEquals(DebianSetup.UnitState.UNKNOWN, report.sshSocket);
             assertEquals(state.equals("CLOSED"), report.canStartNotes());
             assertFalse(report.serving("some-other-run"));
         }
-        var missing = guest("OE_ENV:TOOLS 011\nOE_ENV:SERVICES CLOSED 00\nOE_ENV:PLAN unknown\n")
+        var missing = guest("OE_ENV:TOOLS 011\nOE_ENV:SERVICES CLOSED UUU\nOE_ENV:PLAN unknown\n")
                 .inspect(DebianSetup.Profile.SERVER);
         assertFalse(missing.canStartNotes());
         assertFalse(sent.toString(US_ASCII).contains("systemctl start"));
@@ -116,7 +133,7 @@ public class DebianSetupTest {
         sent.reset();
         String wire = "OE_ENV:READY\nOE_ENV:BASE 2048\n" + plan + "OE_ENV:SAFE\nOE_ENV:UPDATED\n";
         var stale = new DebianSetup(new ByteArrayInputStream(wire.getBytes(US_ASCII)), sent,
-                () -> !sent.toString(US_ASCII).contains("INDEX update"));
+                () -> !sent.toString(US_ASCII).contains("INDEX update"), ServerWorkspacePolicy.DEBIAN);
         assertThrows(DebianSetup.Problem.class, () -> stale.install(approval));
         assertFalse(sent.toString(US_ASCII).contains("--yes"));
     }

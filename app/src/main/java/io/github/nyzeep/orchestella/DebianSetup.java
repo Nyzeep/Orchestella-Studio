@@ -41,14 +41,29 @@ final class DebianSetup {
 
     enum Api { UP, CLOSED, OTHER, UNKNOWN }
 
+    enum UnitState {
+        ACTIVE, INACTIVE, FAILED, STARTING, UNKNOWN;
+
+        static UnitState decode(char code) {
+            return switch (code) {
+                case 'A' -> ACTIVE;
+                case 'I' -> INACTIVE;
+                case 'F' -> FAILED;
+                case 'S' -> STARTING;
+                default -> UNKNOWN;
+            };
+        }
+    }
+
     static final class Report {
         final Profile profile;
         final long freeMiB;
         final List<String> missing;
         final long downloadBytes;
         final Api api;
-        final boolean dockerActive;
-        final boolean sshActive;
+        final UnitState docker;
+        final UnitState ssh;
+        final UnitState sshSocket;
         private final String notesRun;
 
         private Report(Profile profile, long freeMiB, List<String> missing, long downloadBytes, String services) {
@@ -58,8 +73,9 @@ final class DebianSetup {
             this.downloadBytes = downloadBytes;
             String[] fields = services.split(" ");
             api = Api.valueOf(fields[1]);
-            dockerActive = fields[2].charAt(0) == '1';
-            sshActive = fields[2].charAt(1) == '1';
+            docker = UnitState.decode(fields[2].charAt(0));
+            ssh = UnitState.decode(fields[2].charAt(1));
+            sshSocket = UnitState.decode(fields[2].charAt(2));
             notesRun = fields.length == 4 ? fields[3] : null;
         }
 
@@ -83,12 +99,13 @@ final class DebianSetup {
             + "stty -echo -echonl icanon icrnl || exit 1; printf \"\\n%s%s\\n\" OE_ENV: READY; "
             + "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root "
             + "DEBIAN_FRONTEND=noninteractive /bin/sh -s 2>/dev/null'\r";
-    private static final String BASE = """
+    private static final String PRECHECK = """
             reply() { printf 'OE_ENV:%s\\n' "$1"; }
             fail() { reply "$1"; exit 1; }
+            [ "$(id -u)" = 0 ] || fail PTY_USER
             cd / || fail BASE_ERROR
-            grep -Exq 'ID=(debian|"debian")' /etc/os-release &&
-              grep -Exq 'VERSION_ID=(13|"13")' /etc/os-release || fail DISTRO
+            """;
+    private static final String BASE = """
             state=/var/lib/orchestella/provision/state
             grep -Fxq runtime=uml "$state" && grep -Fxq status=ready "$state" &&
               grep -Fxq systemd /proc/1/comm && [ ! -e /run/orchestella-provision.lock ] || fail BASE_ERROR
@@ -133,8 +150,15 @@ final class DebianSetup {
                 case $? in 0) api=UP; marker=$result;; 2) api=CLOSED;; *) api=OTHER;; esac
             fi
             bits=
-            probe timeout 4 systemctl is-active --quiet docker.service
-            probe timeout 4 systemctl is-active --quiet ssh.service
+            for unit in docker.service ssh.service ssh.socket; do
+                case "$(timeout 4 systemctl is-active "$unit" </dev/null)" in
+                    active) bits=${bits}A;;
+                    inactive) bits=${bits}I;;
+                    failed) bits=${bits}F;;
+                    activating) bits=${bits}S;;
+                    *) bits=${bits}U;;
+                esac
+            done
             reply "SERVICES $api $bits$marker"
             """;
     private static final String CHECK_APT = """
@@ -162,11 +186,13 @@ final class DebianSetup {
     private final InputStream input;
     private final OutputStream output;
     private final BooleanSupplier current;
+    private final ServerWorkspacePolicy release;
 
-    DebianSetup(InputStream input, OutputStream output, BooleanSupplier current) {
+    DebianSetup(InputStream input, OutputStream output, BooleanSupplier current, ServerWorkspacePolicy release) {
         this.input = new BufferedInputStream(input);
         this.output = output;
         this.current = current;
+        this.release = release;
     }
 
     private long begin() throws IOException {
@@ -177,7 +203,8 @@ final class DebianSetup {
             if ("OE_ENV:READY".equals(banner)) break;
             remaining -= banner.length() + 1;
         }
-        return Long.parseLong(request(BASE, "BASE [0-9]{1,12}").substring(5));
+        String base = PRECHECK + release.guestCheck() + BASE;
+        return Long.parseLong(request(base, "BASE [0-9]{1,12}").substring(5));
     }
 
     Report inspect(Profile profile) throws IOException {
@@ -187,8 +214,8 @@ final class DebianSetup {
     private Report report(Profile profile, long freeMiB, List<String> missing) throws IOException {
         if (profile == Profile.DEVELOPMENT && missing.isEmpty()) request(DEV_CHECK, "VERIFIED");
         String services = profile == Profile.SERVER
-                ? request(SERVICES, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [01]{2}( [a-f0-9]{32})?")
-                : "SERVICES UNKNOWN 00";
+                ? request(SERVICES, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [AIFSU]{3}( [a-f0-9]{32})?")
+                : "SERVICES UNKNOWN UUU";
         long bytes = missing.isEmpty() ? 0 : estimate(missing);
         return new Report(profile, freeMiB, missing, bytes, services);
     }
@@ -241,7 +268,7 @@ final class DebianSetup {
     private static final String NOTES = """
             umask 077
             exec /usr/bin/python3 -ISBu -c '
-            import base64, hashlib, http.server, os, signal, stat, sys
+            import base64, errno, hashlib, http.server, os, signal, stat, sys
             def safe(s):
                 return s.st_uid == os.geteuid() and not s.st_mode & 0o022
             def regular(s):
@@ -285,7 +312,12 @@ final class DebianSetup {
             sys.argv = ["server.py"]
             http.server.BaseHTTPRequestHandler.log_message = lambda *args: None
             signal.signal(signal.SIGHUP, signal.default_int_handler)
-            exec(compile(source, "server.py", "exec"))
+            try:
+                exec(compile(source, "server.py", "exec"))
+            except OSError as e:
+                if e.errno == errno.EADDRINUSE:
+                    print("OE_ENV:BUSY")
+                raise
             print("OE_ENV:STOPPED")
             ' \s""";
 
@@ -316,6 +348,7 @@ final class DebianSetup {
             status = "";
         }
         checkCurrent();
+        if ("OE_ENV:BUSY".equals(status)) throw new Problem("实例内 127.0.0.1:8001 已被占用。请在原终端确认服务，释放端口后再试。");
         if ("OE_ENV:MISSING".equals(status)) throw new Problem("找不到便签项目或 server.py。请核对原目录，或选择其他项目。");
         if ("OE_ENV:DATABASE".equals(status)) throw new Problem("无法读取原便签数据库。请检查 notes.sqlite3 和备份，未新建数据库。");
         if ("OE_ENV:UNSAFE".equals(status)) throw new Problem("源码已修改或目录不安全。请检查项目后手动运行，或新建便签模板。");
@@ -408,11 +441,12 @@ final class DebianSetup {
         String line = line(128);
         checkCurrent();
         switch (line) {
-            case "OE_ENV:DISTRO" -> throw new Problem("仅支持完整 UML 的 Debian 13。请核对实例发行版。");
+            case "OE_ENV:PTY_USER" -> throw new Problem("无法确认独立终端的实例管理员权限，已停止操作。请核对次级终端账号，主终端切换用户不会改变此会话。");
+            case "OE_ENV:DISTRO" -> throw new Problem("实例系统与所选的 " + release.title + " 不符。请核对发行版。");
             case "OE_ENV:BASE_ERROR" -> throw new Problem("基础系统尚未就绪。请等待实例初始化完成后重试。");
             case "OE_ENV:PROJECT_ERROR" -> throw new Problem("工具已安装，但试建 Git 仓库或运行虚拟环境失败。请检查 /tmp 权限和可用空间。");
             case "OE_ENV:AUTH" -> throw new Problem("安装需要实例内现有的管理员权限和 APT。请检查实例配置。");
-            case "OE_ENV:TRUST" -> throw new Problem("软件源配置无法验证。请先恢复 Debian 的签名源设置。");
+            case "OE_ENV:TRUST" -> throw new Problem("软件源配置无法验证。请先恢复发行版的签名源设置。");
             case "OE_ENV:INDEX" -> throw new Problem("无法刷新并验证软件源索引。请检查实例网络、时间和软件源，再重试。");
             case "OE_ENV:INSTALL" -> throw new Problem("APT 安装未完成。请检查网络、剩余空间及其他安装任务，再重新检测。");
             case "OE_ENV:BACKUP" -> throw new Problem("未能核验备份。请检查数据库、目录权限与可用空间。请勿使用未完成的副本。");

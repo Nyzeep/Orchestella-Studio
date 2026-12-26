@@ -1559,6 +1559,13 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
         recommendedCommand: 'sudo apt update && sudo apt install -y build-essential git curl python3',
       ),
       GuestFeatureItemData(
+        profileId: 'code-server',
+        title: '实例内代码编辑器',
+        description: '打开时检查认证与转发。',
+        statusLabel: '打开时检查',
+        available: true,
+      ),
+      GuestFeatureItemData(
         profileId: 'desktop-labwc',
         title: '应用内图形桌面（Wayland / RFB）',
         description: '受 DesktopEntryPolicy 与实时能力矩阵门控。',

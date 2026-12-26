@@ -24,6 +24,7 @@ import com.google.android.material.button.MaterialButton
 import io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute
 import io.github.nyzeep.orchestella.runtime.contract.services.EndpointPolicy
 import io.github.nyzeep.orchestella.runtime.contract.services.LocalTcpRelay
+import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogAction
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogHost
 import io.github.nyzeep.orchestella.ui.design.components.OeDialogSpec
@@ -226,14 +227,21 @@ class LocalEditorActivity : AppCompatActivity() {
                 if (closed) error("页面已关闭")
                 val previous = pendingRevocation
                 if (previous != null && !previous.cleanup()) error("上一次服务端口撤销未确认，请先停止对应实例")
-                val session = ExecutionSessionRegistry.get(id) ?: error("实例未运行。请返回实例列表启动实例，再重新检查。")
-                canManage = session is QemuInstanceLauncher.Session
+                val selectedId = checkNotNull(id)
+                val session = ExecutionSessionRegistry.get(selectedId)
+                    ?: error("实例未运行。请返回实例列表启动实例，再重新检查。")
+                val instance = InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances")).load(selectedId)
+                if (instance.id() != selectedId || !LocalEditorReadiness.supported(instance, session)) {
+                    error(LocalEditorReadiness.UNSUPPORTED)
+                }
+                if (session !is QemuInstanceLauncher.Session) error(LocalEditorReadiness.UNSUPPORTED)
+                canManage = true
                 ownedSession = session
                 val client = session.bridgeClient() ?: error("控制通道不可用")
                 if (!client.isReady) error("控制通道尚未认证")
                 val state = client.feature("STATUS", "code-server")
                 val checked = if (state.accepted()) LocalEditorReadiness.parse(state.payload()) else null
-                if (!canManage || !LocalEditorReadiness.ready(checked)) error(LocalEditorReadiness.guidance(checked, canManage))
+                if (!LocalEditorReadiness.ready(checked)) error(LocalEditorReadiness.guidance(checked, true))
                 if (closed || ExecutionSessionRegistry.get(id) !== session) error("实例已更换，请重新检查。")
                 editorGeneration = checked!!.generation()
                 authenticated = true
@@ -252,7 +260,7 @@ class LocalEditorActivity : AppCompatActivity() {
                 if (!exposed || closed || ExecutionSessionRegistry.get(id) !== session) error("未能核验本次编辑器转发，请重新检查。")
                 forward = session.openServiceForward(18080)
                 policy = EndpointPolicy.loopback("http", forward!!.hostPort())
-                if (!healthy()) error("实际 HTTP 健康检查未通过")
+                if (!healthy() || !currentAuthentication()) error("编辑器转发或本次认证检查未通过，请重新检查。")
                 val selected = policy ?: error("服务访问范围已撤销")
                 main.post { openEditor(selected) }
             } catch (failure: Exception) {

@@ -27,6 +27,8 @@ public class DebianSetupPtyTest {
     @Rule public TemporaryFolder temp = new TemporaryFolder();
     private Process server;
     private TerminalPtyHub hub;
+    private ServerWorkspacePolicy selected = ServerWorkspacePolicy.DEBIAN;
+    private boolean simulateGuestAdmin = true;
 
     private File file(String name) { return new File(temp.getRoot(), name); }
 
@@ -78,6 +80,10 @@ public class DebianSetupPtyTest {
         int outstanding;
 
         Guest() throws Exception {
+            this(selected);
+        }
+
+        Guest(ServerWorkspacePolicy release) throws Exception {
             port = hub.open(132, 32);
             setup = new DebianSetup(new FilterInputStream(port.terminalOutput()) {
                 @Override public int read(byte[] b, int off, int n) throws IOException {
@@ -97,13 +103,13 @@ public class DebianSetupPtyTest {
                             .replace("/proc/1/comm", "comm")
                             .replace("\"/mnt\"", "\"mnt\"")
                             .replace("/etc/apt/", "./")
-                            .replace("$(id -u)", "0")
+                            .replace("$(id -u)", simulateGuestAdmin ? "0" : "$(id -u)")
                             .replace("apt-get", "./apt-fixture")
                             .replace("probe git --version", "probe test -f installed")
                             .replace("probe editor", "probe true");
                     port.terminalInput().write(stage.getBytes(US_ASCII));
                 }
-            }, () -> true);
+            }, () -> true, release);
         }
 
         @Override public void close() { port.close(); }
@@ -136,6 +142,46 @@ public class DebianSetupPtyTest {
         }
     }
 
+    @Test(timeout = 15000) public void ordinarySecondaryShellCannotReportSuccessOrInstall() throws Exception {
+        DebianSetup.Report plan;
+        try (Guest guest = new Guest()) {
+            plan = guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT);
+        }
+        simulateGuestAdmin = false; // fixture() requires an actual unprivileged Linux account.
+        try (Guest guest = new Guest()) {
+            var denied = assertThrows(DebianSetup.Problem.class,
+                    () -> guest.setup.inspect(DebianSetup.Profile.SERVER));
+            assertTrue(denied.getMessage().contains("独立终端"));
+        }
+        try (Guest guest = new Guest()) {
+            var denied = assertThrows(DebianSetup.Problem.class, () -> guest.setup.install(plan));
+            assertTrue(denied.getMessage().contains("管理员"));
+        }
+        assertFalse(file("updated").exists());
+        assertFalse(file("installed").exists());
+    }
+
+    @Test(timeout = 15000) public void ubuntuServerInspectionNeedsNoInstallOrServiceChange() throws Exception {
+        for (var release : List.of(ServerWorkspacePolicy.NOBLE, ServerWorkspacePolicy.RESOLUTE)) {
+            var version = release == ServerWorkspacePolicy.NOBLE ? "24.04" : "26.04";
+            writeFixture(file("os-release").toPath(), "ID=ubuntu\nVERSION_ID=\"" + version + "\"\n");
+            try (Guest guest = new Guest(release)) {
+                assertEquals(DebianSetup.Profile.SERVER, guest.setup.inspect(DebianSetup.Profile.SERVER).profile);
+            }
+            try (Guest guest = new Guest()) {
+                assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.SERVER));
+            }
+        }
+        for (String invalid : List.of("26.04", "24x04", "24.04\nID=debian")) {
+            writeFixture(file("os-release").toPath(), "ID=ubuntu\nVERSION_ID=" + invalid + "\n");
+            try (Guest guest = new Guest(ServerWorkspacePolicy.NOBLE)) {
+                assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.SERVER));
+            }
+        }
+        assertFalse(file("updated").exists());
+        assertFalse(file("installed").exists());
+    }
+
     @Test(timeout = 15000) public void rejectsOtherLinuxImagesAndOtherRuntimeMarkers() throws Exception {
         writeFixture(file("os-release").toPath(), "ID=debian\nVERSION_ID=\"12\"\n");
         try (Guest guest = new Guest()) {
@@ -164,7 +210,17 @@ public class DebianSetupPtyTest {
         assertFalse(file("updated").exists());
     }
 
+    @Test(timeout = 20000) public void ubuntuCanStopResumeAndBackUpOnlyItsOwnNotes() throws Exception {
+        selected = ServerWorkspacePolicy.RESOLUTE;
+        writeFixture(file("os-release").toPath(), "ID=ubuntu\nVERSION_ID=\"26.04\"\n");
+        exerciseNotes();
+    }
+
     @Test(timeout = 20000) public void startsOnlyOriginalNotesAndChecksTheRunningDatabase() throws Exception {
+        exerciseNotes();
+    }
+
+    private void exerciseNotes() throws Exception {
         try (ServerSocket available = new ServerSocket(8001, 1, InetAddress.getByName("127.0.0.1"))) {
             assertEquals(8001, available.getLocalPort());
         } catch (IOException busy) {
@@ -196,6 +252,13 @@ public class DebianSetupPtyTest {
                     .publish(name, notes.getFiles());
         } finally { transfer.close(); }
         assertFalse(new File(directory, "notes.sqlite3").exists());
+        try (ServerSocket occupied = new ServerSocket(8001, 1, InetAddress.getByName("127.0.0.1"));
+                Guest guest = new Guest()) {
+            var busy = assertThrows(DebianSetup.Problem.class, () -> guest.setup.startNotes(name, original));
+            assertTrue(busy.getMessage(), busy.getMessage().contains("8001 已被占用"));
+            assertFalse(new File(directory, "notes.sqlite3").exists());
+            assertFalse(occupied.isClosed());
+        }
         String first;
         try (Guest guest = new Guest()) {
             first = guest.setup.startNotes(name, original);

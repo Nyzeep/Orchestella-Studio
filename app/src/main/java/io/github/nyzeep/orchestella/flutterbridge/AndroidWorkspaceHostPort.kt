@@ -38,6 +38,7 @@ import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
 import io.github.nyzeep.orchestella.LocalEditorActivity
+import io.github.nyzeep.orchestella.LocalEditorReadiness
 import io.github.nyzeep.orchestella.OfflineInstanceStopReset
 import io.github.nyzeep.orchestella.OrchestellaForegroundService
 import io.github.nyzeep.orchestella.PackagedAssetStreams
@@ -72,6 +73,7 @@ import io.github.nyzeep.orchestella.ui.screens.dashboard.SharedPreferencesDashbo
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
+import java.net.BindException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 
@@ -102,22 +104,25 @@ internal fun projectPortForwardRule(
     rule: PortForwardingRule,
     engine: PortForwardingEngine.Live?,
 ): PortForwardRuleData {
-    val validBind = PortForwardingRule.LOOPBACK_ADDRESS == rule.bindAddress() ||
-        (PortForwardingRule.LAN_EXPOSED_ADDRESS == rule.bindAddress() && rule.isLanExposed())
-    val validProtocol = rule.protocol() == Protocol.TCP || rule.protocol() == Protocol.UDP
-    val supported = !PortForwardingRule.isReservedHostPort(rule.hostPort()) &&
-        validBind && validProtocol && (engine == null || engine.supportsRule(rule))
+    val controlled = PortForwardingEngine.Live.supportsControlledTcpUdp(rule)
+    val supported = controlled && (engine == null || engine.supportsRule(rule))
     val listeningAddress = engine?.takeIf { supported && it.isApplied(rule) }?.boundAddress(rule)
     val applied = listeningAddress != null
     val statusLabel = when {
         PortForwardingRule.isReservedHostPort(rule.hostPort()) -> "宿主编译通道保留端口"
-        !validBind -> "仅支持 127.0.0.1 或已确认的 0.0.0.0"
-        !validProtocol -> "不支持的协议"
+        !controlled -> "仅支持 127.0.0.1 或已确认的 0.0.0.0"
         !supported -> "当前运行时不支持此规则"
+        applied && engine?.isTransportReady == false -> "本机已监听，等待实例转发通道就绪"
         applied -> "已在当前会话生效"
         rule.isLanExposed() -> if (engine == null) "已保存，启动后需确认开启" else "已关闭，开启前需确认当前网络"
         // Pausing the listener is session-only; its saved rule is not removed.
-        engine != null -> "当前会话未启用"
+        engine != null -> when (engine.inactiveReason(rule)) {
+            PortForwardingEngine.Live.InactiveReason.PORT_UNAVAILABLE ->
+                "启动时本机端口绑定失败，请释放端口后开启或编辑规则换端口"
+            PortForwardingEngine.Live.InactiveReason.RESTORE_FAILED -> "启动时未能恢复监听，请检查网络后重新开启"
+            PortForwardingEngine.Live.InactiveReason.PAUSED -> "本次会话已暂停，重启后自动恢复"
+            else -> "当前会话未启用"
+        }
         else -> "已保存，启动会话后应用"
     }
     return PortForwardRuleData(
@@ -821,7 +826,9 @@ class AndroidWorkspaceHostPort(
                 return HostActionOutcome(
                     accepted = false,
                     errorCode = validation.status.name,
-                    message = validation.errorMessage ?: "端口转发规则校验失败",
+                    message = if (validation.status == PortForwardingRuleValidator.ValidationStatus.CONFLICT_HOST_PORT)
+                        "本机端口已有同协议规则，请编辑已有规则或换用其他端口"
+                    else validation.errorMessage ?: "端口转发规则校验失败",
                     retryable = false,
                 )
             }
@@ -845,13 +852,18 @@ class AndroidWorkspaceHostPort(
                 accepted = true,
                 completed = true,
                 message = when {
+                    applied && engine?.isTransportReady == false -> "已开始监听，等待实例转发通道就绪"
                     applied -> "转发规则已应用，尚未验证目标服务"
+                    engine?.inactiveReason(rule) == PortForwardingEngine.Live.InactiveReason.PAUSED ->
+                        "规则已更新，本次会话仍暂停监听"
                     rule.isLanExposed() -> "局域网规则已保存，启动实例后需确认开启"
                     else -> "规则已保存，将在会话启动时生效"
                 },
             )
         } catch (_: PortForwardingEngine.ListenerRetargetUnsupported) {
             HostActionOutcome(false, errorCode = "RETARGET_UNSUPPORTED", message = "请更换宿主端口后再更新目标端口")
+        } catch (_: BindException) {
+            portBindFailure()
         } catch (ex: Exception) {
             HostActionOutcome(
                 accepted = false,
@@ -880,8 +892,14 @@ class AndroidWorkspaceHostPort(
             HostActionOutcome(
                 accepted = true,
                 completed = true,
-                message = if (enabled) "端口转发监听已启用" else "端口转发监听已暂停",
+                message = when {
+                    !enabled -> "端口转发监听已暂停"
+                    !engine.isTransportReady -> "已开始监听，等待实例转发通道就绪"
+                    else -> "已开启监听，尚未验证目标服务"
+                },
             )
+        } catch (_: BindException) {
+            portBindFailure()
         } catch (ex: Exception) {
             HostActionOutcome(
                 accepted = false,
@@ -891,6 +909,13 @@ class AndroidWorkspaceHostPort(
             )
         }
     }
+
+    private fun portBindFailure() = HostActionOutcome(
+        accepted = false,
+        errorCode = "PORT_BIND_FAILED",
+        message = "本机端口无法绑定，可能已被其他实例或应用占用。请释放端口后重试，或换用其他端口。",
+        retryable = true,
+    )
 
     override fun deletePortForward(instanceId: String, ruleId: String): HostActionOutcome {
         return try {
@@ -1183,6 +1208,7 @@ class AndroidWorkspaceHostPort(
         val fileChannel = session?.hasAvailableSecondaryTerminal() == true
         val supportsRfb = session?.capabilityMatrix()?.supportsRfbDisplay() == true
         val desktopAllowed = DesktopEntryPolicy.effectiveCanLaunchDesktop(running, supportsRfb)
+        val editorSupported = target != null && session != null && LocalEditorReadiness.supported(target, session)
         val toolchain = when (distroId) {
             "alpine" -> "apk add --no-cache build-base git curl python3"
             "arch", "archlinux" -> "pacman -Syu --noconfirm base-devel git curl python"
@@ -1202,10 +1228,11 @@ class AndroidWorkspaceHostPort(
             GuestFeatureItemData(
                 profileId = "ssh-server",
                 title = "OpenSSH 服务与局域网接入",
-                description = "本机应用使用 127.0.0.1 端口转发；其他设备请在「硬件与连接 → SSH」用公钥单独开启局域网接入。",
-                statusLabel = if (running) "会话在线" else "需启动实例",
+                description = "本机连接请在实例详情配置 TCP 转发到实例端口 22，登录时仍需核对主机密钥并认证。局域网 SSH 使用独立服务，需在「硬件与连接 → SSH」单独确认并配置公钥。",
+                statusLabel = if (running) "登录状态未验证" else "需启动实例",
                 available = target != null,
-                recommendedCommand = "sudo systemctl enable --now ssh || sudo service ssh start",
+                recommendedCommand = if (distroId == "debian" || distroId == "ubuntu")
+                    "systemctl --no-pager status ssh.service ssh.socket" else null,
             ),
             GuestFeatureItemData(
                 profileId = "file-exchange",
@@ -1222,9 +1249,17 @@ class AndroidWorkspaceHostPort(
             GuestFeatureItemData(
                 profileId = "code-server",
                 title = "实例内代码编辑器",
-                description = "用「本地编辑器」连接实例中的 code-server。QEMU Debian 13 / Ubuntu 24.04 可在上方组件卡片「切换组件 → code-server」中安装、启动与停止；打开时会检查认证与转发。",
-                statusLabel = if (running) "打开时检查" else "需启动实例",
-                available = running,
+                description = when {
+                    !running -> "请先启动实例，再检查是否支持 code-server。"
+                    !editorSupported -> LocalEditorReadiness.UNSUPPORTED
+                    else -> "在上方组件卡片切换到 code-server，安装并启动服务。打开本地编辑器时会检查认证与转发。"
+                },
+                statusLabel = when {
+                    !running -> "需启动实例"
+                    !editorSupported -> "可用终端编辑"
+                    else -> "打开时检查"
+                },
+                available = editorSupported,
                 recommendedCommand = null,
             ),
             GuestFeatureItemData(

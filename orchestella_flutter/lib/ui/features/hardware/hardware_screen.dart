@@ -11,6 +11,7 @@ import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
 import '../shared/capacity_row.dart';
 import '../shared/lan_port_forward.dart';
+import '../shared/server_access.dart';
 import '../shared/storage_distribution.dart';
 import '../../core/surfaces/optical_page_bar.dart';
 import '../../core/surfaces/optical_surface_card.dart';
@@ -1262,6 +1263,22 @@ class _HardwareScreenState extends State<HardwareScreen> {
                         child: OutlinedButton.icon(
                           key: ValueKey('tuning_open_editor_${inst.id}'),
                           onPressed: () async {
+                            if (inst.usesTerminalEditor) {
+                              if (!inst.canOpenTerminal) {
+                                widget.viewModel.openInstanceDetail(inst.id);
+                                return;
+                              }
+                              final res = await widget.viewModel
+                                  .openTerminalById(inst.id);
+                              if (mounted &&
+                                  res.status != CommandStatus.completed) {
+                                setState(() {
+                                  _feedback = res.message ?? '请先检查实例状态';
+                                  _feedbackError = true;
+                                });
+                              }
+                              return;
+                            }
                             if (inst.status != InstanceStatus.running) {
                               final view = await OpticalConfirmDialog.show(
                                 context,
@@ -1292,7 +1309,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
                             color: theme.text,
                           ),
                           label: Text(
-                            inst.status == InstanceStatus.running
+                            inst.usesTerminalEditor
+                                ? (inst.canOpenTerminal ? '在终端编辑' : '查看实例')
+                                : inst.status == InstanceStatus.running
                                 ? '打开开发编辑器'
                                 : '查看编辑器要求',
                             style: TextStyle(color: theme.text),

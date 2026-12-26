@@ -412,14 +412,33 @@ void main() {
     );
 
     testWidgets(
+      'UML editing opens the selected terminal without exposing a service',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(412, 892));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final snapshot = buildSampleSnapshot(reduceMotion: true);
+        snapshot.instances.first.engineId = 'user_mode_kernel';
+        final bridge = FakeWorkspaceBridgeService(initialSnapshot: snapshot);
+        await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+        await tester.pumpAndSettle();
+        await tap(tester, workspaceTarget('dock_item_hardware'));
+        await tap(tester, workspaceTarget('hardware_tab_tuning'));
+        expect(find.text('在终端编辑'), findsOneWidget);
+        await tap(tester, workspaceTarget('tuning_open_editor_inst-ubuntu'));
+        expect(bridge.openTerminalCalls, ['inst-ubuntu']);
+        expect(bridge.localEditorCalls, isEmpty);
+      },
+    );
+
+    testWidgets(
       'HardwareScreen renders host telemetry, engine matrix, SSH CRUD, port-forward & LocalEditor bridge',
       (tester) async {
         await tester.binding.setSurfaceSize(const Size(412, 892));
         addTearDown(() => tester.binding.setSurfaceSize(null));
 
-        final bridge = FakeWorkspaceBridgeService(
-          initialSnapshot: buildSampleSnapshot(reduceMotion: true),
-        );
+        final snapshot = buildSampleSnapshot(reduceMotion: true);
+        snapshot.instances.first.engineId = 'software_virtualization';
+        final bridge = FakeWorkspaceBridgeService(initialSnapshot: snapshot);
         await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
         await tester.pumpAndSettle();
 

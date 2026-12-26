@@ -69,7 +69,13 @@ class InstanceDetailActionRulesTest {
             override fun removeRule(rule: PortForwardingRule) = error("read only")
             override fun isRunning() = true
             override fun isApplied(rule: PortForwardingRule) = rule == applied
+            override fun inactiveReason(rule: PortForwardingRule) =
+                if (rule == applied) PortForwardingEngine.Live.InactiveReason.NONE
+                else PortForwardingEngine.Live.InactiveReason.PORT_UNAVAILABLE
         }
+        val blocked = rule("blocked", Protocol.TCP, 39222, 22)
+        assertTrue(LocalSshCheck.unavailable(listOf(blocked), engine).contains("39222"))
+        assertTrue(LocalSshCheck.unavailable(emptyList(), engine).contains("添加"))
         for ((line, expected) in listOf("SSH-2.0-OpenSSH_9.9p1 Debian\r\n" to true,
             "HTTP/1.0 200 OK\r\n" to false, "SSH-2.0-OpenSSH_\r\n" to false,
             "SSH-2.0-OpenSSH_9.9\n" to false, "SSH-2.0-OpenSSH_9.9" + "x".repeat(240) + "\r\n" to false)) {

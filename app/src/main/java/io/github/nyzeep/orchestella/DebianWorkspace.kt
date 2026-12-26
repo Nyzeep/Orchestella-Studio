@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withResumed
 import io.github.nyzeep.orchestella.DebianSetup.Profile
 import io.github.nyzeep.orchestella.DebianSetup.Report
+import io.github.nyzeep.orchestella.DebianSetup.UnitState
 import io.github.nyzeep.orchestella.flutterbridge.DockerEngineControl
 import io.github.nyzeep.orchestella.flutterbridge.WorkstationRoute
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
@@ -130,7 +131,7 @@ internal class DebianWorkspace(
             running != null -> "便签服务使用独立终端。离开后可在本机服务器中复查状态。"
             else -> "先检查实例已有的工具。缺少软件时会列出安装清单，确认后才访问软件源。"
         }
-        menu("Debian 13 开发与服务器", detail, options)
+        menu("${requireNotNull(target.server).title} 开发与服务器", detail, options)
     }
 
     private fun confirmCheck(target: TerminalProjectTarget, profile: Profile) {
@@ -139,7 +140,8 @@ internal class DebianWorkspace(
         } else {
             "检查 Python 3、SQLite、curl、ss 和服务状态。访问实例内 127.0.0.1:8001/health，核验转发通道。已有本机 SSH 转发时会读取一次 OpenSSH 标识，不登录或新增监听。"
         }
-        confirm("检查${title(profile)}？", detail, "开始检测") { check(target, profile) }
+        confirm("检查${title(profile)}？", "使用实例内独立的管理员终端，不切换当前账号。\n\n$detail",
+            "开始检测") { check(target, profile) }
     }
 
     private fun confirmInstall(target: TerminalProjectTarget, plan: Report) {
@@ -151,7 +153,7 @@ internal class DebianWorkspace(
         }
         confirm("安装缺少的工具？",
             "${plan.missing.joinToString("、")} 及必要依赖。\n$size 实例剩余 ${plan.freeMiB} MiB。\n\n" +
-                "将用实例现有管理员权限和 Debian APT 软件源，可能消耗流量。保留签名验证，不配置 Docker 或 SSH。",
+                "将用实例现有管理员权限和 APT 软件源，可能消耗流量。保留签名验证，不配置 Docker 或 SSH。",
             "确认安装") { check(target, plan.profile, approved = plan) }
     }
 
@@ -194,7 +196,9 @@ internal class DebianWorkspace(
                 state.api == DebianSetup.Api.OTHER -> "未收到预期响应。请检查端口占用或数据库后重试。"
                 else -> "无法检测，请先检查 Python。"
             })
-            append("\nDocker " + unit(state.dockerActive) + " · ssh.service " + unit(state.sshActive))
+            append("\nDocker " + unit(state.docker) + " · ssh.service " + unit(state.ssh))
+            if (state.sshSocket == UnitState.ACTIVE) append("\nssh.socket 已启用按需监听")
+            if (state.ssh == UnitState.FAILED) append("\n请在终端运行 systemctl status ssh.service 查看失败原因。")
             append("\n" + relay.result)
             append("\n本机 SSH · " + ssh)
         }
@@ -244,7 +248,9 @@ internal class DebianWorkspace(
         if (state.missing.isNotEmpty()) actions.add("查看安装清单" to { confirmInstall(target, state) })
         val name = running?.name ?: projects().lastNotes(target)
         if (name != null) actions.add("复制进入命令 · $name" to { copy(target, name) })
-        val docker = DockerEngineControl.supported(ExecutionStrategy.USER_MODE_KERNEL, "debian", "13", target.bound.umlProfile)
+        val release = requireNotNull(target.server)
+        val docker = DockerEngineControl.supported(
+            ExecutionStrategy.USER_MODE_KERNEL, release.distro, release.version, target.bound.umlProfile)
         actions.add((if (docker) "管理 Docker 与局域网 SSH" else "管理局域网 SSH") to {
             if (current(target)) activity.startActivity(WorkstationRoute.instanceDetail(activity, target.bindingKey))
         })
@@ -268,8 +274,7 @@ internal class DebianWorkspace(
         val engine = session.portForwardingEngine() as? UmlPasstNetwork ?: return "转发通道未连接"
         return try {
             val rules = PortForwardingManager.forInstance(id, activity.filesDir.toPath().resolve("network")).listRules()
-            if (rules.none(LocalSshCheck::local)) return "如需连接，请在实例详情添加本机 TCP 转发到实例端口 22。"
-            val rule = LocalSshCheck.select(rules, engine) ?: return "已有转发规则，本机端口尚未监听。"
+            val rule = LocalSshCheck.select(rules, engine) ?: return LocalSshCheck.unavailable(rules, engine)
             val address = "127.0.0.1:${rule.hostPort()}"
             when {
                 !LocalSshCheck.openSshBanner(engine, rule) -> "$address 未收到 OpenSSH 标识，请检查实例内 22 端口。"
@@ -297,7 +302,13 @@ internal class DebianWorkspace(
         }
     }
 
-    private fun unit(active: Boolean) = if (active) "运行中" else "未确认运行"
+    private fun unit(state: UnitState) = when (state) {
+        UnitState.ACTIVE -> "运行中"
+        UnitState.STARTING -> "启动中"
+        UnitState.FAILED -> "启动失败"
+        UnitState.INACTIVE -> "未运行"
+        UnitState.UNKNOWN -> "状态未知"
+    }
     private fun title(profile: Profile) = if (profile == Profile.SERVER) "本机服务器" else "开发环境"
 
     fun created(target: TerminalProjectTarget, name: String) {
@@ -321,7 +332,7 @@ internal class DebianWorkspace(
         val resume = name == projects().lastNotes(target)
         val data = if (resume) "将复用原数据库，读取失败时停止。" else "在项目中保存数据库。"
         confirm(if (resume) "续用便签 API？" else "启动并验证便签 API？",
-            "${target.basePath}/$name\n\n只运行与内置模板一致的源码。$data" +
+            "${target.basePath}/$name\n\n在独立的实例管理员终端中，只运行与内置模板一致的源码。$data" +
             "仅监听实例内 127.0.0.1:8001，无账号认证，请勿存放私密内容。关闭终端页面或切换实例后停止。" +
             "验证成功后记住项目目录名，续用时需再次确认。",
             "启动并验证") { check(target, Profile.SERVER, start = name, resume = resume) }
@@ -381,8 +392,13 @@ internal class DebianWorkspace(
                             if (approved == null) channel.inspect(profile) else channel.install(approved)
                         } finally { port.close() }
                         val relay = recovered ?: if (profile == Profile.SERVER) relayHealth(target, false) else null
-                        Triple(report, relay, if (relay != null && relay != Relay.UNAVAILABLE && relay != Relay.FAILED)
-                            sshHealth(target) else "转发通道未核验")
+                        val ssh = when {
+                            relay == null || relay == Relay.UNAVAILABLE || relay == Relay.FAILED -> "转发通道未核验"
+                            report.ssh != UnitState.ACTIVE && report.sshSocket == UnitState.ACTIVE ->
+                                "未探测登录端口，以免触发按需启动。"
+                            else -> sshHealth(target)
+                        }
+                        Triple(report, relay, ssh)
                     }
                 }
                 if (start != null && !state.serving(pending?.run)) {
@@ -423,8 +439,11 @@ internal class DebianWorkspace(
         }
     }
 
+    fun copyDatabase(port: ExecutionSession, target: TerminalProjectTarget, name: String, destination: String) =
+        wire(port, target).backupNotes(name, destination)
+
     private fun wire(port: ExecutionSession, target: TerminalProjectTarget) =
-        DebianSetup(port.terminalOutput(), port.terminalInput(), target::current)
+        DebianSetup(port.terminalOutput(), port.terminalInput(), target::current, requireNotNull(target.server))
 
     private fun copy(target: TerminalProjectTarget, name: String) {
         if (!current(target)) return

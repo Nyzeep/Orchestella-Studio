@@ -15,8 +15,12 @@ class PortForwardRuleProjectionTest {
         private val applied: Boolean,
         private val supported: Boolean = true,
         private val allowUdpAndLan: Boolean = true,
+        private val transport: Boolean = true,
+        private val reason: PortForwardingEngine.Live.InactiveReason = PortForwardingEngine.Live.InactiveReason.NONE,
     ) : PortForwardingEngine.Live {
         override fun isRunning() = true
+        override fun isTransportReady() = transport
+        override fun inactiveReason(rule: PortForwardingRule) = reason
         override fun isApplied(rule: PortForwardingRule) = applied
         override fun boundAddress(rule: PortForwardingRule) =
             if (rule.isLanExposed) "192.0.2.5" else rule.bindAddress()
@@ -48,6 +52,17 @@ class PortForwardRuleProjectionTest {
         assertTrue(paused.canToggle)
         assertEquals("已保存，启动会话后应用", offline.statusLabel)
         assertFalse(offline.enabled || offline.canToggle)
+    }
+
+    @Test
+    fun replayConflictPauseAndPendingTransportHaveDifferentRecoveryHints() {
+        fun hint(reason: PortForwardingEngine.Live.InactiveReason) =
+            projectPortForwardRule("fixture", rule, Engine(false, reason = reason))
+        val conflict = hint(PortForwardingEngine.Live.InactiveReason.PORT_UNAVAILABLE)
+        assertTrue(conflict.canToggle && !conflict.enabled && conflict.statusLabel.contains("换端口"))
+        assertTrue(hint(PortForwardingEngine.Live.InactiveReason.PAUSED).statusLabel.contains("已暂停"))
+        val pending = projectPortForwardRule("fixture", rule, Engine(true, transport = false))
+        assertTrue(pending.enabled && pending.canToggle && pending.statusLabel.contains("等待"))
     }
 
     @Test

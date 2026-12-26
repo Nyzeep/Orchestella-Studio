@@ -23,6 +23,7 @@ class _LifecycleBridge extends FakeWorkspaceBridgeService {
 
   final String engine;
   int portReads = 0;
+  bool failPortRead = false;
   Completer<void>? delayNextPortRead;
 
   CommandResult _accepted(String message) => CommandResult(
@@ -82,6 +83,7 @@ class _LifecycleBridge extends FakeWorkspaceBridgeService {
   @override
   Future<List<PortForwardRuleData>> listPortForwards(String id) async {
     portReads++;
+    if (failPortRead) throw StateError('fixture unavailable');
     final delay = delayNextPortRead;
     delayNextPortRead = null;
     final answer = await super.listPortForwards(id);
@@ -116,6 +118,51 @@ void main() {
 
   prism.Switch ruleSwitch(WidgetTester tester) =>
       tester.widget(find.byKey(const ValueKey('detail_pf_toggle_fixture')));
+
+  testWidgets('paused UML SSH has a recovery hint and no stale command', (
+    tester,
+  ) async {
+    final bridge = await open(tester, 'user_mode_kernel');
+    expect(workspaceTarget('detail_local_editor_btn'), findsNothing);
+    bridge.move(InstanceStatus.running);
+    bridge.portForwards[_id]!.single
+      ..guestPort = 22
+      ..enabled = false
+      ..statusLabel = '本次会话已暂停，重启后自动恢复';
+    await tester.pumpAndSettle();
+    await tap(tester, 'detail_tab_network');
+    expect(find.textContaining('已保存本机 SSH 转发'), findsOneWidget);
+    expect(find.textContaining('尚未配置本机 SSH'), findsNothing);
+    expect(find.textContaining('ssh -p 39222'), findsNothing);
+    bridge.portForwards[_id]!.single
+      ..enabled = true
+      ..statusLabel = _applied;
+    await tap(tester, 'detail_refresh_ports_btn');
+    expect(find.textContaining('ssh -p 39222'), findsOneWidget);
+    expect(find.textContaining('核对主机密钥'), findsWidgets);
+    bridge.failPortRead = true;
+    await tap(tester, 'detail_copy_ssh_btn');
+    expect(find.textContaining('未能核对或复制 SSH 命令'), findsOneWidget);
+    bridge.failPortRead = false;
+    bridge.portForwards[_id]!.single.enabled = false;
+    await tap(tester, 'detail_copy_ssh_btn');
+    expect(find.textContaining('SSH 转发已变化'), findsOneWidget);
+    expect(find.textContaining('ssh -p 39222'), findsNothing);
+    for (final rule in [
+      PortForwardRuleData.decode(bridge.portForwards[_id]!.single.encode())
+        ..protocol = PortProtocolValue.udp,
+      PortForwardRuleData.decode(bridge.portForwards[_id]!.single.encode())
+        ..bindAddress = '0.0.0.0'
+        ..lanExposed = true,
+      PortForwardRuleData.decode(bridge.portForwards[_id]!.single.encode())
+        ..instanceId = 'another',
+    ]) {
+      bridge.portForwards[_id] = [rule..enabled = true];
+      await tap(tester, 'detail_refresh_ports_btn');
+      expect(find.textContaining('尚未配置本机 SSH'), findsOneWidget);
+      expect(find.textContaining('ssh -p 39222'), findsNothing);
+    }
+  });
 
   for (final engine in ['uml', 'qemu']) {
     testWidgets('retained $engine detail follows asynchronous start and stop', (
