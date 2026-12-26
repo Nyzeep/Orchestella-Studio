@@ -320,6 +320,33 @@ class ProjectRoundTripTest {
         assertEquals(null, store.pending(target))
     }
 
+    @Test fun unlinkClearsOnlyThisInstanceDuringCompetingGrant() {
+        val store = ProjectLinks(app)
+        val lite = Copy("lite", emptyMap())
+        val reader = Copy("reader", emptyMap())
+        val link = ProjectLink(tree, "copy", "digest", true)
+        val other = link.copy(name = "other", allowWrite = false)
+        store.withGrant(tree, read) { store.set(reader, other) }
+        store.withGrant(tree, read or write) { store.set(lite, link) }
+        val reopened = ProjectLinks(app)
+        store.withGrant(tree, read or write) {
+            reopened.set(lite, null, link)
+            assertEquals(null, store.last(lite))
+            reopened.set(lite, null, link)
+            assertThrows(ProjectProblem::class.java) { store.set(lite, link, link) }
+            assertTrue(store.writable(link))
+        }
+        assertFalse(store.writable(link))
+        store.checkAccess(reader, other)
+        assertEquals(other.name, store.last(reader))
+        store.withGrant(tree, read) { store.set(lite, other, null) }
+        assertThrows(ProjectProblem::class.java) { reopened.set(lite, null, link) }
+        assertEquals(other, store.get(lite))
+        store.remember(lite, "template")
+        reopened.set(lite, null, other)
+        assertEquals("template", store.last(lite))
+    }
+
     @Test fun perInstanceGrantSurvivesReopenAndReleasesOnlyOwnedModes() {
         File(backingRoot, "notes.md").writeText("one")
         val old = safTree().snapshot()
@@ -430,6 +457,8 @@ class ProjectRoundTripTest {
         val plan = ProjectExport(pending.backup, "out", link.digest, pending)
         val save = ProjectExport(requireNotNull(pending.staged), "result", pending.expected, pending)
         app.contentResolver.releasePersistableUriPermission(tree, read or write)
+        reopened.set(target, null)
+        assertEquals(pending, store.pending(target))
         target.copies["copy"] = emptyMap()
         assertEquals(pending.expected, ProjectRules.digest(reopened.exportFiles(target, save) { error("revoked") }))
         val verified = reopened.exportFiles(target, plan) { error("revoked") }
