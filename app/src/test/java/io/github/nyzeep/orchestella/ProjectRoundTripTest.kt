@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
@@ -50,6 +51,21 @@ class ProjectRoundTripTest {
     private var extraCaseConflict = false
     private var racedName: String? = null
     private var beforeSecondWrite: (() -> Unit)? = null
+    private var unknownLength = false
+    private val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+    private val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+    private inner class Copy(override val bindingKey: String, files: ProjectFiles) : ProjectTarget {
+        override val basePath = guestHome
+        var active = true
+        val copies = mutableMapOf("copy" to files)
+        override fun current() = active
+        override fun publish(name: String, entries: ProjectFiles) {
+            check(name !in copies)
+            copies[name] = entries
+        }
+        override fun snapshot(name: String) = copies.getValue(name)
+    }
 
     private fun idOf(file: File): String = fileToId.getOrPut(file) {
         val id = if (file == backingRoot) "root" else "doc-${nextDocId++}"
@@ -109,19 +125,19 @@ class ProjectRoundTripTest {
                     for (c in children) {
                         val cid = idOf(c)
                         val mime = if (c.isDirectory) Document.MIME_TYPE_DIR else "application/octet-stream"
-                        val size: Long? = if (c.isDirectory) null else c.length()
-                        cursor.addRow(arrayOf(cid, c.name, mime, size))
+                        val size: Long? = if (c.isDirectory || unknownLength) null else c.length()
+                        cursor.addRow(arrayOf<Any?>(cid, c.name, mime, size))
                     }
                     if (extraCaseConflict && target == backingRoot) {
                         val dup = File(app.cacheDir, "case-dup-${System.nanoTime()}").apply { writeText("x") }
                         idToFile["conflict-case"] = dup
-                        cursor.addRow(arrayOf("conflict-case", "NOTES.MD", "text/markdown", 1L))
+                        cursor.addRow(arrayOf<Any?>("conflict-case", "NOTES.MD", "text/markdown", 1L))
                     }
                 } else {
                     val name = if (target == backingRoot) rootName else target.name
                     val mime = if (target.isDirectory) Document.MIME_TYPE_DIR else "application/octet-stream"
-                    val size: Long? = if (target.isDirectory || name == racedName) null else target.length()
-                    cursor.addRow(arrayOf(id, name, mime, size))
+                    val size: Long? = if (target.isDirectory || name == racedName || unknownLength) null else target.length()
+                    cursor.addRow(arrayOf<Any?>(id, name, mime, size))
                 }
                 return cursor
             }
@@ -256,8 +272,8 @@ class ProjectRoundTripTest {
             val edited = old.mapValues { "edited".toByteArray() }
             copies["copy"] = edited
             val store = ProjectLinks(app)
-            val link = ProjectLink(tree, "copy", ProjectRules.digest(old))
-            store.set(target, link)
+            val link = ProjectLink(tree, "copy", ProjectRules.digest(old), true, ProjectDiff.index(old))
+            store.withGrant(tree, read or write) { store.set(target, link) }
             beforeSecondWrite = {
                 assertEquals("edited", File(backingRoot, "a.md").readText())
                 if (cancel) throw IOException("cancelled")
@@ -271,6 +287,7 @@ class ProjectRoundTripTest {
             assertEquals(link, reopened.get(target))
             assertEquals(ProjectRules.digest(edited), pending.expected)
             assertEquals(link.digest, ProjectRules.digest(copies.getValue(pending.backup)))
+            assertEquals(pending.expected, ProjectRules.digest(reopened.recoveryFiles(target, pending, pending.staged!!)))
             assertEquals(if (cancel) "original" else "edited", File(backingRoot, "b.md").readText())
             assertThrows(ProjectProblem::class.java) {
                 reopened.writeBack(target, link, "backup2", old, edited, safTree())
@@ -279,6 +296,168 @@ class ProjectRoundTripTest {
             assertEquals(null, ProjectLinks(app).pending(target))
             beforeSecondWrite = null
         }
+    }
+
+    @Test fun anotherInstancesGrantCannotUpgradeALegacyReadOnlyLink() {
+        val phone = File(backingRoot, "notes.md").apply { writeText("original") }
+        val old = safTree().snapshot()
+        val changed = mapOf("notes.md" to "changed".toByteArray())
+        val target = object : ProjectTarget {
+            override val bindingKey = "legacy"
+            override val basePath = guestHome
+            override fun current() = true
+            override fun publish(name: String, entries: ProjectFiles) {}
+            override fun snapshot(name: String) = if (name == "copy") changed else old
+        }
+        val store = ProjectLinks(app)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(old))
+        store.set(target, link)
+        app.contentResolver.takePersistableUriPermission(tree, read or write)
+        assertThrows(IOException::class.java) {
+            ProjectLinks(app).writeBack(target, link, "backup", old, changed, safTree())
+        }
+        assertEquals("original", phone.readText())
+        assertEquals(null, store.pending(target))
+    }
+
+    @Test fun perInstanceGrantSurvivesReopenAndReleasesOnlyOwnedModes() {
+        File(backingRoot, "notes.md").writeText("one")
+        val old = safTree().snapshot()
+        val changed = mapOf("notes.md" to "two".toByteArray())
+        val reader = Copy("reader", old)
+        val writer = Copy("writer", changed)
+        val ro = ProjectLink(tree, "copy", ProjectRules.digest(old), false, ProjectDiff.index(old))
+        val rw = ro.copy(allowWrite = true)
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read) { store.set(reader, ro) }
+        store.withGrant(tree, read or write) { store.set(writer, rw) }
+        val reopened = ProjectLinks(app)
+        reopened.checkAccess(reader, ro)
+        assertThrows(ProjectProblem::class.java) { reopened.checkAccess(reader, ro, write = true) }
+        reopened.writeBack(writer, rw, "backup-ok", old, changed, safTree())
+        assertEquals("two", File(backingRoot, "notes.md").readText())
+        assertEquals(rw.revision(changed), ProjectLinks(app).get(writer))
+        assertEquals(null, reopened.pending(writer))
+        assertEquals(ro, reopened.get(reader))
+        reopened.deleted(writer.bindingKey)
+        reopened.checkAccess(reader, ro)
+        assertFalse(app.contentResolver.persistedUriPermissions.single { it.uri == tree }.isWritePermission)
+        app.contentResolver.releasePersistableUriPermission(tree, read)
+        assertThrows(PhoneDocuments.AccessDenied::class.java) { reopened.checkAccess(reader, ro) }
+        reopened.set(reader, null)
+    }
+
+    @Test fun phoneChangedBeforeFirstWriteDoesNotClaimAnInterruptedWrite() {
+        val phone = File(backingRoot, "notes.md").apply { writeText("original") }
+        val old = safTree().snapshot()
+        val edited = mapOf("notes.md" to "new".toByteArray())
+        val target = Copy("changed", edited)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(old), true, ProjectDiff.index(old))
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read or write) { store.set(target, link) }
+        phone.writeText("later")
+        assertThrows(ProjectProblem::class.java) {
+            store.writeBack(target, link, "backup-race", old, edited, safTree())
+        }
+        assertEquals(null, store.pending(target))
+        assertEquals("later", phone.readText())
+    }
+
+    @Test fun partialWriteReopensBothVersionsAndRechecksPickerSourceBeforeExport() {
+        val phone = File(backingRoot, "notes.md").apply { writeText("original") }
+        val old = safTree().snapshot()
+        val edited = mapOf("notes.md" to "updated text".toByteArray())
+        val target = Copy("interrupted", edited)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(old), true, ProjectDiff.index(old))
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read or write) { store.set(target, link) }
+        interruptWriteAfterBytes = 7
+        assertThrows(IOException::class.java) { store.writeBack(target, link, "backup-part", old, edited, safTree()) }
+        interruptWriteAfterBytes = null
+        val reopened = ProjectLinks(app)
+        val pending = requireNotNull(reopened.pending(target))
+        assertTrue(reopened.inspect(target, pending, safTree().snapshot()).contains("notes.md"))
+        val plan = ProjectExport(pending.backup, "out", link.digest, pending)
+        val save = ProjectExport(requireNotNull(pending.staged), "result", pending.expected, pending)
+        app.contentResolver.releasePersistableUriPermission(tree, read or write)
+        target.copies["copy"] = emptyMap()
+        assertEquals(pending.expected, ProjectRules.digest(reopened.exportFiles(target, save) { error("revoked") }))
+        val verified = reopened.exportFiles(target, plan) { error("revoked") }
+        assertEquals(link.digest, ProjectRules.digest(verified))
+        safTree().export(plan.destination, verified)
+        assertEquals("original", File(backingRoot, "out/notes.md").readText())
+        assertEquals("PARTIAL", phone.readText())
+        target.copies[pending.backup] = edited
+        assertThrows(ProjectProblem::class.java) { reopened.exportFiles(target, plan) { emptyMap() } }
+        reopened.acknowledge(target, pending)
+        assertThrows(ProjectProblem::class.java) { reopened.exportFiles(target, save) { emptyMap() } }
+    }
+
+    @Test fun conflictPickerRejectsEitherStaleSnapshotAndSessionSwitch() {
+        val base = mapOf("file" to "base".toByteArray())
+        val linux = mapOf("file" to "linux".toByteArray())
+        val phone = mapOf("file" to "phone".toByteArray())
+        val target = Copy("picker", linux)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(base), false, ProjectDiff.index(base))
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read) { store.set(target, link) }
+        val plan = ProjectExport("copy", "new", ProjectRules.digest(linux), null, link, ProjectRules.digest(phone), true)
+        val combined = store.exportFiles(target, plan) { phone }
+        assertArrayEquals(phone["file"], combined["file"])
+        assertArrayEquals(linux["file"], combined["file.linux"])
+        assertThrows(ProjectProblem::class.java) { store.exportFiles(target, plan) { base } }
+        target.copies["copy"] = base
+        assertThrows(ProjectProblem::class.java) { store.exportFiles(target, plan) { phone } }
+        target.copies["copy"] = linux
+        target.active = false
+        assertThrows(ProjectProblem::class.java) { store.exportFiles(target, plan) { phone } }
+    }
+
+    @Test fun providerCountsActualBytesWhenAllLengthsAreUnknown() {
+        unknownLength = true
+        val a = File(backingRoot, "a")
+        val b = File(backingRoot, "b")
+        val c = File(backingRoot, "c")
+        val limit = ByteArray(ProjectRules.EACH) { (it * 17).toByte() }
+        a.writeBytes(limit)
+        b.writeBytes(limit)
+        c.writeBytes(byteArrayOf())
+        val exact = safTree().snapshot()
+        assertArrayEquals(limit, exact["a"])
+        assertArrayEquals(limit, exact["b"])
+        assertArrayEquals(byteArrayOf(), exact["c"])
+        c.appendBytes(byteArrayOf(42))
+        assertThrows(PhoneDocuments.TooLarge::class.java) { safTree().snapshot() }
+        a.appendBytes(byteArrayOf(42))
+        assertThrows(PhoneDocuments.TooLarge::class.java) { safTree().snapshot() }
+        assertEquals(ProjectRules.EACH + 1L, a.length())
+    }
+
+    @Test fun providerRefusesThe193rdItemEvenIfAllAreEmpty() {
+        repeat(ProjectRules.COUNT) { File(backingRoot, "file$it").createNewFile() }
+        assertEquals(ProjectRules.COUNT, safTree().snapshot().size)
+        File(backingRoot, "extra").createNewFile()
+        assertThrows(ProjectProblem::class.java) { safTree().snapshot() }
+    }
+
+    @Test fun interruptedAfterOneRealBlockKeepsTheOriginalAndTheRequestedBytes() {
+        val doc = File(backingRoot, "notes.md").apply { writeText("old") }
+        val old = safTree().snapshot()
+        val replacement = ByteArray(ProjectRules.EACH) { (it * 19).toByte() }
+        val edited = mapOf("notes.md" to replacement)
+        val target = Copy("block", edited)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(old), true, ProjectDiff.index(old))
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read or write) { store.set(target, link) }
+        val interrupt = safTree { if (doc.length() == 65536L) throw IOException("interrupted between blocks") }
+        assertThrows(IOException::class.java) { store.writeBack(target, link, "backup-block", old, edited, interrupt) }
+        assertEquals(65536L, doc.length())
+        assertArrayEquals(replacement.copyOf(65536), doc.readBytes())
+        val reopened = ProjectLinks(app)
+        val record = requireNotNull(reopened.pending(target))
+        assertArrayEquals("old".toByteArray(), reopened.recoveryFiles(target, record, record.backup)["notes.md"])
+        assertArrayEquals(replacement, reopened.recoveryFiles(target, record, record.staged!!)["notes.md"])
+        assertTrue(reopened.inspect(target, record, safTree().snapshot()).contains("notes.md"))
     }
 
     @Test fun unknownLengthDoesNotAuthorizeOverwritingNewContent() {
