@@ -207,6 +207,9 @@ class DesktopActivityHudLayoutTest {
                     fit(w, h, ime)
                     assertEquals(32, surface.left)
                     assertEquals(h - ime, surface.bottom)
+                    val renderer = (surface as WaylandSurfaceView).controller.renderer
+                    assertEquals(surface.width, renderer.viewportWidth)
+                    assertEquals(surface.height, renderer.viewportHeight)
                     assertTrue("dock overlaps guest", dock.left >= surface.right)
                     assertTrue(dock.right <= w - 12 && dock.top >= 0 && dock.bottom <= h - ime)
                     assertTrue(dock.width in 48..80 && surface.width >= w - 124)

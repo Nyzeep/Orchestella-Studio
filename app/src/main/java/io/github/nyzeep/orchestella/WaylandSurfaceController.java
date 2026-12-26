@@ -446,6 +446,7 @@ public final class WaylandSurfaceController {
         renderer.getPresenter().setReady(true);
         renderer.setActive(lifecycleState == LifecycleState.RESUMED);
         replayGuestFrame();
+        restoreViewport();
     }
 
     public synchronized void onSurfaceChanged(SurfaceHolder holder, int format, int width, int height) {
@@ -454,7 +455,7 @@ public final class WaylandSurfaceController {
             ((SurfaceHolder.Callback) renderer.getPresenter()).surfaceChanged(holder, format, width, height);
         }
         renderer.setViewportSize(width, height);
-        resizeDebounce.requestResize(width, height);
+        if (isRenderingActive()) resizeDebounce.requestResize(width, height);
     }
 
     public synchronized void onSurfaceDestroyed(SurfaceHolder holder) {
@@ -463,8 +464,21 @@ public final class WaylandSurfaceController {
             ((SurfaceHolder.Callback) renderer.getPresenter()).surfaceDestroyed(holder);
         }
         renderer.getPresenter().setReady(false);
-        resizeDebounce.cancel();
+        resizeDebounce.reset();
         renderer.setActive(false);
+    }
+
+    /** Re-requests resize for the active viewport when safe insets settle without surfaceChanged. */
+    public synchronized void reconcileViewport(int width, int height) {
+        if (width <= 0 || height <= 0 || lifecycleState == LifecycleState.DESTROYED) return;
+        renderer.setViewportSize(width, height);
+        if (isRenderingActive()) resizeDebounce.requestResize(width, height);
+    }
+
+    private void restoreViewport() {
+        if (isRenderingActive()) {
+            resizeDebounce.requestResize(renderer.getViewportWidth(), renderer.getViewportHeight());
+        }
     }
 
     private void replayGuestFrame() {
@@ -479,17 +493,19 @@ public final class WaylandSurfaceController {
         this.lifecycleState = LifecycleState.RESUMED;
         renderer.setActive(isRenderingActive());
         replayGuestFrame();
+        restoreViewport();
     }
 
     public synchronized void onPause() {
         this.lifecycleState = LifecycleState.PAUSED;
-        resizeDebounce.cancel();
+        // An accepted command from the old lifecycle is not evidence of the mode after wake.
+        resizeDebounce.reset();
         renderer.setActive(false);
     }
 
     public synchronized void onStop() {
         this.lifecycleState = LifecycleState.STOPPED;
-        resizeDebounce.cancel();
+        resizeDebounce.reset();
         renderer.setActive(false);
     }
 
