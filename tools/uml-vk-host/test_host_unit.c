@@ -588,7 +588,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL test_instance_proc(VkInstance in
     return strcmp(name, "vkDestroyInstance") == 0 ? (PFN_vkVoidFunction)free_test_instance : NULL;
 }
 
-static void test_concurrent_icd_connections(void) {
+static void test_concurrent_icd_connections(bool isolate) {
     /* Exercise the actual authentication and dispatch loop, with only the
      * platform Vulkan loader replaced. Simulate Niri and its Qt shell. */
     CHECK(uml_vk_quota_init(&g_quota, &g_quota_cfg));
@@ -618,8 +618,30 @@ static void test_concurrent_icd_connections(void) {
             CHECK(sock_recv_all(clients[i], &instance, sizeof(instance)) && instance);
         CHECK(uml_vk_quota_handle_count(&g_quota) == i + 1u);
     }
-    /* A disconnected client releases only its own instance and handle. */
-    for (unsigned i = 0; i < 2; ++i) {
+    if (isolate) {
+        /* Neither idle client will send another request. The service must
+         * stop accepting, wake its own streams and leave other FDs alone. */
+        int unrelated[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, unrelated) == 0);
+        CHECK(host_accepting());
+        atomic_store(&g_quarantine_seen, true);
+        CHECK(!host_accepting());
+        uint64_t start = host_monotonic_ns();
+        CHECK(drain_owned_clients() == 0);
+        CHECK(host_monotonic_ns() - start < 2500000000ull);
+        char byte;
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(recv(clients[i], &byte, 1, MSG_DONTWAIT) == 0);
+            close(clients[i]);
+        }
+        CHECK(send(unrelated[0], "x", 1, MSG_NOSIGNAL) == 1);
+        CHECK(recv(unrelated[1], &byte, 1, MSG_DONTWAIT) == 1 && byte == 'x');
+        close(unrelated[0]);
+        close(unrelated[1]);
+        CHECK(uml_vk_quota_handle_count(&g_quota) == 0);
+        atomic_store(&g_quarantine_seen, false);
+        puts("PASS quarantine_with_idle_clients");
+    } else for (unsigned i = 0; i < 2; ++i) {
         close(clients[i]);
         CHECK(pthread_join(g_clients[i].tid, NULL) == 0);
         g_clients[i] = (ClientSlot){.fd = -1};
@@ -2159,7 +2181,9 @@ int main(void) {
     test_host_diag_push_desc_draw_cap_and_sha256();
     test_host_bounded_destroy_device_and_quarantine();
     test_host_b2_diagnostics_aggregate_barriers_and_switches();
-    test_concurrent_icd_connections();
+    atomic_store(&g_quarantine_seen, false);
+    test_concurrent_icd_connections(false);
+    test_concurrent_icd_connections(true);
     test_host_batch_rpc_dispatch();
     test_host_composite_table_and_retire_state_machine();
     test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll();
