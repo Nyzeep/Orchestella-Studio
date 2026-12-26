@@ -87,6 +87,7 @@ system_mirrorlist='{self.etc_pacman / "pacman.d/mirrorlist"}'
 state_file='{self.probe_dir}/upgrade-state.env'
 backup_dir='{self.probe_dir}/pre-upgrade-backup'
 db_lock='{self.var_pacman}/db.lck'
+sync_dir='{self.var_pacman}/sync'
 persist='{self.persist}'
 instance_user=orchdev
 run_token='{"a" * 32}'
@@ -767,6 +768,8 @@ find() {{
         self.assertIn("PACMAN_DOWNLOAD_CACHE_ROOT_OWNED=1", resumed.stdout)
 
         # With resume_mode=0 (fresh run), missing alpm temp-owner MUST still fail closed.
+        stale_owner = self.probe_dir / "DOWNLOAD.1.log.temp-owner"
+        stale_owner.write_text("alpm\n")
         fresh = self.sh(
             fake_pacman_script + "\nresume_mode=0\nrun_pacman DOWNLOAD 1 12 -Suw\n",
             interpreter="bash",
@@ -774,6 +777,8 @@ find() {{
         self.assertNotEqual(fresh.returncode, 0)
         self.assertIn("no alpm-owned temporary download observed", fresh.stderr)
         self.assertIn("FAILURE_REASON=POLICY_VIOLATION", fresh.stdout)
+        self.assertEqual(stale_owner.read_text(), "alpm\n")
+        self.assertEqual(len(list((self.probe_dir / "attempts").glob("*-DOWNLOAD.*"))), 2)
 
         # Remaining download KiB subtracts already-cached planned package bytes on resume.
         before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
@@ -833,7 +838,7 @@ df() { printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n/dev/ubd
         fake_pacman = self.bin_dir / "pacman-failover"
         fake_pacman.write_text(
             "#!/bin/sh\n"
-            f"printf 'alpm\\n' > '{self.probe_dir}/DOWNLOAD.1.log.temp-owner'\n"
+            "printf 'alpm\\n' > \"$(readlink /proc/$$/fd/1).temp-owner\"\n"
             "echo \"error: failed retrieving file 'linux-firmware-nvidia-20261124-1-any.pkg.tar.xz' "
             "from ca.us.mirror.archlinuxarm.org : Recv failure: Connection reset by peer\"\n"
             "echo 'debug: checking signature for /var/cache/pacman/pkg/libgpg-error-1.62-1-aarch64.pkg.tar.xz'\n"
@@ -1117,6 +1122,77 @@ c = Path('{self.cache}')
         self.assertIn("UPGRADE_FINAL_STAGE=FINALIZED", exec_res.stdout)
         self.assertEqual(self._read_state()["OPERATION_ID"], self.op_id)
         self.assertFalse((self.tx_dir / "active.pid").exists(), "active.pid cleared on FINALIZED")
+
+    def test_20_recovery_refuses_stale_ownership_and_tampered_inputs_before_cleanup(self):
+        before = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        marker = self.tx_dir / "active.pid"
+        marker.write_text(f"PID=999999\nOPERATION_ID={self.op_id}\nBOOT_ID_SHA256={'c'*64}\nSTART_TICKS=1\n")
+        self.sh(f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+                "write_state DOWNLOAD download NONE", before_manifest=before)
+        state = self.probe_dir / "upgrade-state.env"
+        prior = state.read_bytes()
+        partial = self.cache / (self.verified_pkg.name + ".part")
+        partial.write_bytes(b"partial")
+        for path, changed in (
+            (marker, marker.read_text().replace(self.op_id, "22" * 16).encode()),
+            (marker, b"PID=broken\n"),
+            (self.probe_dir / "payloads", b"other-1-1-aarch64.pkg.tar.xz\n"),
+            (self.probe_dir / "database-hashes", b"stale\n"),
+            (self.var_pacman / "sync/core.db", b"other database\n"),
+        ):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(changed)
+                    result = self.sh(f"current_installed_manifest_sha256() {{ echo '{before}'; }}\n"
+                                     "recover_upgrade cleanup", interpreter="bash", before_manifest=before)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("RETRY_SAFE=0", result.stdout)
+                    self.assertEqual(state.read_bytes(), prior)
+                    self.assertTrue(partial.is_file())
+                finally:
+                    path.write_bytes(original)
+
+    def test_21_identical_replacement_is_not_reuse_and_signature_transfer_is_not_payload(self):
+        for replaced, downloaded, expected in ((True, "", 0), (False, ".sig", 1)):
+            with self.subTest(replaced=replaced):
+                change = 'cp "$pkg" "$pkg.new" && mv "$pkg.new" "$pkg"' if replaced else ":"
+                transfer = 'echo "downloading $filename.sig..."' if downloaded else ":"
+                result = self.sh(f"""
+pacman-key() {{ return 0; }}
+snapshot_pre_download_verified_cache "$probe_dir/pre" "$probe_dir/existed"
+filename=$(cat "$probe_dir/payloads")
+pkg="$cache/$filename"
+{change}
+{transfer} > "$probe_dir/attempt.log"
+reconcile_download_cache_reuse "$probe_dir/pre" "$probe_dir/existed" "$probe_dir/attempt.log"
+""", interpreter="bash")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"DOWNLOAD_REUSED_CACHED_PACKAGES={expected}", result.stdout)
+                self.assertIn("DOWNLOAD_ADDED_PACKAGES=0", result.stdout)
+                if replaced:
+                    self.assertIn("DOWNLOAD_UNCONFIRMED_PACKAGES=1", result.stdout)
+
+    def test_22_recover_needs_same_transaction_and_signature_only_is_not_a_payload(self):
+        self.sh("write_state DOWNLOAD download PROCESS_KILLED")
+        partial = self.cache / (self.verified_pkg.name + ".part")
+        partial.write_bytes(b"partial")
+        stale = self.sh(f"W0207_EXPECTED_OP_ID={'e'*32} recover_upgrade cleanup")
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("OPERATION_ID_MISMATCH", stale.stdout)
+        self.assertTrue(partial.is_file())
+        self.verified_pkg.write_bytes(b"p" * 4096)
+        result = self.sh("""
+pacman-key() { return 1; }
+snapshot_pre_download_verified_cache "$probe_dir/pre" "$probe_dir/exists"
+test "$(cached_planned_kib "$probe_dir/pre")" = 0
+echo "downloading $(cat "$probe_dir/payloads").sig..." > "$probe_dir/transfers"
+reconcile_download_cache_reuse "$probe_dir/pre" "$probe_dir/exists" "$probe_dir/transfers"
+""", interpreter="bash")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DOWNLOAD_ADDED_PACKAGES=0", result.stdout)
+        self.assertIn("DOWNLOAD_REUSED_CACHED_PACKAGES=0", result.stdout)
+        self.assertIn("DOWNLOAD_SIGNATURE_ONLY=1", result.stdout)
 
     def test_19_verify_restored_boot_binds_user_rw_boot_id_op_id_pkgs_and_exit_zero(self):
         before_hash = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()

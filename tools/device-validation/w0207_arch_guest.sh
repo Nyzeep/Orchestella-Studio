@@ -1,6 +1,6 @@
 #!/bin/sh
-# W02·07 / R14. Only the run-specific Arch QA guest may start or recover a transaction.
-# Scope: QA guest shell layer only (not exposed in product UI).
+# W02·07 / R15. Only the run-specific Arch QA guest may start or recover a transaction.
+# The isolated QA detail screen also uses this protocol over an authenticated session.
 set -eu
 export LC_ALL=C
 umask 077
@@ -18,6 +18,8 @@ system_mirrorlist=/etc/pacman.d/mirrorlist
 state_file="$probe_dir/upgrade-state.env"
 backup_dir="$probe_dir/pre-upgrade-backup"
 db_lock=/var/lib/pacman/db.lck
+sync_dir=/var/lib/pacman/sync
+payloads_sha256=none
 pinned_snapshot_id=2026-10
 pinned_before_manifest=36c299c7040c54be4f002dfa3e88e6c82e60a8bf48968b80e94c0f80e5cf81dc
 min_free_kib=${W0207_MIN_FREE_KIB:-524288}
@@ -136,17 +138,12 @@ is_owned_part_basename() {
 
 count_complete_cache_packages() {
     cnt=0
-    list_file="$probe_dir/.cache-scan.$$"
-    if find "$cache" -maxdepth 1 -type f ! -name '*.sig' ! -name '*.part' -name '*.pkg.tar.*' -printf '%f\n' > "$list_file" 2>/dev/null; then
-        while IFS= read -r fname; do
-            is_complete_pkg_name "$fname" || continue
-            pkg="$cache/$fname"
-            if [ -f "$pkg" ] && [ ! -L "$pkg" ] && [ -s "$pkg" ]; then
-                cnt=$((cnt + 1))
-            fi
-        done < "$list_file"
-    fi
-    rm -f -- "$list_file"
+    for pkg in "$cache"/*.pkg.tar.*; do
+        is_complete_pkg_name "${pkg##*/}" || continue
+        if [ -f "$pkg" ] && [ ! -L "$pkg" ] && [ -s "$pkg" ]; then
+            cnt=$((cnt + 1))
+        fi
+    done
     printf '%s\n' "$cnt"
 }
 
@@ -201,6 +198,31 @@ write_active_pid_marker() {
 
 clear_active_pid_marker() {
     rm -f -- "$probe_dir/transaction/active.pid" 2>/dev/null || :
+}
+
+runner_marker_valid() {
+    marker="$probe_dir/transaction/active.pid"
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ ! -L "$probe_dir/transaction" ] || return 1
+    awk -v expected="$operation_id" '
+        /^PID=[1-9][0-9]*$/ { pid++ }
+        $0 == "OPERATION_ID=" expected { op++ }
+        /^BOOT_ID_SHA256=[0-9a-f]+$/ && length($0) == 79 { boot++ }
+        /^START_TICKS=[0-9]+$/ { ticks++ }
+        END { exit !(NR == 4 && pid == 1 && op == 1 && boot == 1 && ticks == 1) }
+    ' "$marker"
+}
+
+sync_files_match() {
+    [ -f "$probe_dir/database-hashes" ] && [ ! -L "$probe_dir/database-hashes" ] &&
+        [ "$(digest "$probe_dir/database-hashes")" = "$sync_db_sha256" ] || return 1
+    observed=$(
+        for repo in core extra alarm aur; do
+            db="$sync_dir/$repo.db"
+            [ -f "$db" ] && [ ! -L "$db" ] || exit 1
+            printf '%s  /var/lib/pacman/sync/%s.db\n' "$(digest "$db")" "$repo"
+        done
+    ) || return 1
+    [ "$(printf '%s\n' "$observed" | sha256sum | cut -d ' ' -f 1)" = "$sync_db_sha256" ]
 }
 
 runner_process_still_alive() {
@@ -327,6 +349,7 @@ reset_state_vars() {
     last_remaining=none
     plan_sha256=none
     sync_db_sha256=none
+    payloads_sha256=none
     verified_packages=0
     backup_ready=0
     backup_kind=none
@@ -351,6 +374,9 @@ write_state() {
     phase_class=$2
     last_failure=${3-NONE}
     ensure_operation_id
+    if [ -s "$probe_dir/payloads" ] && [ ! -L "$probe_dir/payloads" ]; then
+        payloads_sha256=$(digest "$probe_dir/payloads")
+    fi
     case "$current_stage" in
         FINALIZED)
             install_started=0
@@ -409,6 +435,7 @@ write_state() {
             printf 'RECOVERY_ACTION=%s\n' "$last_recovery"
             printf 'REMAINING_WORK=%s\n' "$last_remaining"
             printf 'PLAN_SHA256=%s\n' "$plan_sha256"
+            printf 'PAYLOADS_SHA256=%s\n' "$payloads_sha256"
             printf 'SYNC_DB_SHA256=%s\n' "$sync_db_sha256"
             printf 'VERIFIED_PACKAGES=%s\n' "$verified_packages"
             printf 'BACKUP_READY=%s\n' "$backup_ready"
@@ -504,6 +531,7 @@ load_state() {
             RECOVERY_ACTION) last_recovery=$v ;;
             REMAINING_WORK) last_remaining=$v ;;
             PLAN_SHA256) plan_sha256=$v ;;
+            PAYLOADS_SHA256) payloads_sha256=$v ;;
             SYNC_DB_SHA256) sync_db_sha256=$v ;;
             VERIFIED_PACKAGES) verified_packages=$v ;;
             BACKUP_READY) backup_ready=$v ;;
@@ -544,6 +572,10 @@ load_state() {
         fi
     fi
     operation_id=$state_op_id
+    if [ -n "${W0207_EXPECTED_OP_ID:-}" ] && [ "$operation_id" != "$W0207_EXPECTED_OP_ID" ]; then
+        state_fail OPERATION_ID_MISMATCH "transaction changed after inspection"
+        return 1
+    fi
 
     if [ -n "${run_token:-}" ] && [ "$state_run_token" != "$run_token" ]; then
         state_fail INSTANCE_MISMATCH "state RUN_TOKEN does not match target run token"
@@ -699,6 +731,13 @@ evaluate_abrupt_exit_recovery() {
         last_remaining='db.lck present after abrupt exit; never remove db.lck blindly'
         return 2
     fi
+    if ! runner_marker_valid; then
+        last_failure=STATE_CONTRADICTION
+        last_retry_safe=0
+        last_recovery=INSPECT_STATE
+        last_remaining='missing or inconsistent runner identity; stopped read-only'
+        return 2
+    fi
     if [ -n "$(active_pacman_pid || :)" ] || runner_process_still_alive; then
         last_failure=UPGRADE_PROCESS_ACTIVE
         last_retry_safe=0
@@ -763,7 +802,7 @@ evaluate_abrupt_exit_recovery() {
         DOWNLOAD | VERIFY | BACKUP)
             if [ ! -f "$probe_dir/plan" ] || [ -L "$probe_dir/plan" ] || [ ! -s "$probe_dir/plan" ] || \
                [ ! -f "$probe_dir/payloads" ] || [ -L "$probe_dir/payloads" ] || [ ! -s "$probe_dir/payloads" ] || \
-               [ ! -f "$probe_dir/database-hashes" ] || [ -L "$probe_dir/database-hashes" ] || [ ! -s "$probe_dir/database-hashes" ] || \
+               [ "$(digest "$probe_dir/payloads")" != "$payloads_sha256" ] || ! sync_files_match || \
                [ "$(digest "$probe_dir/plan")" != "$plan_sha256" ]; then
                 last_failure=STATE_CONTRADICTION
                 last_retry_safe=0
@@ -1052,8 +1091,12 @@ run_pacman() {
     cap=$3
     shift 3
     attempt=1
+    mkdir -p -m 700 "$probe_dir/attempts"
+    run_logs=$(mktemp -d "$probe_dir/attempts/${operation_id}-$name.XXXXXXXX") ||
+        fail_with POLICY_VIOLATION 'cannot isolate pacman attempt'
+    printf 'PACMAN_%s_RUN=%s\n' "$name" "${run_logs##*/}"
     while :; do
-        log="$probe_dir/$name.$attempt.log"
+        log="$run_logs/$name.$attempt.log"
         if [ "$name" = DOWNLOAD ]; then
             # Pacman 7 gives the temporary download directory to DownloadUser
             # and returns completed files to root before publishing them.
@@ -1120,6 +1163,8 @@ run_pacman() {
     printf 'PACMAN_%s_ATTEMPTS=%s\n' "$name" "$attempt"
     last_pacman_log="$log"
     if [ "$name" = DOWNLOAD ]; then
+        cat "$run_logs"/DOWNLOAD.*.log > "$run_logs/transfers" || fail_with POLICY_VIOLATION 'missing transfer logs'
+        last_pacman_log="$run_logs/transfers"
         if [ -f "$log.temp-owner" ] && grep -qx alpm "$log.temp-owner"; then
             printf 'PACMAN_DOWNLOAD_TEMP_OWNER=alpm\n'
         elif [ "$resume_mode" = 1 ] && ! grep -Eiq 'downloading |retrieving ' "$log"; then
@@ -1260,6 +1305,7 @@ prepare_source() {
             } else {
                 print "Server = https://mirrors.ustc.edu.cn/archlinuxarm/$arch/$repo"
                 print "Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/$arch/$repo"
+                print "Server = https://mirrors.bfsu.edu.cn/archlinuxarm/$arch/$repo"
                 print "Server = https://ca.us.mirror.archlinuxarm.org/$arch/$repo"
                 print "Server = https://fl.us.mirror.archlinuxarm.org/$arch/$repo"
                 print "Server = https://de3.mirror.archlinuxarm.org/$arch/$repo"
@@ -1271,26 +1317,9 @@ prepare_source() {
     check_policy "$config"
 }
 
-# Sum already-cached regular non-symlink complete package files that belong to
-# the saved upgrade plan and already carry a detached signature, so download
-# resume does not double-count verified cache bytes or count .part/unowned files.
+# Only signature-checked payloads from this attempt reduce the space requirement.
 cached_planned_kib() {
-    if [ ! -s "$probe_dir/payloads" ]; then
-        printf '0\n'
-        return
-    fi
-    bytes=0
-    while IFS= read -r filename; do
-        is_complete_pkg_name "$filename" || continue
-        pkg="$cache/$filename"
-        sig="$pkg.sig"
-        if [ -f "$pkg" ] && [ ! -L "$pkg" ] && [ -s "$pkg" ] && \
-           [ -f "$sig" ] && [ ! -L "$sig" ] && [ -s "$sig" ]; then
-            sz=$(wc -c < "$pkg" | tr -d ' ')
-            case "$sz" in '' | *[!0-9]*) ;; *) bytes=$((bytes + sz)) ;; esac
-        fi
-    done < "$probe_dir/payloads"
-    printf '%d\n' $((bytes / 1024))
+    awk -F'|' 'NF == 5 && $2 ~ /^[0-9]+$/ { n+=$2 } END { print int(n/1024) }' "$1"
 }
 
 # Clean ONLY temporary .part objects owned by this transaction (present in
@@ -1441,13 +1470,14 @@ snapshot_pre_download_verified_cache() {
         pkg="$cache/$filename"
         sig="$pkg.sig"
         if [ -f "$pkg" ] && [ ! -L "$pkg" ] && [ -s "$pkg" ]; then
-            printf '%s\n' "$filename" >> "$out_existed"
+            psha=$(digest "$pkg")
+            printf '%s|%s\n' "$filename" "$psha" >> "$out_existed"
             if [ -f "$sig" ] && [ ! -L "$sig" ] && [ -s "$sig" ]; then
                 if pacman-key --verify "$sig" "$pkg" > "$probe_dir/pre-sig-verify.log" 2>&1; then
                     sz=$(wc -c < "$pkg" | tr -d ' ')
-                    psha=$(digest "$pkg")
                     ssha=$(digest "$sig")
-                    printf '%s|%s|%s|%s\n' "$filename" "$sz" "$psha" "$ssha" >> "$out_verified"
+                    identity=$(stat -c '%d:%i:%z' "$pkg")
+                    printf '%s|%s|%s|%s|%s\n' "$filename" "$sz" "$psha" "$ssha" "$identity" >> "$out_verified"
                 fi
             fi
         fi
@@ -1460,10 +1490,17 @@ package_transferred_in_log() {
     [ -n "$log_path" ] && [ -f "$log_path" ] || return 1
     # Check whether pacman's download log reported fetching this exact filename.
     # Never match `debug: checking signature for ...` which fires for cached files too.
-    if grep -F -- "$fname" "$log_path" 2>/dev/null | grep -Eiq '(^|[[:space:]])(downloading|retrieving)[[:space:]]|debug:.*(url:|downloading|curl).*'"$fname"; then
-        return 0
-    fi
-    return 1
+    awk -v name="$fname" '
+        /downloading |retrieving |url:|curl/ {
+            start=index($0,name)
+            if (!start) next
+            suffix=substr($0,start+length(name))
+            if (suffix ~ /^\.sig/) next
+            if (start > 1 && substr($0,start-1,1) ~ /[A-Za-z0-9@._+:-]/) next
+            if (suffix == "" || suffix ~ /^\.\.\./ || suffix ~ /^[^A-Za-z0-9@._+:-]/) found=1
+        }
+        END { exit !found }
+    ' "$log_path"
 }
 
 reconcile_download_cache_reuse() {
@@ -1475,6 +1512,8 @@ reconcile_download_cache_reuse() {
     added_pkgs=0
     added_bytes=0
     replaced_pkgs=0
+    signature_only=0
+    uncertain_pkgs=0
     planned_pkgs=0
 
     while IFS= read -r filename; do
@@ -1485,16 +1524,22 @@ reconcile_download_cache_reuse() {
         after_sz=$(wc -c < "$pkg" | tr -d ' ')
         after_psha=$(digest "$pkg")
         after_ssha=$(digest "$sig")
-        expected_row="${filename}|${after_sz}|${after_psha}|${after_ssha}"
-        if grep -Fxq -- "$expected_row" "$pre_verified" && ! package_transferred_in_log "$filename" "$dl_log"; then
-            reused_pkgs=$((reused_pkgs + 1))
-            reused_bytes=$((reused_bytes + after_sz))
-        else
+        after_identity=$(stat -c '%d:%i:%z' "$pkg")
+        expected_row="${filename}|${after_sz}|${after_psha}|${after_ssha}|${after_identity}"
+        if package_transferred_in_log "$filename" "$dl_log"; then
             added_pkgs=$((added_pkgs + 1))
             added_bytes=$((added_bytes + after_sz))
-            if grep -Fxq -- "$filename" "$pre_existed"; then
+            if grep -Fq -- "$filename|" "$pre_existed"; then
                 replaced_pkgs=$((replaced_pkgs + 1))
             fi
+        elif [ -f "$dl_log" ] && grep -Fxq -- "$expected_row" "$pre_verified"; then
+            reused_pkgs=$((reused_pkgs + 1))
+            reused_bytes=$((reused_bytes + after_sz))
+        elif grep -Fxq -- "$filename|$after_psha" "$pre_existed" &&
+             package_transferred_in_log "$filename.sig" "$dl_log"; then
+            signature_only=$((signature_only + 1))
+        else
+            uncertain_pkgs=$((uncertain_pkgs + 1))
         fi
     done < "$probe_dir/payloads"
 
@@ -1512,13 +1557,12 @@ reconcile_download_cache_reuse() {
     fi
     rm -f -- "$all_scan"
 
-    if [ $((reused_pkgs + added_pkgs)) -ne "$planned_pkgs" ]; then
+    if [ $((reused_pkgs + added_pkgs + signature_only + uncertain_pkgs)) -ne "$planned_pkgs" ]; then
         fail_with POLICY_VIOLATION 'download reuse accounting does not sum to planned package count'
     fi
 
     mkdir -p -m 700 "$probe_dir/attempts"
-    attempt_ts=$(date -u '+%Y%m%dT%H%M%SZ' 2>/dev/null || printf 'unknown')
-    attempt_receipt="$probe_dir/attempts/${operation_id}-${attempt_ts}-$$.env"
+    attempt_receipt=$(mktemp "$probe_dir/attempts/${operation_id}-XXXXXXXX.env")
     {
         printf 'OPERATION_ID=%s\n' "$operation_id"
         printf 'RESUME_MODE=%s\n' "$resume_mode"
@@ -1530,6 +1574,7 @@ reconcile_download_cache_reuse() {
         printf 'DOWNLOAD_ADDED_PACKAGES=%s\n' "$added_pkgs"
         printf 'DOWNLOAD_ADDED_BYTES=%s\n' "$added_bytes"
         printf 'DOWNLOAD_REPLACED_PACKAGES=%s\n' "$replaced_pkgs"
+        printf 'DOWNLOAD_SIGNATURE_ONLY=%s\nDOWNLOAD_UNCONFIRMED_PACKAGES=%s\n' "$signature_only" "$uncertain_pkgs"
         printf 'UNRELATED_CACHE_PACKAGES=%s\n' "$unrelated_pkgs"
     } > "$attempt_receipt"
     chmod 600 "$attempt_receipt"
@@ -1540,6 +1585,7 @@ reconcile_download_cache_reuse() {
     printf 'DOWNLOAD_ADDED_PACKAGES=%s\n' "$added_pkgs"
     printf 'DOWNLOAD_ADDED_BYTES=%s\n' "$added_bytes"
     printf 'DOWNLOAD_REPLACED_PACKAGES=%s\n' "$replaced_pkgs"
+    printf 'DOWNLOAD_SIGNATURE_ONLY=%s\nDOWNLOAD_UNCONFIRMED_PACKAGES=%s\n' "$signature_only" "$uncertain_pkgs"
     printf 'UNRELATED_CACHE_PACKAGES=%s\n' "$unrelated_pkgs"
 }
 
@@ -1568,9 +1614,12 @@ complete_upgrade_pipeline() {
         test -s "$probe_dir/payloads" || fail_with POLICY_VIOLATION 'saved upgrade payloads list is missing'
     fi
     dl_kib=$(planned_download_kib)
+    pre_verified_list=$(mktemp "$probe_dir/.pre-verified.XXXXXXXX")
+    pre_existed_list=$(mktemp "$probe_dir/.pre-existed.XXXXXXXX")
+    snapshot_pre_download_verified_cache "$pre_verified_list" "$pre_existed_list"
     cached_dl_kib=0
     if [ "$resume_mode" = 1 ]; then
-        cached_dl_kib=$(cached_planned_kib)
+        cached_dl_kib=$(cached_planned_kib "$pre_verified_list")
     fi
     if [ "$cached_dl_kib" -ge "$dl_kib" ]; then
         remaining_dl_kib=0
@@ -1582,9 +1631,6 @@ complete_upgrade_pipeline() {
             "$dl_kib" "$cached_dl_kib" "$remaining_dl_kib"
     fi
     check_free_space "$((remaining_dl_kib + free_margin_kib))" /
-    pre_verified_list="$probe_dir/.pre-verified.$$"
-    pre_existed_list="$probe_dir/.pre-existed.$$"
-    snapshot_pre_download_verified_cache "$pre_verified_list" "$pre_existed_list"
     last_pacman_log=
     write_state DOWNLOAD download NONE
     run_pacman DOWNLOAD 3 1500 -Suw
@@ -1766,6 +1812,13 @@ recover_upgrade() {
     if [ "$last_retry_safe" != 1 ]; then
         printf 'READ_ONLY=1\nSAFE_RETRY_EXECUTED=0\nRETRY_RESUMED=0\n'
         printf 'ORC_W0207_FAILURE=refusing unsafe retry for %s\n' "$last_failure" >&2
+        return 1
+    fi
+    if [ ! -d "$probe_dir/transaction" ] || [ -L "$probe_dir/transaction" ] ||
+       [ ! -f "$probe_dir/transaction/op.id" ] || [ -L "$probe_dir/transaction/op.id" ] ||
+       { [ -e "$probe_dir/payloads" ] && { [ -L "$probe_dir/payloads" ] ||
+         [ "$(digest "$probe_dir/payloads")" != "$payloads_sha256" ]; }; }; then
+        printf 'READ_ONLY=1\nRETRY_SAFE=0\nFAILURE_REASON=STATE_CONTRADICTION\n'
         return 1
     fi
     if [ "$action" = cleanup ]; then
@@ -1998,6 +2051,7 @@ record_boot() {
 
 verify_restored_boot() {
     alias_label=${1:-$(uname -n)}
+    case "$alias_label" in '' | *[!a-zA-Z0-9_.-]*) reject 'invalid restore alias' ;; esac
     check_systemd
     cur_boot=$(current_boot_id_sha256)
     lock_state=$(db_lock_present)
@@ -2008,10 +2062,10 @@ verify_restored_boot() {
     pkg_count=$(wc -l < "$pkg_list_tmp" | tr -d ' ')
     pkg_sha=$(digest "$pkg_list_tmp")
     rm -f -- "$pkg_list_tmp"
-    state_op=none
-    if load_state 2>/dev/null; then
-        state_op=$operation_id
-    fi
+    load_state || reject 'missing or invalid cold-backup transaction'
+    state_op=$operation_id
+    test "$install_ever_started" = 0 && test "$pkg_sha" = "$pinned_before_manifest" ||
+        reject 'restored package set is not the pre-install snapshot'
     nonce=$(generate_operation_id)
     rw_dir="$instance_home/r15-restore-rw-$nonce"
     rw_file="$rw_dir/check.txt"
