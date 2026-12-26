@@ -183,6 +183,19 @@ class VisualOracleResult:
     max_luma: int = 0
 
 
+def _region_spans(regions: list[tuple[int, int, int, int]]):
+    """Yield disjoint half-open runs in raster order with O(rectangles) storage."""
+    if not regions:
+        return
+    ordered = sorted(regions)
+    for y in range(min(r[1] for r in ordered), max(r[3] for r in ordered)):
+        right = 0
+        for x0, y0, x1, y1 in ordered:
+            if y0 <= y < y1 and x1 > right:
+                yield y, max(x0, right), x1
+                right = x1
+
+
 def evaluate_visual_oracle(
     width: int,
     height: int,
@@ -270,19 +283,27 @@ def evaluate_visual_oracle(
     if periodic_hits >= int(ORACLE_THRESHOLDS["min_periodic_anomaly_hits"]):
         failures.append("periodic_16px_stripe")
 
-    # Check declared gray/shadow regions strictly for unexpected chroma.
-    check_gray = list(dict.fromkeys((gray_regions or []) + (shadow_regions or [])))
-    for x0, y0, x1, y1 in check_gray:
-        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
-            failures.append("invalid_gray_region")
-            continue
-        for y in range(max(0, y0), min(height, y1)):
-            for x in range(max(0, x0), min(width, x1)):
-                r, g, b = _px(x, y)
-                if r != g or g != b:
-                    chroma_count += 1
-                    if first_xy is None:
-                        first_xy = (x, y)
+    def validated(regions):
+        valid = []
+        for rect in regions or []:
+            if (not isinstance(rect, (tuple, list)) or len(rect) != 4
+                    or not all(type(v) is int for v in rect)
+                    or not (0 <= rect[0] < rect[2] <= width and 0 <= rect[1] < rect[3] <= height)):
+                failures.append("invalid_gray_region")
+                continue
+            valid.append(tuple(rect))
+        return valid
+
+    # A shadow may also be part of the full gray frame. Each pixel votes once
+    # in the combined chroma count and once in the shadow-only histogram.
+    shadows = validated(shadow_regions)
+    for y, left, right in _region_spans(validated(gray_regions) + shadows):
+        for x in range(left, right):
+            r, g, b = _px(x, y)
+            if r != g or g != b:
+                chroma_count += 1
+                if first_xy is None:
+                    first_xy = (x, y)
     if chroma_count > int(ORACLE_THRESHOLDS["max_gray_region_chroma_px"]):
         failures.append("unexpected_chroma")
 
@@ -291,15 +312,13 @@ def evaluate_visual_oracle(
     if shadow_regions:
         counts: dict[int, int] = {}
         scount = 0
-        for x0, y0, x1, y1 in shadow_regions:
-            for y in range(max(0, y0), min(height, y1)):
-                for x in range(max(0, x0), min(width, x1)):
-                    r, g, b = _px(x, y)
-                    # Measure neutral gray shadow levels only so chroma corruption
-                    # cannot masquerade as a smooth gray gradient.
-                    if r == g == b:
-                        counts[r] = counts.get(r, 0) + 1
-                        scount += 1
+        for y, left, right in _region_spans(shadows):
+            for x in range(left, right):
+                r, g, b = _px(x, y)
+                # Chroma corruption cannot masquerade as a smooth gray gradient.
+                if r == g == b:
+                    counts[r] = counts.get(r, 0) + 1
+                    scount += 1
         if scount == 0:
             failures.append("flat_shadow_missing_gradient")
         else:
