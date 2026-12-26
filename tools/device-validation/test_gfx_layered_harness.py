@@ -209,6 +209,8 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertEqual(ok.stages.exit_cleanup, "ok")
 
         cpu = log.replace("integrated", "cpu").replace("bridge", "other")
+        for mixed in ("[uml-vk] device=cpu\n" + log, log + "\n[uml-vk] device=cpu"):
+            self.assertEqual(harness.parse_layer_log("L1", mixed).status, "fail")
         self.assertEqual(harness.parse_layer_log("L1", cpu, require_hw=True, min_frames=300).status, "fail")
         self.assertEqual(harness.parse_layer_log("L1", cpu, require_hw=False, min_frames=300).status, "pass")
 
@@ -243,6 +245,14 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             with self.subTest(old=old):
                 self.assertNotEqual(harness.parse_layer_log("L2", l2.replace(old, new)).status, "pass")
         headless = l2.split("[display-sample]")[0]
+        for claimed in ("r1", "r2"):
+            unnamed = headless.replace("run_id=l2_pos", "run_id=unset")
+            self.assertNotEqual(harness.parse_layer_log("L2", unnamed, run_id=claimed, interactive_evidence={
+                "run_id": claimed, "window_id": "31", "screenshots": [
+                    {"run_id": claimed, "window_id": "31", "verified": True, "pixel_sha256": ch * 64}
+                    for ch in "ab"]}).status, "pass")
+        self.assertEqual(harness.parse_layer_log("L2", "[gfx-scene] mode=single start run_id=other "
+                                                "role=xdg_toplevel window_id=31\n" + l2).status, "fail")
         for supplied in ({"run_id": "l2_pos"}, {"run_id": "l2_pos", "window_id": "31"}):
             rep = harness.parse_layer_log("L2", headless, interactive_evidence={
                 **supplied, "display_pixel_samples": 3, "display_distinct_samples": 3})
@@ -757,6 +767,8 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         plan = {item["layer"]: item for item in harness.build_device_plan(300)}
         self.assertEqual(len(plan), 7)
         self.assertIn("./build/gfx-scene/gfx-wayland-scene --single --frames 300", plan["L2"]["command"])
+        self.assertIn("--run-id ", plan["L2"]["command"])
+        self.assertNotEqual(plan["L2"]["command"], harness.build_device_plan(300)[1]["command"])
         self.assertIn("--mode niri-only", plan["L3"]["command"])
         self.assertNotIn("--check", plan["L3"]["command"])
         self.assertIn("--mode foot-only", plan["L4"]["command"])

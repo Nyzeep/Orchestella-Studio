@@ -627,6 +627,7 @@ def parse_layer_log(
     single_frames = 0
     single_distinct = 0
     scene_window_acked = False
+    scene_identity = False
     scene_readback_verified: int | None = None
     scene_readback_distinct: int | None = None
     scene_readback_mismatch = 0
@@ -667,7 +668,7 @@ def parse_layer_log(
         nonlocal max_probe, probe_clear_ok, probe_bridge_ok, probe_exit_ok, probe_elapsed_ms, last_texture
         nonlocal overlay_active, wayland_mixed, wayland_flat, presenter_mixed, presenter_flat
         nonlocal presenter_readback, has_single_summary, single_exit_ok, single_frames, single_distinct
-        nonlocal scene_window_acked, scene_readback_verified, scene_readback_distinct
+        nonlocal scene_window_acked, scene_identity, scene_readback_verified, scene_readback_distinct
         nonlocal scene_readback_mismatch, scene_present_submitted, scene_frame_callbacks
         nonlocal has_app_window, has_dms_bar, has_ipc_response, has_keyboard_ok, has_output_readback_ok
         nonlocal has_session_exit_ok, has_session_exit_fail, sigterm_exit, l5_ok
@@ -864,8 +865,17 @@ def parse_layer_log(
                     report.raw_probe_lines.append(line)
                 else:
                     report.raw_probe_lines[last_texture] = line
+            elif not is_host_stream and line.startswith("[gfx-scene] mode=single start "):
+                kv = _parse_kv_fields(line)
+                if kv.get("run_id") and kv["run_id"] not in ("none", "unset"):
+                    seen_run_ids.add(kv["run_id"])
+                if kv.get("window_id"):
+                    seen_windows.add(kv["window_id"])
             elif not is_host_stream and (gsw := GFX_SCENE_WINDOW_RE.fullmatch(line)) is not None:
                 kv = _parse_kv_fields(gsw.group("body"))
+                scene_identity = (kv.get("run_id", "") not in ("", "unset", "none")
+                                  and bool(nds.RUN_ID_RE.fullmatch(kv["run_id"]))
+                                  and (_parse_opt_int(kv.get("window_id")) or 0) > 0)
                 if kv.get("role"):
                     report.window_role = kv["role"]
                 if kv.get("window_id"):
@@ -992,7 +1002,10 @@ def parse_layer_log(
                     report.stages.queue_accept = "fail"
                     _add_fail(report, f"submit_failed_vr_{vr}")
             elif not is_host_stream and line.startswith("[uml-vk] device="):
-                report.device_kind = line.split("=", 1)[1]
+                device_kind = line.split("=", 1)[1]
+                if report.device_kind not in ("unknown", device_kind):
+                    _add_fail(report, "device_kind_conflict")
+                report.device_kind = device_kind
                 report.stages.process_start = "ok"
                 if layer == "L1":
                     report.raw_probe_lines.append(line)
@@ -1333,6 +1346,10 @@ def parse_layer_log(
     display_changes = (report.perf.display_distinct_samples or 0) >= 2
 
     # Bind run & window identity: stale or cross-run mixing MUST fail closed.
+    if layer == "L2" and not scene_identity:
+        report.notes.append("The scene itself must identify this run and xdg_toplevel window.")
+        report.window_visible = None
+        report.perf.display_pixel_samples = report.perf.display_distinct_samples = None
     if len(seen_run_ids) > 1:
         _add_fail(report, "stale_log_mixed_run_ids")
     if len(seen_windows) > 1:
@@ -1708,6 +1725,7 @@ def parse_layer_log(
 
 
 def build_device_plan(frames: int = 300) -> list[dict]:
+    suffix = secrets.token_hex(8)
     return [
         {
             "layer": "L1",
@@ -1715,7 +1733,7 @@ def build_device_plan(frames: int = 300) -> list[dict]:
             "command": (
                 f"ORCHESTELLA_VK_WAYLAND_TRACE=1 ORCHESTELLA_VK_PERF_TRACE=1 "
                 f"python3 -I tools/device-validation/gfx_layered_harness.py --run-l1 --frames {frames} "
-                f"--active-timeout 45 --stall-timeout 30 --total-timeout 360"
+                f"--active-timeout 45 --stall-timeout 30 --total-timeout 360 --run-id l1_{suffix}"
             ),
             "pass_criteria": f"device=integrated|discrete, probe renderer=bridge, clear=ok, texture={frames}, exit=ok (offscreen only, not screen FPS)",
         },
@@ -1724,10 +1742,11 @@ def build_device_plan(frames: int = 300) -> list[dict]:
             "title": LAYER_TITLES["L2"],
             "command": (
                 f"ORCHESTELLA_VK_WAYLAND_TRACE=1 ORCHESTELLA_VK_PERF_TRACE=1 "
-                f"timeout 240 ./build/gfx-scene/gfx-wayland-scene --single --frames {frames} --width 256 --height 192"
+                f"timeout 240 ./build/gfx-scene/gfx-wayland-scene --single --frames {frames} --width 256 --height 192 "
+                f"--run-id l2_{suffix}"
             ),
             "build_command": "bash tools/device-validation/build_gfx_wayland_scene.sh",
-            "pass_criteria": f"{frames}+ continuous single-window Wayland frames, distinct>=2, swapchain=wayland|overlay, zero first_fail, clean exit",
+            "pass_criteria": f"{frames}+ GPU readbacks, mapped xdg_toplevel and distinct independent window samples, clean exit",
         },
         {
             "layer": "L3",
@@ -1735,7 +1754,7 @@ def build_device_plan(frames: int = 300) -> list[dict]:
             "command": (
                 "ORCHESTELLA_VK_WAYLAND_TRACE=1 ORCHESTELLA_VK_PERF_TRACE=1 "
                 "python3 -I tools/device-validation/niri_dms_session.py --driver --mode niri-only "
-                "--duration 15 --run-id l3_solo"
+                f"--duration 15 --run-id l3_solo_{suffix}"
             ),
             "pass_criteria": "Smithay Wayland GLES 3 Zink renderer, real frame 1 + subsequent distinct frame, IPC outputs_ok=1, zero timeline stalls, clean exit",
         },
@@ -1745,7 +1764,7 @@ def build_device_plan(frames: int = 300) -> list[dict]:
             "command": (
                 "ORCHESTELLA_VK_WAYLAND_TRACE=1 ORCHESTELLA_VK_PERF_TRACE=1 "
                 "python3 -I tools/device-validation/niri_dms_session.py --driver --mode foot-only "
-                "--duration 30 --run-id l4_foot"
+                f"--duration 30 --run-id l4_foot_{suffix}"
             ),
             "pass_criteria": "Niri + 1 foot terminal visible (no DMS required), keyboard input + output readback + frame change verified, clean exit",
         },
@@ -1755,7 +1774,7 @@ def build_device_plan(frames: int = 300) -> list[dict]:
             "command": (
                 "Bounded 5-10 min interactive session (--interactive-guide) after L4 passes; NEVER overnight. "
                 "Run: ORCHESTELLA_VK_WAYLAND_TRACE=1 ORCHESTELLA_VK_PERF_TRACE=1 "
-                "python3 -I tools/device-validation/niri_dms_session.py --driver --mode foot-only --duration 600 --run-id l5_interactive"
+                f"python3 -I tools/device-validation/niri_dms_session.py --driver --mode foot-only --duration 600 --run-id l5_interactive_{suffix}"
             ),
             "pass_criteria": "L4 prereq passed; dual foot terminals, tiling, resize, fullscreen, overview, IME, rotate, 3x return to terminal, clean teardown",
         },
@@ -1765,7 +1784,7 @@ def build_device_plan(frames: int = 300) -> list[dict]:
             "command": (
                 "ORCHESTELLA_VK_WAYLAND_TRACE=1 ORCHESTELLA_VK_PERF_TRACE=1 "
                 "python3 -I tools/device-validation/niri_dms_session.py --driver --mode dms-only "
-                "--duration 30 --run-id l6_dms_sw"
+                f"--duration 30 --run-id l6_dms_sw_{suffix}"
             ),
             "pass_criteria": "Niri + software DMS (dms:bar namespace), both processes alive, input verified, zero SIGSEGV/crash, clean exit",
         },
@@ -1775,7 +1794,7 @@ def build_device_plan(frames: int = 300) -> list[dict]:
             "command": (
                 "ORCHESTELLA_VK_WAYLAND_TRACE=1 ORCHESTELLA_VK_PERF_TRACE=1 "
                 "python3 -I tools/device-validation/niri_dms_session.py --driver --mode dms-only --qt-gl "
-                "--duration 30 --run-id l7_dms_qt"
+                f"--duration 30 --run-id l7_dms_qt_{suffix}"
             ),
             "pass_criteria": "DMS own Qt renderer classified independently (never inferred from Niri), interactive frame + input + clean exit, zero SIGSEGV",
         },
