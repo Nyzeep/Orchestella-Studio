@@ -61,6 +61,27 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         if (request != null || job?.isActive == true) return toast("请先完成当前操作。")
         val link = store.get(target)
         val actions = mutableListOf<Pair<String, () -> Unit>>()
+        val recovery = store.pending(target)
+        if (recovery != null) {
+            actions.add("核对并另存写回前备份" to {
+                work(target, "正在复核备份") {
+                    if (ProjectRules.digest(target.snapshot(recovery.backup)) != recovery.link.digest) {
+                        throw ProjectProblem("备份内容已变化，已停止另存。请先检查 Linux 副本。")
+                    }
+                    val next: () -> Unit = { pick(target, recovery.backup) }
+                    next
+                }
+            })
+            actions.add("已核对，清除写回提醒" to {
+                confirm("已核对两端和备份？", "只清除提醒，保留全部文件。", "清除提醒") {
+                    work(target, "更新提醒") {
+                        store.acknowledge(target, recovery)
+                        val next: () -> Unit = { show(target) }
+                        next
+                    }
+                }
+            })
+        }
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
         actions.add(phoneFolder.label() to { phoneFolder.show(target) })
         actions.add("关联手机项目目录" to { pick(target, null) })
@@ -70,7 +91,12 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         val label = link?.let {
             "原件位置: ${sourceLabel(it.uri)}\nLinux 副本: ${target.basePath}/${it.name}（独立快照副本，非读写挂载）\n点「比较与同步」查看差异预览，写回前需再次确认。"
         } ?: "按需浏览无需整目录导入。同步为独立快照副本（非读写挂载），限单文件 4 MiB，总计 8 MiB，最多 192 项、6 层。"
-        menu("项目目录", label, actions)
+        val warning = recovery?.let {
+            "上次写回未确认完成，手机目录可能只更新了部分文件。\n" +
+                "上次原件 ${sourceLabel(it.link.uri)} · 副本 ${target.basePath}/${it.link.name} (${it.expected.take(12)})\n" +
+                "写回前备份 ${target.basePath}/${it.backup} (${it.link.digest.take(12)})\n\n"
+        }.orEmpty()
+        menu("项目目录", warning + label, actions)
     }
 
     private fun menu(title: String, detail: String, actions: List<Pair<String, () -> Unit>>) {
@@ -194,18 +220,13 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         work(target, "正在备份并写回") {
             if (!store.writable(link.uri)) throw ProjectProblem("手机目录只读。请另存或重新关联并授权。")
             val digest = ProjectRules.digest(files)
-            if (store.get(target) != link || ProjectRules.digest(target.snapshot(link.name)) != digest)
-                throw ProjectProblem("Linux 项目已更改，请重新比较。")
+            if (store.pending(target) != null) throw ProjectProblem("请返回「项目目录」核对上次写回的备份。")
             val backup = unique("backup")
             val path = "${target.basePath}/$backup"
-            checkTarget(target)
-            target.publish(backup, old)
-            if (ProjectRules.digest(target.snapshot(backup)) != link.digest) throw ProjectProblem("备份校验失败，未写回。")
             try {
-                checkTarget(target)
-                tree(target, link.uri).update(link.digest, files)
-                store.set(target, link.copy(digest = digest))
-            } catch (_: Exception) {
+                store.writeBack(target, link, backup, old, files, tree(target, link.uri))
+            } catch (e: Exception) {
+                if (store.pending(target)?.backup != backup) throw e
                 throw ProjectProblem(
                     "写回未完成，请核对两端目录。\n" +
                         "原件位置: ${sourceLabel(link.uri)}\n" +
@@ -312,7 +333,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         val progress = OeDialogSpec(title, "请保持当前会话。停止等待不会撤销已完成的写入。",
             positive = OeDialogAction("停止等待") {
                 job?.cancel()
-                message("已停止等待", "请核对两端目录后再试。")
+                message("已停止等待", "请重新进入「项目目录」核对两端。未确认完成的写回会显示备份位置和摘要。")
             }, cancelable = false, modal = true)
         host.show(progress)
         job = activity.lifecycleScope.launch {
@@ -343,7 +364,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 val failed: () -> Unit = { message("项目操作未完成", detail) }
                 failed
             }
-            activity.lifecycle.withResumed { next() }
+            activity.lifecycle.withResumed {
+                job = null
+                next()
+            }
         }
     }
 

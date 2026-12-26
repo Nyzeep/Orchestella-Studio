@@ -9,7 +9,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.io.OutputStream
+import java.util.concurrent.TimeUnit
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -27,6 +27,7 @@ internal data class CliRunDiagnostic(
     val libLoadError: String? = null,
     val stdinWriteError: String? = null,
     val stdoutOverflow: Boolean = false,
+    val stdoutReadFailed: Boolean = false,
     val outputLimitBytes: Int = CompatFiles.LIMIT,
     val exitCode: Int? = null,
     val stderrBytes: ByteArray = ByteArray(0),
@@ -73,6 +74,7 @@ internal data class CliRunDiagnostic(
             } else merged
             return Resolved(code, text, "exit", reaped)
         }
+        if (stdoutReadFailed) return Resolved(1, "$manifestId · 输出读取失败，未保存。", "stdout_pipe", reaped)
         if (stdinWriteError != null) {
             return Resolved(1, "$manifestId · 输入未完整送达（$stdinWriteError）。", "stdin_pipe", reaped)
         }
@@ -302,56 +304,47 @@ internal object CompatChunkedStream {
         if (totalSize < 0 || totalSize > MAX_BYTES) {
             return StreamResult(CompatFiles.TOO_LARGE, 0L, 0, "File or output too large")
         }
+        fun stopping() = cancelled() || Thread.currentThread().isInterrupted
+        if (stopping()) return StreamResult(1, 0, 0, "Stream cancelled")
         output.writeInt(MAGIC_WRITE)
         output.writeInt(pathBytes.size)
         output.writeInt(totalSize.toInt())
         output.write(pathBytes)
         output.flush()
 
-        val ready = CompatProtocol.readReply(input, 0L)
-        if (ready.exitCode != 0) {
-            return StreamResult(ready.exitCode, 0L, 0, ready.text().output, ready.cwd)
+        fun ack(): CompatProtocol.Reply {
+            val h = CompatProtocol.readHeader(input, 0)
+            return CompatProtocol.Reply(h.code, ByteArray(h.size).also(input::readFully), 0, h.cwd)
         }
-
+        val ready = ack()
+        if (ready.exitCode != 0) return StreamResult(ready.exitCode, 0, 0, ready.text().output, ready.cwd)
         val buffer = ByteArray(CHUNK_BYTES)
-        var remaining = totalSize
         var sent = 0L
         var chunks = 0
-        while (remaining > 0L) {
-            if (cancelled() || Thread.currentThread().isInterrupted) {
-                output.writeInt(0)
-                output.flush()
-                val abortReply = CompatProtocol.readReply(input, 0L)
-                return StreamResult(
-                    exitCode = if (abortReply.exitCode == 0) 1 else abortReply.exitCode,
-                    bytes = sent,
-                    chunks = chunks,
-                    message = abortReply.text().output.ifEmpty { "Stream cancelled" },
-                    cwd = abortReply.cwd,
-                )
+        fun abort(reason: String): StreamResult {
+            output.writeInt(0)
+            output.flush()
+            val reply = ack()
+            if (reply.exitCode == 0) throw IOException("Invalid OCW1 cancellation reply")
+            return StreamResult(reply.exitCode, sent, chunks, reason, reply.cwd)
+        }
+        while (sent < totalSize) {
+            if (chunks > 0 && stopping()) return abort("Stream cancelled")
+            val want = minOf(totalSize - sent, CHUNK_BYTES.toLong()).toInt()
+            val n = try {
+                source.read(buffer, 0, want)
+            } catch (_: IOException) {
+                return abort("缓存读取失败，未保存。")
             }
-            val want = minOf(remaining, CHUNK_BYTES.toLong()).toInt()
-            val n = source.read(buffer, 0, want)
-            if (n <= 0) {
-                output.writeInt(0)
-                output.flush()
-                val abortReply = CompatProtocol.readReply(input, 0L)
-                return StreamResult(
-                    exitCode = if (abortReply.exitCode == 0) 1 else abortReply.exitCode,
-                    bytes = sent,
-                    chunks = chunks,
-                    message = "Unexpected EOF in spool file",
-                    cwd = abortReply.cwd,
-                )
-            }
+            if (n <= 0) return abort("Unexpected EOF in spool file")
+            if (sent + n == totalSize && stopping()) return abort("Stream cancelled")
             output.writeInt(n)
             output.write(buffer, 0, n)
             sent += n
-            remaining -= n
             chunks++
         }
         output.flush()
-        val done = CompatProtocol.readReply(input, 0L)
+        val done = ack()
         return StreamResult(done.exitCode, sent, chunks, done.text().output, done.cwd)
     }
 
@@ -405,7 +398,11 @@ internal object CompatChunkedStream {
         fun finish(code: Int, text: String, cwd: String) =
             CompatResult(code, text, (System.nanoTime() - startNs) / 1000, cwd)
 
-        val spool = File.createTempFile("compat-stream-", ".tmp", spoolDir)
+        val spool = try {
+            File.createTempFile("compat-stream-", ".tmp", spoolDir)
+        } catch (_: IOException) {
+            return finish(1, "无法创建缓存，请检查可用空间。", CompatFiles.HOME)
+        }
         var currentCwd = CompatFiles.HOME
         try {
             val child = try {
@@ -421,7 +418,6 @@ internal object CompatChunkedStream {
             val outErr = AtomicReference<IOException?>(null)
             val stderrBytes = AtomicReference(ByteArray(0))
             val stdinErr = AtomicReference<String?>(null)
-            val readResultRef = AtomicReference<StreamResult?>(null)
 
             val stdoutReader = Thread({
                 try {
@@ -434,6 +430,7 @@ internal object CompatChunkedStream {
                     }
                 } catch (e: IOException) {
                     outErr.set(e)
+                    child.destroyForcibly()
                 }
             }, "CompatStreamStdout").apply { isDaemon = true; start() }
 
@@ -445,85 +442,60 @@ internal object CompatChunkedStream {
                 })
             }, "CompatStreamStderr").apply { isDaemon = true; start() }
 
-            var exitCode: Int? = null
-            var interrupted = false
+            val brokerRead: StreamResult
+            val exitCode: Int
             try {
-                val readResult = child.outputStream.use { childStdin ->
-                    readTo(
-                        input = brokerIn,
-                        output = brokerOut,
-                        path = request.input,
-                        limit = MAX_BYTES,
-                        cancelled = cancelled,
-                    ) { buf, off, len ->
+                val stdin = child.outputStream
+                // Framing failures must reach withWatchdog, even after EPIPE.
+                brokerRead = readTo(brokerIn, brokerOut, request.input, cancelled = cancelled) { buf, off, len ->
+                    if (stdinErr.get() == null) {
                         try {
-                            childStdin.write(buf, off, len)
+                            stdin.write(buf, off, len)
                         } catch (e: IOException) {
-                            stdinErr.compareAndSet(null, e.message ?: "broken pipe")
-                            throw e
+                            stdinErr.set(e.message ?: "broken pipe")
                         }
                     }
                 }
-                readResultRef.set(readResult)
-                currentCwd = readResult.cwd
+                currentCwd = brokerRead.cwd
                 onCwd(currentCwd)
-            } catch (e: IOException) {
-                if (stdinErr.get() == null) {
-                    // Broker-side read error or cancellation before child finished.
-                    child.destroyForcibly()
-                    exitCode = try { child.waitFor() } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        interrupted = true
-                        null
-                    }
-                    stdoutReader.join(500)
-                    stderrReader.join(500)
-                    val diag = CliRunDiagnostic(
-                        manifestId = request.app.manifestId,
-                        exitCode = exitCode,
-                        stderrBytes = stderrBytes.get(),
-                        interrupted = interrupted || cancelled(),
-                        reaped = !child.isAlive,
-                    )
-                    if (exitCode != null && exitCode != 0) {
-                        val resolved = diag.resolve()
-                        return finish(resolved.exitCode, resolved.payload.toString(Charsets.UTF_8), currentCwd)
-                    }
-                    return finish(1, "${request.app.manifestId} · 流式读取中断: ${e.message ?: "IO error"}", currentCwd)
+                try {
+                    stdin.close()
+                } catch (e: IOException) {
+                    stdinErr.compareAndSet(null, e.message ?: "broken pipe")
                 }
+                exitCode = child.waitFor()
+                stdoutReader.join(1000)
+                stderrReader.join(1000)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("Stream interrupted", e)
             } finally {
-                if (exitCode == null) {
-                    try {
-                        exitCode = child.waitFor()
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        interrupted = true
-                        child.destroyForcibly()
-                    }
+                if (child.isAlive) child.destroyForcibly()
+                try {
+                    child.waitFor(500, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
                 }
-                stdoutReader.join(500)
-                stderrReader.join(500)
-                child.destroyForcibly()
                 for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
                     try { pipe.close() } catch (_: IOException) { /* Already closed. */ }
                 }
             }
-
-            val brokerRead = readResultRef.get()
-            if (brokerRead != null && brokerRead.exitCode != 0) {
+            if (brokerRead.exitCode != 0) {
                 return finish(brokerRead.exitCode, "读取失败 · ${brokerRead.message}", currentCwd)
             }
-            val diag = CliRunDiagnostic(
+            if (cancelled()) return finish(1, "已取消，未保存。", currentCwd)
+            if (outErr.get() != null || stdoutReader.isAlive) {
+                return finish(1, "输出读取或缓存写入失败，请检查可用空间。", currentCwd)
+            }
+            val resolved = CliRunDiagnostic(
                 manifestId = request.app.manifestId,
                 stdinWriteError = stdinErr.get(),
                 stdoutOverflow = outOverflow.get(),
                 outputLimitBytes = MAX_BYTES,
                 exitCode = exitCode,
                 stderrBytes = stderrBytes.get(),
-                interrupted = interrupted || cancelled(),
                 reaped = !child.isAlive,
-            )
-            val resolved = diag.resolve()
+            ).resolve()
             if (resolved.exitCode != 0) {
                 return finish(resolved.exitCode, resolved.payload.toString(Charsets.UTF_8), currentCwd)
             }
@@ -539,8 +511,8 @@ internal object CompatChunkedStream {
             if (writeResult.exitCode != 0) {
                 return finish(writeResult.exitCode, "未新建文件 · ${writeResult.message}", currentCwd)
             }
-            val inBytes = brokerRead?.bytes ?: 0L
-            val inChunks = brokerRead?.chunks ?: 0
+            val inBytes = brokerRead.bytes
+            val inChunks = brokerRead.chunks
             return finish(
                 0,
                 "已保存 ${request.output} · $outBytes 字节 · mode=chunked-stream · chunk=$CHUNK_BYTES · " +
@@ -560,6 +532,8 @@ internal object CompatChunkedStream {
             if (n < 0) break
             size += n
         }
-        return if (size == bytes.size) null else bytes.copyOf(size)
+        if (size < bytes.size) return bytes.copyOf(size)
+        while (stream.read(bytes) > 0) { /* drain without accumulating */ }
+        return null
     }
 }
