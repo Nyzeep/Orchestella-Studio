@@ -445,7 +445,7 @@ class _DistroCatalogCard extends StatelessWidget {
                         [
                           entry.localAssetSummary,
                           ?versionNotice,
-                          if (candidate != null)
+                          if (candidate != null && entry.supportsQemu)
                             'UML $candidate 仅供隔离测试，需通过向导预检。以下大小和摘要对应 QEMU 目录镜像。',
                           '${entry.architecture}  ·  $sizeLabel\nSHA-256  ${entry.sha256Prefix}…',
                         ].join('\n\n'),

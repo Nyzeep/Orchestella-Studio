@@ -59,7 +59,7 @@ public final class FirstBootProvisionPipeline {
             boolean autoUpdate) {
         Objects.requireNonNull(distroId, "distroId");
         Objects.requireNonNull(mirrorSource, "mirrorSource");
-        String fileName = DistroMirrorProvisioner.getConfigFileName(distroId);
+        String fileName = DistroMirrorProvisioner.getConfigFileName(distroId, distroVersion);
         String mirrorText = DistroMirrorProvisioner.generateMirrorConfig(distroId, distroVersion, mirrorSource);
         byte[] mirrorBytes = mirrorText.getBytes(StandardCharsets.UTF_8);
         return new ProvisionPayload(fileName, mirrorBytes,

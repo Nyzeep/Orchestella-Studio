@@ -225,11 +225,15 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       _send('next');
     } else if (_data['hardwareError'] != null) {
       _send('return', 1);
-    } else if (local) {
+    } else if (local ||
+        (_yes('umlCandidateLocalImportOnly') &&
+            _text('strategy') == 'USER_MODE_KERNEL')) {
       _confirm(
         'archive',
         '选用本地镜像并部署？',
-        '${_summary()}\n\n选择文件后立即核验大小与 SHA-256。仅匹配发行版目录的镜像才能部署。',
+        _yes('umlCandidateLocalImportOnly')
+            ? '${_summary()}\n\n此版本仅支持本地导入（${_text('umlCandidateArchiveFormat')}）。选择文件后将核验大小与 SHA-256。'
+            : '${_summary()}\n\n选择文件后立即核验大小与 SHA-256。仅匹配发行版目录的镜像才能部署。',
         '选择镜像',
       );
     } else {
@@ -676,7 +680,15 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
           onChanged: (id) => _send('strategy', id),
         ),
       if (candidate.isNotEmpty && options.contains('USER_MODE_KERNEL'))
-        _note('UML 测试镜像 $candidate 仅供隔离验证。切换引擎会改变所用镜像。'),
+        _note(
+          _yes('umlCandidateLocalImportOnly')
+              ? 'UML 测试镜像 $candidate'
+                    '${_text('umlCandidateCodename').isEmpty ? '' : ' (${_text('umlCandidateCodename')})'}'
+                    ' 仅限隔离 QA 本地导入'
+                    '${_text('umlCandidateArchiveFormat').isEmpty ? '' : '（${_text('umlCandidateArchiveFormat')}）'}，'
+                    '无公开下载资源。'
+              : 'UML 测试镜像 $candidate 仅供隔离验证。切换引擎会改变所用镜像。',
+        ),
       if (_text('strategyNotice').isNotEmpty) _note(_text('strategyNotice')),
       if (_data['unsupported'] != null)
         _note("当前策略未声明的能力包括 ${_text('unsupported')}。"),

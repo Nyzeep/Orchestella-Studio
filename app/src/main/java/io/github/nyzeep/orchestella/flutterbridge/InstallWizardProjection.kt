@@ -61,6 +61,11 @@ internal fun WizardUiState.installationSnapshot(
         }?.takeIf { it.status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE }
     val candidateIsUbuntu2604 = candidate != null &&
         OfficialUbuntuCatalog.isUbuntu2604(candidate.distroId(), candidate.version())
+    val selectedDistroChipId = if (OfficialUbuntuCatalog.isUbuntu2604(disk.selectedDistroId, distroVersion)) {
+        OfficialUbuntuCatalog.UBUNTU_2604_ALIAS
+    } else {
+        disk.selectedDistroId
+    }
     val assessment = gpu?.assessment
     val verdict = if (assessment != null && selected == ExecutionStrategy.USER_MODE_KERNEL) {
         when {
@@ -78,7 +83,7 @@ internal fun WizardUiState.installationSnapshot(
         "step" to WizardDecisionFlow.steps.indexOf(step),
         "labels" to WizardDecisionFlow.labels,
         "canBack" to canGoBack,
-        "distro" to disk.selectedDistroId,
+        "distro" to selectedDistroChipId,
         "name" to (disk.selectedDistro?.name ?: disk.selectedDistroId),
         "version" to distroVersion,
         "description" to disk.selectedDistro?.desc,

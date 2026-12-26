@@ -78,6 +78,7 @@ class InstallWizardProjectionTest {
             distroVersion = "26.04.1",
         )
         val qa26Snapshot = qa26State.snapshot()
+        assertEquals("ubuntu-26.04", qa26Snapshot["distro"])
         assertEquals("26.04.1", qa26Snapshot["umlCandidateVersion"])
         assertEquals("resolute", qa26Snapshot["umlCandidateCodename"])
         assertEquals("tar.xz", qa26Snapshot["umlCandidateArchiveFormat"])
@@ -88,8 +89,83 @@ class InstallWizardProjectionTest {
             distroVersion = "24.04",
         )
         val legacy24Snapshot = legacy24State.snapshot()
+        assertEquals("ubuntu", legacy24Snapshot["distro"])
         assertNull(legacy24Snapshot["umlCandidateVersion"])
         assertNull(legacy24Snapshot["umlCandidateCodename"])
         assertEquals(false, legacy24Snapshot["umlCandidateLocalImportOnly"])
+    }
+
+    @Test fun ubuntu2604WizardStateProjectsOptInQaCandidateAndFourGibMinimum() {
+        val model26 = io.github.nyzeep.orchestella.InstanceCreationWizardModel(
+            distroId = "ubuntu",
+            distroVersion = "26.04.1",
+            hardwareProfile = WizardQualifiedQaFixture.model().hardwareProfile,
+            initialStep = CreationStep.STEP_STARTUP_TASKS,
+        )
+        val qaFacts = WizardQualifiedQaFixture.facts.copy(
+            isolatedQaFullProfileEnabled = true,
+            distroCandidateValidationEnabled = true,
+        )
+        val state = WizardUiState.of(model26, qaFacts)
+        val strategy = state.hardware.executionStrategy!!
+        assertEquals(
+            io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN,
+            strategy.offerMode,
+        )
+        assertEquals(ExecutionStrategy.USER_MODE_KERNEL, strategy.defaultStrategy)
+        assertEquals(listOf(ExecutionStrategy.USER_MODE_KERNEL), strategy.selectableStrategies)
+        assertEquals("full-smp-arm64", strategy.kernelProfileFor(strategy.selectedStrategy))
+        assertEquals(ExecutionStrategy.USER_MODE_KERNEL, strategy.creationExecutionIdentity.strategy().strategy())
+        for (unqualified in listOf(
+            qaFacts.copy(umlPreflight = null),
+            qaFacts.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = true),
+            qaFacts.copy(distroCandidateValidationEnabled = false),
+        )) {
+            val refused = WizardUiState.of(model26, unqualified)
+            assertFalse(refused.canProceed)
+            assertNull(refused.snapshot()["strategy"])
+        }
+        model26.selectExecutionStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+        val oldDraft = model26.saveDraft()
+        val restored = io.github.nyzeep.orchestella.InstanceCreationWizardModel.restoreDraft(
+            oldDraft, model26.hardwareProfile, mapOf("ubuntu" to "26.04.1"),
+        ) { 0 }
+        assertEquals("USER_MODE_KERNEL", WizardUiState.of(restored, qaFacts).snapshot()["strategy"])
+        assertThrows(IllegalArgumentException::class.java) {
+            io.github.nyzeep.orchestella.InstanceCreationWizardModel.restoreDraft(
+                oldDraft, model26.hardwareProfile, mapOf("ubuntu" to "24.04"),
+            ) { 0 }
+        }
+        val payload = io.github.nyzeep.orchestella.FirstBootProvisionPipeline.create(
+            "ubuntu", restored.distroVersion, restored.selectedMirror, false,
+        )
+        assertEquals("ubuntu.sources", payload.mirrorConfigFileName())
+        assertTrue(String(payload.mirrorConfigFileContent()).contains("Signed-By:"))
+        assertTrue(strategy.notice.contains("Ubuntu 26.04.1 LTS (resolute)"))
+        assertFalse(strategy.notice.contains("已通过 4 KB 物理设备的 UML 完整档隔离 QA 验证"))
+        assertTrue(state.storage.distroOptions.any { it.id == "ubuntu-26.04" })
+        assertEquals("ubuntu-26.04", state.storage.selectedDistro?.id)
+        assertFalse(
+            io.github.nyzeep.orchestella.ui.screens.wizard.WizardDistroCatalog
+                .optionsFor(includeAlpine = false)
+                .any { it.id == "ubuntu-26.04" },
+        )
+        model26.selectExecutionStrategy(ExecutionStrategy.USER_MODE_KERNEL)
+        val umlState = WizardUiState.of(model26, qaFacts)
+        assertEquals(4, umlState.storage.minimumDiskGb)
+        assertEquals(
+            4L * 1024L * 1024L * 1024L,
+            io.github.nyzeep.orchestella.ui.screens.wizard.WizardUmlRootVolumePolicy
+                .minimumBytes("ubuntu", "26.04.1"),
+        )
+        assertNull(
+            io.github.nyzeep.orchestella.ui.screens.wizard.WizardUmlRootVolumePolicy
+                .minimumBytes("ubuntu", "24.04"),
+        )
+        val snapshot = umlState.snapshot()
+        assertEquals("ubuntu-26.04", snapshot["distro"])
+        assertEquals("resolute", snapshot["umlCandidateCodename"])
+        assertEquals("tar.xz", snapshot["umlCandidateArchiveFormat"])
+        assertEquals(true, snapshot["umlCandidateLocalImportOnly"])
     }
 }

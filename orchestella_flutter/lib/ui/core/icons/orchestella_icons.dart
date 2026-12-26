@@ -138,7 +138,7 @@ class DistroIcon extends StatelessWidget {
   static String monochromeAssetFor(String? distroId) {
     final key = distroId?.trim().toLowerCase() ?? '';
     return switch (key) {
-      'ubuntu' => OrchestellaIconAssets.oe3DistroUbuntu,
+      'ubuntu' || 'ubuntu-26.04' || 'ubuntu-26.04.1' => OrchestellaIconAssets.oe3DistroUbuntu,
       'debian' => OrchestellaIconAssets.oe3DistroDebian,
       'fedora' => OrchestellaIconAssets.icDistroFedora,
       'arch' || 'archlinux' => OrchestellaIconAssets.oe3DistroArchlinux,
@@ -155,6 +155,7 @@ class DistroIcon extends StatelessWidget {
     final key = distroId?.trim().toLowerCase() ?? '';
     return switch (key) {
       'ubuntu' => 'Ubuntu',
+      'ubuntu-26.04' || 'ubuntu-26.04.1' => 'Ubuntu 26.04.1 (QA)',
       'debian' => 'Debian',
       'fedora' => 'Fedora',
       'arch' || 'archlinux' => 'Arch Linux',
