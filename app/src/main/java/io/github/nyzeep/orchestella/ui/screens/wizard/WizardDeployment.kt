@@ -78,6 +78,9 @@ internal class WizardDeployment(
     ) {
         val fixedPublisher = publisherUrl == io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_URL ||
             publisherUrl == io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.musl().source().toString()
+        val fedoraRelease = publisherUrl ==
+            io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog.fedoraUmlFull().source().toString()
+        if (fedoraRelease && mirrors != listOf(publisherUrl)) throw SecurityException("Unexpected Fedora mirror")
         val engine = ResilientDownloadEngine(
             ResilientDownloadEngine.DEFAULT_CONNECT_TIMEOUT_MS,
             ResilientDownloadEngine.DEFAULT_READ_TIMEOUT_MS,
@@ -92,6 +95,10 @@ internal class WizardDeployment(
                 if (fixedPublisher && url.toExternalForm() != publisherUrl) {
                     throw SecurityException("The pinned publisher URL changed")
                 }
+                if (fedoraRelease && url.toExternalForm() != publisherUrl &&
+                    !(url.protocol == "https" && url.host == "release-assets.githubusercontent.com" &&
+                        url.userInfo == null && url.port == -1)
+                ) throw SecurityException("Unexpected Fedora release redirect")
                 connections.open(url).also { connection ->
                     activeConnection.set(connection)
                     if (stopping) {

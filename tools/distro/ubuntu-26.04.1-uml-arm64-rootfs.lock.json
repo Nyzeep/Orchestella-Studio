@@ -7,8 +7,9 @@
   "pretty_name": "Ubuntu 26.04.1 LTS",
   "architecture": "aarch64",
   "kernel_profile": "full-smp-arm64",
-  "public_admission": "QA_CANDIDATE",
-  "delivery_mode": "qa-pinned-https-or-local",
+  "public_admission": "FULL_PROFILE_4K_OPT_IN",
+  "required_host_page_size_bytes": 4096,
+  "delivery_mode": "pinned-https-or-local",
   "redistributable_release_asset": null,
   "source_kind": "raw-upstream-cloudimg",
   "upstream_cloudimg": {

@@ -25,6 +25,21 @@ class WizardRootfsImportTest {
         assertEquals(listOf("rootfs.tar.xz"), temp.root.list()!!.toList())
     }
 
+    @Test fun voidAgentRejectsMismatchedLengthDigestAndDestinationWithoutReplacingCache() {
+        val path = temp.root.toPath().resolve("void-runit-agent")
+        Files.write(path, bytes)
+        for (size in listOf(0, 663559, 663560, 663561)) {
+            assertThrows(WizardRootfsImport.IncompatibleArchive::class.java) {
+                WizardRootfsImport.stageVoidAgent(path, {}) { ByteArray(size).inputStream() }
+            }
+        }
+        assertThrows(WizardRootfsImport.IncompatibleArchive::class.java) {
+            WizardRootfsImport.stageVoidAgent(path.resolveSibling("other"), {}) { error("wrong target") }
+        }
+        assertArrayEquals(bytes, Files.readAllBytes(path))
+        assertEquals(listOf("void-runit-agent"), temp.root.list()!!.toList())
+    }
+
     @Test fun shortLongAndDifferentBytesDoNotReplaceTheCache() {
         val path = temp.root.toPath().resolve("rootfs.tar.xz")
         Files.write(path, byteArrayOf(42))

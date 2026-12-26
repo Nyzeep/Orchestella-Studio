@@ -140,7 +140,7 @@ class DistroIcon extends StatelessWidget {
     return switch (key) {
       'ubuntu' || 'ubuntu-26.04' || 'ubuntu-26.04.1' => OrchestellaIconAssets.oe3DistroUbuntu,
       'debian' => OrchestellaIconAssets.oe3DistroDebian,
-      'fedora' => OrchestellaIconAssets.icDistroFedora,
+      'fedora' || 'fedora-45' => OrchestellaIconAssets.icDistroFedora,
       'arch' || 'archlinux' => OrchestellaIconAssets.oe3DistroArchlinux,
       'opensuse' || 'suse' => OrchestellaIconAssets.oe3DistroOpensuse,
       'almalinux' || 'alma' => OrchestellaIconAssets.oe3DistroAlmalinux,
@@ -155,9 +155,10 @@ class DistroIcon extends StatelessWidget {
     final key = distroId?.trim().toLowerCase() ?? '';
     return switch (key) {
       'ubuntu' => 'Ubuntu',
-      'ubuntu-26.04' || 'ubuntu-26.04.1' => 'Ubuntu 26.04.1 (QA)',
+      'ubuntu-26.04' || 'ubuntu-26.04.1' => 'Ubuntu 26.04.1 LTS',
       'debian' => 'Debian',
       'fedora' => 'Fedora',
+      'fedora-45' => 'Fedora 45',
       'arch' || 'archlinux' => 'Arch Linux',
       'opensuse' || 'suse' => 'openSUSE',
       'almalinux' || 'alma' => 'AlmaLinux',

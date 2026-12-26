@@ -2252,9 +2252,12 @@ public final class UmlKernelAssets {
             return new StagedSeedProbe(null, StagedSeedStatus.NOT_STAGED, -1L, null);
         }
         StagedSeedProbe firstMismatch = null;
-        for (Path candidate : List.of(
-                filesDir.resolve(UmlRootfsProvisioner.UML_ROOTFS_DIR_NAME).resolve(fileName),
-                filesDir.resolve("distro-inputs").resolve(fileName))) {
+        Path imported = filesDir.resolve("distro-inputs").resolve(fileName);
+        // The dedicated Void agent is authenticated and staged beside the SAF archive.
+        // A legacy uml-rootfs copy without that sibling must not shadow this pair.
+        List<Path> candidates = "void".equals(verdict.distroId()) ? List.of(imported) :
+                List.of(filesDir.resolve(UmlRootfsProvisioner.UML_ROOTFS_DIR_NAME).resolve(fileName), imported);
+        for (Path candidate : candidates) {
             if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
                 continue;
             }

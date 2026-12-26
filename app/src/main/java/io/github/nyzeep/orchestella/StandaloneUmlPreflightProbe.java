@@ -78,6 +78,16 @@ public final class StandaloneUmlPreflightProbe {
             UmlDistroCapabilityCatalog.KernelProfile profile,
             String distroId,
             boolean requireRootfsSeed) {
+        return forAndroid(context, profile, distroId, requireRootfsSeed, false);
+    }
+
+    public static StandaloneUmlPreflightProbe forWizard(Context context, String selector) {
+        return forAndroid(context, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, selector, false, true);
+    }
+
+    private static StandaloneUmlPreflightProbe forAndroid(
+            Context context, UmlDistroCapabilityCatalog.KernelProfile profile, String distroId,
+            boolean requireRootfsSeed, boolean wizard) {
         Context appContext = Objects.requireNonNull(context, "context").getApplicationContext();
         Objects.requireNonNull(profile, "profile");
         long timeoutMs = profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
@@ -88,7 +98,7 @@ public final class StandaloneUmlPreflightProbe {
             timeoutMs = ARCH_SEED_PREFLIGHT_TIMEOUT_MS;
         }
         return new StandaloneUmlPreflightProbe(
-                () -> probeAndroid(appContext, profile, distroId, requireRootfsSeed),
+                () -> probeAndroid(appContext, profile, distroId, requireRootfsSeed, wizard),
                 timeoutMs,
                 android.os.SystemClock::elapsedRealtimeNanos);
     }
@@ -230,6 +240,31 @@ public final class StandaloneUmlPreflightProbe {
                 fullEnabled && network && present.test(full.kernelLibName()) && present.test(full.stubLibName()));
     }
 
+    public static boolean offers(UmlDistroCapabilityCatalog.VersionedInstall entry) {
+        return entry.availableInBuild(BuildConfig.UML_BUNDLED_FULL_PROFILE, BuildConfig.IS_ISOLATED_QA_BUILD,
+                isDistroValidationBuild(entry.seed().id(), entry.seed().version()));
+    }
+
+    /** Only new volumes need the assembler and guest bootstrap. Never require them to reopen a disk. */
+    public static String creationBlocker(Context context, UmlDistroCapabilityCatalog.VersionedInstall entry) {
+        return creationBlocker(entry, name -> {
+            try (InputStream stream = PackagedAssetStreams.openResource(context, name)) {
+                return stream != null && stream.read() != -1;
+            } catch (java.io.IOException missing) {
+                return false;
+            }
+        });
+    }
+
+    static String creationBlocker(
+            UmlDistroCapabilityCatalog.VersionedInstall entry, Predicate<String> present) {
+        if (!present.test("initramfs.cpio.gz")) return "当前安装包缺少 UML 根盘装配工具。";
+        if (entry != UmlDistroCapabilityCatalog.VersionedInstall.VOID_MUSL && !present.test("guest_init")) {
+            return "当前安装包缺少来宾初始化载荷。";
+        }
+        return null;
+    }
+
     public static boolean hasVoidAgent(java.nio.file.Path files) {
         var agent = files.resolve("distro-inputs").resolve(OfficialVoidCatalog.AGENT);
         try {
@@ -267,7 +302,7 @@ public final class StandaloneUmlPreflightProbe {
                 || "io.github.nyzeep.orchestella.qa.w03".equals(applicationId)
                 || "io.github.nyzeep.orchestella.qa.w04".equals(applicationId)) {
             if ("void".equals(normalized)) {
-                return UmlDistroCapabilityCatalog.isolatedSeed(normalized, distroVersion) != null;
+                return UmlDistroCapabilityCatalog.versionedSeed(normalized, distroVersion) != null;
             }
             if (ubuntu2604) {
                 return true;
@@ -290,7 +325,8 @@ public final class StandaloneUmlPreflightProbe {
             Context appContext,
             UmlDistroCapabilityCatalog.KernelProfile profile,
             String distroId,
-            boolean requireRootfsSeed)
+            boolean requireRootfsSeed,
+            boolean wizard)
             throws java.io.IOException {
         int pageSize;
         try {
@@ -325,7 +361,7 @@ public final class StandaloneUmlPreflightProbe {
                     "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH
                             + "] 完整档 UML 内核仅允许在隔离 QA 通道运行");
         }
-        if (distroId != null && !runtimeProfile.verdict().isCreatable()) {
+        if (distroId != null) {
             ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight distroCheck =
                     checkDistroProfile(runtimeProfile.verdict(), pageSize,
                             isDistroValidationBuild(runtimeProfile.distroId(), runtimeProfile.version()));
@@ -333,10 +369,26 @@ public final class StandaloneUmlPreflightProbe {
                 return distroCheck;
             }
         }
-        if ("void".equals(distroId) && !requireRootfsSeed && !hasVoidAgent(appContext.getFilesDir().toPath())) {
+        var entry = UmlDistroCapabilityCatalog.VersionedInstall.resolve(
+                runtimeProfile.distroId(), runtimeProfile.version());
+        if (entry != null && !offers(entry)) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
-                    pageSize, 0L, "缺少校验通过的 Void QA 关机代理，暂不能创建。");
+                    pageSize, 0L, "当前通道未内置或未开放该版本的 UML 完整档。");
+        }
+        if (entry != null && (wizard || requireRootfsSeed)) {
+            String missing = creationBlocker(appContext, entry);
+            if (missing != null) {
+                return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                        ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
+                        pageSize, 0L, missing);
+            }
+            if (entry == UmlDistroCapabilityCatalog.VersionedInstall.VOID_MUSL
+                    && !hasVoidAgent(appContext.getFilesDir().toPath())) {
+                return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                        ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
+                        pageSize, 0L, "请先导入 Void QA 关机代理，校验通过后才能创建。");
+            }
         }
         String nativeDir = appContext.getApplicationInfo().nativeLibraryDir;
         if (nativeDir == null || nativeDir.isBlank()) {

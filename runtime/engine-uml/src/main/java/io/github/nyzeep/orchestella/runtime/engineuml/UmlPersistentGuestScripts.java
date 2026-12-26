@@ -598,6 +598,38 @@ public final class UmlPersistentGuestScripts {
     }
 
     static String debianGuestAgentLauncherScript() {
+        return debianGuestAgentLauncherScript(false);
+    }
+
+    private static final String READ_CONSOLE_USER = """
+            IFS= read -r account < /etc/orchestella/instance-user || exit 1
+            case "$account" in [a-z_]* ) ;; *) exit 1 ;; esac
+            case "$account" in *[!a-z0-9_-]*) exit 1 ;; esac
+            uid=$(id -u "$account") || exit 1
+            [ "$uid" -gt 0 ] || exit 1
+            """;
+
+    static String debianGuestAgentLauncherScript(boolean userConsole) {
+        // Open the private serial device as root, then drop the helper's real/effective IDs and
+        // supplementary groups before it can fork a PTY. Failure must not start a root fallback.
+        String secondary = userConsole ? """
+                if [ -x /run/orchestella/terminal-pty ] && [ -c /dev/ttyS1 ]; then
+                    (
+                """ + READ_CONSOLE_USER + """
+                        gid=$(id -g "$account") || exit 1
+                        [ "$gid" -gt 0 ] || exit 1
+                        "$BB" chmod 0600 /dev/ttyS1 || exit 1
+                        "$BB" chown "0:$gid" /run/orchestella/terminal-pty || exit 1
+                        "$BB" chmod 0750 /run/orchestella/terminal-pty || exit 1
+                        exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --init-groups \
+                            /run/orchestella/terminal-pty 0<>/dev/ttyS1 1>&0
+                    ) 2>/dev/null &
+                fi
+                """ : """
+                if [ -x /run/orchestella/terminal-pty ] && [ -c /dev/ttyS1 ]; then
+                    ("$BB" chmod 0600 /dev/ttyS1 && exec /run/orchestella/terminal-pty 0<>/dev/ttyS1 1>&0) 2>/dev/null &
+                fi
+                """;
         return """
                 #!/bin/sh
                 set -u
@@ -617,9 +649,7 @@ public final class UmlPersistentGuestScripts {
 
                 exec <"$DEV" >"$DEV" || exit 1
                 "$BB" stty raw -echo -icrnl -onlcr -isig <"$DEV" 2>/dev/null || :
-                if [ -x /run/orchestella/terminal-pty ] && [ -c /dev/ttyS1 ]; then
-                    ("$BB" chmod 0600 /dev/ttyS1 && exec /run/orchestella/terminal-pty 0<>/dev/ttyS1 1>&0) 2>/dev/null &
-                fi
+                """ + secondary + """
                 exec /usr/bin/orchestella-guest-agent --token-file "$TOKEN_FILE" --terminal-device /dev/tty0
                 """;
     }
@@ -681,14 +711,33 @@ public final class UmlPersistentGuestScripts {
     }
 
     static String debianLoginShellScript(String defaultHostname) {
+        return debianLoginShellScript(defaultHostname, false);
+    }
+
+    static String debianLoginShellScript(String defaultHostname, boolean loginAsUser) {
         return loginShellScript(
                 defaultHostname,
                 "/etc/profile.d/20-orchestella-terminal-integration.sh",
                 true,
-                "if [ -x /bin/bash ]; then\n"
+                loginAsUser ? READ_CONSOLE_USER + "exec /usr/bin/su - \"$account\"\n"
+                        : "if [ -x /bin/bash ]; then\n"
                         + "    exec /bin/bash -il\n"
                         + "fi\n"
                         + "exec /bin/sh -i\n");
+    }
+
+    /** The bundled PTY resets HOME/USER to root after fork. Fix its login environment before
+     * profile hooks run. The actual UID has already been changed by setpriv in the agent launcher. */
+    static String userPtyProfile() {
+        return """
+                if [ "${HOME:-}" = /root ] && [ "$(id -u)" -gt 0 ]; then
+                    USER=$(id -un) || exit 1
+                    LOGNAME=$USER
+                    HOME=/home/$USER
+                    export USER LOGNAME HOME
+                    cd "$HOME" || exit 1
+                fi
+                """;
     }
 
     /**
@@ -771,7 +820,7 @@ public final class UmlPersistentGuestScripts {
     static String debianConsoleUnit() {
         return """
                 [Unit]
-                Description=Orchestella Interactive Root Shell on tty0
+                Description=Orchestella Interactive Shell on tty0
                 Requires=orchestella-uml-creds.service
                 After=orchestella-uml-creds.service systemd-user-sessions.service
                 Conflicts=getty@tty1.service console-getty.service shutdown.target

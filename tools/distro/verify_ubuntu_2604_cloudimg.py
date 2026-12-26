@@ -247,8 +247,16 @@ def check_coexistence(lock_2404: dict[str, Any], lock_2604: dict[str, Any]) -> N
         raise ValueError(f"Expected 24.04 lock codename=noble, got {lock_2404.get('codename')!r}")
     if lock_2604.get("codename") != UBUNTU_2604_CODENAME:
         raise ValueError(f"Expected 26.04.1 lock codename=resolute, got {lock_2604.get('codename')!r}")
-    if lock_2604.get("public_admission") != "QA_CANDIDATE":
-        raise ValueError("Ubuntu 26.04.1 must remain QA_CANDIDATE")
+    if (lock_2604.get("public_admission") != "FULL_PROFILE_4K_OPT_IN"
+            or lock_2604.get("required_host_page_size_bytes") != 4096
+            or lock_2604.get("kernel_profile") != "full-smp-arm64"
+            or lock_2604.get("delivery_mode") != "pinned-https-or-local"
+            or lock_2604.get("redistributable_release_asset") is not None):
+        raise ValueError("Ubuntu 26.04.1 requires explicit full-profile 4 KiB admission")
+    if (u26.get("trust_fingerprint") != "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
+            or u26.get("local_sha256sums_lists_exact_digest") is not True
+            or u26.get("url") != "https://cloud-images.ubuntu.com/releases/resolute/release-20261212/" + u26["file_name"]):
+        raise ValueError("Expected the signed, dated Canonical cloudimg index")
 
     names_24 = {d24["file_name"], b24["file_name"]}
     digests_24 = {d24["sha256"].lower(), b24["sha256"].lower()}

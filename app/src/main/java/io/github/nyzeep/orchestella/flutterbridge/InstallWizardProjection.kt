@@ -10,6 +10,7 @@ import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.Execution
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineqemu.VirglJniBridge
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.VersionedInstall
 import io.github.nyzeep.orchestella.ui.screens.wizard.HardwareBadge
 import io.github.nyzeep.orchestella.ui.screens.wizard.StorageGate
 import io.github.nyzeep.orchestella.ui.screens.wizard.SudoUnavailableReason
@@ -51,6 +52,7 @@ internal fun WizardUiState.installationSnapshot(
     }
     val selected = strategy?.selectedStrategy
     val choice = strategy?.takeIf { it.shouldShowCard }
+    val install = VersionedInstall.resolve(disk.selectedDistroId, distroVersion)
     val candidate = choice?.takeIf { ExecutionStrategy.USER_MODE_KERNEL in it.selectableStrategies }
         ?.let {
             UmlDistroCapabilityCatalog.evaluate(
@@ -58,13 +60,9 @@ internal fun WizardUiState.installationSnapshot(
                 distroVersion,
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
             )
-        }?.takeIf { it.status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE }
-    val isolated = candidate?.let { UmlDistroCapabilityCatalog.isolatedSeed(it.distroId(), it.version()) }
-    val selectedDistroChipId = if (OfficialUbuntuCatalog.isUbuntu2604(disk.selectedDistroId, distroVersion)) {
-        OfficialUbuntuCatalog.UBUNTU_2604_ALIAS
-    } else {
-        disk.selectedDistroId
-    }
+        }?.takeIf { install != null || it.status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE }
+    val seed = install?.seed()
+    val selectedDistroChipId = install?.selector() ?: disk.selectedDistroId
     val assessment = gpu?.assessment
     val verdict = if (assessment != null && selected == ExecutionStrategy.USER_MODE_KERNEL) {
         when {
@@ -100,11 +98,25 @@ internal fun WizardUiState.installationSnapshot(
                 runCatching { OfficialUbuntuCatalog.resolveCodename(it.version()) }.getOrNull()
             } else null
         },
-        "umlCandidateArchiveFormat" to if (isolated != null) "tar.xz" else null,
+        "umlCandidateArchiveFormat" to seed?.rootfsFileName()?.substringAfterLast(".tar.")?.let { "tar.$it" },
+        "umlPublisher" to when (install) {
+            VersionedInstall.RESOLUTE -> "Canonical"
+            VersionedInstall.FEDORA_45 -> "Orchestella 项目"
+            VersionedInstall.VOID_MUSL -> "Void Linux"
+            null -> null
+        },
+        "firstBootHint" to when (install) {
+            VersionedInstall.RESOLUTE -> "实测首次装配约 6–7 分钟，之后启动约 20–30 秒。复用镜像仍需装配，请勿重复启动。"
+            VersionedInstall.FEDORA_45 -> "实测首次装配约 2 分钟，之后启动约 1 分钟。未启用 SELinux，普通用户不授予 sudo。"
+            VersionedInstall.VOID_MUSL -> "需要专用关机代理。首次装配实测约 47 秒，XBPS 自更新需另行确认。"
+            null -> null
+        },
+        "terminalUser" to if (install == null) null else if (userConsole) startup.username else "root",
+        "voidAgentRequired" to voidAgentRequired,
         "umlCandidateLocalImportOnly" to false,
-        "umlCandidateCacheReady" to (isolated != null && localArchiveVerified),
-        "umlCandidateArchiveName" to isolated?.rootfsFileName(),
-        "umlCandidateShaPrefix" to isolated?.sha256()?.take(12),
+        "umlCandidateCacheReady" to (seed != null && localArchiveVerified),
+        "umlCandidateArchiveName" to seed?.rootfsFileName(),
+        "umlCandidateShaPrefix" to seed?.sha256()?.take(12),
         "strategyNotice" to choice?.notice,
         "unsupported" to choice?.takeIf {
             selected == ExecutionStrategy.USER_MODE_KERNEL && it.resolvedUmlKernelProfile == null
@@ -185,11 +197,15 @@ internal fun WizardUiState.installationSnapshot(
         },
         "sudo" to startup.sudo,
         "sudoEnabled" to startup.sudoSupported,
-        "sudoLabel" to context.getString(when (startup.sudoUnavailableReason) {
-            SudoUnavailableReason.NONE -> R.string.wizard_identity_sudo
-            SudoUnavailableReason.ARCH_SNAPSHOT -> R.string.wizard_identity_sudo_arch_unavailable
-            SudoUnavailableReason.RPM_SEED -> R.string.wizard_identity_sudo_rpm_unavailable
-        }),
+        "sudoLabel" to when (install) {
+            VersionedInstall.FEDORA_45 -> "Fedora 45 不为普通用户配置 sudo 权限"
+            VersionedInstall.RESOLUTE, VersionedInstall.VOID_MUSL -> "允许普通用户在来宾内免密使用 sudo"
+            null -> context.getString(when (startup.sudoUnavailableReason) {
+                SudoUnavailableReason.NONE -> R.string.wizard_identity_sudo
+                SudoUnavailableReason.ARCH_SNAPSHOT -> R.string.wizard_identity_sudo_arch_unavailable
+                SudoUnavailableReason.RPM_SEED -> R.string.wizard_identity_sudo_rpm_unavailable
+            })
+        },
         "desktop" to startup.desktopSelected,
         "desktopEnabled" to startup.desktopEnabled,
         "afterBoot" to startup.desktopAfterBoot,

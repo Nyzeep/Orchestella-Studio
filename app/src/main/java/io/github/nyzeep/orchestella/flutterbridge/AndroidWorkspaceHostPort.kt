@@ -53,7 +53,7 @@ import io.github.nyzeep.orchestella.runtime.contract.Protocol
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog
-import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.VersionedInstall
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
@@ -969,7 +969,9 @@ class AndroidWorkspaceHostPort(
             val brand = Oe3DistroIcons.brandOf(id)?.displayName
                 ?: id.replaceFirstChar { it.uppercase() }
             val qStatus = qemuProj[id]
-            val uFullStatus = umlFullProj[id]
+            val uFullStatus = umlFullProj[id]?.takeUnless {
+                UmlDistroCapabilityCatalog.versionedSeed(id, it.version) != null
+            }
             val uFastStatus = umlFastProj[id]
             val uStatus = uFullStatus?.takeIf { it.creatable } ?: uFastStatus ?: uFullStatus
             val umlReady = uStatus?.verificationState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
@@ -986,7 +988,7 @@ class AndroidWorkspaceHostPort(
             // A verified QEMU payload must not hide the separate, QA-only UML version.
             // This is metadata for the native preflight, not a new creation grant.
             val fullProfile = UmlDistroCapabilityCatalog.evaluate(
-                id, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                id, manifest.version(), UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
             )
             val canReview = umlProfiles.hostRestriction() == null &&
                 StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSize.toLong(), false) &&
@@ -1078,53 +1080,48 @@ class AndroidWorkspaceHostPort(
         } else {
             emptyList()
         }
-        val ordinary = standardEntries + alpineEntry
-        if (!BuildConfig.IS_ISOLATED_QA_BUILD || !umlProfiles.full() || umlProfiles.hostRestriction() != null ||
-            !StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSize.toLong(), false)
-        ) return ordinary
-
-        val candidates = UmlDistroCapabilityCatalog.listQaVersionCandidatesForProfile(
-            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
-        ).mapNotNull { verdict ->
-            val id = verdict.distroId()
-            val version = verdict.version()
-            if (!verdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(id, version)) ||
-                !verdict.allowsHostPageSize(hostPageSize)
-            ) return@mapNotNull null
-            val m = UmlDistroCapabilityCatalog.isolatedSeed(id, version) ?: return@mapNotNull null
-            if (id == "void" && !StandaloneUmlPreflightProbe.hasVoidAgent(filesPath)) return@mapNotNull null
-            val ubuntu = id == "ubuntu"
+        val versions = VersionedInstall.values().mapNotNull { entry ->
+            val m = entry.seed()
+            val qa = entry.verdict().status() == UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE
+            if (qa && !StandaloneUmlPreflightProbe.offers(entry)) return@mapNotNull null
+            val blocker = umlProfileBlocker(
+                "full-smp-arm64", m.id(), umlProfiles, hostPageSize.toLong(), m.version(),
+            ) ?: if (!StandaloneUmlPreflightProbe.offers(entry)) "当前通道未开放此版本。"
+                else StandaloneUmlPreflightProbe.creationBlocker(appContext, entry)
             val file = filesPath.resolve("distro-inputs").resolve(m.rootfsFileName())
-            val state = DistroCreatabilityProjection.verifyInputFile(file, m.sizeBytes(), m.sha256())
+            val state = if (blocker != null) null else if (entry == VersionedInstall.FEDORA_45) {
+                umlFullProj[m.id()]?.verificationState
+            } else {
+                DistroCreatabilityProjection.verifyInputFile(file, m.sizeBytes(), m.sha256())
+            }
             val ready = state == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
-            val source = if (ubuntu) "Canonical cloudimg · resolute · systemd" else "Void ROOTFS · musl · runit · XBPS"
+            val (name, category, source) = when (entry) {
+                VersionedInstall.RESOLUTE -> Triple("Ubuntu 26.04.1 LTS", "server_lts",
+                    "Canonical cloudimg · resolute。首次装配实测约 6–7 分钟，复用镜像仍需装配。")
+                VersionedInstall.FEDORA_45 -> Triple("Fedora 45", "stable",
+                    "项目镜像，基于 Fedora WSL Base。首次装配约 2 分钟，未启用 SELinux。")
+                VersionedInstall.VOID_MUSL -> Triple("Void Linux (QA)", "rolling",
+                    "Void musl · runit · XBPS。隔离测试，需另行导入专用关机代理。")
+            }
             val cache = when (state) {
                 DistroCreatabilityProjection.VerificationState.VERIFIED_READY -> "本地镜像已校验，可直接复用。"
                 DistroCreatabilityProjection.VerificationState.CHECKSUM_MISMATCH,
                 DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH -> "本地镜像校验失败，须重新下载或导入。"
-                else -> "确认后从官方 HTTPS 地址下载，也可导入同一份归档。"
+                else -> "可下载或导入同一份归档。"
             }
             DistroCatalogEntryData(
-                id = if (ubuntu) OfficialUbuntuCatalog.UBUNTU_2604_ALIAS else id,
-                displayName = if (ubuntu) "Ubuntu 26.04.1 LTS (QA)" else "Void Linux (QA)",
-                version = version,
-                architecture = m.architecture(),
-                category = if (ubuntu) "server_lts" else "rolling",
-                rootfsFileName = m.rootfsFileName(),
-                rootfsSizeBytes = m.sizeBytes(),
+                id = entry.selector(), displayName = name, version = m.version(),
+                architecture = m.architecture(), category = category,
+                rootfsFileName = m.rootfsFileName(), rootfsSizeBytes = m.sizeBytes(),
                 sha256Prefix = m.sha256().take(12),
-                supportsUml = false,
-                supportsQemu = false,
-                recommendedEngine = "",
-                localAssetReady = ready,
-                localAssetPath = if (ready) file.toString() else null,
-                localAssetSummary = "$source。仅限 UML 完整档隔离验证。$cache",
-                creatable = true,
-                refusalReason = null,
-                umlCandidateVersion = version,
+                supportsUml = blocker == null && !qa, supportsQemu = false, recommendedEngine = "",
+                localAssetReady = ready, localAssetPath = if (ready) file.toString() else null,
+                localAssetSummary = "$source UML 完整档。${blocker ?: cache}",
+                creatable = blocker == null, refusalReason = blocker,
+                umlCandidateVersion = m.version().takeIf { qa },
             )
         }
-        return ordinary + candidates
+        return standardEntries + alpineEntry + versions
     }
 
 

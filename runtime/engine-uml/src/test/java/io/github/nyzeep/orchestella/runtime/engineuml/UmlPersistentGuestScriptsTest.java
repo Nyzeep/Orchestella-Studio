@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.runtime.engineuml;
 
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -56,6 +57,41 @@ public final class UmlPersistentGuestScriptsTest {
         assertTrue(login.contains("export LANG=C.UTF-8"));
         assertTrue(login.contains("export ENV=/etc/profile.d/20-orchestella-terminal-integration.sh"));
         assertTrue(login.contains("exec /bin/bash -il"));
+    }
+
+    @Test
+    public void ordinaryConsoleStartsSecondaryPtyOnlyAfterChangingIdentity() {
+        String agent = UmlPersistentGuestScripts.debianGuestAgentLauncherScript(true);
+        assertTrue(agent.contains("exec /usr/bin/orchestella-guest-agent"));
+        assertTrue(agent.contains("exec /usr/bin/setpriv --reuid=\"$uid\" --regid=\"$gid\" --init-groups"));
+        assertFalse(agent.contains("exec /run/orchestella/terminal-pty"));
+        assertTrue(agent.contains("[ \"$gid\" -gt 0 ] || exit 1"));
+        assertTrue(UmlPersistentGuestScripts.userPtyProfile().contains("export USER LOGNAME HOME"));
+        assertTrue(UmlPersistentGuestScripts.debianGuestAgentLauncherScript().contains("terminal-pty"));
+        String login = UmlPersistentGuestScripts.debianLoginShellScript("work", true);
+        assertFalse(login.contains("exec /bin/bash"));
+        assertFalse(login.contains("exec /bin/sh"));
+        assertTrue(login.contains("exec /usr/bin/su - \"$account\""));
+    }
+
+    @Test
+    public void ordinaryConsoleRequiresANonzeroUidAndSuccessfulLogin() throws Exception {
+        String sh = System.getenv("ORCHESTELLA_TEST_SH");
+        if (sh == null) sh = "/bin/sh";
+        org.junit.Assume.assumeTrue(new java.io.File(sh).isFile());
+        String login = UmlPersistentGuestScripts.debianLoginShellScript("work", true);
+        String tail = login.substring(login.indexOf("IFS= read -r account"))
+                .replace(" < /etc/orchestella/instance-user", "")
+                .replace("exec /usr/bin/su", "exec sh -c 'test \"$1\" = - && test \"$2\" = orchdev' sh");
+        String script = "id() { case \"$2\" in orchdev) echo 1000 ;; root|alias) echo 0 ;; *) return 1 ;; esac; }\n"
+                + tail;
+        for (String user : new String[] {"orchdev", "missing", "root", "alias", "-c", "", "bad name"}) {
+            Process process = new ProcessBuilder(sh, "-c", script).start();
+            try (var input = process.getOutputStream()) {
+                input.write((user + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            assertEquals(user, user.equals("orchdev"), process.waitFor() == 0);
+        }
     }
 
     @Test

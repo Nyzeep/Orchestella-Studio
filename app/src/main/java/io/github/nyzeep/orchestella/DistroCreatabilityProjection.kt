@@ -105,11 +105,12 @@ object DistroCreatabilityProjection {
         allowIsolated16kValidation: Boolean = false,
     ): CreatableDistroStatus {
         val normalized = distroId.trim().lowercase(Locale.ROOT)
-        if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
+        val entry = UmlDistroCapabilityCatalog.VersionedInstall.resolve(normalized, null)
+        if (entry != null) {
             return evaluateForStrategy(
                 strategy = strategy,
-                distroId = "ubuntu",
-                distroVersion = OfficialUbuntuCatalog.UBUNTU_2604_VERSION,
+                distroId = entry.seed().id(),
+                distroVersion = entry.seed().version(),
                 filesDir = filesDir,
                 isolatedQaEnabled = isolatedQaEnabled,
                 umlRootfsDownloadEnabled = umlRootfsDownloadEnabled,
@@ -194,7 +195,7 @@ object DistroCreatabilityProjection {
     }
 
     /**
-     * Evaluates an explicit {@code (distroId, distroVersion)} identity so isolated QA version
+     * Evaluates an explicit {@code (distroId, distroVersion)} identity so pinned version
      * candidates (e.g. Ubuntu 26.04.1 {@code resolute}) never collide with legacy 24.04 ({@code noble}).
      */
     @JvmStatic
@@ -214,8 +215,10 @@ object DistroCreatabilityProjection {
         allowIsolated16kValidation: Boolean = false,
     ): CreatableDistroStatus {
         val normalized = distroId.trim().lowercase(Locale.ROOT)
-        val isQa2604 = OfficialUbuntuCatalog.isUbuntu2604(normalized, distroVersion)
-        if (!isQa2604 && (distroVersion.isNullOrBlank() || distroVersion.equals("latest", ignoreCase = true)
+        val entry = UmlDistroCapabilityCatalog.VersionedInstall.resolve(normalized, distroVersion)
+        val strictVersion = strategy == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
+            normalized in setOf("fedora", "fedora-45", "void")
+        if (!strictVersion && entry == null && (distroVersion.isNullOrBlank() || distroVersion.equals("latest", ignoreCase = true)
                 || (normalized == "ubuntu" && OfficialUbuntuCatalog.isLegacyUbuntu2404Version(distroVersion)))) {
             return evaluateForStrategy(
                 strategy = strategy,
@@ -243,7 +246,7 @@ object DistroCreatabilityProjection {
                 missingRequirements = emptyList(),
                 refusalReason = "Distro '$normalized' version '$distroVersion' is not registered in DistroCatalogRegistry for strategy $strategy.",
                 status = UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED,
-                codename = if (isQa2604) OfficialUbuntuCatalog.UBUNTU_2604_CODENAME else null,
+                codename = if (entry == UmlDistroCapabilityCatalog.VersionedInstall.RESOLUTE) OfficialUbuntuCatalog.UBUNTU_2604_CODENAME else null,
             )
         }
         val umlVerdict = UmlDistroCapabilityCatalog.evaluate(normalized, distroVersion, kernelProfile)
@@ -251,10 +254,11 @@ object DistroCreatabilityProjection {
             hostPageSizeBytes.toLong(),
             isolatedQaEnabled && allowIsolated16kValidation,
         )
-        val qaAllowed = isolatedQaEnabled && pageBucketAllowed && umlVerdict.allowsHostPageSize(hostPageSizeBytes) && umlVerdict.canRunInQa(true)
+        val hostAllowed = pageBucketAllowed && umlVerdict.allowsHostPageSize(hostPageSizeBytes)
+        val qaAllowed = isolatedQaEnabled && hostAllowed && umlVerdict.canRunInQa(true)
         val verificationState = if (!qaAllowed && !umlVerdict.isCreatable()) {
             VerificationState.DISABLED
-        } else if (!pageBucketAllowed || (!isolatedQaEnabled && !publicUmlProfileAllowed)) {
+        } else if (!hostAllowed || (!isolatedQaEnabled && !publicUmlProfileAllowed)) {
             VerificationState.DISABLED
         } else {
             try {
@@ -270,9 +274,9 @@ object DistroCreatabilityProjection {
         }
         val creatable = umlVerdict.isCreatable()
             && (isolatedQaEnabled || publicUmlProfileAllowed)
-            && pageBucketAllowed
+            && hostAllowed
         val refusalReason = when {
-            !pageBucketAllowed -> pageSizeRefusal(hostPageSizeBytes)
+            !hostAllowed -> pageSizeRefusal(hostPageSizeBytes)
             !umlVerdict.isCreatable() -> umlVerdict.summary()
             !isolatedQaEnabled && !publicUmlProfileAllowed -> "当前安装包未内置对应 UML 内核档位。"
             else -> null
@@ -354,13 +358,14 @@ object DistroCreatabilityProjection {
         return UmlDistroCapabilityCatalog
             .listKnownForProfile(kernelProfile)
             .map { verdict ->
+                val hostAllowed = pageBucketAllowed && verdict.allowsHostPageSize(hostPageSizeBytes)
                 val isAlpine = verdict.distroId() == "alpine"
                 val fileName = if (isAlpine) alpineEntry.fileName() else (verdict.expectedFileName() ?: "")
                 val expectedSha = if (isAlpine) alpineEntry.sha256Pin() else (verdict.expectedSha256() ?: "")
                 val expectedSize = if (isAlpine) alpineEntry.sizeBytes() else verdict.expectedSizeBytes()
                 // A refused profile must not reread a potentially multi-hundred-MB
                 // archive on every catalog refresh merely to show it as unavailable.
-                val verificationState = if (!verdict.isCreatable() || !pageBucketAllowed || !channelAllowed) {
+                val verificationState = if (!verdict.isCreatable() || !hostAllowed || !channelAllowed) {
                     VerificationState.DISABLED
                 } else if (isAlpine) {
                     alpineVerification()
@@ -378,11 +383,11 @@ object DistroCreatabilityProjection {
                 }
                 val creatable = verdict.isCreatable()
                     && channelAllowed
-                    && pageBucketAllowed
+                    && hostAllowed
                     && (!isAlpine || umlRootfsDownloadEnabled)
                 val refusalReason = when {
                     !verdict.isCreatable() -> verdict.summary()
-                    !pageBucketAllowed -> pageSizeRefusal(hostPageSizeBytes)
+                    !hostAllowed -> pageSizeRefusal(hostPageSizeBytes)
                     !channelAllowed -> "当前安装包未内置对应 UML 内核档位。"
                     isAlpine && !umlRootfsDownloadEnabled -> "UML rootfs provisioning is disabled by build flag."
                     else -> null

@@ -983,6 +983,16 @@ public final class UmlInstanceRootfsProvisioner {
                     "Ubuntu 24.04 refuses Ubuntu 26.04/cloudimg seed archive: " + tarName);
         }
         GuestProvisionSpec guestSpec = request.guestProvisionSpec();
+        if (!request.candidateValidationAllowed() &&
+                UmlDistroCapabilityCatalog.versionedSeed(runtimeProfile.distroId(), runtimeProfile.version()) != null) {
+            var pin = runtimeProfile.verdict();
+            if (!pin.version().equals(seed.distroVersion()) || !tarName.equals(pin.expectedFileName())
+                    || !pin.expectedSha256().equals(seed.expectedSha256())
+                    || pin.expectedSizeBytes() != seed.expectedSizeBytes()) {
+                throw new ProvisionException(REASON_SEED_UNVERIFIED,
+                        "The archive identity does not match the pinned UML release");
+            }
+        }
         if ("void".equals(runtimeProfile.distroId())) {
             var pin = runtimeProfile.verdict();
             if (!tarName.equals(pin.expectedFileName()) || !pin.version().equals(seed.distroVersion())
@@ -1187,9 +1197,17 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlPersistentGuestScripts.debianForwardConnectionScript(),
                     0755,
                     true);
+            // Keep the historical QA command console and already assembled volumes unchanged.
+            boolean loginAsUser = !request.candidateValidationAllowed()
+                    && UmlDistroCapabilityCatalog.versionedSeed(distroId, runtimeProfile.version()) != null
+                    && request.guestProvisionSpec() != null && request.guestProvisionSpec().hasOrdinaryUser();
+            if (loginAsUser) {
+                writeUtf8(profileD.resolve("00-00-orchestella-user.sh"),
+                        UmlPersistentGuestScripts.userPtyProfile(), 0644, false);
+            }
             writeUtf8(
                     etcOrch.resolve("login-shell.sh"),
-                    UmlPersistentGuestScripts.debianLoginShellScript(hostname),
+                    UmlPersistentGuestScripts.debianLoginShellScript(hostname, loginAsUser),
                     0755,
                     true);
             writeUtf8(
@@ -1199,7 +1217,7 @@ public final class UmlInstanceRootfsProvisioner {
                     true);
             writeUtf8(
                     usrLibOrch.resolve("guest-agent-launcher.sh"),
-                    UmlPersistentGuestScripts.debianGuestAgentLauncherScript(),
+                    UmlPersistentGuestScripts.debianGuestAgentLauncherScript(loginAsUser),
                     0755,
                     true);
             writeUtf8(
@@ -1732,10 +1750,17 @@ public final class UmlInstanceRootfsProvisioner {
         if (guestSpec != null && guestSpec.hasOrdinaryUser()) {
             String user = guestSpec.defaultUser();
             String safeUser = shellQuote(user);
-            if (arch || runit) {
+            if (arch || runit || ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
                 sb.append("if \"$BB\" chroot /mnt/target /usr/bin/id -u ")
                         .append(safeUser).append(" >/dev/null 2>&1; then\n")
                         .append("    fail_prov account_conflict 1\n")
+                        .append("fi\n");
+            }
+            if (ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
+                sb.append("if [ -f /guest-assets/etc/profile.d/00-00-orchestella-user.sh ]; then\n")
+                        .append("    [ -x /mnt/target/usr/bin/su ] && [ -x /mnt/target/usr/bin/setpriv ] || fail_prov login_tools 1\n")
+                        .append("    \"$BB\" cp /guest-assets/etc/profile.d/00-00-orchestella-user.sh /mnt/target/etc/profile.d/00-00-orchestella-user.sh || fail_prov cp_user_profile $?\n")
+                        .append("    \"$BB\" chmod 0644 /mnt/target/etc/profile.d/00-00-orchestella-user.sh || fail_prov chmod_user_profile $?\n")
                         .append("fi\n");
             }
             sb.append("if ! \"$BB\" chroot /mnt/target /bin/sh -c 'id -u ")

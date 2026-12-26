@@ -28,6 +28,30 @@ class WizardDeploymentTest {
     private val progress = DownloadProgressCallback { _, _, _, _, _ -> }
     private val sha = "3bf1e764eb3dc04530ca105b0d8f6c99606367b96a65124154ce7e43d6ba22d4"
 
+    @Test fun fedoraFollowsOnlyTheProjectReleaseAssetRedirectAndVerifiesBytes() {
+        val manifest = io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog.fedoraUmlFull()
+        val pinned = manifest.source().toString()
+        val target = temp.root.toPath().resolve(manifest.rootfsFileName())
+        val body = "valid-debian".toByteArray()
+        fun fetch(location: String) = WizardDeployment {}.download(
+            listOf(pinned), target, sha, progress, 12L, pinned,
+        ) { url ->
+            object : HttpURLConnection(url) {
+                override fun connect() = Unit
+                override fun disconnect() = Unit
+                override fun usingProxy() = false
+                override fun getResponseCode() = if (url.toExternalForm() == pinned) 302 else 200
+                override fun getHeaderField(name: String?) = if (name == "Location") location else null
+                override fun getContentLengthLong() = 12L
+                override fun getInputStream() = ByteArrayInputStream(body)
+            }
+        }
+        assertThrows(SecurityException::class.java) { fetch("https://example.invalid/other") }
+        assertFalse(Files.exists(target))
+        fetch("https://release-assets.githubusercontent.com/asset")
+        assertArrayEquals(body, Files.readAllBytes(target))
+    }
+
     @Test fun isolatedDownloadsStayOnDatedUrlsAndRecheckTheCache() {
         for (manifest in listOf(
             io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu2604CloudImg(),

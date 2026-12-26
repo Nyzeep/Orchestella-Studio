@@ -215,6 +215,53 @@ void main() {
     });
   }
 
+  testWidgets('Fedora uses the project archive and shows the actual console user', (tester) async {
+    host.data.addAll({
+      'step': 3,
+      'name': 'Fedora 45',
+      'version': '45',
+      'distro': 'fedora-45',
+      'engine': 'UML 完整档',
+      'strategy': 'USER_MODE_KERNEL',
+      'strategies': ['USER_MODE_KERNEL'],
+      'umlPublisher': 'Orchestella 项目',
+      'terminalUser': 'student',
+      'firstBootHint': '首次装配约 2 分钟。',
+      'umlCandidateVersion': '45',
+      'umlCandidateArchiveFormat': 'tar.gz',
+      'umlCandidateArchiveName': 'Fedora-45-1.4-aarch64-uml-rootfs.tar.gz',
+      'umlCandidateShaPrefix': '21506706d0e7',
+    });
+    await open(tester, size: const Size(360, 800), scale: 1.3);
+    expect(find.text('额外系统升级'), findsNothing);
+    expect(find.text('QEMU'), findsNothing);
+    expect(find.textContaining('仅供隔离'), findsNothing);
+    await tap(tester, 'next');
+    expect(find.textContaining('终端登录用户  student'), findsWidgets);
+    expect(find.textContaining('从Orchestella 项目 HTTPS 源下载'), findsOneWidget);
+    expect(find.textContaining('21506706d0e7'), findsOneWidget);
+    expect(find.textContaining('首次装配约 2 分钟'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('missing Void agent selects its own document before deployment', (tester) async {
+    host.data.addAll({
+      'name': 'Void Linux (QA)',
+      'version': '20250202-musl',
+      'distro': 'void',
+      'strategy': null,
+      'umlPublisher': 'Void Linux',
+      'voidAgentRequired': true,
+      'refusal': '请先导入 Void QA 关机代理。',
+    });
+    await open(tester);
+    await tap(tester, 'voidAgent');
+    expect(host.calls.last, 'voidAgent');
+    expect(host.calls, isNot(contains('archive')));
+    expect(host.calls, isNot(contains('create')));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('QA engine choice names the separate UML candidate', (
     tester,
   ) async {
