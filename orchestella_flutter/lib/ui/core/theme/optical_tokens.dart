@@ -661,7 +661,13 @@ class OpticalThemeData {
   late final roundedActionShape = RoundedRectangleBorder(
     borderRadius: BorderRadius.circular(cornerRadius),
   );
-  late final actionLabel = _type(text, 14, FontWeight.w600, 20 / 14);
+  // Button text can live outside Material's inherited body font.
+  late final actionLabel = _type(
+    text,
+    14,
+    FontWeight.w600,
+    20 / 14,
+  ).copyWith(fontFamily: fontFamily ?? 'Roboto');
 
   /// Shared default geometry for ordinary actions. Explicit capsule and
   /// circular controls, sliders and segmented rails retain their own shapes.

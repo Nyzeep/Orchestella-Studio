@@ -81,6 +81,19 @@ class WorkstationViewModel extends ChangeNotifier {
 
   bool _detailSheetOpen = false;
   bool get detailSheetOpen => _detailSheetOpen;
+  String? _sheetInstanceId;
+
+  // Refresh by identity even if the host reorders the list or changes focus.
+  InstanceSummary? get sheetInstance {
+    final id = _sheetInstanceId;
+    if (id == null) return null;
+    return snapshot?.instances.where((item) => item.id == id).firstOrNull;
+  }
+
+  void openSheetInstanceDetail() {
+    final target = sheetInstance;
+    if (_detailSheetOpen && target != null) openInstanceDetail(target.id);
+  }
 
   bool _themeStudioOpen = false;
   bool get themeStudioOpen => _themeStudioOpen;
@@ -378,7 +391,9 @@ class WorkstationViewModel extends ChangeNotifier {
   }
 
   void openDetailSheet() {
-    if (!_detailSheetOpen) {
+    final target = activeInstance;
+    if (!_detailSheetOpen && target != null) {
+      _sheetInstanceId = target.id;
       _detailSheetOpen = true;
       notifyListeners();
     }
@@ -392,8 +407,11 @@ class WorkstationViewModel extends ChangeNotifier {
   }
 
   void toggleDetailSheet() {
-    _detailSheetOpen = !_detailSheetOpen;
-    notifyListeners();
+    if (_detailSheetOpen) {
+      closeDetailSheet();
+    } else {
+      openDetailSheet();
+    }
   }
 
   void openThemeStudio() {
@@ -778,6 +796,9 @@ class WorkstationViewModel extends ChangeNotifier {
     final settingsChanged = _lastAppSettings != nextSettings;
     final layoutChanged = _dashboardLayout != nextLayout;
     _previous = next;
+    if (_detailSheetOpen && sheetInstance == null) {
+      _detailSheetOpen = false;
+    }
     _lastAppSettings = nextSettings;
     _dashboardLayout = nextLayout;
     _lastStatus = status;

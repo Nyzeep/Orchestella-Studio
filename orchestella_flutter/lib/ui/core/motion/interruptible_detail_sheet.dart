@@ -141,7 +141,6 @@ class InterruptibleDetailSheetState extends State<InterruptibleDetailSheet>
                           ),
                         ),
                         SafeArea(
-                          top: false,
                           child: Align(
                             alignment: Alignment.bottomCenter,
                             child: Transform.translate(

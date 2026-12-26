@@ -264,6 +264,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                                 iconAsset: OrchestellaIconAssets.icOeBackup,
                                 title: '导出实例备份',
+                                showSubtitle: true,
                                 subtitle: active == null
                                     ? '暂无可导出的实例'
                                     : () {
@@ -372,7 +373,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              _GroupTitle(label: '服务器底座状态'),
+                              _GroupTitle(label: '后台运行'),
                               Padding(
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 4,
@@ -380,12 +381,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                                 child: Text(
                                   powerStatus == null
-                                      ? '正在读取 WakeLock / WifiLock 与电池豁免状态…'
-                                      : '电池优化：${powerStatus.isIgnoringBatteryOptimizations ? '已豁免' : '受系统限制'} · '
-                                            'WakeLock：${powerStatus.wakeLockHeld ? '持有中' : '未持有'} · '
-                                            'WifiLock：${powerStatus.wifiLockHeld ? '持有中' : '未持有'}\n'
-                                            '活跃租约（${powerStatus.activeLeaseCount}）：'
-                                            '${powerStatus.activeLeaseSummary.isEmpty ? '无' : powerStatus.activeLeaseSummary}',
+                                      ? '正在读取电池策略…'
+                                      : '电池优化${powerStatus.isIgnoringBatteryOptimizations ? '已豁免' : '受系统限制'} · '
+                                            '${powerStatus.activeLeaseCount} 个活跃租约',
+                                  semanticsLabel: powerStatus == null
+                                      ? null
+                                      : '电池优化${powerStatus.isIgnoringBatteryOptimizations ? '已豁免' : '受系统限制'}，'
+                                            'WakeLock ${powerStatus.wakeLockHeld ? '持有中' : '未持有'}，'
+                                            'WifiLock ${powerStatus.wifiLockHeld ? '持有中' : '未持有'}，'
+                                            '活跃租约 ${powerStatus.activeLeaseCount}，${powerStatus.activeLeaseSummary}',
                                   key: const ValueKey(
                                     'settings_hub_power_summary',
                                   ),
@@ -514,12 +518,14 @@ class _SettingsNavTile extends StatelessWidget {
     required this.iconAsset,
     required this.title,
     required this.subtitle,
+    this.showSubtitle = false,
     required this.onTap,
   });
 
   final String iconAsset;
   final String title;
   final String subtitle;
+  final bool showSubtitle;
   final VoidCallback onTap;
 
   @override
@@ -538,13 +544,17 @@ class _SettingsNavTile extends StatelessWidget {
         leading: OrchestellaIcon(iconAsset, size: 20, color: ink),
         title: Text(
           title,
+          semanticsLabel: showSubtitle ? null : '$title，$subtitle',
           style: Theme.of(context).textTheme.titleSmall
               ?.copyWith(fontWeight: FontWeight.w600, color: theme.text),
         ),
-        subtitle: Text(
-          subtitle,
-          style: Theme.of(context).textTheme.bodySmall?.copyWith(color: ink),
-        ),
+        subtitle: showSubtitle
+            ? Text(
+                subtitle,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: ink),
+              )
+            : null,
         trailing: Icon(Icons.chevron_right_rounded, color: ink, size: 18),
       ),
     );

@@ -71,7 +71,12 @@ void main() {
         );
         await tester.pumpAndSettle();
         await tap(tester, workspaceTarget('dock_item_hardware'));
-        expect(find.text('arm64-v8a · ${page.value}'), findsOneWidget);
+        expect(find.textContaining('arm64-v8a · ${page.value}'), findsNothing);
+        await tap(tester, workspaceTarget('hardware_host_info'));
+        expect(
+          find.textContaining('arm64-v8a · ${page.value}'),
+          findsOneWidget,
+        );
         expect(find.textContaining('0 KB 页'), findsNothing);
       });
     }
@@ -638,6 +643,7 @@ void main() {
 
         // Hardware -> Host disk quota + Ports picker + Tuning cards disambiguate both.
         await tap(tester, workspaceTarget('dock_item_hardware'));
+        await tap(tester, workspaceTarget('hardware_disk_quotas'));
         expect(find.textContaining('Debian 13 · orchestella'), findsWidgets);
         expect(find.textContaining('Debian 13 · qauml'), findsWidgets);
 
@@ -646,7 +652,10 @@ void main() {
           workspaceTarget('pf_pick_instance_inst-deb-qemu'),
           findsOneWidget,
         );
-        expect(workspaceTarget('pf_pick_instance_inst-deb-uml'), findsOneWidget);
+        expect(
+          workspaceTarget('pf_pick_instance_inst-deb-uml'),
+          findsOneWidget,
+        );
         expect(find.text('Debian 13 · orchestella'), findsWidgets);
         expect(find.text('Debian 13 · qauml'), findsWidgets);
 

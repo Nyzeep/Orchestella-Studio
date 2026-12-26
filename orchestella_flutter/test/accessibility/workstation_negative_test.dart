@@ -207,14 +207,14 @@ void main() {
               OpticalThemeData.contrastRatio(ink, fill),
               greaterThanOrEqualTo(4.5),
             );
-            final sample = find.textContaining('每 3 秒采样');
+            final sample = find.text('已用');
             final context = tester.element(sample);
             final theme = OpticalTheme.of(context);
             final sampleInk = tester.widget<Text>(sample).style!.color!;
-            final mode = tester.widget<Text>(find.textContaining('桌面入口未开放'));
-            final identity = mode.textSpan! as TextSpan;
-            final identityInk =
-                (identity.children!.last as TextSpan).style!.color!;
+            final mode = tester.widget<Text>(
+              find.byKey(const ValueKey('primary_engine')),
+            );
+            final identityInk = mode.style!.color!;
             final overArt = OpticalTheme.artworkOf(context);
             final scrim = theme.background.withValues(
               alpha: (theme.terminalScrimAlpha / 255.0).clamp(.32, .88),
@@ -352,7 +352,7 @@ void main() {
     );
 
     testWidgets(
-      'System text sizes follow the user up to 130% across the shell',
+      'System text sizes follow the user up to 200% across the shell',
       (tester) async {
         addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
         final bridge = FakeWorkspaceBridgeService(
@@ -367,7 +367,7 @@ void main() {
           );
           expect(
             MediaQuery.textScalerOf(element).scale(20),
-            closeTo(20 * factor.clamp(0, 1.3), .01),
+            closeTo(20 * factor, .01),
           );
         }
       },
@@ -667,7 +667,7 @@ void main() {
           find.byKey(const ValueKey('secondary_desktop_btn')),
           findsNothing,
         );
-        expect(find.textContaining('桌面入口未开放'), findsOneWidget);
+        expect(find.textContaining('桌面入口未开放'), findsNothing);
         final primary = tester.getRect(
           find.byKey(const ValueKey('primary_cta_btn')),
         );
@@ -728,12 +728,11 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        // A large platform setting is capped in app only. All five destinations
-        // remain visible without scrolling on the narrowest supported phone.
+        // Honor the requested size and keep all five destinations reachable.
         final shell = tester.element(
           find.byKey(const ValueKey('primary_cta_btn')),
         );
-        expect(MediaQuery.textScalerOf(shell).scale(10), 13);
+        expect(MediaQuery.textScalerOf(shell).scale(10), 20);
         expect(find.byKey(const ValueKey('dock_scroll_strip')), findsNothing);
         expect(
           tester.getRect(workspaceTarget('dock_item_config')).right,

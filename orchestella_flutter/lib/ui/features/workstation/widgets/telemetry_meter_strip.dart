@@ -14,34 +14,44 @@ class TelemetryMeterStrip extends StatelessWidget {
   const TelemetryMeterStrip({
     super.key,
     required this.telemetry,
+    this.instanceName,
     this.selection,
     this.onSelect,
     this.showStorageDistribution = true,
+    this.storageOnly = false,
+    this.showStorageDial = true,
   });
 
   final TelemetrySnapshot telemetry;
+  final String? instanceName;
   final ResourceKind? selection;
   final ValueChanged<ResourceKind?>? onSelect;
   final bool showStorageDistribution;
+  final bool storageOnly;
+  final bool showStorageDial;
 
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final type = Theme.of(context).textTheme;
     final t = telemetry;
-    final cores = t.cpuHostCores;
+    final cores = t.cpuHostCores > 0 && t.cpuHostCores <= 512
+        ? t.cpuHostCores
+        : 0;
     final cpu = t.cpuKnown && cores > 0 && t.cpuAllocatedCores >= 0
         ? (t.cpuAllocatedCores / cores).clamp(0.0, 1.0)
         : null;
     final memory = resourceUsage(t, memory: true);
     final storage = resourceUsage(t, memory: false);
-    final anyKnown = cpu != null || memory != null || storage != null;
-    final timestamp = DateTime.fromMillisecondsSinceEpoch(t.sampledAtEpochMs);
-    final time = [
-      timestamp.hour,
-      timestamp.minute,
-      timestamp.second,
-    ].map((v) => v.toString().padLeft(2, '0')).join(':');
+    // Dart DateTime covers 100 million days on either side of the epoch.
+    final maxEpoch = const Duration(days: 100000000).inMilliseconds;
+    final timestamp =
+        t.sampledAtEpochMs > 0 && t.sampledAtEpochMs <= maxEpoch
+        ? DateTime.fromMillisecondsSinceEpoch(t.sampledAtEpochMs)
+        : null;
+    final time = timestamp == null
+        ? '暂无采样时间'
+        : '更新于 ${[timestamp.hour, timestamp.minute, timestamp.second].map((v) => v.toString().padLeft(2, '0')).join(':')}';
     final stats = [
       _Gauge(
         key: const ValueKey('telemetry_cpu_slot'),
@@ -49,7 +59,7 @@ class TelemetryMeterStrip extends StatelessWidget {
         onTap: () => onSelect?.call(ResourceKind.cpu),
         fraction: cpu,
         cores: cores,
-        assigned: cpu != null ? t.cpuAllocatedCores : null,
+        assigned: cpu != null ? t.cpuAllocatedCores : 0,
         detail: cpu != null
             ? '${t.cpuAllocatedCores} / $cores 核'
             : cores > 0
@@ -58,12 +68,12 @@ class TelemetryMeterStrip extends StatelessWidget {
         value: cores > 0 ? '$cores 核' : '—',
         color: theme.telemetryGlow,
         semantics: cpu == null
-            ? null
-            : 'CPU 分配，当前实例 ${t.cpuAllocatedCores} 核，宿主共 $cores 核，非实时负载',
+            ? 'CPU 核心，${cores > 0 ? '共 $cores 核，未分配' : '未采样'}'
+            : 'CPU 分配，当前实例 ${t.cpuAllocatedCores} 核，宿主共 $cores 核，非实时负载，$time',
       ),
       _Gauge(
         key: const ValueKey('telemetry_ram_slot'),
-        label: '宿主内存',
+        label: '内存已用',
         onTap: () => onSelect?.call(ResourceKind.memory),
         value: _percent(memory),
         detail: memory == null ? '未采样' : capacityText(t.ramTotalBytes),
@@ -71,11 +81,11 @@ class TelemetryMeterStrip extends StatelessWidget {
         color: theme.utilization(memory ?? 0),
         semantics: memory == null
             ? null
-            : '宿主内存，已用 ${_percent(memory)}，${capacityText(t.ramUsedBytes)}，共 ${capacityText(t.ramTotalBytes)}',
+            : '宿主内存，已用 ${_percent(memory)}，${capacityText(t.ramUsedBytes)}，共 ${capacityText(t.ramTotalBytes)}，$time',
       ),
       _Gauge(
         key: const ValueKey('telemetry_storage_slot'),
-        label: '存储空间',
+        label: '存储已用',
         onTap: () => onSelect?.call(ResourceKind.storage),
         value: _percent(storage),
         detail: storage == null ? '未采样' : capacityText(t.storageTotalBytes),
@@ -83,63 +93,72 @@ class TelemetryMeterStrip extends StatelessWidget {
         color: theme.utilization(storage ?? 0),
         semantics: storage == null
             ? null
-            : '存储空间，已用 ${_percent(storage)}，总计 ${capacityText(t.storageTotalBytes)}',
+            : '存储空间，已用 ${_percent(storage)}，${capacityText(t.storageUsedBytes)}，总计 ${capacityText(t.storageTotalBytes)}，$time',
       ),
     ];
+    final visible = [
+      if (!storageOnly) ...stats.take(2),
+      if (showStorageDial) stats.last,
+    ];
     return Column(
-      key: const ValueKey('telemetry_meter_strip'),
+      key: ValueKey(
+        storageOnly ? 'workstation_storage_section' : 'telemetry_meter_strip',
+      ),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 8,
       children: [
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            if (selection == null)
-              Semantics(
-                header: true,
-                child: Text('系统遥测', style: type.titleMedium),
-              )
-            else
-              prism.PressSurface(
-                key: const ValueKey('resource_overview'),
-                shape: prism.AppShape.full,
-                fill: Colors.transparent,
-                tapTarget: const Size.square(48),
-                onPressed: () => onSelect?.call(null),
-                child: ControlGlass(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 6,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      spacing: 3,
-                      children: [
-                        Icon(
-                          Icons.chevron_left_rounded,
-                          color: theme.text,
-                          size: 18,
-                        ),
-                        Text('资源总览', style: type.labelLarge),
-                      ],
+        if (!storageOnly || selection != null)
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (selection == null)
+                Semantics(
+                  header: true,
+                  child: Text('系统遥测', style: type.titleMedium),
+                )
+              else
+                prism.PressSurface(
+                  key: const ValueKey('resource_overview'),
+                  shape: prism.AppShape.full,
+                  fill: Colors.transparent,
+                  tapTarget: const Size.square(48),
+                  onPressed: () => onSelect?.call(null),
+                  child: ControlGlass(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        spacing: 3,
+                        children: [
+                          Icon(
+                            Icons.chevron_left_rounded,
+                            color: theme.text,
+                            size: 18,
+                          ),
+                          Text('资源总览', style: type.labelLarge),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-            Text(
-              anyKnown ? '更新于 $time' : '等待采样',
-              style: type.bodySmall?.copyWith(
-                color: theme.canvasInk(theme.textDim),
-              ),
-            ),
-          ],
-        ),
+              if (selection != null)
+                Text(
+                  stats[selection!.index].fraction == null ? '等待采样' : time,
+                  style: type.bodySmall?.copyWith(
+                    color: theme.canvasInk(theme.textDim),
+                  ),
+                ),
+            ],
+          ),
         if (selection != null)
           _ReadingDetail(
             index: selection!.index,
             latest: t,
+            instanceName: instanceName,
             gauge: stats[selection!.index],
           )
         else
@@ -147,17 +166,17 @@ class TelemetryMeterStrip extends StatelessWidget {
             builder: (context, box) {
               final narrow =
                   box.maxWidth <
-                  263 * MediaQuery.textScalerOf(context).scale(12) / 12;
-              if (narrow) return Column(spacing: 12, children: stats);
+                  280 * MediaQuery.textScalerOf(context).scale(12) / 12;
+              if (narrow) return Column(spacing: 12, children: visible);
               return Row(
                 spacing: 12,
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [for (final item in stats) Expanded(child: item)],
+                children: [for (final item in visible) Expanded(child: item)],
               );
             },
           ),
         if (showStorageDistribution &&
-            (selection == null || selection == ResourceKind.storage) &&
+            selection == ResourceKind.storage &&
             storage != null)
           RepaintBoundary(
             child: StorageDistribution(
@@ -208,13 +227,8 @@ class _Gauge extends StatelessWidget {
         fontWeight: FontWeight.w600,
       ),
     );
-    Widget caption({bool centered = false}) => Text(
-      detail,
-      textAlign: centered ? TextAlign.center : TextAlign.start,
-      style: type.bodySmall?.copyWith(
-        color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
-      ),
-    );
+    final pending = fraction == null;
+    final scale = MediaQuery.textScalerOf(context).scale(15) / 15;
     final number = Text(
       value,
       textAlign: TextAlign.center,
@@ -224,29 +238,23 @@ class _Gauge extends StatelessWidget {
       ),
     );
     final dial = SizedBox.square(
-      dimension: 66,
+      dimension: 66 * scale.clamp(1, 1.45),
       child: cores != null
-          ? Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              spacing: 4,
-              children: [
-                if (cores! > 0)
-                  Flexible(
-                    child: UnitLightGrid.cores(
+          ? Center(
+              child: cores! > 0
+                  ? UnitLightGrid.cores(
                       count: cores!,
                       assigned: assigned,
                       compact: true,
-                    ),
-                  ),
-                FittedBox(fit: BoxFit.scaleDown, child: number),
-              ],
+                    )
+                  : number,
             )
           : OpticalDial(
               fraction: fraction,
               color: color,
               track: theme.text.withValues(alpha: .115),
               child: SizedBox(
-                width: 42,
+                width: 44 * scale.clamp(1, 1.45),
                 child: FittedBox(fit: BoxFit.scaleDown, child: number),
               ),
             ),
@@ -275,8 +283,16 @@ class _Gauge extends StatelessWidget {
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [title(), caption()],
+                        children: [
+                          title(),
+                          if (pending) Text(detail, style: type.bodySmall),
+                        ],
                       ),
+                    ),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      color: theme.textDim,
+                      size: 16,
                     ),
                   ],
                 );
@@ -284,21 +300,29 @@ class _Gauge extends StatelessWidget {
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Row(
-                    children: [
-                      // Reserve equal space either side so the chevron
-                      // doesn't pull the heading away from the dial axis.
-                      const SizedBox(width: 12),
-                      Expanded(child: title(centered: true)),
-                      Icon(
-                        Icons.chevron_right_rounded,
-                        size: 12,
-                        color: theme.textDim,
-                      ),
-                    ],
-                  ),
+                  if (box.maxWidth < 24 + 56 * scale)
+                    title(centered: true)
+                  else
+                    Row(
+                      children: [
+                        // Reserve equal space either side so the chevron
+                        // doesn't pull the heading away from the dial axis.
+                        const SizedBox(width: 12),
+                        Expanded(child: title(centered: true)),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 12,
+                          color: theme.textDim,
+                        ),
+                      ],
+                    ),
                   Center(child: dial),
-                  caption(centered: true),
+                  if (pending)
+                    Text(
+                      detail,
+                      textAlign: TextAlign.center,
+                      style: type.bodySmall,
+                    ),
                 ],
               );
             },
@@ -313,10 +337,12 @@ class _ReadingDetail extends StatelessWidget {
   const _ReadingDetail({
     required this.index,
     required this.latest,
+    required this.instanceName,
     required this.gauge,
   });
   final int index;
   final TelemetrySnapshot latest;
+  final String? instanceName;
   final _Gauge gauge;
 
   @override
@@ -329,7 +355,11 @@ class _ReadingDetail extends StatelessWidget {
       t.ramUsedBytes,
       t.storageUsedBytes,
     ][index];
-    final total = [t.cpuHostCores, t.ramTotalBytes, t.storageTotalBytes][index];
+    final total = [
+      gauge.cores ?? 0,
+      t.ramTotalBytes,
+      t.storageTotalBytes,
+    ][index];
     final fraction = gauge.fraction;
     final free = fraction == null ? null : 1 - fraction;
     String format(int n) => cpu ? '$n 核' : capacityText(n);
@@ -337,7 +367,16 @@ class _ReadingDetail extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 6,
       children: [
-        Text(cpu ? '当前实例分配' : '${gauge.label} · 可用', style: type.titleSmall),
+        Text(
+          cpu
+              ? '当前实例分配'
+              : index == 1
+              ? '宿主内存 · 可用'
+              : '存储空间 · 可用',
+          style: type.titleSmall,
+        ),
+        if (cpu && instanceName != null)
+          Text(instanceName!, style: type.bodySmall),
         Text(
           cpu
               ? fraction == null
@@ -345,18 +384,19 @@ class _ReadingDetail extends StatelessWidget {
                     : format(used)
               : free == null
               ? '—'
-              : '${(100 * free).round()}%',
+              : '${100 - (fraction! * 100).round()}%',
           style: type.headlineSmall?.copyWith(fontSize: 32),
         ),
         if (cpu && total > 0) ...[
           UnitLightGrid.cores(count: total, assigned: gauge.assigned),
           Text(
-            fraction == null ? '未分配 · 共 $total 核' : '按分配核数统计，非实时负载',
+            fraction == null ? '未分配 · 共 $total 核' : '亮格为已分配核心，非实时负载',
             style: type.bodySmall,
           ),
         ] else if (free != null) ...[
           OpticalMeter(label: '可用比例', fraction: free, color: gauge.color),
-          Text('已用  ${format(used)}', style: type.bodySmall),
+          Text('已用 ${format(used)}', style: type.bodySmall),
+          Text('已用 $used 字节\n总计 $total 字节', style: type.bodySmall),
         ] else
           Text(gauge.detail, style: type.bodySmall),
       ],

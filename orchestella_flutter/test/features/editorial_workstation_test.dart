@@ -97,10 +97,15 @@ void main() {
         }
         expect(key('cpu_core_8'), findsNothing);
         expect(find.text('CPU 分配'), findsOneWidget);
-        expect(find.text('4 / 8 核'), findsOneWidget);
+        expect(find.textContaining('更新于'), findsNothing);
+        expect(find.textContaining('每 3 秒'), findsNothing);
+        expect(find.textContaining('vCPU'), findsNothing);
+        expect(find.textContaining('桌面入口未开放'), findsNothing);
+        expect(find.textContaining(' GB'), findsNothing);
+        expect(find.text('4 / 8 核'), findsNothing);
         expect(
           find.byKey(const ValueKey('host_storage_distribution')),
-          findsOneWidget,
+          findsNothing,
         );
         expect(key('resource_matrix'), findsOneWidget);
         expect(key('resource_bars'), findsOneWidget);
@@ -265,7 +270,7 @@ void main() {
       );
       await t.pumpAndSettle();
       expect(t.takeException(), isNull);
-      expect(find.text('4 / 8 核'), findsOneWidget);
+      expect(find.text('4 / 8 核'), findsNothing);
       expect(find.byType(OpticalDial), findsNWidgets(2));
       expect(key('cpu_core_7'), findsOneWidget);
       expect(

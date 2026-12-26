@@ -51,7 +51,8 @@ class SessionCommands extends StatelessWidget {
           double.infinity,
         );
         final count = tools.length;
-        final stack = box.maxWidth < minimum + 8 + 48 * count || scale >= 1.45;
+        final toolMin = (28 * scale + 8).clamp(48.0, double.infinity);
+        final stack = box.maxWidth < minimum + 8 + toolMin * count;
         final group = OpticalGrip(
           key: groupKey,
           child: Row(
@@ -70,7 +71,7 @@ class SessionCommands extends StatelessWidget {
         }
         final width = (box.maxWidth - 8) / 2;
         final toolsWidth = width.clamp(
-          48.0 * count,
+          toolMin * count,
           box.maxWidth - minimum - 8,
         );
         return Row(
