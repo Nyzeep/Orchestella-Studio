@@ -222,6 +222,48 @@ if test "$SCENE" = late; then echo '[uml-vk] wayland=failed' >&2; fi
 
 
 class NestedDesktopTest(unittest.TestCase):
+    def test_qa_eof_requires_own_single_focused_foot_and_idle_shell(self):
+        child = Mock(pid=81)
+        child.poll.return_value = None
+        win = {"app_id":session.APP, "pid":81, "is_focused":True}
+        env = dict(WAYLAND_DISPLAY="wayland-1", OE_PARENT="wayland-0", NIRI_SOCKET="niri.wayland-1.55.sock")
+        with patch.dict(os.environ, env), patch.object(session, "query") as query, \
+                patch.object(session, "_foreground_bash", return_value=True) as shell, \
+                patch.object(session.sp, "run") as send:
+            for windows in ([], [win,win], [dict(win,pid=82)], [dict(win,app_id="other")],
+                            [dict(win,is_focused=False)], [dict(win,pid=None)]):
+                query.return_value = windows
+                self.assertFalse(session._request_foot_eof(child))
+            query.return_value = [win]
+            shell.return_value = False
+            self.assertFalse(session._request_foot_eof(child))
+            shell.return_value = True
+            with patch.dict(os.environ, WAYLAND_DISPLAY="wayland-0"):
+                self.assertFalse(session._request_foot_eof(child))
+            with patch.dict(os.environ, NIRI_SOCKET="niri.wayland-2.55.sock"):
+                self.assertFalse(session._request_foot_eof(child))
+            send.assert_not_called()
+            self.assertTrue(session._request_foot_eof(child))
+            self.assertEqual(send.call_args.args[0], ["wtype", "-M", "ctrl", "-k", "d", "-m", "ctrl"])
+            send.side_effect = subprocess.TimeoutExpired([],2)
+            self.assertFalse(session._request_foot_eof(child))
+
+    def test_qa_eof_does_not_normalize_foot_failure_or_allow_forced_close(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, OE_QA_FOOT_EOF="1"):
+            for returned, requested, expected in ((0,True,0),(230,True,230),(-15,False,2),(0,False,2)):
+                child = Mock(returncode=returned)
+                child.poll.return_value = None
+                with patch.object(session,"_request_foot_eof",return_value=requested), patch.object(session,"stop"):
+                    self.assertEqual(session._finish_clients(Path(d),"full",0,foot=child),expected)
+                    self.assertEqual(session._read_duration_done(Path(d)/"duration-done"),expected)
+
+    def test_foreground_shell_must_be_direct_child_on_owned_terminal(self):
+        self.assertTrue(session._is_idle_bash("25 (bash) S 81 25 25 312 25 0",81))
+        for bad in ("25 (bash) S 12 25 25 312 25", "25 (bash) S 81 25 25 312 26",
+                    "25 (bash) S 81 25 25 0 25","25 (sh) S 81 25 25 312 25",
+                    "25 (bash) R 81 25 25 312 25", "invalid"):
+            self.assertFalse(session._is_idle_bash(bad,81))
+
     def test_fallback_requires_a_full_driver_session(self):
         for flags in ([], ["--driver", "--check"], ["--driver", "--probe"]):
             with self.subTest(flags=flags), patch.object(sys, "argv", ["niri", "--fallback-software", *flags]), \
