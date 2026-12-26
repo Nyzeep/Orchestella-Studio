@@ -63,7 +63,8 @@ public final class BridgeClientResponsePumpTest {
         diagnosticsDistinguishControlStagesWithoutForeignMessages();
         failedReaderMustRetireBeforeTransportRecovery();
         featureRejectionRetainsTheAuthenticatedSingleReader();
-        System.out.println("BRIDGE_RESPONSE_PUMP_OK tests=25");
+        controlAuthenticatedPersistsThroughPerCommandReauthAndDropsOnFailure();
+        System.out.println("BRIDGE_RESPONSE_PUMP_OK tests=26");
     }
 
     private static void initialReadyBacklogSettlesBeforeOrdinaryDeadlineApplies() throws Exception {
@@ -732,6 +733,74 @@ public final class BridgeClientResponsePumpTest {
             require(pair.client.isReady(), "bridge client must stay ready after one-way guest push");
             require(pair.client.displayMode(2400, 1080, 1.0).accepted(), "displayMode after clipboard push failed");
             join(guest, failed);
+        }
+    }
+
+    private static void controlAuthenticatedPersistsThroughPerCommandReauthAndDropsOnFailure() throws Exception {
+        try (Pair pair = new Pair()) {
+            pair.client.startResponsePump(line -> null, 1500L);
+            require(!pair.client.isControlAuthenticated(), "unhandshaken client must not report control authenticated");
+            AtomicReference<Throwable> failed = new AtomicReference<>();
+            CountDownLatch startupHelloSeen = new CountDownLatch(1);
+            CountDownLatch releaseStartupHello = new CountDownLatch(1);
+            CountDownLatch reauthHelloSeen = new CountDownLatch(1);
+            CountDownLatch releaseReauthHello = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(2);
+            Thread guest = guest(failed, () -> {
+                require(pair.requests.readLine().startsWith("ORCHESTELLA/HELLO"), "startup hello missing");
+                startupHelloSeen.countDown();
+                require(releaseStartupHello.await(2, TimeUnit.SECONDS), "startup hello gate expired");
+                pair.reply("ORCHESTELLA/READY 1\n");
+
+                require(("ORCHESTELLA/HELLO 1 1 " + TOKEN).equals(pair.requests.readLine()), "reauth hello missing");
+                reauthHelloSeen.countDown();
+                require(releaseReauthHello.await(2, TimeUnit.SECONDS), "reauth hello gate expired");
+                pair.reply("ORCHESTELLA/READY 1\n");
+                require("ORCHESTELLA/PING".equals(pair.requests.readLine()), "reauth ping missing");
+                pair.reply("ORCHESTELLA/PONG 1\n");
+                require("ORCHESTELLA/RESIZE 80 24".equals(pair.requests.readLine()), "resize missing");
+                pair.reply("ORCHESTELLA/OK resize\n");
+
+                require("ORCHESTELLA/POWER poweroff".equals(readAuthenticatedCommand(pair)), "queued poweroff missing");
+                pair.reply("ORCHESTELLA/OK power\n");
+                pair.guestOut.close();
+            });
+            Thread handshake = guest(failed, () -> {
+                require(pair.client.handshake(TOKEN).accepted(), "handshake rejected");
+            });
+            require(startupHelloSeen.await(2, TimeUnit.SECONDS), "startup hello not sent");
+            require(!pair.client.isControlAuthenticated(), "in-flight startup handshake must not report control authenticated");
+            releaseStartupHello.countDown();
+            join(handshake, failed);
+            require(pair.client.isReady() && pair.client.isControlAuthenticated(), "authenticated idle client must be ready");
+
+            Thread resize = guest(failed, () -> {
+                require(pair.client.resize(80, 24).accepted(), "in-flight resize failed");
+                done.countDown();
+                done.await(3, TimeUnit.SECONDS);
+            });
+            require(reauthHelloSeen.await(2, TimeUnit.SECONDS), "reauth hello not observed");
+            require("reauthenticating".equals(pair.client.readinessState()), "expected reauthenticating state");
+            require(!pair.client.isReady(), "isReady must remain false during reauthentication");
+            require(pair.client.isControlAuthenticated(),
+                    "isControlAuthenticated must stay true during bounded per-command reauthentication");
+
+            Thread power = guest(failed, () -> {
+                require(pair.client.power("poweroff").accepted(), "concurrent poweroff failed");
+                done.countDown();
+                done.await(3, TimeUnit.SECONDS);
+            });
+            long waitDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (power.getState() != Thread.State.BLOCKED && System.nanoTime() < waitDeadline) {
+                Thread.sleep(5L);
+            }
+            releaseReauthHello.countDown();
+            require(done.await(3, TimeUnit.SECONDS), "concurrent resize + poweroff deadlocked");
+            join(resize, failed);
+            join(power, failed);
+            join(guest, failed);
+            try { pair.client.awaitResponsePump(); } catch (IOException expected) { }
+            require(!pair.client.isControlAuthenticated(), "disconnected transport must clear control authentication");
         }
     }
 

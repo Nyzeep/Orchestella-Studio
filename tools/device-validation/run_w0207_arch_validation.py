@@ -40,6 +40,9 @@ HEX = re.compile(r"[0-9a-f]{64}")
 PACKAGE_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9@._+:-]*\.pkg\.tar\.(?:xz|gz|zst)(?:\.sig)?")
 POLICY = "PackageRequired,PackageTrustedOnly,DatabaseOptional,DatabaseTrustedOnly"
 VETTED_HTTPS_MIRRORS = (
+    "https://mirrors.ustc.edu.cn/archlinuxarm/aarch64",
+    "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64",
+    "https://mirrors.bfsu.edu.cn/archlinuxarm/aarch64",
     "https://ca.us.mirror.archlinuxarm.org/aarch64",
     "https://fl.us.mirror.archlinuxarm.org/aarch64",
     "https://de3.mirror.archlinuxarm.org/aarch64",
@@ -141,6 +144,82 @@ def verify_cold_backup_rollback(
         "backup_kind": "full_cold_backup",
         "volume_sha256": restored_digest,
         "user_marker_sha256": user_marker_after,
+    }
+
+
+def verify_restored_boot_evidence(
+    evidence: dict,
+    *,
+    expected_alias: str,
+    expected_pkg_sha256: str,
+    prior_boot_id_sha256: str | None = None,
+    expected_operation_id: str | None = None,
+) -> dict:
+    """Validate first-boot post-cold-restore read/write & binding evidence."""
+    if not isinstance(evidence, dict):
+        raise ValueError("Missing restored-boot evidence dictionary")
+    alias = evidence.get("RESTORE_INSTANCE_ALIAS")
+    if alias != expected_alias:
+        raise ValueError(f"Restored boot alias mismatch: expected {expected_alias}, got {alias}")
+    boot_id = evidence.get("RESTORE_BOOT_ID_SHA256")
+    if not isinstance(boot_id, str) or not HEX.fullmatch(boot_id):
+        raise ValueError("Invalid RESTORE_BOOT_ID_SHA256")
+    if prior_boot_id_sha256 is not None and boot_id == prior_boot_id_sha256:
+        raise ValueError("Restored boot must produce a distinct BOOT_ID_SHA256")
+    op_id = evidence.get("RESTORE_OPERATION_ID")
+    if expected_operation_id is not None and op_id != expected_operation_id:
+        raise ValueError("Restored boot OPERATION_ID mismatch")
+    if evidence.get("RESTORE_DB_LOCK_PRESENT") != "0":
+        raise ValueError("db.lck must be absent after cold backup restore")
+    if evidence.get("RESTORE_PACMAN_DK") != "OK":
+        raise ValueError("pacman -Dk must be OK on restored boot")
+    if evidence.get("RESTORE_SVC_MULTI_USER") != "ACTIVE" or evidence.get("RESTORE_SVC_AGENT") != "ACTIVE":
+        raise ValueError("Required systemd services must be ACTIVE on restored boot")
+    pkg_sha = evidence.get("RESTORE_PKG_SET_SHA256")
+    if pkg_sha != expected_pkg_sha256:
+        raise ValueError("Restored boot package manifest SHA-256 mismatch")
+    if evidence.get("RESTORE_USER_RW_CHECK") != "PASS":
+        raise ValueError("Ordinary user RW check did not pass on restored boot")
+    if evidence.get("RESTORE_VERIFY_EXIT") != "0":
+        raise ValueError("Restored boot verification exit code must be 0")
+    rw_sha = evidence.get("RESTORE_USER_RW_SHA256")
+    if not isinstance(rw_sha, str) or not HEX.fullmatch(rw_sha):
+        raise ValueError("Missing RESTORE_USER_RW_SHA256")
+    return {
+        "restored_boot_verified": True,
+        "instance_alias": alias,
+        "boot_id_sha256": boot_id,
+        "operation_id": op_id,
+        "pkg_set_sha256": pkg_sha,
+        "user_rw_sha256": rw_sha,
+    }
+
+
+def verify_positive_cache_reuse(receipt: dict) -> dict:
+    """Validate that a real download resume reused >=1 verified package and added >0."""
+    if not isinstance(receipt, dict):
+        raise ValueError("Missing resume receipt dictionary")
+    reused = int(receipt.get("DOWNLOAD_REUSED_CACHED_PACKAGES", -1))
+    reused_bytes = int(receipt.get("DOWNLOAD_REUSED_BYTES", -1))
+    added = int(receipt.get("DOWNLOAD_ADDED_PACKAGES", -1))
+    added_bytes = int(receipt.get("DOWNLOAD_ADDED_BYTES", -1))
+    planned = int(receipt.get("PLANNED_PACKAGE_COUNT", -1))
+    verified = int(receipt.get("VERIFIED_PACKAGES", -1))
+    if reused < 1 or reused_bytes <= 0:
+        raise ValueError(f"Expected positive verified cache reuse, got reused={reused} bytes={reused_bytes}")
+    if added < 1 or added_bytes <= 0:
+        raise ValueError(f"Expected positive newly downloaded packages, got added={added} bytes={added_bytes}")
+    if planned <= 0 or reused + added != planned:
+        raise ValueError(f"Reuse accounting mismatch: reused({reused}) + added({added}) != planned({planned})")
+    if verified < planned:
+        raise ValueError(f"Verified packages ({verified}) < planned ({planned})")
+    return {
+        "positive_reuse_verified": True,
+        "reused_packages": reused,
+        "reused_bytes": reused_bytes,
+        "added_packages": added,
+        "added_bytes": added_bytes,
+        "planned_packages": planned,
     }
 
 

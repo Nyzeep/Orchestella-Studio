@@ -102,8 +102,18 @@ public final class BridgeClient {
         }
     }
 
-    /** True only after this client has authenticated with the guest. */
+    /** True only after this client has authenticated with the guest and is not reauthenticating. */
     public boolean isReady() { return ready && !reauthenticating && transportFailure == null; }
+
+    /**
+     * True when initial authentication succeeded and the transport has not failed,
+     * including while another bounded synchronized command is performing its
+     * per-command re-authentication barrier. Never true during initial startup
+     * handshake or after a transport failure.
+     */
+    public boolean isControlAuthenticated() {
+        return ready && authenticationToken != null && transportFailure == null;
+    }
 
     /** Bounded readiness wait for another UI entering while the session is handshaking. */
     public boolean awaitReady(long timeoutMs) throws IOException, InterruptedException {
@@ -365,8 +375,12 @@ public final class BridgeClient {
             return Result.accepted("ready");
         }
         Result result = exchange("ORCHESTELLA/HELLO 1 1 " + token + "\n", "ready", true);
-        ready = result.accepted() && transportFailure == null;
-        authenticationToken = ready ? token : null;
+        boolean ok = result.accepted() && transportFailure == null;
+        authenticationToken = ok ? token : null;
+        ready = ok && transportFailure == null;
+        if (!ready) {
+            authenticationToken = null;
+        }
         startupSettlePending = ready;
         if (!result.accepted()) helloResponseBudget.set(0);
         diagnostic("handshake state=" + (ready ? "ready" : "rejected") + " attempts=" + handshakeAttempts.get());

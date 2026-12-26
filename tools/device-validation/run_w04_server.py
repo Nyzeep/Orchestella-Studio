@@ -262,6 +262,26 @@ def checkpoint(adb, instance_id, token=None):
         return {}
 
 
+def instrumentation_result(output):
+    """Pair exactly one probe receipt with Android's terminal result.
+
+    adb can return zero even when Instrumentation was cancelled. A truncated
+    stream, crash or second result must never authenticate a partial success.
+    """
+    prefix = "INSTRUMENTATION_RESULT: w04_desktop_result="
+    terminal = "INSTRUMENTATION_CODE:"
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    receipts = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    codes = [line[len(terminal):].strip() for line in lines if line.startswith(terminal)]
+    if (len(receipts) != 1 or len(codes) != 1 or not lines[-1].startswith(terminal)
+            or codes[0] not in ("-1", "0")
+            or any(line.startswith(("INSTRUMENTATION_FAILED:", "INSTRUMENTATION_ABORTED:",
+                                    "INSTRUMENTATION_RESULT: shortMsg=", "INSTRUMENTATION_RESULT: longMsg="))
+                   for line in lines)):
+        raise RuntimeError("Incomplete or ambiguous W04 instrumentation")
+    return json.loads(receipts[0]), int(codes[0])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--adb", default=os.environ.get("ADB"))
@@ -325,8 +345,9 @@ def main():
                 except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
                     process.kill()
                 raise
-        prefix = "INSTRUMENTATION_RESULT: w04_desktop_result="
-        result = next((json.loads(line[len(prefix):]) for line in output.splitlines() if line.startswith(prefix)), {})
+        report["adb_exit_code"] = process.returncode
+        result, code = instrumentation_result(output)
+        report["instrumentation_code"] = code
         if (not isinstance(result, dict) or result.get("run_token") != token or result.get("phase") != "server"
                 or result.get("instance_id") != str(args.instance_id)):
             raise RuntimeError("Missing or stale W04 receipt")
@@ -341,12 +362,17 @@ def main():
             except (OSError, subprocess.SubprocessError):
                 pass  # The on-device lease expires independently of the USB client.
     phases = result.get("phases", {})
-    valid = (process.returncode == 0 and result.get("status") == "ok" and lan_ok
+    valid = (process.returncode == 0 and code == -1 and result.get("status") == "ok" and lan_ok
              and valid_receipt(phases, args.service_reboot, args.verify_lan, args.forward_only, seconds, args.check_ssh,
                                require_screen_off=args.require_screen_off))
     report.update(passed=valid, phases=phases, stage=result.get("failed_stage"), error=result.get("error"))
-    if args.require_screen_off and not valid and not report["error"]:
-        report["error"] = "strict_service_receipt_rejected"
+    if not valid and not report["error"]:
+        if process.returncode != 0:
+            report["error"] = "adb_failed"
+        elif code != -1:
+            report["error"] = "instrumentation_cancelled"
+        else:
+            report["error"] = "strict_service_receipt_rejected" if args.require_screen_off else "receipt_rejected"
     print(json.dumps(report, ensure_ascii=True))
     return 0 if valid else 1
 
