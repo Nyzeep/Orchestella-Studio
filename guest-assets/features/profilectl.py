@@ -391,7 +391,7 @@ class Controller:
                     listening = False
                 result["audio_relay"] = "verified" if listening else "unverified"
                 result["audio_relay_reason"] = "none" if listening else "audio-endpoint-unavailable"
-        for key in ("pid", "process_identity", "operation", "config_sha256", "resize_width", "resize_height", "resize_scale", "state_boot"):
+        for key in ("pid", "process_identity", "operation", "config_sha256", "code_invocation", "resize_width", "resize_height", "resize_scale", "state_boot"):
             result.pop(key, None)
         verified = (result["state"] in ("awaiting-frame", "ready") and result.get("generation") == result.get("capture_generation") and result["capture"] == "verified" and result["protocols"] == "verified")
         result["input"] = {"keyboard": verified, "unicodeText": verified, "pointer": verified}
@@ -1690,6 +1690,23 @@ class Controller:
         if status != 200 or not any(marker in data.lower() for marker in (b"vscode", b"workbench")):
             raise Failure("code-server-auth-failed")
 
+    def code_invocation(self):
+        # A unit can restart within the same boot and reuse the same loopback port.
+        _, output = self.run(["systemctl", "show", "--property=ActiveState,InvocationID", UNITS["code-server"][0]],
+                             timeout=0.7, merge_stderr=False)
+        fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        if fields.get("ActiveState") != "active":
+            return None
+        invocation = fields.get("InvocationID", "")
+        if not re.fullmatch("[0-9a-f]{32}", invocation) or invocation == "0" * 32:
+            raise Failure("service-not-active")
+        return invocation
+
+    def code_current(self, state):
+        return (state.get("verified_boot") == self.boot_id()
+                and bool(state.get("code_invocation"))
+                and self.code_invocation() == state["code_invocation"])
+
     def start_code(self):
         import hashlib
         self.credentials()
@@ -1706,9 +1723,13 @@ class Controller:
         reason = "code-server-unhealthy"
         while time.monotonic() < deadline:
             self.check_cancel()
-            self.run(["systemctl", "is-active", "--quiet", UNITS[self.profile][0]], reason="service-not-active")
+            invocation = self.code_invocation()
+            if not invocation:
+                raise Failure("service-not-active")
             try:
                 self.code_health()
+                if self.code_invocation() != invocation:
+                    raise Failure("service-not-active")
                 break
             except (Failure, OSError, ValueError) as error:
                 reason = error.reason if isinstance(error, Failure) else "code-server-unhealthy"
@@ -1718,6 +1739,7 @@ class Controller:
         self.check_cancel()
         self.save(state="ready", phase="authenticated-http", reason="none", health="authenticated-http", code_server_version=pin["version"],
                   service_origin="http://127.0.0.1:8080", guest_relay=False, guest_relay_address="none", authenticationConfigured=True,
+                  code_invocation=invocation,
                   config_sha256=hashlib.sha256(self.path(self.home + "/.config/code-server/config.yaml").read_bytes()).hexdigest())
 
     def relay_profile(self, expose):
@@ -1725,12 +1747,15 @@ class Controller:
             raise Failure("unsupported-action")
         address, port = "192.168.127.15", 18080
         if expose:
+            if not self.code_current(self.state()):
+                raise Failure("service-not-active")
             try:
                 self.credentials()
                 self.code_health()
             except (Failure, OSError, ValueError):
                 raise Failure("auth-unverified") from None
-            self.run(["systemctl", "is-active", "--quiet", UNITS[self.profile][0]], reason="service-not-active")
+            if not self.code_current(self.state()):
+                raise Failure("service-not-active")
             _, available = self.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], reason="guest-relay-address-unavailable")
             if address not in re.findall(r"inet ([0-9.]+)/", available):
                 raise Failure("guest-relay-address-unavailable")
@@ -1754,7 +1779,11 @@ class Controller:
                 raise Failure("listener-still-present")
             uid, _ = self.user()
             self.path("/run/user/%d/orchestella/code-server-relay.json" % uid).unlink(missing_ok=True)
-            self.save(state="ready" if self.state()["health"] == "authenticated-http" else "installed", phase="loopback", reason="none", guest_relay=False, guest_relay_address="none", guest_relay_port=0)
+            current = self.state()
+            verified = current["health"] == "authenticated-http" and self.code_current(current)
+            reset = {} if verified else dict(health="unverified", authenticationConfigured=False, generation="none")
+            self.save(state="ready" if verified else "installed", phase="loopback", reason="none",
+                      guest_relay=False, guest_relay_address="none", guest_relay_port=0, **reset)
 
     def wait_socket(self, guest, unit):
         deadline = time.monotonic() + 30
@@ -2676,13 +2705,23 @@ class Controller:
                         state = self._reconcile_if_unchanged(pre_probe, phase=target_phase)
             if state["state"] == "ready" and self.profile == "code-server":
                 import hashlib
+                ready_probe = self._reconcile_token(state)
                 try:
                     self.credentials()
                     if hashlib.sha256(self.path(self.home + "/.config/code-server/config.yaml").read_bytes()).hexdigest() != state.get("config_sha256"):
                         raise Failure("auth-unverified")
                 except (Failure, OSError):
-                    state = self.save(state="failed", reason="auth-unverified", authenticationConfigured=False, health="unverified")
-            if state["state"] in ("awaiting-frame", "ready") and self.profile in ("desktop-labwc", "code-server", "docker-engine"):
+                    state = self._reconcile_if_unchanged(ready_probe, state="failed", reason="auth-unverified",
+                                                         authenticationConfigured=False, health="unverified")
+                else:
+                    invocation = self.code_invocation()
+                    if not invocation or invocation != state.get("code_invocation"):
+                        state = self._reconcile_if_unchanged(
+                            ready_probe, state="installed" if invocation else "failed",
+                            phase="restart-required" if invocation else "stopped",
+                            reason="restart-required" if invocation else "service-not-active",
+                            generation="none", authenticationConfigured=False, health="unverified")
+            if state["state"] in ("awaiting-frame", "ready") and self.profile in ("desktop-labwc", "docker-engine"):
                 ready_probe = self._reconcile_token(state)
                 if not all(self.units_active(self.profile, timeout=0.7)):
                     unit_reason = "docker-daemon-unavailable" if self.profile == "docker-engine" else "service-not-active"
@@ -2744,11 +2783,12 @@ class Controller:
                 if current_user is not None and current.get("user") == current_user and current["units_version"] == self.inputs()["units_version"] and (self.profile != "code-server" or current.get("input_sha256") == self.code_pin()["sha256"]):
                     return self.public(), 0
             if action == "start" and current["state"] in ("ready", "awaiting-frame") and current.get("user") == self.username and current.get("verified_boot") == self.boot_id():
-                running = all(self.units_active(self.profile, timeout=0.6))
                 if self.profile == "code-server":
                     import hashlib
                     self.credentials()
-                    running = running and hashlib.sha256(self.path(self.home + "/.config/code-server/config.yaml").read_bytes()).hexdigest() == current.get("config_sha256")
+                    running = self.code_current(current) and hashlib.sha256(self.path(self.home + "/.config/code-server/config.yaml").read_bytes()).hexdigest() == current.get("config_sha256")
+                else:
+                    running = all(self.units_active(self.profile, timeout=0.6))
                 if running:
                     return self.public(), 0
             if action == "stop":
