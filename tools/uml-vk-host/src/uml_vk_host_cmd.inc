@@ -49,6 +49,63 @@ static inline bool cmd_lookup_handle(const HostSession *s, uint64_t dev_id, uint
     return uml_vk_ht_lookup_owned(&s->ht, id, expected, dev_id, raw_out, NULL);
 }
 
+static VkPipelineStageFlags host_stage2_to_stage1(VkPipelineStageFlags2 s2) {
+    VkPipelineStageFlags out = 0u;
+    if (s2 & VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) out |= VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) out |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    if (s2 & (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+              VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+              VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT)) out |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT) out |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT) out |= VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT) out |= VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT) out |= VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) out |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT) out |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT) out |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) out |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) out |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (s2 & (VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+              VK_PIPELINE_STAGE_2_COPY_BIT |
+              VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+              VK_PIPELINE_STAGE_2_BLIT_BIT |
+              VK_PIPELINE_STAGE_2_CLEAR_BIT)) out |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT) out |= VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_HOST_BIT) out |= VK_PIPELINE_STAGE_HOST_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) out |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    if (s2 & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) out |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (s2 & (VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT)) {
+        out |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+    }
+    if (out == 0u && s2 != 0u) out = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    return out;
+}
+
+static VkAccessFlags host_access2_to_access1(VkAccessFlags2 a2) {
+    VkAccessFlags out = 0u;
+    if (a2 & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) out |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+    if (a2 & VK_ACCESS_2_INDEX_READ_BIT) out |= VK_ACCESS_INDEX_READ_BIT;
+    if (a2 & VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) out |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    if (a2 & VK_ACCESS_2_UNIFORM_READ_BIT) out |= VK_ACCESS_UNIFORM_READ_BIT;
+    if (a2 & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT) out |= VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    if (a2 & (VK_ACCESS_2_SHADER_READ_BIT |
+              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+              VK_ACCESS_2_SHADER_STORAGE_READ_BIT)) out |= VK_ACCESS_SHADER_READ_BIT;
+    if (a2 & (VK_ACCESS_2_SHADER_WRITE_BIT |
+              VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) out |= VK_ACCESS_SHADER_WRITE_BIT;
+    if (a2 & VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT) out |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+    if (a2 & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) out |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    if (a2 & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT) out |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+    if (a2 & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) out |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    if (a2 & VK_ACCESS_2_TRANSFER_READ_BIT) out |= VK_ACCESS_TRANSFER_READ_BIT;
+    if (a2 & VK_ACCESS_2_TRANSFER_WRITE_BIT) out |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (a2 & VK_ACCESS_2_HOST_READ_BIT) out |= VK_ACCESS_HOST_READ_BIT;
+    if (a2 & VK_ACCESS_2_HOST_WRITE_BIT) out |= VK_ACCESS_HOST_WRITE_BIT;
+    if (a2 & VK_ACCESS_2_MEMORY_READ_BIT) out |= VK_ACCESS_MEMORY_READ_BIT;
+    if (a2 & VK_ACCESS_2_MEMORY_WRITE_BIT) out |= VK_ACCESS_MEMORY_WRITE_BIT;
+    return out;
+}
+
 static void host_cmd_stats_add(HostCmdStats *st, uint32_t op) {
     if (!st) return;
     st->ops++;
@@ -220,8 +277,22 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             }
             if (cv_cnt > VKREM_MAX_ATTACHMENTS * 2u) return VK_ERROR_OUT_OF_HOST_MEMORY;
             VkClearValue cvs[VKREM_MAX_ATTACHMENTS * 2u];
+            memset(cvs, 0, sizeof(cvs));
             if (cv_cnt > 0u) {
                 rr_read(&r, cvs, (size_t)cv_cnt * sizeof(VkClearValue));
+            }
+            if (hd->diag_force_load_clear) {
+                /* The trace ring can evict live passes. Keep the mask on the owned handle. */
+                void *mask = NULL;
+                if (!uml_vk_ht_lookup_owned(&s->ht, rp_id, UML_VK_HT_RENDER_PASS, hd->id,
+                                            NULL, &mask)) return VK_ERROR_UNKNOWN;
+                uint32_t bits = (uint32_t)(uintptr_t)mask;
+                for (uint32_t i = 0u; bits; ++i, bits >>= 1u) {
+                    if (!(bits & 1u)) continue;
+                    if (i >= VKREM_MAX_ATTACHMENTS * 2u) return VK_ERROR_UNKNOWN;
+                    memset(&cvs[i], 0, sizeof(cvs[i]));
+                    if (cv_cnt <= i) cv_cnt = i + 1u;
+                }
             }
             VkRenderPassAttachmentBeginInfo att_bi = {
                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO,
@@ -271,8 +342,22 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             }
             if (cv_cnt > VKREM_MAX_ATTACHMENTS * 2u) return VK_ERROR_OUT_OF_HOST_MEMORY;
             VkClearValue cvs[VKREM_MAX_ATTACHMENTS * 2u];
+            memset(cvs, 0, sizeof(cvs));
             if (cv_cnt > 0u) {
                 rr_read(&r, cvs, (size_t)cv_cnt * sizeof(VkClearValue));
+            }
+            if (hd->diag_force_load_clear) {
+                /* The trace ring can evict live passes. Keep the mask on the owned handle. */
+                void *mask = NULL;
+                if (!uml_vk_ht_lookup_owned(&s->ht, rp_id, UML_VK_HT_RENDER_PASS, hd->id,
+                                            NULL, &mask)) return VK_ERROR_UNKNOWN;
+                uint32_t bits = (uint32_t)(uintptr_t)mask;
+                for (uint32_t i = 0u; bits; ++i, bits >>= 1u) {
+                    if (!(bits & 1u)) continue;
+                    if (i >= VKREM_MAX_ATTACHMENTS * 2u) return VK_ERROR_UNKNOWN;
+                    memset(&cvs[i], 0, sizeof(cvs[i]));
+                    if (cv_cnt <= i) cv_cnt = i + 1u;
+                }
             }
             VkRenderPassAttachmentBeginInfo att_bi = {
                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO,
@@ -382,6 +467,11 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 color_atts[i].loadOp = (VkAttachmentLoadOp)rr_u32(&r);
                 color_atts[i].storeOp = (VkAttachmentStoreOp)rr_u32(&r);
                 rr_read(&r, &color_atts[i].clearValue, sizeof(VkClearValue));
+                if (hd->diag_force_load_clear &&
+                    color_atts[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+                    color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    memset(&color_atts[i].clearValue, 0, sizeof(VkClearValue));
+                }
             }
             if (has_depth) {
                 depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -1398,7 +1488,8 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .bufferMemoryBarrierCount = bc, .pBufferMemoryBarriers = bc ? bbs : NULL,
                 .imageMemoryBarrierCount = ic, .pImageMemoryBarriers = ic ? ibs : NULL,
             };
-            if (!r.err && df->vkCmdPipelineBarrier2KHR) {
+            if (!r.err && (df->vkCmdPipelineBarrier2KHR ||
+                           (hd->diag_barrier2_to_barrier1 && df->vkCmdPipelineBarrier))) {
                 if (out_stats && hd->trace_sync) {
                     if (ic > 0u) {
                         for (uint32_t i = 0u; i < ic; ++i) {
@@ -1434,7 +1525,55 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                         host_cmd_detail_append_bar(&out_stats->detail, &bd);
                     }
                 }
-                df->vkCmdPipelineBarrier2KHR(cmd, &di);
+                if (hd->diag_barrier2_to_barrier1 && df->vkCmdPipelineBarrier) {
+                    VkMemoryBarrier m1[VKREM_MAX_BARRIERS];
+                    VkBufferMemoryBarrier b1[VKREM_MAX_BARRIERS];
+                    VkImageMemoryBarrier i1[VKREM_MAX_BARRIERS];
+                    VkPipelineStageFlags src_st = 0u, dst_st = 0u;
+                    for (uint32_t i = 0u; i < mc; ++i) {
+                        src_st |= host_stage2_to_stage1(mbs[i].srcStageMask);
+                        dst_st |= host_stage2_to_stage1(mbs[i].dstStageMask);
+                        m1[i].sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                        m1[i].pNext = NULL;
+                        m1[i].srcAccessMask = host_access2_to_access1(mbs[i].srcAccessMask);
+                        m1[i].dstAccessMask = host_access2_to_access1(mbs[i].dstAccessMask);
+                    }
+                    for (uint32_t i = 0u; i < bc; ++i) {
+                        src_st |= host_stage2_to_stage1(bbs[i].srcStageMask);
+                        dst_st |= host_stage2_to_stage1(bbs[i].dstStageMask);
+                        b1[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                        b1[i].pNext = NULL;
+                        b1[i].srcAccessMask = host_access2_to_access1(bbs[i].srcAccessMask);
+                        b1[i].dstAccessMask = host_access2_to_access1(bbs[i].dstAccessMask);
+                        b1[i].srcQueueFamilyIndex = bbs[i].srcQueueFamilyIndex;
+                        b1[i].dstQueueFamilyIndex = bbs[i].dstQueueFamilyIndex;
+                        b1[i].buffer = bbs[i].buffer;
+                        b1[i].offset = bbs[i].offset;
+                        b1[i].size = bbs[i].size;
+                    }
+                    for (uint32_t i = 0u; i < ic; ++i) {
+                        src_st |= host_stage2_to_stage1(ibs[i].srcStageMask);
+                        dst_st |= host_stage2_to_stage1(ibs[i].dstStageMask);
+                        i1[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                        i1[i].pNext = NULL;
+                        i1[i].srcAccessMask = host_access2_to_access1(ibs[i].srcAccessMask);
+                        i1[i].dstAccessMask = host_access2_to_access1(ibs[i].dstAccessMask);
+                        i1[i].oldLayout = ibs[i].oldLayout;
+                        i1[i].newLayout = ibs[i].newLayout;
+                        i1[i].srcQueueFamilyIndex = ibs[i].srcQueueFamilyIndex;
+                        i1[i].dstQueueFamilyIndex = ibs[i].dstQueueFamilyIndex;
+                        i1[i].image = ibs[i].image;
+                        i1[i].subresourceRange = ibs[i].subresourceRange;
+                    }
+                    if (src_st == 0u) src_st = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+                    if (dst_st == 0u) dst_st = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+                    df->vkCmdPipelineBarrier(cmd, src_st, dst_st, dep,
+                                             mc, mc ? m1 : NULL,
+                                             bc, bc ? b1 : NULL,
+                                             ic, ic ? i1 : NULL);
+                } else {
+                    df->vkCmdPipelineBarrier2KHR(cmd, &di);
+                }
             }
             break;
         }

@@ -8,6 +8,8 @@ lets later success cues overwrite an earlier failure or missing evidence pass.
 """
 import argparse
 from dataclasses import asdict, dataclass, field
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,7 @@ import subprocess as sp
 import sys
 import threading
 import time
+import zipfile
 
 # Reuse the strict allowlists from niri_dms_session.py when present beside us.
 try:
@@ -144,6 +147,187 @@ L1_STALL_TIMEOUT_S = 30.0
 L1_TOTAL_TIMEOUT_S = 360.0
 
 
+R15_ANOMALY_COLORS: dict[str, tuple[int, int, int]] = {
+    "2626ff": (0x26, 0x26, 0xFF),
+    "132613": (0x13, 0x26, 0x13),
+    "a626a6": (0xA6, 0x26, 0xA6),
+    "dc5cdc": (0xDC, 0x5C, 0xDC),
+    "dcefdc": (0xDC, 0xEF, 0xDC),
+    "bf40bf": (0xBF, 0x40, 0xBF),
+    "36267e": (0x36, 0x26, 0x7E),
+    "f5e53e": (0xF5, 0xE5, 0x3E),
+}
+
+# Fixed pre-run visual oracle thresholds (never weaken to pass bad output).
+ORACLE_THRESHOLDS: dict[str, float | int] = {
+    "black_window_max_luma": 4,
+    "max_gray_region_chroma_px": 0,
+    "min_shadow_distinct_levels": 4,
+    "max_flat_shadow_ratio": 0.90,
+    "periodic_stride_px": 16,
+    "min_periodic_anomaly_hits": 4,
+}
+
+
+@dataclass
+class VisualOracleResult:
+    passed: bool
+    failures: list[str] = field(default_factory=list)
+    chroma_pixels: int = 0
+    r15_color_hits: dict[str, int] = field(default_factory=dict)
+    first_anomaly_xy: tuple[int, int] | None = None
+    distinct_shadow_levels: int = 0
+    flat_shadow_ratio: float = 0.0
+    periodic_16px_hits: int = 0
+    mean_luma: float = 0.0
+    max_luma: int = 0
+
+
+def evaluate_visual_oracle(
+    width: int,
+    height: int,
+    rgb_pixels: list[tuple[int, int, int]] | bytes | bytearray,
+    *,
+    gray_regions: list[tuple[int, int, int, int]] | None = None,
+    shadow_regions: list[tuple[int, int, int, int]] | None = None,
+    reference_shadow_levels: int | None = None,
+    prev_hash: str = "",
+    current_hash: str = "",
+    require_pixel_change: bool = False,
+    expected_window_id: str = "",
+    observed_window_id: str = "",
+    run_id: str = "",
+    seen_run_ids: set[str] | None = None,
+    log_truncated: bool = False,
+    cleanup_ok: bool | None = None,
+) -> VisualOracleResult:
+    """Deterministic pattern + gray-shadow region oracle using fixed pre-run thresholds."""
+    failures: list[str] = []
+    if expected_window_id and observed_window_id != expected_window_id:
+        failures.append("wrong_window")
+    if run_id and seen_run_ids is not None and run_id in seen_run_ids:
+        failures.append("duplicate_run_id")
+    if log_truncated:
+        failures.append("truncated_log")
+    if cleanup_ok is False:
+        failures.append("cleanup_failure")
+    if require_pixel_change:
+        if not prev_hash or not current_hash:
+            failures.append("missing_frame_hash")
+        elif prev_hash == current_hash:
+            failures.append("stale_content")
+
+    total = width * height
+    if width <= 0 or height <= 0 or total <= 0:
+        failures.append("invalid_frame_dimensions")
+        return VisualOracleResult(passed=False, failures=failures)
+
+    def _px(x: int, y: int) -> tuple[int, int, int]:
+        idx = y * width + x
+        if isinstance(rgb_pixels, (bytes, bytearray)):
+            off = idx * 3
+            return (rgb_pixels[off], rgb_pixels[off + 1], rgb_pixels[off + 2])
+        return rgb_pixels[idx]
+
+    need_len = total * 3 if isinstance(rgb_pixels, (bytes, bytearray)) else total
+    if len(rgb_pixels) < need_len:
+        failures.append("truncated_frame_buffer")
+        return VisualOracleResult(passed=False, failures=failures)
+
+    r15_lookup = {rgb: name for name, rgb in R15_ANOMALY_COLORS.items()}
+    r15_hits: dict[str, int] = {}
+    chroma_count = 0
+    first_xy: tuple[int, int] | None = None
+    luma_sum = 0
+    max_luma = 0
+    periodic_hits = 0
+
+    for y in range(height):
+        for x in range(width):
+            r, g, b = _px(x, y)
+            luma = max(r, g, b)
+            luma_sum += luma
+            if luma > max_luma:
+                max_luma = luma
+            rgb = (r, g, b)
+            name = r15_lookup.get(rgb)
+            if name is not None:
+                r15_hits[name] = r15_hits.get(name, 0) + 1
+                if first_xy is None:
+                    first_xy = (x, y)
+                if (x % int(ORACLE_THRESHOLDS["periodic_stride_px"])) == 0:
+                    periodic_hits += 1
+
+    mean_luma = luma_sum / float(total)
+    if (
+        mean_luma <= float(ORACLE_THRESHOLDS["black_window_max_luma"])
+        and max_luma <= int(ORACLE_THRESHOLDS["black_window_max_luma"])
+    ):
+        failures.append("black_window")
+
+    if r15_hits:
+        failures.append("r15_chroma_block")
+    if periodic_hits >= int(ORACLE_THRESHOLDS["min_periodic_anomaly_hits"]):
+        failures.append("periodic_16px_stripe")
+
+    # Check declared gray/shadow regions strictly for unexpected chroma.
+    check_gray = list(dict.fromkeys((gray_regions or []) + (shadow_regions or [])))
+    for x0, y0, x1, y1 in check_gray:
+        if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+            failures.append("invalid_gray_region")
+            continue
+        for y in range(max(0, y0), min(height, y1)):
+            for x in range(max(0, x0), min(width, x1)):
+                r, g, b = _px(x, y)
+                if r != g or g != b:
+                    chroma_count += 1
+                    if first_xy is None:
+                        first_xy = (x, y)
+    if chroma_count > int(ORACLE_THRESHOLDS["max_gray_region_chroma_px"]):
+        failures.append("unexpected_chroma")
+
+    distinct_shadow = 0
+    flat_ratio = 0.0
+    if shadow_regions:
+        counts: dict[int, int] = {}
+        scount = 0
+        for x0, y0, x1, y1 in shadow_regions:
+            for y in range(max(0, y0), min(height, y1)):
+                for x in range(max(0, x0), min(width, x1)):
+                    r, g, b = _px(x, y)
+                    # Measure neutral gray shadow levels only so chroma corruption
+                    # cannot masquerade as a smooth gray gradient.
+                    if r == g == b:
+                        counts[r] = counts.get(r, 0) + 1
+                        scount += 1
+        if scount == 0:
+            failures.append("flat_shadow_missing_gradient")
+        else:
+            distinct_shadow = len(counts)
+            flat_ratio = max(counts.values()) / float(scount)
+            min_levels = int(ORACLE_THRESHOLDS["min_shadow_distinct_levels"])
+            if reference_shadow_levels is not None:
+                min_levels = max(min_levels, reference_shadow_levels)
+            if (
+                distinct_shadow < min_levels
+                and flat_ratio >= float(ORACLE_THRESHOLDS["max_flat_shadow_ratio"])
+            ):
+                failures.append("flat_shadow_missing_gradient")
+
+    return VisualOracleResult(
+        passed=not failures,
+        failures=failures,
+        chroma_pixels=chroma_count,
+        r15_color_hits=r15_hits,
+        first_anomaly_xy=first_xy,
+        distinct_shadow_levels=distinct_shadow,
+        flat_shadow_ratio=round(flat_ratio, 4),
+        periodic_16px_hits=periodic_hits,
+        mean_luma=round(mean_luma, 3),
+        max_luma=max_luma,
+    )
+
+
 @dataclass
 class StageBreakdown:
     process_start: str = "unverified"  # ok | fail | unverified
@@ -196,6 +380,10 @@ class PerfMetrics:
     submit_to_display_p50_us: int | None = None
     submit_to_display_p95_us: int | None = None
     submit_to_display_max_us: int | None = None
+    submit_latency_p95_us: int | None = None
+    release_latency_p95_us: int | None = None
+    outer_output_latency_p95_us: int | None = None
+    android_screen_latency_p95_us: int | None = None
     slow_presents: int | None = None
     max_present_submit_us: int | None = None
     max_present_fence_us: int | None = None
@@ -229,6 +417,8 @@ class LayerReport:
     window_mapped: bool | None = None
     window_output_entered: bool | None = None
     presenter_surface: str = ""
+    presenter_diagnostics: list[dict] = field(default_factory=list)
+    visual_samples: list[dict] = field(default_factory=list)
     window_visible: bool | None = None
     dms_frames_verified: int | None = None
     dms_input_ok: bool | None = None
@@ -239,6 +429,7 @@ class LayerReport:
     outer_exit_code: int | None = None
     compositor_exit_code: int | None = None
     client_exit_code: int | None = None
+    host_exit_code: int | None = None
     child_exit_codes: dict[str, int] = field(default_factory=dict)
     session_exit_reason: str = ""
     session_exit_code: int | None = None
@@ -262,6 +453,14 @@ class LayerReport:
     crash_cues: list[str] = field(default_factory=list)
     failure_reasons: list[str] = field(default_factory=list)
     stages: StageBreakdown = field(default_factory=StageBreakdown)
+    signals: dict[str, str] = field(default_factory=lambda: {
+        "process_running": "unverified",
+        "window_mapped": "unverified",
+        "pixels_changed": "unverified",
+        "visual_matches_expectation": "unverified",
+        "input_echoed": "unverified",
+        "exit_reaped": "unverified",
+    })
     perf: PerfMetrics = field(default_factory=PerfMetrics)
     notes: list[str] = field(default_factory=list)
 
@@ -569,6 +768,101 @@ def _verified_samples(report: LayerReport, screenshots: object) -> None:
         report.perf.display_distinct_samples = len(set(hashes))
 
 
+def _grid_digest(rgb, width, height):
+    # Match niri_shm_present.c at the full Winit target, including the outer edges.
+    value = 0xcbf29ce484222325
+    for y in range(32):
+        for x in range(32):
+            i = 3 * ((y * height // 32) * width + x * width // 32)
+            value = ((value ^ int.from_bytes(rgb[i:i + 3], "big")) * 1099511628211) & ((1 << 64) - 1)
+    return f"{value:016x}"
+
+
+def _read_outer_frame(archive, shot):
+    from PIL import Image
+    name = shot["file"]
+    info = archive.getinfo(name)
+    label = archive.getinfo(name[:-4] + ".windows")
+    if info.file_size > 32 * 1024 * 1024 or label.file_size > 1024:
+        raise ValueError("oversized_sample")
+    if archive.read(label).strip() != b"niri: niri":
+        raise ValueError("wrong_window")
+    blob = archive.read(info)
+    if hashlib.sha256(blob).hexdigest() != shot.get("png_sha256"):
+        raise ValueError("png_digest_mismatch")
+    with Image.open(io.BytesIO(blob), formats=["PNG"]) as im:
+        w, h = im.width - 2, im.height - 28
+        if not (64 <= w <= 4096 and 64 <= h <= 4096):
+            raise ValueError("invalid_frame_dimensions")
+        crop = shot["crop"]
+        if not (isinstance(crop, list) and len(crop) == 4 and all(type(v) is int for v in crop)
+                and 0 <= crop[0] < crop[2] <= im.width and 0 <= crop[1] < crop[3] <= im.height):
+            raise ValueError("invalid_sample_crop")
+        image = im.convert("RGB")
+        if hashlib.sha256(image.crop(crop).tobytes()).hexdigest() != shot.get("pixel_sha256"):
+            raise ValueError("crop_digest_mismatch")
+        # labwc's one-pixel frame and 27-pixel title bar are outside the client.
+        # The legacy manifest crop omits damaged edges, so never score that crop.
+        return w, h, image.crop((1, 27, w + 1, h + 27)).tobytes()
+
+
+def _verify_outer_frames(report, shots, archive_path, commits):
+    phases = ("initial.png", "overview.png", "returned.png") if report.layer == "L3" else (
+        "initial.png", "math.png")
+    if not isinstance(shots, list) or not all(isinstance(s, dict) for s in shots):
+        return "unverified"
+    if tuple(s.get("file") for s in shots) != phases:
+        return "unverified"
+    previous, last_seq = "", 0
+    failed = False
+    try:
+        with zipfile.ZipFile(archive_path) as archive:
+            if len(set(archive.namelist())) != len(archive.namelist()):
+                raise ValueError("duplicate_sample")
+            for shot in shots:
+                if (shot.get("verified") is not True or shot.get("run_id") != report.run_id
+                        or shot.get("window_id") != report.window_id):
+                    raise ValueError("unbound_sample")
+                w, h, rgb = _read_outer_frame(archive, shot)
+                digest = hashlib.sha256(rgb).hexdigest()
+                grid = _grid_digest(rgb, w, h)
+                seq = next((int(i) for i, entry in commits.items()
+                            if int(i) > last_seq and entry == (w, h, grid)), None)
+                overview = shot["file"] == "overview.png"
+                edge = (h * 3 + 2) // 4
+                result = evaluate_visual_oracle(
+                    w, h, rgb, gray_regions=[(0, 0, w, h)] if report.layer == "L3" else None,
+                    shadow_regions=[(w * 3 // 8, edge, w * 5 // 8, edge + min(24, h // 4))]
+                    if overview else None, prev_hash=previous, current_hash=digest,
+                    require_pixel_change=bool(previous))
+                if report.layer == "L3":
+                    # Fixed solo profile. Allow two levels of quantization at interior probes.
+                    for x, expected in ((w // 8, 38 if overview else 64), (w // 2, 64),
+                                        (7 * w // 8, 38 if overview else 64)):
+                        off = 3 * ((h // 2) * w + x)
+                        if abs(rgb[off] - expected) > 2:
+                            result.failures.append("wrong_solo_pattern")
+                            break
+                if commits and seq is None:
+                    result.failures.append("presenter_sample_mismatch")
+                for reason in result.failures:
+                    _add_fail(report, reason)
+                result.passed = not result.failures
+                failed |= not result.passed
+                report.visual_samples.append(dict(file=shot["file"], width=w, height=h,
+                    seq=seq, grid=grid, sha256=digest, **asdict(result)))
+                previous, last_seq = digest, seq or last_seq
+    except ImportError:
+        report.notes.append("Install Pillow on the offline analyzer to verify PNG samples.")
+        return "unverified"
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else ""
+        _add_fail(report, reason if reason in {"wrong_window", "png_digest_mismatch",
+                  "crop_digest_mismatch", "duplicate_sample", "unbound_sample"} else "invalid_sample_archive")
+        return "fail"
+    return "fail" if failed else "ok"
+
+
 def parse_layer_log(
     layer: str,
     text: str,
@@ -581,6 +875,7 @@ def parse_layer_log(
     run_id: str = "",
     prereq_passed: bool | None = None,
     interactive_evidence: dict | None = None,
+    sample_archive: Path | None = None,
 ) -> LayerReport:
     if layer not in LAYERS:
         raise ValueError(f"Unknown layer: {layer}")
@@ -623,6 +918,10 @@ def parse_layer_log(
     presenter_flat = False
     presenter_readback = False
     target_commits = {}
+    target_geometry = {}
+    scene_buffers = {}
+    release_times = {}
+    visual = "unverified"
     target_callbacks = set()
     has_single_summary = False
     single_exit_ok = False
@@ -707,6 +1006,17 @@ def parse_layer_log(
                 _add_fail(report, "device_lost")
             if line.startswith(("[uml-vk-host] isolated_exit ", "[uml-vk-host] session_quarantined_devs ")):
                 _add_fail(report, "host_isolated_exit")
+                has_session_exit_fail = True
+            if line.startswith("[uml-vk-host] exit_rc=") or (is_host_stream and line.startswith("host_rc=")):
+                hrc = _parse_opt_int(line.partition("=")[2].partition(" ")[0])
+                if hrc is None or report.host_exit_code not in (None, hrc):
+                    _add_fail(report, "invalid_host_exit")
+                    has_session_exit_fail = True
+                else:
+                    report.host_exit_code = hrc
+                    report.exit_code_sources["host"] = hrc
+                    if hrc != 0:
+                        _add_fail(report, f"host_exit_{hrc}")
             if line.startswith("GFX_FAIL_"):
                 _add_fail(report, "scene_failure")
             if (mr := SESSION_META_RE.fullmatch(line)) is not None:
@@ -812,11 +1122,18 @@ def parse_layer_log(
                     _add_fail(report, "dms_exited")
                 if kv.get("foot_alive") == "0":
                     _add_fail(report, "foot_exited")
+                for action in ("foot_close_confirmed", "foot_eof_completed", "niri_quit_requested"):
+                    if action in kv and kv[action] != "1":
+                        has_session_exit_fail = True
+                        _add_fail(report, action + "_failed")
                 for child in ("foot", "dms"):
                     if child + "_rc" in kv:
                         raw = _parse_opt_int(kv[child + "_rc"])
                         if raw is not None:
                             report.child_exit_codes[child] = raw
+                        if raw == 230 and child == "foot":
+                            has_session_exit_fail = True
+                            _add_fail(report, "foot_exit_230")
                         if raw not in (0, -15, 143) or kv.get("requested_stop") != "1":
                             has_session_exit_fail = True
                             _add_fail(report, child + "_unexpected_exit")
@@ -950,6 +1267,14 @@ def parse_layer_log(
                 qp_n = _parse_opt_int(kv.get("qp_n"))
                 report.perf.scene_acquire_p95_us = _parse_opt_int(kv.get("acq_p95_us"))
                 report.perf.scene_gpu_p95_us = _parse_opt_int(kv.get("gpu_p95_us"))
+                if kv.get("submit_p95_us") is not None:
+                    report.perf.submit_latency_p95_us = _parse_opt_int(kv.get("submit_p95_us"))
+                if kv.get("rel_p95_us") is not None:
+                    report.perf.release_latency_p95_us = _parse_opt_int(kv.get("rel_p95_us"))
+                if kv.get("outer_p95_us") is not None:
+                    report.perf.outer_output_latency_p95_us = _parse_opt_int(kv.get("outer_p95_us"))
+                if kv.get("android_p95_us") is not None:
+                    report.perf.android_screen_latency_p95_us = _parse_opt_int(kv.get("android_p95_us"))
                 if qp_n is not None and qp_n > 0:
                     report.perf.scene_queue_present_samples = qp_n
                     report.perf.scene_queue_present_p50_us = _parse_opt_int(kv.get("qp_p50_us"))
@@ -1037,8 +1362,33 @@ def parse_layer_log(
                 has_present_commit = True
             elif not is_host_stream and line == "[uml-vk] wayland=failed":
                 _add_fail(report, "wayland_failed")
+            elif not is_host_stream and layer == "L2" and line.startswith("[uml-vk] scene_commit "):
+                kv = _parse_kv_fields(line)
+                seq = kv.get("seq")
+                if not seq or seq in scene_buffers or not kv.get("buffer"):
+                    _add_fail(report, "invalid_scene_commit")
+                else:
+                    scene_buffers[seq] = (kv.get("window_id"), kv["buffer"])
+            elif not is_host_stream and layer == "L2" and line.startswith("[uml-vk] scene_release "):
+                kv = _parse_kv_fields(line)
+                seq = kv.get("seq")
+                elapsed = _parse_opt_int(kv.get("elapsed_us"))
+                if (seq in release_times or seq not in scene_buffers or elapsed is None or elapsed < 0
+                        or scene_buffers[seq][1] != kv.get("buffer")):
+                    _add_fail(report, "invalid_scene_release")
+                else:
+                    release_times[seq] = elapsed
             elif not is_host_stream and line == "[uml-vk] presenter=readback":
                 presenter_readback = True
+            elif not is_host_stream and line.startswith("[uml-vk] presenter_diag "):
+                if not nds.PRESENTER_DIAG.fullmatch(line):
+                    _add_fail(report, "invalid_presenter_diag")
+                    continue
+                kv = _parse_kv_fields(line)
+                if any(d["seq"] == kv["seq"] for d in report.presenter_diagnostics):
+                    _add_fail(report, "duplicate_presenter_diag")
+                    continue
+                report.presenter_diagnostics.append(kv)
             elif not is_host_stream and (pc := nds.PRESENTER_COMMIT.fullmatch(line)):
                 surface, seq, digest = pc.groups()
                 if report.presenter_surface and surface != report.presenter_surface:
@@ -1047,6 +1397,8 @@ def parse_layer_log(
                     _add_fail(report, "presenter_duplicate_sequence")
                 report.presenter_surface = surface
                 target_commits[seq] = digest
+                kv = _parse_kv_fields(line)
+                target_geometry[seq] = (int(kv["width"]), int(kv["height"]), digest)
             elif not is_host_stream and (done := nds.PRESENTER_DONE.fullmatch(line)):
                 if done[1] != report.presenter_surface or done[2] not in target_commits:
                     _add_fail(report, "presenter_callback_mismatch")
@@ -1177,6 +1529,15 @@ def parse_layer_log(
             for key, value in emb_l1["exit_code_sources"].items():
                 if type(value) is int and value:
                     report.exit_code_sources["embedded_" + key] = value
+        for field_name in ("client_exit_code", "compositor_exit_code", "host_exit_code", "outer_exit_code"):
+            raw = emb_l1.get(field_name)
+            if type(raw) is int:
+                if getattr(report, field_name) is None:
+                    setattr(report, field_name, raw)
+                if raw:
+                    report.exit_code_sources["embedded_" + field_name] = raw
+            elif raw is not None:
+                _add_fail(report, "embedded_exit_malformed")
         for fr in emb_l1.get("failure_reasons") or []:
             if isinstance(fr, str) and fr:
                 _add_fail(report, fr)
@@ -1252,6 +1613,10 @@ def parse_layer_log(
         expected_run_id = next(iter(seen_run_ids))
         report.run_id = expected_run_id
     expected_window_id = report.window_id
+    if release_times:
+        if any(wid != expected_window_id for wid, _ in scene_buffers.values()):
+            _add_fail(report, "scene_release_window_mismatch")
+        report.perf.release_latency_p95_us = sorted(release_times.values())[(95 * len(release_times) - 1) // 100]
 
     # Validate host_text identity if host_text carries explicit run_id/window_id metadata.
     if host_text:
@@ -1343,6 +1708,8 @@ def parse_layer_log(
                 bound = False
         if bound:
             _verified_samples(report, ie.get("screenshots"))
+            if sample_archive is not None and layer in ("L3", "L4"):
+                visual = _verify_outer_frames(report, ie.get("screenshots"), sample_archive, target_geometry)
             has_keyboard_ok |= ie.get("keyboard_ok") is True
             has_output_readback_ok |= ie.get("output_readback_ok") is True
             has_app_window |= ie.get("window_present") is True
@@ -1562,6 +1929,34 @@ def parse_layer_log(
         or (has_session_exit_ok and (report.perf.exit_cleanup_ok is not False))
     ):
         report.stages.exit_cleanup = "ok"
+    # Populate explicit 6-signal breakdown so downstream consumers never conflate them.
+    report.signals["process_running"] = report.stages.process_start
+    if report.window_mapped is True:
+        report.signals["window_mapped"] = "ok"
+    elif report.window_mapped is False:
+        report.signals["window_mapped"] = "fail"
+    elif report.window_id:
+        report.signals["window_mapped"] = "unverified"
+    if report.distinct_frames >= 2 or (report.perf.readback_distinct_frames or 0) >= 2:
+        report.signals["pixels_changed"] = "ok"
+    elif wayland_flat and not wayland_mixed and report.frames_verified >= 2:
+        report.signals["pixels_changed"] = "fail"
+    for diag in report.presenter_diagnostics:
+        if target_geometry.get(diag["seq"]) != (int(diag["w"]), int(diag["h"]), diag["hash"]):
+            _add_fail(report, "presenter_diag_mismatch")
+        if layer in ("L3", "L4") and any(int(diag["c_" + name]) for name in R15_ANOMALY_COLORS):
+            _add_fail(report, "r15_chroma_block")
+        if layer == "L3" and int(diag["chroma"]):
+            _add_fail(report, "unexpected_chroma")
+    if any(reason in report.failure_reasons for reason in (
+            "r15_chroma_block", "unexpected_chroma", "invalid_presenter_diag",
+            "duplicate_presenter_diag", "presenter_diag_mismatch")):
+        visual = "fail"
+    elif layer in ("L1", "L2"):
+        visual = report.stages.actual_pixels
+    report.signals["visual_matches_expectation"] = visual
+    report.signals["input_echoed"] = report.stages.input_response
+    report.signals["exit_reaped"] = report.stages.exit_cleanup
 
     # Hard fail-closed checks: NO later success marker can override ANY failure.
     if require_hw and report.device_kind in {"cpu", "other"}:
@@ -1590,6 +1985,9 @@ def parse_layer_log(
         return report
     if not auxiliary_bound or (layer not in ("L1", "L2") and not session_metadata):
         report.notes.append("Missing session metadata or unbound auxiliary evidence.")
+        return report
+    if layer in ("L3", "L4") and visual != "ok":
+        report.notes.append("Missing independent full-window visual evidence (--samples-zip).")
         return report
 
     # Strict per-layer pass gates; missing evidence ALWAYS returns unverified.
@@ -2042,6 +2440,7 @@ def main(argv=None) -> int:
     parser.add_argument("--host-log", type=Path, help="Optional separate host stderr log")
     parser.add_argument("--host-metrics", type=Path, help="Optional JSON file with CPU/PSS/RAM/cleanup metrics")
     parser.add_argument("--interactive-evidence", type=Path, help="Optional JSON file with bound interactive/display/screenshot evidence")
+    parser.add_argument("--samples-zip", type=Path, help="L3/L4 original outer PNGs and matching .windows receipts")
     parser.add_argument("--layer", choices=LAYERS, default="L3", help="Layer identifier for --parse-log")
     parser.add_argument("--run-id", default="", help="Run ID to slice and validate against")
     parser.add_argument("--exit-code", type=int, default=None, help="Explicit process exit code")
@@ -2090,6 +2489,7 @@ def main(argv=None) -> int:
             run_id=args.run_id,
             prereq_passed=False if args.prereq_failed else None,
             interactive_evidence=ie,
+            sample_archive=args.samples_zip,
         )
         if args.json_out:
             args.json_out.write_text(json.dumps(asdict(report), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

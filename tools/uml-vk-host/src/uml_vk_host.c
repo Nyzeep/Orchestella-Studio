@@ -375,6 +375,7 @@ typedef struct HostRpMeta {
     uint32_t store_op0;
     uint32_t init_lay0;
     uint32_t final_lay0;
+    uint32_t clear_override_mask;
 } HostRpMeta;
 
 typedef struct HostImgMeta {
@@ -384,7 +385,20 @@ typedef struct HostImgMeta {
     uint32_t width;
     uint32_t height;
     uint32_t usage;
+    uint8_t  tiling;
+    uint8_t  linear_override;
 } HostImgMeta;
+
+typedef struct HostLifeEvent {
+    uint64_t id;
+    uint32_t gen;
+    uint32_t submit_seq;
+    uint32_t a;
+    uint32_t b;
+    uint32_t c;
+    uint32_t d;
+    char     kind[12];
+} HostLifeEvent;
 
 typedef struct HostViewMeta {
     uint64_t id;
@@ -427,9 +441,23 @@ typedef struct HostPipeMeta {
 } HostPipeMeta;
 
 #define HOST_META_RING      64u
+#define HOST_LIFE_RING      64u
+#define HOST_BATCH_TRACE_CAP 4u
 #define HOST_SHADER_RING   128u
 #define HOST_SPV_DUMP_MAX   64u
 #define HOST_SPV_DUMP_MAX_BYTES (512u * 1024u)
+
+typedef struct HostBatchTrace {
+    uint32_t wc;
+    uint32_t cc;
+    uint32_t sc;
+    uint64_t wsem_id;
+    uint64_t wval;
+    uint64_t ssem_id;
+    uint64_t sval;
+    uint64_t cb0;
+    uint64_t cb1;
+} HostBatchTrace;
 
 typedef struct HostSubmitMeta {
     uint64_t queue_id;
@@ -441,6 +469,8 @@ typedef struct HostSubmitMeta {
     uint32_t submit_tid_sig;
     uint64_t cb_ids[4];
     uint32_t cb_id_count;
+    uint32_t batch_trace_count;
+    HostBatchTrace batches[HOST_BATCH_TRACE_CAP];
 } HostSubmitMeta;
 
 typedef struct HostSubmitTrace {
@@ -474,6 +504,10 @@ typedef struct HostDevice {
     bool                             trace_sync;
     bool                             diag_serialize_submit;
     bool                             diag_force_full_barrier;
+    bool                             diag_force_linear_images;
+    bool                             diag_force_load_clear;
+    bool                             diag_split_submit_batches;
+    bool                             diag_barrier2_to_barrier1;
     uint64_t                         diag_skip_fs_hash;
     char                             diag_dump_spv_dir[256];
     uint32_t                         spv_dump_count;
@@ -507,6 +541,8 @@ typedef struct HostDevice {
     uint32_t                         sm_meta_cursor;
     HostPipeMeta                     pipe_meta[HOST_SHADER_RING];
     uint32_t                         pipe_meta_cursor;
+    HostLifeEvent                    life_ring[HOST_LIFE_RING];
+    uint32_t                         life_cursor;
     uint64_t                         wait_stall_sem_raw;
     uint64_t                         wait_stall_target;
     uint64_t                         wait_stall_start_ns;
@@ -569,6 +605,66 @@ static bool host_diag_serialize_submit_env(void) {
 static bool host_diag_force_full_barrier_env(void) {
     const char *env = getenv("ORCHESTELLA_VK_DIAG_FORCE_FULL_BARRIER");
     return env && strcmp(env, "1") == 0;
+}
+
+/* Explicit CLI opt-in on a standalone loopback host, never inherited by an app host. */
+static bool g_isolated_diagnostics;
+static const char *host_isolated_env(const char *name) {
+    return g_isolated_diagnostics ? getenv(name) : NULL;
+}
+
+static bool host_diag_force_linear_images_env(void) {
+    const char *env = host_isolated_env("ORCHESTELLA_VK_DIAG_FORCE_LINEAR_IMAGES");
+    return env && strcmp(env, "1") == 0;
+}
+
+static bool host_diag_force_load_clear_env(void) {
+    const char *env = host_isolated_env("ORCHESTELLA_VK_DIAG_FORCE_LOAD_CLEAR");
+    return env && strcmp(env, "1") == 0;
+}
+
+static bool host_diag_split_submit_batches_env(void) {
+    const char *env = host_isolated_env("ORCHESTELLA_VK_DIAG_SPLIT_SUBMIT_BATCHES");
+    return env && strcmp(env, "1") == 0;
+}
+
+static bool host_diag_barrier2_to_barrier1_env(void) {
+    const char *env = host_isolated_env("ORCHESTELLA_VK_DIAG_BARRIER2_TO_BARRIER1");
+    return env && strcmp(env, "1") == 0;
+}
+
+static bool host_diag_disable_ext_match(const char *csv, const char *name) {
+    if (!csv || !name || name[0] == '\0') return false;
+    size_t nlen = strlen(name);
+    const char *p = csv;
+    size_t seen = 0u;
+    while (*p != '\0' && seen < 256u) {
+        while (*p == ' ' || *p == '\t' || *p == ',') { ++p; ++seen; }
+        if (*p == '\0' || seen >= 256u) break;
+        const char *start = p;
+        while (*p != '\0' && *p != ',' && seen < 256u) { ++p; ++seen; }
+        const char *end = p;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+        if ((size_t)(end - start) == nlen && memcmp(start, name, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool host_fmt_is_depth_stencil(VkFormat fmt) {
+    switch (fmt) {
+    case VK_FORMAT_D16_UNORM:
+    case VK_FORMAT_X8_D24_UNORM_PACK32:
+    case VK_FORMAT_D32_SFLOAT:
+    case VK_FORMAT_S8_UINT:
+    case VK_FORMAT_D16_UNORM_S8_UINT:
+    case VK_FORMAT_D24_UNORM_S8_UINT:
+    case VK_FORMAT_D32_SFLOAT_S8_UINT:
+        return true;
+    default:
+        return false;
+    }
 }
 
 static uint64_t host_diag_skip_fs_hash_env(void) {
@@ -690,14 +786,39 @@ static void host_dump_spv_module(HostDevice *hd, const uint32_t *code, size_t co
             (unsigned long long)fnv_hash, code_bytes, packed ? 1u : 0u);
 }
 
-static void host_meta_record_img(HostDevice *hd, uint64_t id, uint32_t fmt,
-                                 uint32_t w, uint32_t h, uint32_t usage) {
+static void host_life_record(HostDevice *hd, const char *kind, uint64_t id, uint32_t gen,
+                             uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    if (!hd || !hd->trace_sync || !kind) return;
+    pthread_mutex_lock(&hd->diag_lock);
+    HostLifeEvent *ev = &hd->life_ring[hd->life_cursor++ % HOST_LIFE_RING];
+    ev->id = id;
+    ev->gen = gen;
+    ev->submit_seq = hd->submit_seq;
+    ev->a = a; ev->b = b; ev->c = c; ev->d = d;
+    snprintf(ev->kind, sizeof(ev->kind), "%s", kind);
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_meta_record_img_ex(HostDevice *hd, uint64_t id, uint32_t fmt,
+                                    uint32_t w, uint32_t h, uint32_t usage,
+                                    uint32_t tiling, bool linear_override) {
     if (!hd || !hd->trace_sync || id == 0u) return;
     pthread_mutex_lock(&hd->diag_lock);
     uint32_t gen = ++hd->res_gen_seq;
     HostImgMeta *m = &hd->img_meta[hd->img_meta_cursor++ % HOST_SHADER_RING];
     m->id = id; m->gen = gen; m->fmt = fmt; m->width = w; m->height = h; m->usage = usage;
+    m->tiling = (uint8_t)tiling;
+    m->linear_override = linear_override ? 1u : 0u;
+    HostLifeEvent *ev = &hd->life_ring[hd->life_cursor++ % HOST_LIFE_RING];
+    ev->id = id; ev->gen = gen; ev->submit_seq = hd->submit_seq;
+    ev->a = fmt; ev->b = w; ev->c = h; ev->d = (tiling << 1) | (linear_override ? 1u : 0u);
+    snprintf(ev->kind, sizeof(ev->kind), "img_create");
     pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_meta_record_img(HostDevice *hd, uint64_t id, uint32_t fmt,
+                                 uint32_t w, uint32_t h, uint32_t usage) {
+    host_meta_record_img_ex(hd, id, fmt, w, h, usage, 0u, false);
 }
 
 static bool host_meta_lookup_img(HostDevice *hd, uint64_t id, HostImgMeta *out) {
@@ -769,16 +890,29 @@ static bool host_meta_lookup_desc(HostDevice *hd, uint64_t id, HostDescMeta *out
     return found;
 }
 
-static void host_meta_record_rp(HostDevice *hd, uint64_t id, uint32_t att_count,
-                                uint32_t fmt0, uint32_t load0, uint32_t store0,
-                                uint32_t init0, uint32_t final0) {
-    if (!hd || !hd->trace_sync || id == 0u) return;
+static void host_meta_record_rp_ex(HostDevice *hd, uint64_t id, uint32_t att_count,
+                                   uint32_t fmt0, uint32_t load0, uint32_t store0,
+                                   uint32_t init0, uint32_t final0, uint32_t clear_override_mask) {
+    if (!hd || (!hd->trace_sync && clear_override_mask == 0u) || id == 0u) return;
     pthread_mutex_lock(&hd->diag_lock);
     HostRpMeta *m = &hd->rp_meta[hd->rp_meta_cursor++ % HOST_META_RING];
     m->id = id; m->att_count = att_count; m->fmt0 = fmt0;
     m->load_op0 = load0; m->store_op0 = store0;
     m->init_lay0 = init0; m->final_lay0 = final0;
+    m->clear_override_mask = clear_override_mask;
+    if (hd->trace_sync) {
+        HostLifeEvent *ev = &hd->life_ring[hd->life_cursor++ % HOST_LIFE_RING];
+        ev->id = id; ev->gen = 0u; ev->submit_seq = hd->submit_seq;
+        ev->a = att_count; ev->b = fmt0; ev->c = load0; ev->d = clear_override_mask;
+        snprintf(ev->kind, sizeof(ev->kind), "rp_create");
+    }
     pthread_mutex_unlock(&hd->diag_lock);
+}
+
+static void host_meta_record_rp(HostDevice *hd, uint64_t id, uint32_t att_count,
+                                uint32_t fmt0, uint32_t load0, uint32_t store0,
+                                uint32_t init0, uint32_t final0) {
+    host_meta_record_rp_ex(hd, id, att_count, fmt0, load0, store0, init0, final0, 0u);
 }
 
 static void host_meta_record_fb(HostDevice *hd, uint64_t id, uint32_t w, uint32_t h, uint32_t layers,
@@ -803,6 +937,10 @@ static void host_meta_record_fb(HostDevice *hd, uint64_t id, uint32_t w, uint32_
         m->att_img_id[i] = img_ids[i];
         m->att_img_gen[i] = img_gens[i];
     }
+    HostLifeEvent *ev = &hd->life_ring[hd->life_cursor++ % HOST_LIFE_RING];
+    ev->id = id; ev->gen = gen; ev->submit_seq = hd->submit_seq;
+    ev->a = w; ev->b = h; ev->c = layers; ev->d = att_count;
+    snprintf(ev->kind, sizeof(ev->kind), "fb_create");
     pthread_mutex_unlock(&hd->diag_lock);
 }
 
@@ -1240,8 +1378,13 @@ static bool is_supported_host_device_ext(const char *name) {
     if (host_diag_disable_push_desc() && strcmp(name, "VK_KHR_push_descriptor") == 0) {
         return false;
     }
+    if (host_diag_disable_ext_match(host_isolated_env("ORCHESTELLA_VK_DIAG_DISABLE_EXT"), name)) {
+        return false;
+    }
     return vkrem_is_device_ext_allowed(name) &&
-           strcmp(name, "VK_EXT_inline_uniform_block") != 0;
+           strcmp(name, "VK_EXT_inline_uniform_block") != 0 &&
+           strcmp(name, "VK_EXT_blend_operation_advanced") != 0 &&
+           strcmp(name, "VK_EXT_sample_locations") != 0;
 }
 
 static void host_record_first_fail(HostDevice *hd, const char *op, const char *stage,
@@ -1318,7 +1461,8 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                                          uint64_t target_sig, uint64_t current_sig, uint64_t sem_id) {
     if (!hd) return;
     HostSubmitTrace ring[HOST_SUBMIT_HISTORY];
-    uint32_t total = 0u, last_ok = 0u, last_ok_cmds = 0u;
+    HostLifeEvent life[HOST_LIFE_RING];
+    uint32_t total = 0u, last_ok = 0u, last_ok_cmds = 0u, life_total = 0u;
     uint64_t last_ok_sig = 0u;
     uint32_t spirv_rw = 0u;
     pthread_mutex_lock(&hd->diag_lock);
@@ -1327,7 +1471,9 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
     last_ok_sig = hd->last_ok_sig;
     last_ok_cmds = hd->last_ok_cmds;
     spirv_rw = hd->spirv_rewrites;
+    life_total = hd->life_cursor;
     memcpy(ring, hd->recent_submits, sizeof(ring));
+    memcpy(life, hd->life_ring, sizeof(life));
     pthread_mutex_unlock(&hd->diag_lock);
     fprintf(stderr, "[uml-vk-host] last_ok seq=%u sig=%llu cmds=%u reason=%s vr=%d spirv_pack=%u\n",
             last_ok, (unsigned long long)last_ok_sig, last_ok_cmds,
@@ -1359,6 +1505,16 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                 (unsigned long long)st->meta.wait_sem_id, st->meta.wait_sem_count,
                 (unsigned long long)st->meta.sig_sem_id, st->meta.sig_sem_count,
                 st->meta.submit_tid_sig);
+        for (uint32_t b = 0u; b < st->meta.batch_trace_count && b < HOST_BATCH_TRACE_CAP; ++b) {
+            const HostBatchTrace *bt = &st->meta.batches[b];
+            fprintf(stderr,
+                    "[uml-vk-host] submit_batch seq=%u idx=%u wc=%u cc=%u sc=%u "
+                    "wsem=%llu:%llu ssem=%llu:%llu cb0=%llu cb1=%llu\n",
+                    st->seq, b, bt->wc, bt->cc, bt->sc,
+                    (unsigned long long)bt->wsem_id, (unsigned long long)bt->wval,
+                    (unsigned long long)bt->ssem_id, (unsigned long long)bt->sval,
+                    (unsigned long long)bt->cb0, (unsigned long long)bt->cb1);
+        }
         const HostCmdStats *cs = &st->cmd_stats;
         if (cs->ops > 0u) {
             fprintf(stderr,
@@ -1368,8 +1524,11 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                     cs->blits, cs->clears, cs->barriers, cs->events, cs->queries, cs->rps,
                     cs->dyn_rend, cs->push_desc, cs->exec_sec, cs->last_op);
             const HostCmdDetail *dt = &cs->detail;
-            if (hd->trace_sync && (st->seq == last_done_seq || st->seq == first_pend_seq ||
-                                   (target_sig == 0u && i + 1u == total))) {
+            bool emit_detail = hd->trace_sync && (
+                st->seq == last_done_seq || st->seq == first_pend_seq ||
+                (target_sig == 0u && i + 1u == total) ||
+                (last_done_seq > 0u && st->seq + 2u >= last_done_seq && st->seq <= first_pend_seq + 1u));
+            if (emit_detail) {
                 for (uint32_t k = 0; k < st->meta.cb_id_count && k < 4u; ++k) {
                     fprintf(stderr, "[uml-vk-host] submit_cb seq=%u idx=%u id=%llu\n",
                             st->seq, k, (unsigned long long)st->meta.cb_ids[k]);
@@ -1414,6 +1573,17 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                             (unsigned long long)dt->draw_fs_hash[d]);
                 }
             }
+        }
+    }
+    if (hd->trace_sync && life_total > 0u) {
+        uint32_t lstart = life_total > 24u ? life_total - 24u : 0u;
+        for (uint32_t li = lstart; li < life_total; ++li) {
+            const HostLifeEvent *ev = &life[li % HOST_LIFE_RING];
+            if (ev->kind[0] == '\0') continue;
+            fprintf(stderr,
+                    "[uml-vk-host] life kind=%s id=%llu@g%u seq=%u a=%u b=%u c=%u d=%u\n",
+                    ev->kind, (unsigned long long)ev->id, ev->gen, ev->submit_seq,
+                    ev->a, ev->b, ev->c, ev->d);
         }
     }
 }
@@ -2957,6 +3127,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             hd->diag_max_draws = host_diag_max_draws_env();
             hd->diag_serialize_submit = host_diag_serialize_submit_env();
             hd->diag_force_full_barrier = host_diag_force_full_barrier_env();
+            hd->diag_force_linear_images = host_diag_force_linear_images_env();
+            hd->diag_force_load_clear = host_diag_force_load_clear_env();
+            hd->diag_split_submit_batches = host_diag_split_submit_batches_env();
+            hd->diag_barrier2_to_barrier1 = host_diag_barrier2_to_barrier1_env();
             hd->diag_skip_fs_hash = host_diag_skip_fs_hash_env();
             (void)host_diag_dump_spv_dir_env(hd->diag_dump_spv_dir);
             hd->destroy_drain_timeout_ms = host_destroy_timeout_ms_env();
@@ -2978,18 +3152,28 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 hd->pack_fragment_split_inputs = (!disable_spirv_pack && props.vendorID == 0x5143u);
             }
             if (hd->trace_sync || hd->diag_serialize_submit || hd->diag_force_full_barrier ||
+                hd->diag_force_linear_images || hd->diag_force_load_clear ||
+                hd->diag_split_submit_batches || hd->diag_barrier2_to_barrier1 ||
                 hd->diag_skip_fs_hash != 0u || hd->diag_dump_spv_dir[0] != '\0' ||
-                hd->diag_max_draws > 0u || hd->push_desc_disabled) {
+                hd->diag_max_draws > 0u || hd->push_desc_disabled ||
+                (host_isolated_env("ORCHESTELLA_VK_DIAG_DISABLE_EXT") && host_isolated_env("ORCHESTELLA_VK_DIAG_DISABLE_EXT")[0] != '\0')) {
+                const char *dext = host_isolated_env("ORCHESTELLA_VK_DIAG_DISABLE_EXT");
                 fprintf(stderr,
                         "[uml-vk-host] dev_trace trace_sync=%u spirv_pack_enabled=%u "
                         "push_desc_enabled=%u diag_max_draws=%u serialize_submit=%u "
-                        "full_barrier=%u skip_fs_hash=%016llx dump_spv=%u destroy_timeout_ms=%u\n",
+                        "full_barrier=%u force_linear=%u force_load_clear=%u split_batches=%u "
+                        "barrier2_to_1=%u disable_ext=%u skip_fs_hash=%016llx dump_spv=%u destroy_timeout_ms=%u\n",
                         hd->trace_sync ? 1u : 0u,
                         hd->pack_fragment_split_inputs ? 1u : 0u,
                         hd->push_desc_disabled ? 0u : 1u,
                         hd->diag_max_draws,
                         hd->diag_serialize_submit ? 1u : 0u,
                         hd->diag_force_full_barrier ? 1u : 0u,
+                        hd->diag_force_linear_images ? 1u : 0u,
+                        hd->diag_force_load_clear ? 1u : 0u,
+                        hd->diag_split_submit_batches ? 1u : 0u,
+                        hd->diag_barrier2_to_barrier1 ? 1u : 0u,
+                        (dext && dext[0] != '\0') ? 1u : 0u,
                         (unsigned long long)hd->diag_skip_fs_hash,
                         hd->diag_dump_spv_dir[0] != '\0' ? 1u : 0u,
                         hd->destroy_drain_timeout_ms);
@@ -3184,6 +3368,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             HostMem *hm = (HostMem *)aux;
             if (hm->mapped && hd->fn.vkUnmapMemory) hd->fn.vkUnmapMemory(hd->dev, hm->mem);
             if (hd->fn.vkFreeMemory) hd->fn.vkFreeMemory(hd->dev, hm->mem, NULL);
+            host_life_record(hd, "mem_free", mem_id, 0u,
+                             (uint32_t)(hm->size >> 10), (uint32_t)hm->mem_type, 0u, 0u);
             uml_vk_quota_free(&g_quota, hm->size);
             free(hm);
         }
@@ -3547,6 +3733,31 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             ici.pNext = &flci;
         }
         if (r.err) return VK_ERROR_UNKNOWN;
+        bool linear_override = false;
+        if (hd->diag_force_linear_images &&
+            ici.imageType == VK_IMAGE_TYPE_2D &&
+            ici.tiling == VK_IMAGE_TILING_OPTIMAL &&
+            ici.samples == VK_SAMPLE_COUNT_1_BIT &&
+            !host_fmt_is_depth_stencil(ici.format) &&
+            (ici.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0u &&
+            (ici.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u &&
+            s->ifn.vkGetPhysicalDeviceImageFormatProperties) {
+            VkImageFormatProperties ifp;
+            memset(&ifp, 0, sizeof(ifp));
+            if (s->ifn.vkGetPhysicalDeviceImageFormatProperties(
+                    hd->phys, ici.format, ici.imageType, VK_IMAGE_TILING_LINEAR,
+                    ici.usage, ici.flags, &ifp) == VK_SUCCESS &&
+                ici.extent.width <= ifp.maxExtent.width &&
+                ici.extent.height <= ifp.maxExtent.height &&
+                ici.extent.depth <= ifp.maxExtent.depth &&
+                ici.mipLevels <= ifp.maxMipLevels &&
+                ici.arrayLayers <= ifp.maxArrayLayers &&
+                (ifp.sampleCounts & ici.samples) != 0u) {
+                ici.tiling = VK_IMAGE_TILING_LINEAR;
+                linear_override = true;
+            }
+        }
         VkImage img = VK_NULL_HANDLE;
         VkResult vr = hd->fn.vkCreateImage(hd->dev, &ici, NULL, &img);
         if (vr == VK_SUCCESS) {
@@ -3557,8 +3768,9 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 if (hd->fn.vkDestroyImage) hd->fn.vkDestroyImage(hd->dev, img, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
-            host_meta_record_img(hd, id, (uint32_t)ici.format,
-                                 ici.extent.width, ici.extent.height, (uint32_t)ici.usage);
+            host_meta_record_img_ex(hd, id, (uint32_t)ici.format,
+                                    ici.extent.width, ici.extent.height, (uint32_t)ici.usage,
+                                    (uint32_t)ici.tiling, linear_override);
             rb_u64(resp, id);
         }
         return vr;
@@ -3571,6 +3783,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         if (hd && session_ht_remove_owned(s, id, UML_VK_HT_IMAGE, hd->id, &raw, &cmeta) && raw && hd->fn.vkDestroyImage) {
             free(cmeta);
             hd->fn.vkDestroyImage(hd->dev, (VkImage)raw, NULL);
+            host_life_record(hd, "img_dest", id, 0u, 0u, 0u, 0u, 0u);
         }
         return VK_SUCCESS;
     }
@@ -4137,6 +4350,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 }
                 ids[inserted++] = id;
                 host_meta_record_desc_alloc(hd, id);
+                host_life_record(hd, "ds_alloc", id, 0u, cnt, 0u, 0u, 0u);
                 rb_u64(resp, id);
             }
         }
@@ -4154,9 +4368,11 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkDescriptorSet sets[VKREM_MAX_DESC_SETS];
         uint32_t valid = 0u;
         for (uint32_t i = 0u; i < cnt; ++i) {
+            uint64_t ds_id = rr_u64(&r);
             uint64_t raw = 0u;
-            if (session_ht_remove_owned(s, rr_u64(&r), UML_VK_HT_DESCRIPTOR_SET, hd->id, &raw, NULL) && raw) {
+            if (session_ht_remove_owned(s, ds_id, UML_VK_HT_DESCRIPTOR_SET, hd->id, &raw, NULL) && raw) {
                 sets[valid++] = (VkDescriptorSet)raw;
+                host_life_record(hd, "ds_free", ds_id, 0u, 0u, 0u, 0u, 0u);
             }
         }
         if (valid == 0u) return VK_SUCCESS;
@@ -4527,6 +4743,16 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         }
         if (dcnt > 0u) rr_read(&r, deps, (size_t)dcnt * sizeof(VkSubpassDependency));
         if (r.err) return VK_ERROR_UNKNOWN;
+        uint32_t clear_override_mask = 0u;
+        if (hd->diag_force_load_clear) {
+            for (uint32_t i = 0u; i < acnt && i < 32u; ++i) {
+                if (atts[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+                    !host_fmt_is_depth_stencil(atts[i].format)) {
+                    atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    clear_override_mask |= (1u << i);
+                }
+            }
+        }
         VkRenderPassCreateInfo ci = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
             .flags = flags, .attachmentCount = acnt, .pAttachments = acnt ? atts : NULL,
@@ -4536,17 +4762,19 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkRenderPass rp = VK_NULL_HANDLE;
         VkResult vr = hd->fn.vkCreateRenderPass(hd->dev, &ci, NULL, &rp);
         if (vr == VK_SUCCESS) {
-            uint64_t id = session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, (uint64_t)rp, NULL);
+            uint64_t id = session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, (uint64_t)rp,
+                                            (void *)(uintptr_t)clear_override_mask);
             if (id == 0u) {
                 if (hd->fn.vkDestroyRenderPass) hd->fn.vkDestroyRenderPass(hd->dev, rp, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
-            host_meta_record_rp(hd, id, acnt,
-                                acnt ? (uint32_t)atts[0].format : 0u,
-                                acnt ? (uint32_t)atts[0].loadOp : 0u,
-                                acnt ? (uint32_t)atts[0].storeOp : 0u,
-                                acnt ? (uint32_t)atts[0].initialLayout : 0u,
-                                acnt ? (uint32_t)atts[0].finalLayout : 0u);
+            host_meta_record_rp_ex(hd, id, acnt,
+                                   acnt ? (uint32_t)atts[0].format : 0u,
+                                   acnt ? (uint32_t)atts[0].loadOp : 0u,
+                                   acnt ? (uint32_t)atts[0].storeOp : 0u,
+                                   acnt ? (uint32_t)atts[0].initialLayout : 0u,
+                                   acnt ? (uint32_t)atts[0].finalLayout : 0u,
+                                   clear_override_mask);
             rb_u64(resp, id);
         }
         return vr;
@@ -4636,6 +4864,16 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         }
         if (ccnt > 0u) rr_read(&r, corrs, (size_t)ccnt * sizeof(uint32_t));
         if (r.err) return VK_ERROR_UNKNOWN;
+        uint32_t clear_override_mask = 0u;
+        if (hd->diag_force_load_clear) {
+            for (uint32_t i = 0u; i < acnt && i < 32u; ++i) {
+                if (atts[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+                    !host_fmt_is_depth_stencil(atts[i].format)) {
+                    atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    clear_override_mask |= (1u << i);
+                }
+            }
+        }
         VkRenderPassCreateInfo2 ci = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
             .flags = flags, .attachmentCount = acnt, .pAttachments = acnt ? atts : NULL,
@@ -4646,17 +4884,19 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkRenderPass rp = VK_NULL_HANDLE;
         VkResult vr = hd->fn.vkCreateRenderPass2KHR(hd->dev, &ci, NULL, &rp);
         if (vr == VK_SUCCESS) {
-            uint64_t id = session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, (uint64_t)rp, NULL);
+            uint64_t id = session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, (uint64_t)rp,
+                                            (void *)(uintptr_t)clear_override_mask);
             if (id == 0u) {
                 if (hd->fn.vkDestroyRenderPass) hd->fn.vkDestroyRenderPass(hd->dev, rp, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
             }
-            host_meta_record_rp(hd, id, acnt,
-                                acnt ? (uint32_t)atts[0].format : 0u,
-                                acnt ? (uint32_t)atts[0].loadOp : 0u,
-                                acnt ? (uint32_t)atts[0].storeOp : 0u,
-                                acnt ? (uint32_t)atts[0].initialLayout : 0u,
-                                acnt ? (uint32_t)atts[0].finalLayout : 0u);
+            host_meta_record_rp_ex(hd, id, acnt,
+                                   acnt ? (uint32_t)atts[0].format : 0u,
+                                   acnt ? (uint32_t)atts[0].loadOp : 0u,
+                                   acnt ? (uint32_t)atts[0].storeOp : 0u,
+                                   acnt ? (uint32_t)atts[0].initialLayout : 0u,
+                                   acnt ? (uint32_t)atts[0].finalLayout : 0u,
+                                   clear_override_mask);
             rb_u64(resp, id);
         }
         return vr;
@@ -5216,7 +5456,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
                 ids[inserted++] = id;
-                host_meta_record_desc_alloc(hd, id);
+                host_life_record(hd, "compute", id, (uint32_t)(id >> 32), cnt, 0u, 0u, 0u);
                 rb_u64(resp, id);
             }
         }
@@ -5315,7 +5555,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
                 ids[inserted++] = id;
-                host_meta_record_desc_alloc(hd, id);
+                host_life_record(hd, "cb_alloc", id, (uint32_t)(id >> 32), cnt, 0u, 0u, 0u);
                 rb_u64(resp, id);
             }
         }
@@ -5352,7 +5592,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         uint32_t flags = rr_u32(&r);
         if (r.err) return VK_ERROR_UNKNOWN;
         VkResult vr = hd->fn.vkResetCommandBuffer((VkCommandBuffer)(uintptr_t)cb_raw, flags);
-        if (vr == VK_SUCCESS) host_cmd_stats_reset(hd, cb_id);
+        if (vr == VK_SUCCESS) {
+            host_cmd_stats_reset(hd, cb_id);
+            host_life_record(hd, "cb_reset", cb_id, 0u, flags, 0u, 0u, 0u);
+        }
         return vr;
     }
     case OP_SUBMIT_COMMAND_STREAM: {
@@ -5826,10 +6069,53 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkQueue q = hq->queue;
         PFN_vkQueueSubmit fn = hd->fn.vkQueueSubmit;
         PFN_vkQueueWaitIdle wait_idle_fn = hd->diag_serialize_submit ? hd->fn.vkQueueWaitIdle : NULL;
+        bool split_batches = hd->diag_split_submit_batches && scnt > 1u;
+        HostBatchTrace batch_traces[HOST_BATCH_TRACE_CAP];
+        uint32_t bt_count = 0u;
+        {
+            uint32_t wo = 0u, co = 0u, so = 0u, wvo = 0u, svo = 0u;
+            for (uint32_t i = 0u; i < scnt; ++i) {
+                if (i < HOST_BATCH_TRACE_CAP) {
+                    HostBatchTrace *bt = &batch_traces[bt_count++];
+                    memset(bt, 0, sizeof(*bt));
+                    bt->wc = sis[i].waitSemaphoreCount;
+                    bt->cc = sis[i].commandBufferCount;
+                    bt->sc = sis[i].signalSemaphoreCount;
+                    if (bt->wc > 0u) bt->wsem_id = wsem_ids[wo];
+                    if (bt->sc > 0u) bt->ssem_id = ssem_ids[so];
+                    if (sis[i].pNext) {
+                        if (tsis[i].waitSemaphoreValueCount > 0u) bt->wval = wvals[wvo];
+                        if (tsis[i].signalSemaphoreValueCount > 0u) bt->sval = svals[svo];
+                    }
+                    if (bt->cc > 0u) bt->cb0 = cb_ids[co];
+                    if (bt->cc > 1u) bt->cb1 = cb_ids[co + 1u];
+                }
+                wo += sis[i].waitSemaphoreCount;
+                co += sis[i].commandBufferCount;
+                so += sis[i].signalSemaphoreCount;
+                if (sis[i].pNext) {
+                    wvo += tsis[i].waitSemaphoreValueCount;
+                    svo += tsis[i].signalSemaphoreValueCount;
+                }
+            }
+        }
         hd->in_flight_ops++;
         pthread_mutex_unlock(&s->lock);
         pthread_mutex_lock(&hq->queue_lock);
-        VkResult vr = fn(q, scnt, scnt ? sis : NULL, (VkFence)fence_raw);
+        VkResult vr = VK_SUCCESS;
+        bool partial_submit = false;
+        if (split_batches) {
+            for (uint32_t i = 0u; i < scnt; ++i) {
+                VkFence bf = (i + 1u == scnt) ? (VkFence)fence_raw : VK_NULL_HANDLE;
+                vr = fn(q, 1u, &sis[i], bf);
+                if (vr != VK_SUCCESS) {
+                    partial_submit = i != 0u;
+                    break;
+                }
+            }
+        } else {
+            vr = fn(q, scnt, scnt ? sis : NULL, (VkFence)fence_raw);
+        }
         if (vr == VK_SUCCESS && wait_idle_fn) {
             vr = wait_idle_fn(q);
         }
@@ -5854,10 +6140,18 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             smeta.submit_tid_sig = host_current_tid_sig(s);
             smeta.cb_id_count = cu > 4u ? 4u : cu;
             for (uint32_t i = 0u; i < smeta.cb_id_count; ++i) smeta.cb_ids[i] = cb_ids[i];
+            smeta.batch_trace_count = bt_count;
+            if (bt_count > 0u) memcpy(smeta.batches, batch_traces, bt_count * sizeof(HostBatchTrace));
             uint32_t seq = host_record_submit_ex(hd, 1u, max_w, max_s, cu, vr, &agg_stats, &smeta);
             if (vr != VK_SUCCESS) {
                 host_record_first_fail(hd, "queue_submit", "submit", seq, vr);
                 host_dump_recent_submits(hd, "queue_submit", vr);
+                if (partial_submit) {
+                    /* The prefix has no final fence. Never free its resources on error. */
+                    if (!hd->quarantined)
+                        host_quarantine_device_locked(s, hd, "partial_queue_submit", 0u);
+                    return VK_ERROR_DEVICE_LOST;
+                }
             }
         }
         return vr;
@@ -5942,10 +6236,45 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkQueue q = hq->queue;
         PFN_vkQueueSubmit2KHR fn = hd->fn.vkQueueSubmit2KHR;
         PFN_vkQueueWaitIdle wait_idle_fn = hd->diag_serialize_submit ? hd->fn.vkQueueWaitIdle : NULL;
+        bool split_batches = hd->diag_split_submit_batches && scnt > 1u;
+        HostBatchTrace batch_traces[HOST_BATCH_TRACE_CAP];
+        uint32_t bt_count = 0u;
+        {
+            uint32_t wo = 0u, co = 0u, so = 0u;
+            for (uint32_t i = 0u; i < scnt; ++i) {
+                if (i < HOST_BATCH_TRACE_CAP) {
+                    HostBatchTrace *bt = &batch_traces[bt_count++];
+                    memset(bt, 0, sizeof(*bt));
+                    bt->wc = sis[i].waitSemaphoreInfoCount;
+                    bt->cc = sis[i].commandBufferInfoCount;
+                    bt->sc = sis[i].signalSemaphoreInfoCount;
+                    if (bt->wc > 0u) { bt->wsem_id = wsem_ids[wo]; bt->wval = wsems[wo].value; }
+                    if (bt->sc > 0u) { bt->ssem_id = ssem_ids[so]; bt->sval = ssems[so].value; }
+                    if (bt->cc > 0u) bt->cb0 = cb_ids[co];
+                    if (bt->cc > 1u) bt->cb1 = cb_ids[co + 1u];
+                }
+                wo += sis[i].waitSemaphoreInfoCount;
+                co += sis[i].commandBufferInfoCount;
+                so += sis[i].signalSemaphoreInfoCount;
+            }
+        }
         hd->in_flight_ops++;
         pthread_mutex_unlock(&s->lock);
         pthread_mutex_lock(&hq->queue_lock);
-        VkResult vr = fn(q, scnt, scnt ? sis : NULL, (VkFence)fence_raw);
+        VkResult vr = VK_SUCCESS;
+        bool partial_submit = false;
+        if (split_batches) {
+            for (uint32_t i = 0u; i < scnt; ++i) {
+                VkFence bf = (i + 1u == scnt) ? (VkFence)fence_raw : VK_NULL_HANDLE;
+                vr = fn(q, 1u, &sis[i], bf);
+                if (vr != VK_SUCCESS) {
+                    partial_submit = i != 0u;
+                    break;
+                }
+            }
+        } else {
+            vr = fn(q, scnt, scnt ? sis : NULL, (VkFence)fence_raw);
+        }
         if (vr == VK_SUCCESS && wait_idle_fn) {
             vr = wait_idle_fn(q);
         }
@@ -5970,10 +6299,18 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             smeta.submit_tid_sig = host_current_tid_sig(s);
             smeta.cb_id_count = cu > 4u ? 4u : cu;
             for (uint32_t i = 0u; i < smeta.cb_id_count; ++i) smeta.cb_ids[i] = cb_ids[i];
+            smeta.batch_trace_count = bt_count;
+            if (bt_count > 0u) memcpy(smeta.batches, batch_traces, bt_count * sizeof(HostBatchTrace));
             uint32_t seq = host_record_submit_ex(hd, 2u, max_w, max_s, cu, vr, &agg_stats, &smeta);
             if (vr != VK_SUCCESS) {
                 host_record_first_fail(hd, "queue_submit2", "submit", seq, vr);
                 host_dump_recent_submits(hd, "queue_submit2", vr);
+                if (partial_submit) {
+                    /* The prefix has no final fence. Never free its resources on error. */
+                    if (!hd->quarantined)
+                        host_quarantine_device_locked(s, hd, "partial_queue_submit2", 0u);
+                    return VK_ERROR_DEVICE_LOST;
+                }
             }
         }
         return vr;
@@ -6231,7 +6568,9 @@ int main(int argc, char **argv) {
     bool single_alloc_set = false;
 
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--isolated-diagnostics") == 0) {
+            g_isolated_diagnostics = true;
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) {
             token_file = argv[++i];
@@ -6259,6 +6598,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (g_isolated_diagnostics && (run_probe || composite_sock || g_hostfs_dir[0])) {
+        fprintf(stderr, "isolated diagnostics require a standalone readback host\n");
+        return 2;
+    }
     if (run_probe) {
         return uml_vk_run_probe(probe_out, g_quota_cfg.quota_bytes);
     }
@@ -6325,15 +6668,22 @@ int main(int argc, char **argv) {
         bool spv_dump_on = host_diag_dump_spv_dir_env(spv_dir);
         uint64_t skip_fs = host_diag_skip_fs_hash_env();
         (void)host_sha256_self_exe(self_sha, &self_sz);
+        const char *dext = host_isolated_env("ORCHESTELLA_VK_DIAG_DISABLE_EXT");
         fprintf(stderr,
                 "[uml-vk-host] binary sha256=%s size=%llu transport=tcp hostfs=%s composite=%s push_desc=%s "
-                "serialize_submit=%u full_barrier=%u skip_fs_hash=%016llx dump_spv=%u max_draws=%u\n",
+                "serialize_submit=%u full_barrier=%u force_linear=%u force_load_clear=%u split_batches=%u "
+                "barrier2_to_1=%u disable_ext=%u skip_fs_hash=%016llx dump_spv=%u max_draws=%u\n",
                 self_sha, (unsigned long long)self_sz,
                 g_hostfs_dir[0] ? "on" : "off",
                 g_comp_table.connected ? "on" : "off",
                 host_diag_disable_push_desc() ? "disabled" : "enabled",
                 host_diag_serialize_submit_env() ? 1u : 0u,
                 host_diag_force_full_barrier_env() ? 1u : 0u,
+                host_diag_force_linear_images_env() ? 1u : 0u,
+                host_diag_force_load_clear_env() ? 1u : 0u,
+                host_diag_split_submit_batches_env() ? 1u : 0u,
+                host_diag_barrier2_to_barrier1_env() ? 1u : 0u,
+                (dext && dext[0] != '\0') ? 1u : 0u,
                 (unsigned long long)skip_fs,
                 spv_dump_on ? 1u : 0u,
                 host_diag_max_draws_env());

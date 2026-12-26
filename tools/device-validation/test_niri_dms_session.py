@@ -50,13 +50,16 @@ if test "$2" = fullscreen; then touch "$OE_SESSION/fitted"
 elif test -f "$OE_SESSION/ready"; then echo "niri: one"; fi
 """)
         for name in ("foot", "dms"):
-            self.tool(name, f'pwd > "$XDG_RUNTIME_DIR/{name}-cwd"; echo {name} >> "$XDG_RUNTIME_DIR/events"; exec sleep 15')
+            self.tool(name, f'pwd > "$XDG_RUNTIME_DIR/{name}-cwd"; echo $$ > "$XDG_RUNTIME_DIR/{name}-pid"; '
+                            f'echo {name} >> "$XDG_RUNTIME_DIR/events"; exec sleep 15')
         self.tool("niri", """
 case "$1" in
   validate) exit 0 ;;
   msg) case "$3" in
     outputs) echo '{"winit":{"name":"winit"}}' ;;
-    windows) echo '[{"app_id":"orchestella-nested"}]' ;;
+    windows) if test -s "$XDG_RUNTIME_DIR/foot-pid"; then
+      printf '[{"app_id":"orchestella-nested","pid":%s,"id":42,"is_focused":true}]' "$(cat "$XDG_RUNTIME_DIR/foot-pid")"
+      else echo '[]'; fi ;;
     layers) if test "$SCENE" = partial; then echo '[]'; else echo '[{"namespace":"dms:bar"}]'; fi ;;
   esac; exit 0 ;;
 esac
@@ -211,7 +214,8 @@ if test "$SCENE" = late; then echo '[uml-vk] wayland=failed' >&2; fi
                 {"run_id": "e2e_l3", "window_id": "77", "verified": True, "pixel_sha256": c * 64}
                 for c in "ab"]},
         )
-        self.assertEqual(rep.status, "pass", rep.notes)
+        self.assertEqual(rep.status, "unverified", rep.notes)
+        self.assertEqual(rep.signals["visual_matches_expectation"], "unverified")
         self.assertEqual(rep.niri_backend, "gpu_hw")
         self.assertEqual(rep.session_mode, "niri-only")
         self.assertEqual(rep.window_id, "77")
@@ -912,6 +916,102 @@ class NestedDesktopTest(unittest.TestCase):
         self.assertEqual(len(session.fit_target({}, "wlrctl")), 2)
         listing.side_effect = subprocess.TimeoutExpired("wlrctl", 4)
         self.assertIsNone(session.fit_target({}, "wlrctl"))
+
+    def test_configured_strips_inherited_bash_prompt_env_for_child_only(self):
+        base = {
+            "WAYLAND_DISPLAY": "wayland-1",
+            "PS1": r"\u@\h:\w\$ ",
+            "PROMPT_COMMAND": "echo bad",
+            "BASH_ENV": "/tmp/evil.sh",
+            "ENV": "/tmp/shinit",
+            "PROMPT_DIRTRIM": "2",
+            "HOME": "/home/tester",
+        }
+        result = session.configured(base, None, native=False)
+        for key in ("PS1", "PROMPT_COMMAND", "BASH_ENV", "ENV", "PROMPT_DIRTRIM"):
+            self.assertNotIn(key, result)
+            self.assertIn(key, base)  # caller's dict untouched
+        self.assertEqual(result["HOME"], "/home/tester")
+
+    def test_find_close_window_target_requires_unique_confirmed_match(self):
+        ok_win = {"id": 42, "app_id": session.APP, "pid": 1234, "is_focused": True}
+        self.assertEqual(session.find_close_window_target([ok_win], 1234), (42, "ok"))
+        self.assertEqual(session.find_close_window_target([], 1234), (None, "target_missing"))
+        self.assertEqual(
+            session.find_close_window_target([ok_win, {**ok_win, "id": 43}], 1234),
+            (None, "target_ambiguous"),
+        )
+        self.assertEqual(
+            session.find_close_window_target([{**ok_win, "is_focused": False}], 1234),
+            (None, "target_unfocused"),
+        )
+        self.assertEqual(
+            session.find_close_window_target([{**ok_win, "is_focused": False}], 1234, require_focus=False),
+            (42, "ok"),
+        )
+        self.assertEqual(
+            session.find_close_window_target([{**ok_win, "id": "bad"}], 1234),
+            (None, "target_id_invalid"),
+        )
+        self.assertEqual(
+            session.find_close_window_target([{**ok_win, "pid": 9999}], 1234),
+            (None, "target_missing"),
+        )
+
+    def test_qa_exit_flags_never_inherited_and_failed_quit_is_nonzero(self):
+        flags = dict(OE_CLOSE_FOOT_VIA_IPC="1", OE_NIRI_QUIT_ON_EXIT="1", OE_QA_FOOT_EOF="1",
+                     OE_PRESENT_GL_FINISH="1", OE_PRESENT_TRACE_REGIONS="1")
+        self.assertFalse(set(flags) & session.configured(
+            dict(flags, WAYLAND_DISPLAY="wayland-0"), None, False).keys())
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"OE_NIRI_QUIT_ON_EXIT": "1"}), \
+                patch.object(session, "_request_desktop_quit", return_value=False):
+            self.assertEqual(session._finish_clients(Path(d), "full", 0), 2)
+            self.assertEqual(session._read_duration_done(Path(d) / "duration-done"), 2)
+
+    def test_presenter_diagnostics_survive_monitor_without_arbitrary_text(self):
+        msg = ("[uml-vk] presenter_diag seq=3 w=1280 h=800 hash=1234567890abcdef "
+               "c_2626ff=1 c_132613=0 c_a626a6=0 c_dc5cdc=0 c_dcefdc=0 c_bf40bf=0 "
+               "c_36267e=0 c_f5e53e=0 chroma=1 first_xy=320,600")
+        with patch("sys.stdout", new_callable=io.StringIO) as captured:
+            session.monitor(io.BytesIO((msg + "\n" + msg + " unrelated\n").encode()), [])
+        self.assertEqual(captured.getvalue().strip(), "Niri " + msg)
+
+    def test_finish_clients_keeps_foot_230_and_sigkill_as_failures_and_supports_confirmed_close(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            # Debian foot SIGTERM exit 230 must NEVER be treated as success.
+            foot_230 = Mock(pid=111, returncode=230)
+            foot_230.poll.return_value = None
+            with patch.object(session, "stop"), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("OE_QA_FOOT_EOF", None)
+                os.environ.pop("OE_CLOSE_FOOT_VIA_IPC", None)
+                rc = session._finish_clients(folder, "foot-only", 0, foot=foot_230)
+                self.assertEqual(rc, 230)
+
+            # SIGKILL (-9) must also fail honestly.
+            foot_kill = Mock(pid=112, returncode=-9)
+            foot_kill.poll.return_value = None
+            with patch.object(session, "stop"):
+                rc = session._finish_clients(folder, "foot-only", 0, foot=foot_kill)
+                self.assertEqual(rc, -9)
+
+            # Opt-in confirmed close-window succeeds only when IPC confirms target & child exits 0.
+            foot_ok = Mock(pid=113, returncode=0)
+            foot_ok.poll.return_value = None
+            with patch.dict(os.environ, {"OE_CLOSE_FOOT_VIA_IPC": "1"}, clear=False), \
+                 patch.object(session, "_request_close_foot_window", return_value=(True, "ok")), \
+                 patch.object(session, "stop"):
+                rc = session._finish_clients(folder, "foot-only", 0, foot=foot_ok)
+                self.assertEqual(rc, 0)
+
+            # Unconfirmed close-window target fails honestly.
+            foot_bad = Mock(pid=114, returncode=0)
+            foot_bad.poll.return_value = None
+            with patch.dict(os.environ, {"OE_CLOSE_FOOT_VIA_IPC": "1"}, clear=False), \
+                 patch.object(session, "_request_close_foot_window", return_value=(False, "target_ambiguous")), \
+                 patch.object(session, "stop"):
+                rc = session._finish_clients(folder, "foot-only", 0, foot=foot_bad)
+                self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":
