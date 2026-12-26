@@ -23,6 +23,10 @@ internal object InstanceDetailActionRules {
     }
 
     fun requestShutdown(session: ExecutionSession) {
+        ArchPowerGuard.power(session, false) { shutdownChecked(session) }
+    }
+
+    private fun shutdownChecked(session: ExecutionSession) {
         val client = session.bridgeClient() ?: throw IOException("运行会话没有控制连接")
         if (!client.isControlAuthenticated) throw IOException("控制连接尚未完成认证")
         if (!client.power(BridgeControl.PowerAction.POWEROFF).accepted()) {

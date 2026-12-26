@@ -251,6 +251,7 @@ data class HostInstanceRecord(
     val supportsRfbDisplay: Boolean,
     val blocked: Boolean,
     val statusDetail: String? = null,
+    val powerBlockReason: String? = null,
 )
 
 data class HostActionOutcome(
@@ -472,6 +473,7 @@ class FlutterWorkspaceController(
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
 
+        record.powerBlockReason?.let { return rejectedResult(request.requestId, "ARCH_UPGRADE_BUSY", it) }
         if (inFlightStarts.containsKey(record.id) && !record.liveSessionAlive) {
             return rejectedResult(request.requestId, "START_IN_PROGRESS", "实例正在启动，终端就绪后可关机")
         }
@@ -770,6 +772,7 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在：${request.instanceId}")
+        record.powerBlockReason?.let { return rejectedResult(request.requestId, "ARCH_UPGRADE_BUSY", it) }
         if (inFlightStarts.containsKey(record.id)) return deduplicatedResult(request.requestId)
         if (record.status != InstanceStatus.RUNNING && record.status != InstanceStatus.DISCONNECTED) {
             return rejectedResult(request.requestId, "INSTANCE_NOT_RUNNING", "仅运行中或会话断开的实例支持重启")
@@ -1249,10 +1252,10 @@ class FlutterWorkspaceController(
                 canOpenDesktop = canOpenDesktop,
                 canLaunch = effectiveStatus == InstanceStatus.STOPPED ||
                     effectiveStatus == InstanceStatus.SUSPENDED,
-                canStop = effectiveStatus == InstanceStatus.RUNNING ||
+                canStop = rec.powerBlockReason == null && (effectiveStatus == InstanceStatus.RUNNING ||
                     (effectiveStatus == InstanceStatus.PREPARING && !starting) ||
-                    effectiveStatus == InstanceStatus.DISCONNECTED,
-                statusDetail = when {
+                    effectiveStatus == InstanceStatus.DISCONNECTED),
+                statusDetail = rec.powerBlockReason ?: when {
                     restarting -> "正在重启 Linux，终端就绪后可连接"
                     starting && effectiveStatus == InstanceStatus.PREPARING -> "正在启动 Linux，终端就绪后可连接"
                     else -> rec.statusDetail

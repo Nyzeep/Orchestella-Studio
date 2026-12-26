@@ -1,6 +1,9 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import io.github.nyzeep.orchestella.ArchPowerGuard
+import io.github.nyzeep.orchestella.ArchRecoveryProtocol
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.InstanceDetailActionRules
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.InstanceLaunchSequence
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool.StopIntent
@@ -22,7 +25,9 @@ import org.junit.rules.TemporaryFolder
 class FlutterRestartHandoffTest {
     @get:Rule val folder = TemporaryFolder()
 
-    private class Guest(reply: String) : RuntimeOwnedSession {
+    private class Guest(reply: String) : RuntimeOwnedSession, ArchPowerGuard.Owner {
+        var guard: ArchPowerGuard? = null
+        override fun archPowerGuard() = guard
         val wire = ByteArrayOutputStream()
         private val input = ByteArrayInputStream(("ORCHESTELLA/READY 1\n$reply\n").toByteArray())
         private val client = BridgeClient(input, wire)
@@ -115,6 +120,99 @@ class FlutterRestartHandoffTest {
             ExecutionSessionRegistry.unregister(boot.id)
             InstanceLaunchGuard.end(boot.id)
         }
+    }
+
+    @Test fun archUpgradeBlocksRestartTerminalForceAndDetailWithoutSettingStopIntent() = fixture {
+        val guard = ArchPowerGuard { error("PTY disconnected") }
+        guest.guard = guard
+        assertTrue(ArchPowerGuard.keepsLease(guest))
+        fun refused() {
+            for (force in listOf(false, true)) {
+                assertThrows(ArchPowerGuard.Blocked::class.java) {
+                    ExecutionSessionRegistry.requestStop(id, guest, if (force) StopIntent.FORCE else StopIntent.GRACEFUL) {
+                        fail("blocked power action ran")
+                    }
+                }
+            }
+            assertThrows(ArchPowerGuard.Blocked::class.java) { InstanceDetailActionRules.requestShutdown(guest) }
+            assertTrue(restart { fail("shutdown queued") }.orEmpty().contains("Arch"))
+            assertEquals(StopIntent.NONE, ExecutionSessionRegistry.stopIntent(id, guest))
+            assertEquals(0, guest.wire.size())
+            assertEquals(0, starts)
+        }
+        guard.reserveUpgrade().use {
+            assertFalse(guard.canTerminateLiveGuest())
+            refused()
+        }
+        refused() // a failed live read after the action cannot silently unlock power
+        guest.alive = false
+        assertFalse(ArchPowerGuard.keepsLease(guest))
+    }
+
+    @Test fun freshArchGuestsNeedNoProbeOrPowerRetry() = fixture {
+        assertFalse(ArchPowerGuard.isProbeHost("arch-linux"))
+        assertFalse(ArchPowerGuard.isProbeHost("w0207-arch-" + "a".repeat(13)))
+        assertTrue(ArchPowerGuard.isProbeHost("w0207-arch-" + "a".repeat(12)))
+        val empty = mapOf("SCRIPT_PRESENT" to "0", "IDLE_SEED" to "1")
+        guest.guard = ArchPowerGuard { ArchRecoveryProtocol.classifySnapshot(id, "g", 0, empty, null, null, null) }
+        ArchPowerGuard.power(guest, true) { assertTrue(guest.guard!!.canTerminateLiveGuest()) }
+        assertFalse(guest.guard!!.canTerminateLiveGuest())
+        assertNull(restart { exit() })
+        assertEquals(1, starts)
+    }
+
+    @Test fun publicationFailureAndInterruptedInstallPermitGracefulShutdownOnly() {
+        val common = mapOf(
+            "OPERATION_ID" to "a".repeat(32), "RUNNER_STATUS" to "STALE",
+            "PACMAN_ACTIVE" to "0", "DB_LOCK_PRESENT" to "0", "RETRY_SAFE" to "0",
+        )
+        for (receipt in listOf(
+            common + mapOf("STATE_VALID" to "0", "READ_ONLY" to "1", "POWER_GRACEFUL_ONLY" to "1",
+                "FAILURE_REASON" to "STATE_COMMIT_INCOMPLETE"),
+            common + mapOf("STATE_VALID" to "1", "FAILURE_REASON" to "INTERRUPTED_TRANSACTION",
+                "UPGRADE_PHASE_CLASS" to "post", "UPGRADE_STATE_STAGE" to "POST_CHECK",
+                "INSTALL_STARTED" to "1", "INSTALL_EVER_STARTED" to "1", "INSTALL_COMPLETED" to "0",
+                "BACKUP_READY" to "0", "RECOVERY_ACTION" to "RESTORE_BACKUP"),
+            common + mapOf("STATE_VALID" to "1", "FAILURE_REASON" to "INTERRUPTED_TRANSACTION",
+                "UPGRADE_PHASE_CLASS" to "transaction", "UPGRADE_STATE_STAGE" to "INSTALL_UPGRADE",
+                "INSTALL_STARTED" to "1", "INSTALL_EVER_STARTED" to "1", "INSTALL_COMPLETED" to "0",
+                "BACKUP_READY" to "1", "BACKUP_KIND" to "config_and_metadata", "RECOVERY_ACTION" to "RESTORE_BACKUP"),
+        )) fixture {
+            var checks = 0
+            guest.guard = ArchPowerGuard {
+                checks++
+                ArchRecoveryProtocol.classifySnapshot(id, "g", 1, receipt, null, null, null)
+            }
+            assertEquals(ArchPowerGuard.RECOVER, restart { fail("no restart after interruption") })
+            assertThrows(ArchPowerGuard.Blocked::class.java) {
+                ExecutionSessionRegistry.requestStop(id, guest, StopIntent.FORCE) { fail("force stop ran") }
+            }
+            assertEquals(0, guest.wire.size())
+            ExecutionSessionRegistry.requestStop(id, guest, StopIntent.GRACEFUL) {
+                assertFalse(guest.guard!!.canTerminateLiveGuest())
+                FlutterRestartHandoff.requestShutdown(guest)
+            }
+            assertEquals(3, checks) // nested shutdown shares the same command's inspection
+            assertEquals("ORCHESTELLA/POWER shutdown\n", guest.wire.toString())
+        }
+    }
+
+    @Test fun externalArchLockBlocksUntilTheSameGuestReturnsAFreshTerminalReceipt() = fixture {
+        val end = mapOf(
+            "STATE_VALID" to "1", "OPERATION_ID" to "a".repeat(32), "UPGRADE_STATE_STAGE" to "FINALIZED",
+            "INSTALL_STARTED" to "0", "INSTALL_EVER_STARTED" to "1", "INSTALL_COMPLETED" to "1",
+            "RUNNER_STATUS" to "ABSENT", "PACMAN_ACTIVE" to "0", "DB_LOCK_PRESENT" to "0",
+        )
+        var fields = end + ("DB_LOCK_PRESENT" to "1")
+        guest.guard = ArchPowerGuard { ArchRecoveryProtocol.classifySnapshot(id, "g", 0, fields, null, null, null) }
+        assertTrue(restart { fail("locked guest stopped") }.orEmpty().contains("Arch"))
+        fields = end - "RUNNER_STATUS"
+        assertTrue(restart { fail("unknown guest stopped") }.orEmpty().contains("Arch"))
+        assertEquals(0, guest.wire.size())
+        fields = end
+        assertNull(restart { exit() })
+        assertEquals(1, starts)
+        assertEquals("ORCHESTELLA/POWER shutdown\n", guest.wire.toString())
     }
 
     @Test fun acceptedShutdownWaitsForTheOwnerThenRestartsExactlyOnce() = fixture {

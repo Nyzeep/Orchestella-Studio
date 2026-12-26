@@ -612,6 +612,32 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun staleHomeAndDetailCommandsCannotBypassArchPowerBlock() {
+        val port = FakeHostPort()
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val initial = controller.getWorkspaceSnapshot()
+        val i = port.records.indexOfFirst { it.id == "inst-ubuntu" }
+        val original = port.records[i].copy(distroId = "arch")
+        port.records[i] = original.copy(powerBlockReason = "升级中")
+        fun command(name: String) = CommandRequest(name, original.id, initial.version, name == "force")
+        for (name in listOf("stop", "force", "restart")) {
+            val result = if (name == "restart") controller.restartInstance(command(name))
+                else controller.stopInstance(command(name))
+            assertEquals("ARCH_UPGRADE_BUSY", result.errorCode)
+        }
+        val snapshot = controller.refreshWorkspace()
+        assertNull(snapshot.pendingCommand)
+        val item = snapshot.instances.single { it.id == original.id }
+        assertTrue(item.canOpenTerminal)
+        assertFalse(item.canStop)
+        assertEquals("升级中", item.statusDetail)
+        port.records[i] = original
+        assertTrue(controller.refreshWorkspace().instances.single { it.id == original.id }.canStop)
+    }
+
+    @Test
     fun stopFailureUnlocksTerminalAndOnlyClearsItsOwnRequest() {
         val port = FakeHostPort().apply { asyncStop = true }
         val controller = FlutterWorkspaceController(

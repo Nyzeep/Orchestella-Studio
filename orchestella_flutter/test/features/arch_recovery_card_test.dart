@@ -92,6 +92,37 @@ void main() {
     await ensureReadableTestFonts();
   });
 
+  testWidgets('an external active lock polls read-only and exposes lost ownership', (tester) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var active = true;
+    messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+      expect(call.method, 'inspect');
+      return _baseSnapshot(
+        category: active ? 'RUNNING' : 'INSTALL_STATE_UNKNOWN',
+        stage: 'SYNC',
+        inFlight: active,
+        activeAction: active ? 'resume' : null,
+        dbLock: true,
+        actions: const [],
+        refusalReason: active ? null : '升级进程已失联，数据库锁仍在。禁止重试或删除 db.lck。',
+        nextStep: '等待并重新检查',
+      );
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(archRecoveryChannel, null));
+    await tester.pumpWidget(_wrap(const ArchRecoveryCard(
+      instanceId: _instId, instanceName: 'Arch', isRunning: true,
+    )));
+    await tester.pumpAndSettle();
+    expect(find.text('正在同步仓库'), findsOneWidget);
+    expect(find.textContaining('安装状态不明'), findsNothing);
+    active = false;
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('失联'), findsOneWidget);
+    expect(find.byKey(const ValueKey('arch_recovery_resume_btn')), findsNothing);
+    expect(find.byKey(const ValueKey('arch_recovery_cleanup_btn')), findsNothing);
+  });
+
   testWidgets('installation supersedes stale download and folds diagnostics', (tester) async {
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(archRecoveryChannel, (_) async => _baseSnapshot(
