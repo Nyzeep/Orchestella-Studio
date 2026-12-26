@@ -61,8 +61,19 @@ internal class AndroidProjectTree(
     private fun read(node: Node, max: Int): ByteArray {
         valid()
         if (node.length != null && node.length > max) throw PhoneDocuments.TooLarge()
-        return resolver.openInputStream(node.uri)?.use { PhoneDocuments.boundedBytes(it, max, node.length) }
-            ?: throw IOException()
+        return (resolver.openInputStream(node.uri) ?: throw IOException()).use { input ->
+            if (node.length == null) return@use PhoneDocuments.boundedBytes(input, max)
+            val bytes = ByteArray(node.length.toInt())
+            var offset = 0
+            while (offset < bytes.size) {
+                valid()
+                val n = input.read(bytes, offset, minOf(CHUNK, bytes.size - offset))
+                if (n <= 0) throw PhoneDocuments.Incomplete()
+                offset += n
+            }
+            if (input.read() != -1) throw PhoneDocuments.Incomplete()
+            bytes
+        }
     }
 
     fun snapshot(): ProjectFiles = scan(root).files
@@ -119,23 +130,33 @@ internal class AndroidProjectTree(
         return child
     }
 
-    private fun populate(directory: Uri, old: Scan, entries: ProjectFiles) {
+    private fun populate(directory: Uri, old: Scan, entries: ProjectFiles, beforeFile: () -> Unit = {}) {
         val changes = ProjectRules.changes(old.files, entries)
         val paths = old.nodes.toMutableMap()
         for (path in changes) {
             valid()
+            beforeFile()
             val bytes = entries[path]
             val parent = paths.getValue(path.substringBeforeLast('/', ""))
             val leaf = path.substringAfterLast('/')
             val uri = paths[path]?.also {
-                val node = rows(it, false).single()
-                if (node.name != leaf || node.directory || !read(node, ProjectRules.EACH).contentEquals(old.files[path])) {
+                val node = rows(parent, true).singleOrNull { child -> child.name.equals(leaf, ignoreCase = true) }
+                if (node?.uri != it || node.name != leaf || node.directory ||
+                    !read(node, ProjectRules.EACH).contentEquals(old.files[path])) {
                     throw ProjectProblem("手机文件在保存时已变化。请检查已写入的项目和备份。")
                 }
             } ?: create(parent, leaf, bytes == null, paths.values).also { paths[path] = it }
             if (bytes != null) {
                 valid()
-                (resolver.openOutputStream(uri, "wt") ?: throw IOException()).use { it.write(bytes) }
+                (resolver.openOutputStream(uri, "wt") ?: throw IOException()).use { sink ->
+                    var offset = 0
+                    while (offset < bytes.size) {
+                        valid()
+                        val n = minOf(CHUNK, bytes.size - offset)
+                        sink.write(bytes, offset, n)
+                        offset += n
+                    }
+                }
                 if (!read(rows(uri, false).single(), ProjectRules.EACH).contentEquals(bytes)) throw IOException()
             }
         }
@@ -153,10 +174,14 @@ internal class AndroidProjectTree(
         populate(directory, Scan(emptyMap(), mapOf("" to directory)), files)
     }
 
-    fun update(expected: String, entries: ProjectFiles, beforeWrite: () -> Unit = {}) {
+    fun update(expected: String, entries: ProjectFiles, beforeFile: () -> Unit = {}, beforeWrite: () -> Unit = {}) {
         val before = scan(root)
         if (ProjectRules.digest(before.files) != expected) throw ProjectProblem("手机目录已变化，请重新比较。")
         beforeWrite()
-        populate(root, before, entries)
+        populate(root, before, entries, beforeFile)
+    }
+
+    private companion object {
+        const val CHUNK = 64 * 1024
     }
 }

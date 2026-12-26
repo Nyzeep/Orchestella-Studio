@@ -222,6 +222,25 @@ class CompatChunkedStreamTest {
         assertEquals(0, cIn.readInt()) // abort sentinel!
     }
 
+    @Test fun growingSpoolIsNeverPublishedAsAnEmptyOrTruncatedResult() {
+        for (length in listOf(0, 65536, 65537, 4 * 1024 * 1024)) {
+            val ack = DataInputStream((ocs1(0) + ocs1(1)).inputStream())
+            val wire = ByteArrayOutputStream()
+            val result = CompatChunkedStream.writeFrom(
+                ack, DataOutputStream(wire), "${CompatFiles.HOME}/out", length.toLong(),
+                ByteArray(length + 1).inputStream(),
+            )
+            assertTrue(result.exitCode != 0)
+            if (length == 0) {
+                assertEquals(0, wire.size())
+            } else {
+                assertTrue(result.bytes < length)
+                assertEquals(0, ack.available())
+                assertArrayEquals(intBytes(0), wire.toByteArray().takeLast(4).toByteArray())
+            }
+        }
+    }
+
     @Test fun localReadFailureAbortsAndDrainsBeforeReusingBroker() {
         val ack = DataInputStream((ocs1(0) + ocs1(1) + ocs1(0, "ok".toByteArray())).inputStream())
         val wire = ByteArrayOutputStream()
