@@ -175,7 +175,8 @@ internal class ProjectLinks(context: Context) {
         return record
     }
 
-    fun remember(target: ProjectTarget, name: String) {
+    fun remember(target: ProjectTarget, name: String) = synchronized(lock) {
+        if (!target.current()) throw IOException()
         prefs.edit().putString("last." + target.bindingKey, name).apply()
     }
 
@@ -199,12 +200,15 @@ internal class ProjectLinks(context: Context) {
         if (link != null) releaseUnused(link.uri)
     }
 
-    fun set(target: ProjectTarget, value: ProjectLink?) = synchronized(lock) {
+    fun set(target: ProjectTarget, value: ProjectLink?, expected: ProjectLink? = get(target)) = synchronized(lock) {
         if (!target.current()) throw IOException()
         val old = get(target)
+        if (old == null && value == null) return@synchronized
+        if (old != expected) throw ProjectProblem("当前关联已变化。")
         val data = value?.let { encode(it).toString() }
         val editor = prefs.edit().putString("link." + target.bindingKey, data)
         if (value != null) editor.putString("last." + target.bindingKey, value.name)
+        else if (old != null && last(target) == old.name) editor.remove("last." + target.bindingKey)
         if (!editor.commit()) throw IOException()
         if (old != null) releaseUnused(old.uri)
     }

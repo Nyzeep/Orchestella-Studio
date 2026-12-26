@@ -39,7 +39,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         templates = { templates(it, debian = true) },
         newNotes = { create(it, ProjectTemplates.notes, debian = true) },
         backupNotes = ::backupNotes)
-    private class Request(val target: ProjectTarget, val export: ProjectExport?, val readOnly: Boolean)
+    private class Request(val target: ProjectTarget, val export: ProjectExport?, val readOnly: Boolean,
+                          val expected: ProjectLink?)
     private var request: Request? = null
     private var job: Job? = null
     private val picker = activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -57,7 +58,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                     message("无法访问目录", "请选择系统文件管理器中的一个项目文件夹。")
                 } else if (pending.export != null) {
                     export(pending.target, pending.export, uri, flags)
-                } else connect(pending.target, uri, if (pending.readOnly) Intent.FLAG_GRANT_READ_URI_PERMISSION else flags)
+                } else connect(pending.target, uri, if (pending.readOnly) Intent.FLAG_GRANT_READ_URI_PERMISSION else flags,
+                    pending.expected)
             }
         }
     }
@@ -154,7 +156,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         } else "请在原项目以外选择保存位置。将新建文件夹 ${export.destination}，保留已有文件。"
         confirm(if (export == null) "关联项目目录" else "另存项目", rationale, "选择文件夹") {
             if (!target.current()) return@confirm toast("会话已更换。")
-            request = Request(target, export, readOnly)
+            request = Request(target, export, readOnly, store.get(target))
             try {
                 picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or (if (readOnly) 0 else Intent.FLAG_GRANT_WRITE_URI_PERMISSION) or
@@ -169,8 +171,9 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun tree(target: ProjectTarget, uri: Uri) =
         AndroidProjectTree(activity.contentResolver, uri) { checkTarget(target) }
 
-    private fun connect(target: ProjectTarget, uri: Uri, flags: Int) {
+    private fun connect(target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?) {
         work(target, "读取手机项目") {
+            if (store.get(target) != expected) throw ProjectProblem("当前关联已变化。")
             val phone = tree(target, uri)
             val files = phone.snapshot()
             val base = phone.folderName().takeIf { it.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,30}")) } ?: "project"
@@ -185,7 +188,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 if (ProjectRules.digest(target.snapshot(name)) != digest || ProjectRules.digest(phone.snapshot()) != digest) {
                     throw ProjectProblem("导入期间内容发生变化。未切换关联，请检查 Linux 副本 $name。")
                 }
-                store.set(target, link)
+                store.set(target, link, expected)
             }
             val next: () -> Unit = {
                 created(
@@ -218,7 +221,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             store.checkAccess(target, link)
             val pending = store.pending(target) != null
             if (!pending && report.state == ProjectRules.State.SAME && (a != link.digest || link.base == null)) {
-                store.set(target, link.revision(phone))
+                store.set(target, link.revision(phone), link)
             }
             val preview = report.formatPreview()
             val plan = ProjectExport(link.name, unique("copy"), b, link = link, phoneDigest = a)
@@ -278,7 +281,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 ProjectRules.digest(tree(target, link.uri).snapshot()) != expected) {
                 throw ProjectProblem("获取期间内容发生变化，未切换关联。请检查 Linux 副本 $name。")
             }
-            store.set(target, link.copy(name = name).revision(files))
+            store.set(target, link.copy(name = name).revision(files), link)
             val next: () -> Unit = { created(target, name, "已获取新版本", "原项目 ${link.name} 保持不变。") }
             next
         }
@@ -320,8 +323,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun forget(target: ProjectTarget, link: ProjectLink) {
         confirm("解除关联？", "保留两端所有文件，停止使用本实例对应的目录授权。", "解除关联") {
             work(target, "解除关联") {
-                if (store.get(target) != link) throw ProjectProblem("当前关联已变化。")
-                store.set(target, null)
+                store.set(target, null, link)
                 val done: () -> Unit = { message("已解除关联", "两端的项目文件都已保留。") }
                 done
             }
