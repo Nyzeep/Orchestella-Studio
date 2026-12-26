@@ -920,18 +920,18 @@ class NestedDesktopTest(unittest.TestCase):
     def test_configured_strips_inherited_bash_prompt_env_for_child_only(self):
         base = {
             "WAYLAND_DISPLAY": "wayland-1",
-            "PS1": r"\u@\h:\w\$ ",
+            "PS1": r"\u@\h \w\$ ",
             "PROMPT_COMMAND": "echo bad",
             "BASH_ENV": "/tmp/evil.sh",
             "ENV": "/tmp/shinit",
             "PROMPT_DIRTRIM": "2",
-            "HOME": "/home/tester",
+            "HOME": tempfile.gettempdir(),
         }
         result = session.configured(base, None, native=False)
         for key in ("PS1", "PROMPT_COMMAND", "BASH_ENV", "ENV", "PROMPT_DIRTRIM"):
             self.assertNotIn(key, result)
             self.assertIn(key, base)  # caller's dict untouched
-        self.assertEqual(result["HOME"], "/home/tester")
+        self.assertEqual(result["HOME"], base["HOME"])
 
     def test_find_close_window_target_requires_unique_confirmed_match(self):
         ok_win = {"id": 42, "app_id": session.APP, "pid": 1234, "is_focused": True}

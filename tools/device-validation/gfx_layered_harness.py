@@ -770,7 +770,7 @@ def _verified_samples(report: LayerReport, screenshots: object) -> None:
 
 def _grid_digest(rgb, width, height):
     # Match niri_shm_present.c at the full Winit target, including the outer edges.
-    value = 0xcbf29ce484222325
+    value = 0xcbf29ce4_84222325  # FNV-1a 64-bit offset basis
     for y in range(32):
         for x in range(32):
             i = 3 * ((y * height // 32) * width + x * width // 32)
