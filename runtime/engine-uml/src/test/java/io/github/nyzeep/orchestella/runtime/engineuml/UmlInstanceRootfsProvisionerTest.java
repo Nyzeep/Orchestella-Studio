@@ -901,6 +901,8 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertEquals("ubuntu", receipt.distroId());
         String script = provisionScript.get();
         assertTrue(script.contains("\"$BB\" zcat "));
+        assertFalse(script.contains("LABEL=cloudimg-rootfs"));
+        assertFalse(script.contains("orchestella-uml-hardware.conf"));
         assertTrue(script.contains("/mnt/target/var/lib/orchestella/apt-backup"));
         assertTrue(script.contains("ubuntu.sources"));
         assertTrue(script.contains("/mnt/target/etc/machine-id"));
@@ -1954,6 +1956,41 @@ public final class UmlInstanceRootfsProvisionerTest {
     }
 
     @Test
+    public void resoluteHardwarePreservesOtherMountsAndRejectsLinks() throws Exception {
+        String sh = System.getenv().getOrDefault("ORCHESTELLA_TEST_SH", "/bin/sh");
+        assumeTrue(Files.isExecutable(Path.of(sh)));
+        Path root = tempFolder.newFolder().toPath();
+        Path units = Files.createDirectories(root.resolve("etc/systemd/system"));
+        Path fstab = root.resolve("etc/fstab");
+        String row = "LABEL=cloudimg-rootfs\t/\t ext4\tdiscard,commit=30,errors=remount-ro\t0 1\n";
+        String others = "# " + row + "LABEL=cloudimg-rootfs /data ext4 defaults 0 2\n"
+                + "LABEL=cloudimg-rootfs / xfs defaults 0 1\nUUID=other / ext4 defaults 0 1\n";
+        Files.writeString(fstab, others + row);
+        // Map the initramfs and chroot commands to the local POSIX tools in a disposable tree.
+        String script = UmlInstanceRootfsProvisioner.prepareResoluteHardware()
+                .replace("\"$BB\" chroot /mnt/target /usr/bin/sed", "sed")
+                .replace(" /etc/fstab ||", " ./etc/fstab ||")
+                .replace("/mnt/target/etc", "./etc");
+        Files.writeString(root.resolve("check.sh"),
+                "BB=bb\nbb() { \"$@\"; }\nfail_prov() { echo \"$1\"; exit 1; }\n" + script);
+        ProcessBuilder check = new ProcessBuilder(sh, "check.sh").directory(root.toFile());
+        assertEquals(0, check.start().waitFor());
+        assertEquals(others + row.replace("LABEL=cloudimg-rootfs", "/dev/ubda"), Files.readString(fstab));
+        assertTrue(Files.readString(units.resolve("multipathd.service.d/orchestella-uml-hardware.conf"))
+                .contains("ConditionPathExists=|/sys/class/misc/device-mapper\n"));
+        Files.move(fstab, root.resolve("original"));
+        ProcessBuilder link = new ProcessBuilder(sh, "-c",
+                "ln -s ../original etc/fstab && test -L etc/fstab").directory(root.toFile());
+        // Git Bash can emulate links even when Windows disallows native symlink creation.
+        link.environment().put("MSYS", "winsymlinks:lnk");
+        assertEquals(0, link.start().waitFor());
+        Process result = check.start();
+        assertEquals(1, result.waitFor());
+        assertEquals("unsafe_fstab", new String(result.getInputStream().readAllBytes(),
+                StandardCharsets.UTF_8).trim());
+    }
+
+    @Test
     public void provisionsUbuntu2604ResoluteQaWithDeb822TmpfsCloudInitMaskAndPersistence()
             throws Exception {
         Path workDir = tempFolder.newFolder("ubuntu-2604-qa").toPath();
@@ -2079,6 +2116,17 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertTrue(script.contains("size=512m"));
         assertTrue(script.contains("cloud-init-main.service"));
         assertTrue(script.contains("cloud-init-local.service"));
+        assertFalse(script.contains("orchestella-uml-hardware.conf")); // synthetic seed
+        var profile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        String pinned = UmlInstanceRootfsProvisioner.buildProvisionGuestScript(
+                "inst-ubu26", profile, profile.verdict().expectedSha256(), "volume",
+                workDir, seedTar.getFileName().toString(), guestSpec);
+        assertTrue(pinned.contains("LABEL=cloudimg-rootfs"));
+        assertTrue(pinned.contains("ConditionPathExists=|!/sys/block/ubda"));
+        assertTrue(pinned.contains("multipathd /sys/class/misc/device-mapper"));
+        assertTrue(pinned.contains("setvtrgb /sys/class/tty/tty0/active"));
+        assertTrue(pinned.contains("fail_prov unsafe_fstab"));
         assertTrue(script.contains("rm -rf /mnt/target/var/lib/apt/lists/*"));
         assertTrue(script.contains("cp /guest-assets/etc/apt/ubuntu.sources /mnt/target/etc/apt/sources.list.d/ubuntu.sources"));
         assertTrue(script.contains("verify_init"));
