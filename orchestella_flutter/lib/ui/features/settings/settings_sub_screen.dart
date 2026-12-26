@@ -141,10 +141,13 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
       if (!mounted || probe != _serverProbe) return;
       final instances =
           widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[];
-      final targetId =
+      final requested =
           _selectedInstanceId ??
           widget.viewModel.activeInstance?.id ??
           (instances.isNotEmpty ? instances.first.id : null);
+      final targetId = instances.any((item) => item.id == requested)
+          ? requested
+          : null;
       final watchdog = targetId != null
           ? await widget.viewModel.getWatchdogStatus(targetId)
           : null;
@@ -153,7 +156,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
       }
       setState(() {
         _powerStatus = power;
-        _selectedInstanceId = targetId;
+        _selectedInstanceId = requested;
         _watchdogStatus = watchdog;
       });
     } catch (_) {
@@ -165,7 +168,12 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
     String id,
     Future<CommandResult> Function() save,
   ) async {
-    if (id != _selectedInstanceId || !_savingInstances.add(id)) return;
+    if (id != _selectedInstanceId ||
+        !(widget.viewModel.snapshot?.instances.any((item) => item.id == id) ??
+            false) ||
+        !_savingInstances.add(id)) {
+      return;
+    }
     setState(() {});
     try {
       final result = await save();
@@ -796,10 +804,12 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
 
   Widget _serverBaseSection() {
     final power = _powerStatus;
-    final watchdog = _watchdogStatus;
     final instances =
         widget.viewModel.snapshot?.instances ?? const <InstanceSummary>[];
-    final targetId = _selectedInstanceId;
+    final targetId = instances.any((item) => item.id == _selectedInstanceId)
+        ? _selectedInstanceId
+        : null;
+    final watchdog = targetId == null ? null : _watchdogStatus;
     final canEdit = watchdog != null &&
         watchdog.instanceId == targetId &&
         !_savingInstances.contains(targetId);
@@ -875,7 +885,12 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
               if (instances.isEmpty)
                 const Text('创建实例后可单独配置开机自启与崩溃看门狗恢复。')
               else ...[
-                if (instances.length > 1) ...[
+                if (targetId == null && _selectedInstanceId != null)
+                  Semantics(
+                    liveRegion: true,
+                    child: const Text('原实例不可用，请重新选择实例。'),
+                  ),
+                if (instances.length > 1 || targetId == null) ...[
                   CatalogFilterBar(
                     children: [
                       for (final inst in instances)

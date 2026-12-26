@@ -36,7 +36,11 @@ class OpticalPageBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    final compact = MediaQuery.sizeOf(context).height < 450;
+    final compact =
+        MediaQuery.sizeOf(context).height -
+            MediaQuery.viewInsetsOf(context).bottom <
+        450;
+    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
     final showSubtitle = subtitle != null && subtitle!.isNotEmpty;
     final text = Theme.of(context).textTheme;
     final bar = Row(
@@ -46,6 +50,7 @@ class OpticalPageBar extends StatelessWidget {
           borderRadius: BorderRadius.circular(theme.cornerRadius),
           child: IconButton(
             style: IconButton.styleFrom(
+              minimumSize: const Size.square(48),
               backgroundColor: Colors.transparent,
               foregroundColor: theme.text,
               shape: theme.roundedActionShape,
@@ -57,15 +62,13 @@ class OpticalPageBar extends StatelessWidget {
           ),
         ),
         if (!compact &&
-            MediaQuery.sizeOf(context).width >= 360 &&
+            MediaQuery.sizeOf(context).width >= 320 + 40 * scale &&
             leading != null)
           leading!,
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Semantics(
+          child: LayoutBuilder(
+            builder: (context, space) {
+              final heading = Semantics(
                 header: true,
                 child: Text(
                   title,
@@ -79,31 +82,55 @@ class OpticalPageBar extends StatelessWidget {
                     letterSpacing: 0,
                   ),
                 ),
-              ),
-              if (showSubtitle)
-                Row(
-                  spacing: 6,
-                  children: [
-                    ?subtitleLeading,
-                    Flexible(
-                      child: Text(
-                        subtitle!,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: text.bodySmall?.copyWith(
-                          color: OpticalSurfaceCard.inkOnPlane(
-                            context,
-                            theme.textDim,
-                          ),
+              );
+              final detail = Row(
+                spacing: 6,
+                children: [
+                  ?subtitleLeading,
+                  Flexible(
+                    child: Text(
+                      subtitle ?? '',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: text.bodySmall?.copyWith(
+                        color: OpticalSurfaceCard.inkOnPlane(
+                          context,
+                          theme.textDim,
                         ),
                       ),
                     ),
-                  ],
-                ),
-            ],
+                  ),
+                ],
+              );
+              // Measure after cutouts, actions and the real back target.
+              final inline = compact && space.maxWidth >= 208 * scale;
+              return Tooltip(
+                message: showSubtitle ? '$title\n$subtitle' : title,
+                excludeFromSemantics: true,
+                child: !showSubtitle
+                    ? heading
+                    : inline
+                    ? Row(
+                        spacing: 12,
+                        children: [
+                          Flexible(flex: 3, child: heading),
+                          Expanded(flex: 2, child: detail),
+                        ],
+                      )
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [heading, detail],
+                      ),
+              );
+            },
           ),
         ),
-        ?action,
+        if (action != null)
+          ConstrainedBox(
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            child: action,
+          ),
       ],
     );
     return Align(
@@ -170,7 +197,10 @@ class OpticalSectionHeading extends StatelessWidget {
           Expanded(
             child: Text(
               title,
-              style: types.titleMedium?.copyWith(color: theme.text),
+              style: types.titleMedium?.copyWith(
+                color: theme.text,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
           if (summary != null)

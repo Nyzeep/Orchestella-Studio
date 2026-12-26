@@ -36,6 +36,7 @@ class MainActivity : AppCompatActivity() {
             val saved = savedInstanceState?.getBundle(STATE_HANDOFF)
             val previousId = savedInstanceState?.getString("pending_direct_launch_instance_id_v1")
             val request = when {
+                FlutterShellConfig.fromHistory(intent) -> null
                 saved != null -> FlutterShellConfig.restore(saved)
                 !previousId.isNullOrBlank() -> Launch(Kind.INSTANCE, previousId)
                 else -> FlutterShellConfig.consume(intent)

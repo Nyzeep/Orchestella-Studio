@@ -54,8 +54,7 @@ import java.util.concurrent.Executors
  *   Flutter 3.50's merged UI/platform thread stays jank-free.
  * - Opens native [io.github.nyzeep.orchestella.TerminalActivity] and
  *   [io.github.nyzeep.orchestella.DesktopActivity] directly via Android Intents
- *   (never PlatformView) and restores the exact same `activeInstanceId` on return
- *   or process recreation.
+ *   (never PlatformView). The persistent selection is shared across tasks.
  */
 class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
@@ -153,7 +152,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
-        ensureHostStoresInitialized(null)
+        ensureHostStoresInitialized()
         if (themeStore.persistBackgroundPermission(this, uri)) {
             themeStore.setBackgroundUri(uri.toString())
             scheduleBackgroundRefresh()
@@ -161,6 +160,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     private var installHandoff = InstallHandoff()
+    private var selectionAtInstall: String? = null
     private val installerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { returned ->
         val id = installHandoff.pending ?: return@registerForActivityResult
         val outcome = installResult(id, returned.resultCode, returned.data)
@@ -170,7 +170,9 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         val verified = if (created != null && !runCatching { instanceStore.load(created)?.id() == created }.getOrDefault(false)) {
             CreateInstanceResultData(id, CommandStatus.FAILED, null, "INSTALL_RESULT_UNKNOWN", "无法核对新实例，请查看实例列表。", false)
         } else outcome
-        installHandoff.finish(verified) { settingsManager.lastActiveInstanceId = it }
+        installHandoff.finish(verified) {
+            settingsManager.replaceLastActiveInstanceIfUnchanged(selectionAtInstall, it)
+        }
         scheduleBackgroundRefresh()
     }
 
@@ -382,6 +384,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     private fun executeSafImport(uri: android.net.Uri, migrateUmlFullToQemu: Boolean) {
+        val previousSelection = settingsManager.lastActiveInstanceId
         val outcome = try {
             val adapter = io.github.nyzeep.orchestella.AndroidSafImportAdapter(this, Clock.systemUTC())
             val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
@@ -393,7 +396,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager.DEFAULT_IMPORT_FREE_MARGIN_BYTES,
             )
             val imported = adapter.importArchiveToStorage(uri, rootVolumesDir, options, controller)
-            settingsManager.lastActiveInstanceId = imported.id()
+            settingsManager.replaceLastActiveInstanceIfUnchanged(previousSelection, imported.id())
             bridgeController?.buildAndPublishSnapshot()
             val detail = if (migrateUmlFullToQemu) {
                 "已按 QEMU 策略导入副本：${imported.hostname()}。首次启动时会检查根盘兼容性。"
@@ -437,13 +440,17 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
+    internal fun restoreHostState(savedInstanceState: Bundle?) {
+        // A task Bundle can outlive both a deletion and another task's selection.
+        // Never replay the legacy flutter_active_instance_id into preferences.
+        ensureHostStoresInitialized()
         installHandoff = InstallHandoff(savedInstanceState?.getString(NativeInstallActivity.REQUEST))
-        // Initialize host stores & restore saved activeInstanceId BEFORE
-        // super.onCreate(), because FlutterFragmentActivity may attach/restore
-        // FlutterFragment and invoke configureFlutterEngine() synchronously
-        // inside super.onCreate().
-        ensureHostStoresInitialized(savedInstanceState)
+        selectionAtInstall = savedInstanceState?.getString(STATE_INSTALL_ORIGIN)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        // super can synchronously call configureFlutterEngine.
+        restoreHostState(savedInstanceState)
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         @Suppress("DEPRECATION")
@@ -463,7 +470,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         insetsController.isAppearanceLightNavigationBars = !resolved.isDark
     }
 
-    private fun ensureHostStoresInitialized(savedInstanceState: Bundle?) {
+    private fun ensureHostStoresInitialized() {
         if (!::settingsManager.isInitialized) {
             settingsManager = SettingsManager(this)
         }
@@ -472,11 +479,6 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
         if (!::instanceStore.isInitialized) {
             instanceStore = InstanceLifecycle.FileStore(filesDir.toPath().resolve("instances"))
-        }
-        savedInstanceState?.getString(STATE_ACTIVE_INSTANCE_ID)?.let { savedId ->
-            if (savedId.isNotBlank()) {
-                settingsManager.lastActiveInstanceId = savedId
-            }
         }
     }
 
@@ -489,7 +491,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-        ensureHostStoresInitialized(null)
+        ensureHostStoresInitialized()
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         entryChannel = WorkstationRoute.attach(messenger, this)
@@ -661,11 +663,12 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        installHandoff.pending?.let { outState.putString(NativeInstallActivity.REQUEST, it) }
-        super.onSaveInstanceState(outState)
-        settingsManager.lastActiveInstanceId?.let {
-            outState.putString(STATE_ACTIVE_INSTANCE_ID, it)
+        installHandoff.pending?.let {
+            outState.putString(NativeInstallActivity.REQUEST, it)
+            // Comparison only, never a selection to restore.
+            outState.putString(STATE_INSTALL_ORIGIN, selectionAtInstall)
         }
+        super.onSaveInstanceState(outState)
     }
 
     override fun onDestroy() {
@@ -739,6 +742,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         if (!io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.isKnownWizardDistro(distro))
             return reject("INSTALL_DISTRO_UNKNOWN", "发行版目录已变化，请重新选择。", true)
         if (!installHandoff.begin(id, callback)) return reject("INSTALL_IN_PROGRESS", "已有安装请求，请先核对其结果。", false)
+        selectionAtInstall = settingsManager.lastActiveInstanceId
         try {
             installerLauncher.launch(NativeInstallActivity.intent(this, id, distro))
         } catch (failure: RuntimeException) {
@@ -781,7 +785,6 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         instanceId: String,
         restartFrom: ExecutionSessionRegistry.LiveSession?,
     ): HostActionOutcome {
-        settingsManager.lastActiveInstanceId = instanceId
         val controller = bridgeController
             ?: return HostActionOutcome(false, errorCode = "HOST_DETACHED", message = "请返回工作站后重试")
         val request = controller.startRequestId(instanceId)
@@ -795,7 +798,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 val bindings = AndroidLaunchBindings(app, store, settings) {
                     AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(app))
                 }
-                return when (val outcome = bindings.coordinator(feedback).launch(instance)) {
+                return when (val outcome = bindings.coordinator(feedback, rememberSelection = false).launch(instance)) {
                     InstanceLaunchCoordinator.LaunchOutcome.Attached ->
                         if (restartFrom == null) null else "运行会话已变化，已取消本次重启。"
                     is InstanceLaunchCoordinator.LaunchOutcome.Launched -> {
@@ -927,7 +930,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     companion object {
         private const val REFRESH_INTERVAL_MS = 3000L
-        private const val STATE_ACTIVE_INSTANCE_ID = "flutter_active_instance_id"
+        private const val STATE_INSTALL_ORIGIN = "flutter_install_origin"
 
         fun createIntent(context: Context): Intent =
             Intent(context, OrchestellaFlutterActivity::class.java)

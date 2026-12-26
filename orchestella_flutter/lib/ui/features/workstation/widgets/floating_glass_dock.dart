@@ -359,7 +359,18 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
                             if (!widget.compact)
                               Text(
                                 item.label,
-                                style: Theme.of(context).textTheme.labelSmall,
+                                style: Theme.of(context).textTheme.labelMedium
+                                    ?.copyWith(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w700,
+                                      color: selected == index
+                                          ? OpticalThemeData.legibleOn(
+                                              theme.text,
+                                              theme.activeFill,
+                                              minimum: 15,
+                                            )
+                                          : theme.text,
+                                    ),
                                 maxLines: 1,
                               ),
                           ],

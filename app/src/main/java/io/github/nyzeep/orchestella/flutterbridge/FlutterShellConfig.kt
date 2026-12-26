@@ -77,10 +77,13 @@ object FlutterShellConfig {
         }
     }
 
+    internal fun fromHistory(intent: Intent?): Boolean =
+        intent != null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+
     /** Decode only the documented scalar extras. Never forward caller intents,
      * data, grant flags or a free-form route to the Flutter engine. */
     internal fun consume(intent: Intent?): Launch? {
-        if (intent == null) return null
+        if (intent == null || fromHistory(intent)) return null
         return try {
             val id = intent.getStringExtra(EXTRA_ACTION_LAUNCH_INSTANCE_ID)?.takeIf { it.isNotBlank() }
             val direct = id?.let { Launch(Kind.INSTANCE, it) }

@@ -23,6 +23,7 @@ public final class SettingsManager {
     public static final String KEY_UPDATE_CHECK = "update_check_enabled";
     public static final String KEY_BATTERY_POLICY = "battery_policy";
     public static final String KEY_LAST_ACTIVE_INSTANCE_ID = "last_active_instance_id";
+    private static final String KEY_SELECTION_MIGRATED = "last_active_instance_migrated";
     public static final String KEY_ONBOARDING_COMPLETED = "onboarding_completed";
     public static final String KEY_TERMINAL_CURSOR_BLINK = "terminal_cursor_blink";
     /** W2-02：终端页屏幕常亮开关；默认关闭，避免长任务期间熄屏可被用户显式打开。 */
@@ -64,7 +65,7 @@ public final class SettingsManager {
         return current;
     }
 
-    public static void migrateFromLegacy(SharedPreferences legacyPrefs, SharedPreferences currentPrefs) {
+    public static synchronized void migrateFromLegacy(SharedPreferences legacyPrefs, SharedPreferences currentPrefs) {
         if (legacyPrefs == null || currentPrefs == null) {
             return;
         }
@@ -76,6 +77,13 @@ public final class SettingsManager {
         boolean changed = false;
         for (java.util.Map.Entry<String, ?> entry : legacyMap.entrySet()) {
             String key = entry.getKey();
+            // A later deletion must not make the legacy selection eligible again.
+            if (KEY_SELECTION_MIGRATED.equals(key)) continue;
+            if (KEY_LAST_ACTIVE_INSTANCE_ID.equals(key)) {
+                if (currentPrefs.contains(KEY_SELECTION_MIGRATED)) continue;
+                editor.putBoolean(KEY_SELECTION_MIGRATED, true);
+                changed = true;
+            }
             if (!KEY_PVM_COMPILE_OPT_IN.equals(key) && !currentPrefs.contains(key)) {
                 Object value = entry.getValue();
                 if (value instanceof Boolean) {
@@ -140,7 +148,22 @@ public final class SettingsManager {
     }
 
     public void setLastActiveInstanceId(String instanceId) {
-        preferences.edit().putString(KEY_LAST_ACTIVE_INSTANCE_ID, instanceId).apply();
+        synchronized (SettingsManager.class) {
+            if (instanceId == null) {
+                preferences.edit().remove(KEY_LAST_ACTIVE_INSTANCE_ID).apply();
+            } else {
+                preferences.edit().putString(KEY_LAST_ACTIVE_INSTANCE_ID, instanceId).apply();
+            }
+        }
+    }
+
+    /** A list or deletion result can arrive after another Activity selected a guest. */
+    public boolean replaceLastActiveInstanceIfUnchanged(String expected, String replacement) {
+        synchronized (SettingsManager.class) {
+            if (!Objects.equals(expected, getLastActiveInstanceId())) return false;
+            setLastActiveInstanceId(replacement);
+            return true;
+        }
     }
 
     /** Explicit pVM request, never a claim about platform or runtime readiness. */
