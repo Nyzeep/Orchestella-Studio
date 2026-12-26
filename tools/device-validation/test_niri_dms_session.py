@@ -967,7 +967,8 @@ class NestedDesktopTest(unittest.TestCase):
 
     def test_qa_exit_flags_never_inherited_and_failed_quit_is_nonzero(self):
         flags = dict(OE_CLOSE_FOOT_VIA_IPC="1", OE_NIRI_QUIT_ON_EXIT="1", OE_QA_FOOT_EOF="1",
-                     OE_PRESENT_GL_FINISH="1", OE_PRESENT_TRACE_REGIONS="1", OE_PRESENT_NATIVE_CONFIG="1")
+                     OE_PRESENT_GL_FINISH="1", OE_PRESENT_TRACE_REGIONS="1", OE_PRESENT_NATIVE_CONFIG="1",
+                     OE_PRESENT_COMPARE_READS="1")
         self.assertFalse(set(flags) & session.configured(
             dict(flags, WAYLAND_DISPLAY="wayland-0"), None, False).keys())
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"OE_NIRI_QUIT_ON_EXIT": "1"}), \
