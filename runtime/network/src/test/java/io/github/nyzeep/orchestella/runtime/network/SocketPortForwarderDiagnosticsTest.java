@@ -458,9 +458,15 @@ public final class SocketPortForwarderDiagnosticsTest {
     }
 
     private static int freePort() throws IOException {
-        try (ServerSocket probe = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
-            return probe.getLocalPort();
+        // OS ephemeral ranges can overlap the compiler bridge reservation.
+        for (int attempt = 0; attempt < 32; attempt++) {
+            try (ServerSocket probe = new ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))) {
+                if (!PortForwardingRule.isReservedHostPort(probe.getLocalPort())) {
+                    return probe.getLocalPort();
+                }
+            }
         }
+        throw new IOException("No non-reserved loopback port available for diagnostics");
     }
 
     private static void await(BooleanSupplier condition, String message) throws InterruptedException {
