@@ -233,7 +233,30 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertEqual(l2_rep.perf.readback_verified_frames, 300)
         self.assertEqual(l2_rep.perf.released_buffers, 299)
         self.assertEqual(l2_rep.perf.display_pixel_samples, 3)
-        self.assertEqual(l2_rep.perf.submit_to_display_samples, 60)
+        self.assertEqual(l2_rep.perf.callback_latency_samples, 60)
+        self.assertEqual(l2_rep.perf.submit_to_display_samples, 0)
+        self.assertIsNone(l2_rep.perf.submit_to_display_p95_us)
+        self.assertEqual(l2_rep.perf.scene_queue_present_p95_us, 25000)
+        for old, new in (("acked=1", "acked=0"), ("window_id=31 samples=", "samples="),
+                         ("screenshot_ok=1", ""), ("distinct=3 screenshot_ok", "distinct=4 screenshot_ok"),
+                         ("gpu_completed=300", "gpu_completed=0"), ("queue_accepted=300", "queue_accepted=1")):
+            with self.subTest(old=old):
+                self.assertNotEqual(harness.parse_layer_log("L2", l2.replace(old, new)).status, "pass")
+        headless = l2.split("[display-sample]")[0]
+        for supplied in ({"run_id": "l2_pos"}, {"run_id": "l2_pos", "window_id": "31"}):
+            rep = harness.parse_layer_log("L2", headless, interactive_evidence={
+                **supplied, "display_pixel_samples": 3, "display_distinct_samples": 3})
+            self.assertEqual(rep.status, "unverified")
+            self.assertIsNone(rep.perf.display_pixel_samples)
+            self.assertIsNone(rep.window_visible)
+        samples = [{"run_id": "l2_pos", "window_id": "31", "verified": True,
+                    "pixel_sha256": ch * 64} for ch in "aab"]
+        for count in (2, 3):
+            rep = harness.parse_layer_log("L2", headless, interactive_evidence={
+                "run_id": "l2_pos", "window_id": "31", "screenshots": samples[:count]})
+            self.assertEqual(rep.status, "pass" if count == 3 else "unverified")
+            self.assertEqual(rep.perf.display_pixel_samples, count)
+            self.assertEqual(rep.perf.display_distinct_samples, count - 1)
 
         l3_solo = "\n".join([
             "[session-meta] run_id=pos_l3 mode=niri-only driver=1 qt_gl=0 zink_descriptors=unset",
@@ -245,6 +268,7 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=2 resizes=1",
             "IPC listening on: /run/user/1000/niri.wayland-1.10.sock",
             "[session-ipc] request=outputs outputs_ok=1 count=1",
+            "[display-sample] run_id=pos_l3 window_id=1001 samples=2 distinct=2 screenshot_ok=1",
             "[session-exit] mode=niri-only rc=0 run_id=pos_l3 reason=duration_completed group_gone=1 exit_cleanup_ok=1",
         ])
         l3_rep = harness.parse_layer_log("L3", l3_solo, require_hw=True, run_id="pos_l3", exit_code=0)
@@ -252,6 +276,28 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertTrue(l3_rep.ipc_listening)
         self.assertTrue(l3_rep.ipc_response_ok)
         self.assertEqual(l3_rep.session_mode, "niri-only")
+        outer = harness.parse_layer_log("L3", l3_solo, exit_code=124)
+        self.assertEqual((outer.exit_reason, outer.session_exit_reason), ("outer_timeout", "duration_completed"))
+        self.assertEqual(harness.parse_layer_log("L3", l3_solo, exit_code=124, prereq_passed=False).status, "fail")
+        for extra in ("[session-client] mode=full exit_rc=0",
+                      "[session-ipc] request=outputs phase=end outputs_ok=1 count=0",
+                      "[uml-vk-host] destroy_device_quarantine dev=3 reason=wait_idle_timeout timeout_ms=10 in_flight=0",
+                      "[uml-vk] queue seq=1 wait=0 signal=1 same=0 commands=2 result=-4",
+                      "[uml-vk] wsi img=1 w=8 h=8 acq=1 wl_busy=1 gpu_busy=1 direct=0 readback=1 vr=-4"):
+            with self.subTest(extra=extra):
+                self.assertEqual(harness.parse_layer_log("L3", l3_solo + "\n" + extra).status, "fail")
+        self.assertEqual(harness.parse_layer_log("L3", l3_solo, host_text="unbound").status, "unverified")
+        self.assertEqual(harness.parse_layer_log("L3", l3_solo,
+                         host_text="[host-meta] run_id=pos_l3 window_id=1001").status, "pass")
+        self.assertNotEqual(harness.parse_layer_log("L3", l3_solo.replace("session-meta", "missing")).status, "pass")
+        for old, new in (("group_gone=1", "group_gone=1 client_rc=2"),
+                         ("group_gone=1", "group_gone=1 proc_rc=-11"),
+                         ("count=1", "count=0"), ("request=outputs", "request=unrelated"),
+                         ("screenshot_ok=1", ""), ("reason=duration_completed", "reason=compositor_exited_before_duration")):
+            with self.subTest(old=old, new=new):
+                self.assertNotEqual(harness.parse_layer_log("L3", l3_solo.replace(old, new)).status, "pass")
+        self.assertEqual(harness.parse_layer_log("L3", l3_solo + "\n[session-client] mode=full exit_rc=4").status, "fail")
+        self.assertEqual(harness.parse_layer_log("L3", l3_solo + "\n[session-meta] run_id=pos_l3 mode=full driver=1 qt_gl=0 zink_descriptors=unset").status, "fail")
 
         common_hw = "\n".join([
             "[session-meta] run_id=pos mode=foot-only driver=1 qt_gl=0 zink_descriptors=unset",
@@ -262,11 +308,21 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             "direct_sampled=0 direct=0 readback=20 copies=20 qp_n=20 qp_p50=1100 qp_p95=2000 qp_max=2800 "
             "disp_n=0 disp_p50=0 disp_p95=0 disp_max=0 flat=0 same=2 resizes=1",
             "[session-ipc] request=outputs outputs_ok=1 count=1",
+            "[display-sample] run_id=pos window_id=1001 samples=2 distinct=2 screenshot_ok=1",
             "[session-exit] mode=foot-only rc=0 run_id=pos exit_cleanup_ok=1",
         ])
-        l4_log = common_hw + '\napp_id="orchestella-nested"\n[input-check] keyboard=ok output=ok'
+        l4_log = (common_hw + '\n[session-ipc] request=windows app_id=orchestella-nested ok=1 count=1'
+                  '\n[session-client] mode=foot-only foot_alive=1\n[input-check] keyboard=ok output=ok')
         self.assertEqual(harness.parse_layer_log("L4", l4_log, require_hw=True, run_id="pos").status, "pass")
-        l5_log = l4_log + "\n[l5-check] dual_terminals=1 tiling=1 resize=1 fullscreen=1 overview=1 ime=1 rotate=1 return_term_count=3"
+        for old, new in (("ok=1 count=1\n[session-client]", "ok=1 count=0\n[session-client]"),
+                         ("foot_alive=1", "foot_alive=0"), ("foot_alive=1", "foot_rc=-11 requested_stop=1"),
+                         ("mode=foot-only foot_alive=1", "mode=full exit_rc=0"),
+                         ("foot_alive=1", "foot_rc=0 requested_stop=0")):
+            with self.subTest(new=new):
+                self.assertEqual(harness.parse_layer_log("L4", l4_log.replace(old, new)).status, "fail")
+        self.assertNotEqual(harness.parse_layer_log("L4", l4_log.replace("request=windows", "request=other")).status, "pass")
+        l5_log = l4_log + "\n[l5-check] dual_terminals=1 tiling=1 resize=1 fullscreen=1 overview=1 ime=1 rotate=1 return_term_count=3 duration_s=300"
+        self.assertNotEqual(harness.parse_layer_log("L5", l5_log.replace("duration_s=300", "duration_s=3")).status, "pass")
         self.assertEqual(
             harness.parse_layer_log("L5", l5_log, require_hw=True, run_id="pos", prereq_passed=True).status,
             "pass",
@@ -285,15 +341,19 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             "[session-exit] mode=dms-only rc=0 run_id=pos exit_cleanup_ok=1",
         ])
         dms_sw_bound = f"[dms-meta] run_id=pos window_id=1001\n{QT_SW_LOG}"
-        self.assertEqual(harness.parse_layer_log("L6", l6_log, dms_text=dms_sw_bound, require_hw=True, run_id="pos").status, "pass")
+        dms_checks = {"window_id": "1001", "dms_frames_verified": 2, "dms_input_ok": True,
+                      "dms_alive": True, "dms_bar_present": True, "dms_exit_code": 0}
+        self.assertEqual(harness.parse_layer_log("L6", l6_log, dms_text=dms_sw_bound, require_hw=True, run_id="pos").status, "unverified")
+        self.assertEqual(harness.parse_layer_log("L6", l6_log, dms_text=dms_sw_bound, require_hw=True, run_id="pos",
+                                                interactive_evidence={**dms_checks, "run_id": "pos"}).status, "pass")
         l7_hw = harness.parse_layer_log(
             "L7",
             "[session-meta] run_id=pos_l7 mode=dms-only driver=1 qt_gl=1 zink_descriptors=unset\n"
-            "[uml-vk] device=integrated\n[session-exit] mode=dms-only rc=0 run_id=pos_l7 exit_cleanup_ok=1",
-            dms_text=f"[dms-meta] run_id=pos_l7\n{QT_ZINK_LOG}\n[input-check] keyboard=ok output=ok",
+            + SMITHAY_ZINK_LOG + "\n[session-exit] mode=dms-only rc=0 run_id=pos_l7 exit_cleanup_ok=1",
+            dms_text=f"[dms-meta] run_id=pos_l7 window_id=1001\n{QT_ZINK_LOG}\n[input-check] keyboard=ok output=ok",
             require_hw=True,
             run_id="pos_l7",
-            interactive_evidence={"run_id": "pos_l7", "frames_verified": 4},
+            interactive_evidence={**dms_checks, "run_id": "pos_l7", "frames_verified": 4},
         )
         self.assertEqual(l7_hw.status, "pass")
         self.assertEqual(l7_hw.dms_backend, "gpu_hw")
@@ -302,11 +362,12 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             harness.parse_layer_log(
                 "L7",
                 "[session-meta] run_id=sw_l7 mode=dms-only driver=0 qt_gl=0 zink_descriptors=unset\n"
+                "smithay::backend::winit: Window created window=1001\n"
                 "[session-exit] mode=dms-only rc=0 run_id=sw_l7 exit_cleanup_ok=1",
-                dms_text=f"[dms-meta] run_id=sw_l7\n{QT_SW_LOG}\n[input-check] keyboard=ok output=ok",
+                dms_text=f"[dms-meta] run_id=sw_l7 window_id=1001\n{QT_SW_LOG}\n[input-check] keyboard=ok output=ok",
                 require_hw=True,
                 run_id="sw_l7",
-                interactive_evidence={"run_id": "sw_l7", "frames_verified": 2},
+                interactive_evidence={**dms_checks, "run_id": "sw_l7", "frames_verified": 2},
             ).status,
             "fail",
         )
@@ -314,11 +375,12 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             harness.parse_layer_log(
                 "L7",
                 "[session-meta] run_id=sw_l7 mode=dms-only driver=0 qt_gl=0 zink_descriptors=unset\n"
+                "smithay::backend::winit: Window created window=1001\n"
                 "[session-exit] mode=dms-only rc=0 run_id=sw_l7 exit_cleanup_ok=1",
-                dms_text=f"[dms-meta] run_id=sw_l7\n{QT_SW_LOG}\n[input-check] keyboard=ok output=ok",
+                dms_text=f"[dms-meta] run_id=sw_l7 window_id=1001\n{QT_SW_LOG}\n[input-check] keyboard=ok output=ok",
                 require_hw=False,
                 run_id="sw_l7",
-                interactive_evidence={"run_id": "sw_l7", "frames_verified": 2},
+                interactive_evidence={**dms_checks, "run_id": "sw_l7", "frames_verified": 2},
             ).status,
             "pass",
         )
@@ -567,6 +629,51 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertEqual(replayed.host_binary_sha256, fake_sha)
 
     # --- Perf windowing ---
+    def test_section_selection_rejects_stale_incomplete_and_repeated_matches(self):
+        raw = ("[uml-vk] device=integrated\nprobe renderer=bridge\nprobe clear=ok\n"
+               "probe texture=300\nprobe exit=ok\n")
+        right = "=== r1_START ===\n" + raw + "=== r1_END ===\n"
+        stale = right.replace("r1_", "stale_")
+        bad = right.replace("probe exit=ok", "probe failed=bad")
+        for text in (stale, stale + "=== r1_START ===\n", right + bad, bad + right, right + right,
+                     right.replace("r1_END", "other_END"), right + "=== r1_START ===\n"):
+            with self.subTest(text=text):
+                self.assertEqual(harness.parse_layer_log("L1", text, run_id="r1").status, "fail")
+        for text in (raw, right, stale + right, bad.replace("r1_", "other_") + right):
+            self.assertEqual(harness.parse_layer_log("L1", text, run_id="r1").status, "pass")
+        self.assertEqual(harness.parse_layer_log("L1", right + right).status, "fail")
+        self.assertEqual(harness.parse_layer_log("L1", right.replace("=== r1_END", "r1_RC=124\nr1_RC=0\n=== r1_END"),
+                                                 run_id="r1").exit_code, 124)
+
+    def test_long_probe_retains_final_texture_and_replays_failures(self):
+        raw = "[uml-vk] device=integrated\nprobe renderer=bridge\nprobe clear=ok\n"
+        raw += "".join(f"probe texture={i}\n" for i in range(1, 1001))
+        live = harness.parse_layer_log("L1", raw + "probe exit=ok", run_id="long", min_frames=1000)
+        self.assertLessEqual(len(live.raw_probe_lines), 44)
+        self.assertIn("probe texture=1000", live.raw_probe_lines)
+        saved = harness.asdict(live)
+        replay = harness.parse_layer_log("L1", json.dumps(saved), min_frames=1000)
+        self.assertEqual((replay.status, replay.frames_verified), ("pass", 1000))
+        saved["exit_code_sources"] = {"outer": 124, "session_exit": 0}
+        self.assertEqual(harness.parse_layer_log("L1", json.dumps(saved)).status, "fail")
+
+    def test_replay_retains_l1_submit_receipts_and_scans_wrapper_failures(self):
+        text = ("[uml-vk] device=integrated\nprobe renderer=bridge\nprobe clear=ok\n"
+                "[uml-vk] submit=legacy timeline=0 result=0\nprobe texture=300\nprobe exit=ok")
+        live = harness.parse_layer_log("L1", text, run_id="replay", exit_code=0)
+        report = harness.asdict(live)
+        for legacy in (False, True):
+            if legacy:
+                report["raw_probe_lines"] = [line for line in report["raw_probe_lines"] if "submit=" not in line]
+            archived = json.dumps(report, indent=2)
+            replay = harness.parse_layer_log("L1", archived)
+            self.assertEqual(replay.status, "pass")
+            self.assertEqual(replay.submit_count, 1)
+            self.assertEqual(replay.stages, live.stages)
+            for bad in ("\n[uml-vk] submit=legacy timeline=0 result=-4", "\n[uml-vk] wayland=failed",
+                        "\n[uml-vk-host] fence_timeout count=1", "\n" + archived):
+                self.assertEqual(harness.parse_layer_log("L1", archived + bad).status, "fail")
+
     def test_perf_legacy_cumulative_not_divided_and_direct_unsampled_is_none(self):
         legacy = (
             "[uml-vk] perf frames=10 direct=0 readback=10 copies=10 rpcs=9000 bytes=3000000 "
