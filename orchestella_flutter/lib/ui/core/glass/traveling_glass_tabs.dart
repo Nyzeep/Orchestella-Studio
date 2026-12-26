@@ -159,10 +159,12 @@ class _TravelingGlassTabsState extends State<TravelingGlassTabs> {
             .of(context, emphasized: true)
             .copyWith(
               inherit: false,
+              fontWeight: widget.compact ? FontWeight.w700 : null,
               locale: OpticalThemeData.uiLocale,
               leadingDistribution: TextLeadingDistribution.even,
             );
-    final activeInk = optics.selectedInk;
+    final activeInk =
+        widget.compact ? optics.compactSelectedInk : optics.selectedInk;
     final count = labels.length;
     final index = widget.selectedIndex;
     // A new telemetry sample or filter result doesn't change label geometry.

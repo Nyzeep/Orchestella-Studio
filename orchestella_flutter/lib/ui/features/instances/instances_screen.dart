@@ -418,10 +418,11 @@ class _InstancesScreenState extends State<InstancesScreen> {
                 child: Text(
                   '找到 ${filtered.length} 个实例',
                   key: const ValueKey('instances_result_count'),
-                  style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    fontWeight: FontWeight.w600,
                     color: OpticalSurfaceCard.inkOnCard(
                       context,
-                      OpticalTheme.of(context).textDim,
+                      OpticalTheme.of(context).text,
                     ),
                   ),
                 ),
