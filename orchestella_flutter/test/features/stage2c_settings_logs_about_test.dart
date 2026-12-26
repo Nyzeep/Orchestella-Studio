@@ -225,6 +225,41 @@ void main() {
       },
     );
 
+    testWidgets('removal needs a new explicit automation target', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(540, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final bridge = _DelayedWatchdogBridge();
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+      Future<void> tap(String id) async {
+        final target = workspaceTarget(id);
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      await tap('dock_item_config');
+      await tap('settings_nav_system');
+      await tap('settings_auto_inst_inst-debian');
+      final snapshot = buildSampleSnapshot(version: 2, reduceMotion: true);
+      snapshot.instances = [snapshot.instances.first];
+      bridge.pushHostSnapshot(snapshot);
+      bridge.debian.complete(bridge.watchdogStatuses['inst-debian']!);
+      await tester.pumpAndSettle();
+      expect(find.text('原实例不可用，请重新选择实例。'), findsOneWidget);
+      await tap('settings_switch_instance_boot_auto');
+      expect(bridge.watchdogStatuses['inst-debian']!.bootAutoStart, isFalse);
+      expect(bridge.watchdogStatuses['inst-ubuntu']!.bootAutoStart, isFalse);
+      await tap('settings_auto_inst_inst-ubuntu');
+      await tap('settings_switch_instance_boot_auto');
+      expect(bridge.watchdogStatuses['inst-ubuntu']!.bootAutoStart, isTrue);
+      expect(bridge.appSettings.bootAutoStart, isFalse);
+      expect(bridge.selectInstanceCalls, isEmpty);
+    });
+
     testWidgets('a late watchdog reply cannot switch the edited instance', (
       tester,
     ) async {

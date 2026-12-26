@@ -165,7 +165,16 @@ class WorkstationViewModel extends ChangeNotifier {
         if (item.id == activeId) return item;
       }
     }
-    return snap.instances.first;
+    return snap.instances.firstWhere(
+      (item) => item.status == InstanceStatus.running && item.canOpenTerminal,
+      orElse: () => snap.instances.first,
+    );
+  }
+
+  String? get activeInstanceLabel {
+    final item = activeInstance;
+    if (item == null) return null;
+    return disambiguatedInstanceLabel(item, snapshot!.instances);
   }
 
   final catalog = InstanceCatalog();
@@ -241,8 +250,13 @@ class WorkstationViewModel extends ChangeNotifier {
         !(snapshot?.instances.any((item) => item.id == id) ?? false)) {
       return;
     }
-    final ids = _ids;
-    if (_history != null && ids.firstOrNull == id) return;
+    final available = snapshot!.instances.map((item) => item.id).toSet();
+    final ids = _ids.where(available.contains).toList(growable: false);
+    if (_history != null &&
+        ids.firstOrNull == id &&
+        ids.length == _history!.length) {
+      return;
+    }
     final next = <String>{
       id,
       ...ids,

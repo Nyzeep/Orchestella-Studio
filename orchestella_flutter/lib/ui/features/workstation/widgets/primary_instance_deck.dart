@@ -19,6 +19,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
   const PrimaryInstanceDeck({
     super.key,
     required this.instance,
+    this.instanceLabel,
     required this.isTrulyRunning,
     required this.desktopEntryAllowed,
     required this.hostConnected,
@@ -36,6 +37,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
   });
 
   final InstanceSummary? instance;
+  final String? instanceLabel;
   final Widget? header;
   final bool isTrulyRunning;
   final bool desktopEntryAllowed;
@@ -160,7 +162,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
         final showMark = room >= 228 * scale;
         final type = Theme.of(context).textTheme;
         final title = Text(
-          current.name,
+          instanceLabel ?? current.name,
           key: const ValueKey('primary_instance_name'),
           style: type.titleLarge?.copyWith(
             color: theme.text,
