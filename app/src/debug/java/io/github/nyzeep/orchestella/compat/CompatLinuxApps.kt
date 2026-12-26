@@ -205,7 +205,8 @@ internal enum class LinuxApp(val command: String, val usage: String) {
             "\n\n【Wayland 客户端与绘图路径（严格区分）】\n" +
             "wlclient 独立 Linux 进程 CPU wl_shm 窗口 · wlview 宿主内私有示例 · vkview 独立 Vulkan 绘图" +
             "\n\n支持 echo/printf/cat 与文本筛选安全管道接 md2html/minigzip/lua54 及 framed-v1 工具，也可写进可信 .sh 脚本。" +
-            "\n文件限 /home、/tmp，每步输入和输出各 64 KiB。含随包工具的管道用 > 只新建文件，纯内建 echo 或 printf 用 > 会替换文件。共享应用 UID。" +
+            "\n文件限 /home、/tmp，单次帧每步输入和输出各 64 KiB。含随包工具的管道用 > 只新建文件，纯内建 echo 或 printf 用 > 会替换文件。共享应用 UID。" +
+            "\n" + CompatStreamRequest.formatCapabilities() +
             "\napps --sessions 查询当前独立 Wayland 客户端会话数和代际" +
             "\napps --check [--json] [> 新文件] 分列检查依赖、执行、输出、交互与回收 · apps --manifest 清单 · apps --info <名> · apps --sample 示例 · apps --license 许可"
     }

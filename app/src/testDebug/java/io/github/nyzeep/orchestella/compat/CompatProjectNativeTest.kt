@@ -11,7 +11,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
-/** Optional host test using the same trusted ARM64 outputs as test_compat_files.py. */
+/**
+ * Optional host test using the same trusted ARM64 outputs as test_compat_files.py.
+ * Requires an ARM64 Linux kernel with seccomp enabled (skips honestly on Windows
+ * or x86_64 hosts; the identical OCP1 + command + OCX1 protocol exchange is also
+ * exercised inside the offline ARM64 VM by test_compat_sql_vm.py).
+ */
 class CompatProjectNativeTest {
     @Test(timeout = 30000)
     fun kotlinAndLinuxExchangeLargeProjectsAlongsideOrdinaryCommands() {

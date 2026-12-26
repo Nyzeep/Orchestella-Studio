@@ -85,6 +85,27 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         if (request != null || job?.isActive == true) return toast("请先完成当前操作。")
         val link = store.get(target)
         val actions = mutableListOf<Pair<String, () -> Unit>>()
+        val recovery = store.pending(target)
+        if (recovery != null) {
+            actions.add("核对并另存写回前备份" to {
+                work(target, "正在复核备份") {
+                    if (ProjectRules.digest(target.snapshot(recovery.backup)) != recovery.link.digest) {
+                        throw ProjectProblem("备份内容已变化，已停止另存。请先检查 Linux 副本。")
+                    }
+                    val next: () -> Unit = { pick(target, recovery.backup) }
+                    next
+                }
+            })
+            actions.add("已核对，清除写回提醒" to {
+                confirm("已核对两端和备份？", "只清除提醒，保留全部文件。", "清除提醒") {
+                    work(target, "更新提醒") {
+                        store.acknowledge(target, recovery)
+                        val next: () -> Unit = { show(target) }
+                        next
+                    }
+                }
+            })
+        }
         if (debian && target is TerminalProjectTarget) {
             actions.add("Debian 13 开发与服务器" to { setup.show(target) })
         }
@@ -94,9 +115,17 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         actions.add("从开发模板新建" to { templates(target, debian) })
         actions.add("另存 Linux 项目到手机（单次导出）" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
         if (link != null) actions.add("解除目录关联" to { forget(target, link) })
-        val label = link?.let { "已关联独立副本 ${target.basePath}/${it.name}（非实时挂载）。点比较后选择同步方向。" }
-            ?: "「按需打开」为只读浏览（支持 FUSE 时可临时只读挂载）；「关联目录」创建独立副本并比较同步（单文件 4 MiB、总计 8 MiB、192 项、6 层，仅 ASCII 文件名）。"
-        menu("项目目录", label, actions)
+        val label = link?.let {
+            "手机原件 ${sourceLabel(it.uri)}\nLinux 副本 ${target.basePath}/${it.name}（独立副本，非实时挂载）\n" +
+                "点「比较与同步」预览差异，写回前需再次确认。"
+        } ?: "「按需打开」默认只读，支持 FUSE 时可临时挂载。「关联目录」创建独立副本，" +
+            "单文件最多 4 MiB，总计 8 MiB，最多 192 项、6 层，仅支持符合规则的 ASCII 文件名。"
+        val warning = recovery?.let {
+            "上次写回未确认完成，手机目录可能只更新了部分文件。\n" +
+                "上次原件 ${sourceLabel(it.link.uri)} · 副本 ${target.basePath}/${it.link.name} (${it.expected.take(12)})\n" +
+                "写回前备份 ${target.basePath}/${it.backup} (${it.link.digest.take(12)})\n\n"
+        }.orEmpty()
+        menu("项目目录", warning + label, actions)
     }
 
     private fun menu(title: String, detail: String, actions: List<Pair<String, () -> Unit>>) {
@@ -139,7 +168,15 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 checkTarget(target)
                 store.set(target, ProjectLink(uri, name, digest))
             }
-            val next: () -> Unit = { created(target, name, "已关联手机目录", summary(files) + "。修改后点「比较与同步」。") }
+            val next: () -> Unit = {
+                created(
+                    target,
+                    name,
+                    "已关联手机目录",
+                    "原件位置: ${sourceLabel(uri)}\nLinux 副本: ${target.basePath}/$name（独立快照副本，非读写挂载）\n" +
+                        "写回状态: 已一致 · 摘要 ${digest.take(12)}\n${summary(files)}。修改后点「比较与同步」。",
+                )
+            }
             next
         }
     }
@@ -149,30 +186,43 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             if (store.get(target) != link) throw ProjectProblem("关联已变化，请重新打开。")
             val phone = tree(target, link.uri).snapshot()
             val linux = target.snapshot(link.name)
+            val report = ProjectDiff.compare(
+                sourceLabel = sourceLabel(link.uri),
+                copyPath = "${target.basePath}/${link.name}",
+                baseDigest = link.digest,
+                phone = phone,
+                linux = linux,
+            )
             val a = ProjectRules.digest(phone)
-            val b = ProjectRules.digest(linux)
-            val state = ProjectRules.compare(link.digest, a, b)
-            if (state == ProjectRules.State.SAME && a != link.digest) store.set(target, link.copy(digest = a))
+            if (report.state == ProjectRules.State.SAME && a != link.digest) store.set(target, link.copy(digest = a))
+            val preview = report.formatPreview()
             val next: () -> Unit = {
-                when (state) {
-                    ProjectRules.State.SAME -> message("两端内容一致", summary(linux) + "\n${target.basePath}/${link.name}")
-                    ProjectRules.State.CONFLICT -> confirm("两端都有修改",
-                        "已暂停同步。可把 Linux 版本另存到新目录，原来的手机和 Linux 文件都会保留。",
-                        "另存副本") { pick(target, link.name, unique("copy")) }
-                    ProjectRules.State.PHONE -> confirm("手机目录有更新",
-                        "在 Linux 新建一份副本并切换关联。原项目 ${link.name} 将保留。", "获取新版本") {
-                        pull(target, link, a)
-                    }
+                when (report.state) {
+                    ProjectRules.State.SAME -> message("两端内容一致", preview)
+                    ProjectRules.State.CONFLICT -> confirm(
+                        "两端都有修改",
+                        "$preview\n\n两份内容均未覆盖。可保留两份（将 Linux 版本另存为新目录）或取消。",
+                        "保留两份（另存副本）",
+                    ) { pick(target, link.name, unique("copy")) }
+                    ProjectRules.State.PHONE -> confirm(
+                        "手机目录有更新",
+                        "$preview\n\n将在 Linux 新建独立副本并切换关联，原副本 ${link.name} 保持不变。",
+                        "获取新版本",
+                    ) { pull(target, link, a) }
                     ProjectRules.State.LINUX -> {
-                        val changed = try { ProjectRules.changes(phone, linux) } catch (_: ProjectProblem) { null }
-                        if (changed == null) {
-                            confirm("项目结构有变化", "不会自动删除或重命名手机文件。请另存到新目录。", "另存副本") {
-                                pick(target, link.name, unique("copy"))
-                            }
+                        if (report.hasStructuralChange) {
+                            confirm(
+                                "项目结构有变化",
+                                "$preview\n\n不会自动删除或重命名手机原件。请保留两份（另存到新目录）或取消。",
+                                "保留两份（另存副本）",
+                            ) { pick(target, link.name, unique("copy")) }
                         } else {
-                            val list = changed.take(6).joinToString("\n")
-                            confirm("写回手机目录？", "${changed.size} 项更新。先在 Linux 备份原目录，再逐项写入。中断时部分文件可能已更新。\n\n$list",
-                                "备份并写回", true) { push(target, link, phone, linux) }
+                            confirm(
+                                "写回前差异预览",
+                                "$preview\n\n确认后将先在 Linux 备份手机原件，再逐项写入手机原目录；取消则不修改任何文件。中断时部分文件可能已更新。",
+                                "备份并写回",
+                                true,
+                            ) { push(target, link, phone, linux) }
                         }
                     }
                 }
@@ -199,21 +249,27 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         work(target, "正在备份并写回") {
             if (!store.writable(link.uri)) throw ProjectProblem("手机目录只读。请另存或重新关联并授权。")
             val digest = ProjectRules.digest(files)
-            if (store.get(target) != link || ProjectRules.digest(target.snapshot(link.name)) != digest)
-                throw ProjectProblem("Linux 项目已更改，请重新比较。")
+            if (store.pending(target) != null) throw ProjectProblem("请返回「项目目录」核对上次写回的备份。")
             val backup = unique("backup")
             val path = "${target.basePath}/$backup"
-            checkTarget(target)
-            target.publish(backup, old)
-            if (ProjectRules.digest(target.snapshot(backup)) != link.digest) throw ProjectProblem("备份校验失败，未写回。")
             try {
-                checkTarget(target)
-                tree(target, link.uri).update(link.digest, files)
-                store.set(target, link.copy(digest = digest))
-            } catch (_: Exception) {
-                throw ProjectProblem("写回未完成，请核对手机目录。原内容已备份到 $path。")
+                store.writeBack(target, link, backup, old, files, tree(target, link.uri))
+            } catch (e: Exception) {
+                if (store.pending(target)?.backup != backup) throw e
+                throw ProjectProblem(
+                    "写回未完成，请核对两端目录。\n" +
+                        "原件位置: ${sourceLabel(link.uri)}\n" +
+                        "Linux 副本: ${target.basePath}/${link.name}（完整保留，可重新另存）\n" +
+                        "手机原内容备份: $path（摘要 ${link.digest.take(12)}，可用于恢复）",
+                )
             }
-            val next: () -> Unit = { message("已写回并校验", "手机目录与本次 Linux 快照一致。\n原内容备份在 $path。") }
+            val next: () -> Unit = {
+                message(
+                    "已写回并校验",
+                    "原件位置: ${sourceLabel(link.uri)}\nLinux 副本: ${target.basePath}/${link.name}\n" +
+                        "写回状态: 已写回并复核一致（摘要 ${digest.take(12)}）\n原内容备份在 $path。",
+                )
+            }
             next
         }
     }
@@ -277,8 +333,16 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         work(target, "正在另存项目") {
             if (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) throw PhoneDocuments.AccessDenied()
             val files = target.snapshot(name)
+            val digest = ProjectRules.digest(files)
             tree(target, uri).export(destination, files)
-            val done: () -> Unit = { message("项目已另存", "已创建 $destination 并核对文件内容。\n" + summary(files)) }
+            val done: () -> Unit = {
+                message(
+                    "项目已另存",
+                    "原 Linux 副本: ${target.basePath}/$name（仍保留）\n" +
+                        "目标位置: ${sourceLabel(uri)}/$destination\n" +
+                        "状态: 已写入新目录并复核摘要 ${digest.take(12)}\n${summary(files)}",
+                )
+            }
             done
         }
     }
@@ -310,6 +374,12 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     }
 
     private fun unique(prefix: String) = prefix + "-" + UUID.randomUUID().toString().take(6)
+    private fun sourceLabel(uri: Uri): String {
+        val id = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment.orEmpty()
+        val clipped = if (id.length > 64) "…" + id.takeLast(63) else id
+        return if (clipped.isBlank()) "已授权手机目录" else "SAF:$clipped"
+    }
     private fun summary(files: ProjectFiles) =
         "${files.values.count { it != null }} 个文件 · ${files.values.sumOf { it?.size ?: 0 }} 字节"
 
@@ -329,7 +399,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         val progress = OeDialogSpec(title, "请保持当前会话。停止等待不会撤销已完成的写入。",
             positive = OeDialogAction("停止等待") {
                 job?.cancel()
-                message("已停止等待", "请核对两端目录后再试。")
+                message("已停止等待", "请重新进入「项目目录」核对两端。未确认完成的写回会显示备份位置和摘要。")
             }, cancelable = false, modal = true)
         host.show(progress)
         job = activity.lifecycleScope.launch {
@@ -360,7 +430,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 val failed: () -> Unit = { message("项目操作未完成", detail) }
                 failed
             }
-            activity.lifecycle.withResumed { next() }
+            activity.lifecycle.withResumed {
+                job = null
+                next()
+            }
         }
     }
 

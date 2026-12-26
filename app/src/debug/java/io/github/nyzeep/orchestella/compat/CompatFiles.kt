@@ -34,11 +34,11 @@ internal object CompatFiles {
         val hint = when {
             path.endsWith(".json") || path.endsWith(".json.gz") -> "可输入 json < $path 校验并排版。"
             path.endsWith(".md", ignoreCase = true) ->
-                "可输入 md2html --github < $path > out.html 渲染为 HTML。请使用新的输出文件名。"
+                "可输入 md2html --github < $path > out.html 渲染为 HTML（>64 KiB 可用 apps --stream md2html --github < $path > out.html）。请使用新的输出文件名。"
             path.endsWith(".csv", ignoreCase = true) ->
                 "首行为表头的 UTF-8 文件可输入 csvsql 'select * from data limit 5' < $path 查看前 5 行。"
             path.endsWith(".b64") -> "可输入 base64 -d < $path > out.bin 解码。请使用新的输出文件名。"
-            path.endsWith(".gz") -> "可输入 gunzip < $path > out.bin。请使用新的输出文件名。"
+            path.endsWith(".gz") -> "可输入 gunzip < $path > out.bin（>64 KiB 可用 apps --stream minigzip -d < $path > out.bin）。请使用新的输出文件名。"
             path.endsWith(".sql") -> "可输入 edit $path 查看。仅运行可信脚本。"
             path == VulkanSeries.PATH -> "如果文件中有 2 至 2,048 个用空格或换行分隔的数，可输入 vkview 绘图。"
             path.endsWith(".lua") || path.endsWith(".sh") -> "可用 edit $path 查看。仅运行可信脚本。"
