@@ -710,16 +710,30 @@ emit_recovery_summary() {
 evaluate_abrupt_exit_recovery() {
     abrupt_exit_verified=0
     inferred_failure_reason=NONE
-    if [ "$last_failure" != NONE ]; then
-        return 1
-    fi
-    if [ "$phase_class" != download ]; then
-        return 1
-    fi
+    [ "$last_failure" = NONE ] && [ "$phase_class" = download ] || return 1
     case "$current_stage" in
         PREFLIGHT | KEYRING | SYNC | PLAN | DOWNLOAD | VERIFY | BACKUP) ;;
         *) return 1 ;;
     esac
+    verify_retry_inputs abrupt || return 2
+    abrupt_exit_verified=1
+    inferred_failure_reason=ABRUPT_PROCESS_EXIT
+    last_retry_safe=1
+    last_recovery=RETRY_DOWNLOAD
+    last_remaining='abrupt pre-install exit verified unmodified; clean owned partials and resume download safely'
+    return 0
+}
+
+# Trapped failures clear the PID marker, unlike a SIGKILL. A surviving marker
+# must still identify this transaction and a dead runner before any mutation.
+verify_retry_inputs() {
+    if [ "$phase_class" != download ] || [ -L "$probe_dir/transaction" ]; then
+        last_failure=STATE_CONTRADICTION
+        last_retry_safe=0
+        last_recovery=INSPECT_STATE
+        last_remaining='invalid recovery phase or transaction directory'
+        return 2
+    fi
     if [ "$install_started" != 0 ] || [ "$install_ever_started" != 0 ] || [ "$install_completed" != 0 ] || [ "$state_db_lock_present" != 0 ]; then
         last_failure=STATE_CONTRADICTION
         last_retry_safe=0
@@ -734,7 +748,8 @@ evaluate_abrupt_exit_recovery() {
         last_remaining='db.lck present after abrupt exit; never remove db.lck blindly'
         return 2
     fi
-    if ! runner_marker_valid; then
+    if { [ "$1" = abrupt ] || [ -e "$probe_dir/transaction/active.pid" ] ||
+         [ -L "$probe_dir/transaction/active.pid" ]; } && ! runner_marker_valid; then
         last_failure=STATE_CONTRADICTION
         last_retry_safe=0
         last_recovery=INSPECT_STATE
@@ -801,11 +816,17 @@ evaluate_abrupt_exit_recovery() {
             return 2
         fi
     fi
+    # An interrupted initial sync has no plan to reuse. Execution must replan.
+    if [ "$current_stage" = FAILED ] && [ "$plan_sha256" = none ] &&
+       [ "$sync_db_sha256" = none ] && [ "$payloads_sha256" = none ]; then
+        return 0
+    fi
     case "$current_stage" in
-        DOWNLOAD | VERIFY | BACKUP)
+        DOWNLOAD | VERIFY | BACKUP | FAILED)
             if [ ! -f "$probe_dir/plan" ] || [ -L "$probe_dir/plan" ] || [ ! -s "$probe_dir/plan" ] || \
                [ ! -f "$probe_dir/payloads" ] || [ -L "$probe_dir/payloads" ] || [ ! -s "$probe_dir/payloads" ] || \
-               [ "$(digest "$probe_dir/payloads")" != "$payloads_sha256" ] || ! sync_files_match || \
+               [ "$(digest "$probe_dir/payloads")" != "$payloads_sha256" ] || \
+               { [ "$last_failure" != REPOSITORY_DRIFT ] && ! sync_files_match; } || \
                [ "$(digest "$probe_dir/plan")" != "$plan_sha256" ]; then
                 last_failure=STATE_CONTRADICTION
                 last_retry_safe=0
@@ -815,11 +836,6 @@ evaluate_abrupt_exit_recovery() {
             fi
             ;;
     esac
-    abrupt_exit_verified=1
-    inferred_failure_reason=ABRUPT_PROCESS_EXIT
-    last_retry_safe=1
-    last_recovery=RETRY_DOWNLOAD
-    last_remaining='abrupt pre-install exit verified unmodified; clean owned partials and resume download safely'
     return 0
 }
 
@@ -1196,6 +1212,7 @@ run_pacman() {
 
 verify_downloads() {
     write_state VERIFY download NONE
+    printf 'UPGRADE_STATE_STAGE=VERIFY\n'
     partials=$(find "$cache" -maxdepth 2 -type f -name '*.part' 2>/dev/null || :)
     if [ -n "$partials" ]; then
         fail_with TRUNCATED_DOWNLOAD 'incomplete .part download files remain in cache'
@@ -1219,6 +1236,7 @@ verify_downloads() {
             fail_with BAD_SIGNATURE "signature verification failed for $filename"
         fi
         count=$((count + 1))
+        if [ "$resume_mode" = 1 ]; then printf 'VERIFIED_PACKAGES=%s\n' "$count"; fi
     done < "$probe_dir/payloads"
     test "$count" -gt 0 || fail_with TRUNCATED_DOWNLOAD 'no verified packages'
     verified_packages=$count
@@ -1842,6 +1860,11 @@ recover_upgrade() {
         hint=$(recovery_hint_for "$last_failure")
         last_recovery=${hint%%|*}
         last_remaining=${hint#*|}
+        if [ "$last_retry_safe" = 1 ] && ! verify_retry_inputs trapped; then
+            emit_recovery_summary
+            printf 'READ_ONLY=1\nSAFE_RETRY_EXECUTED=0\nRETRY_RESUMED=0\n'
+            return 1
+        fi
     fi
     emit_recovery_summary
     if [ "$action" = plan ]; then

@@ -20,7 +20,7 @@ from pathlib import Path
 import run_w0207_arch_validation as validation
 
 
-PINNED_BEFORE = "36c299c7040c54be4f002dfa3e88e6c82e60a8bf48968b80e94c0f80e5cf81dc"
+PINNED_BEFORE = hashlib.sha256(b"base=1\n").hexdigest()
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX guest shell tests run under WSL or Linux")
@@ -95,6 +95,9 @@ operation_id='{self.op_id}'
 mode=https
 cache_digest=none
 pinned_before_manifest='{before_pin}'
+current_installed_manifest_sha256() {{ echo '{PINNED_BEFORE}'; }}
+sync_db_sha256='{self.sync_db_sha}'
+plan_sha256='{self.plan_sha}'
 """
         return subprocess.run(
             [interpreter, "-c", self.functions + "\n" + preamble + "\n" + body],
@@ -706,6 +709,7 @@ recover_upgrade execute
                     self.probe_dir / "after",
                     self.probe_dir / "persist",
                     self.persist,
+                    self.probe_dir / "payloads",
                 ):
                     if stale_file.exists():
                         stale_file.unlink()
@@ -1422,6 +1426,30 @@ reconcile_download_cache_reuse "$probe_dir/pre" "$probe_dir/existed" "$probe_dir
         self.assertTrue(breakdown["overlaps"]["replaced_subset_of_added"])
         with self.assertRaisesRegex(ValueError, "Unconfirmed transfers"):
             validation.verify_positive_cache_reuse(fields | {"VERIFIED_PACKAGES": "5"})
+
+    def test_explicit_interrupt_rechecks_live_state_before_any_mutation(self):
+        marker = self.tx_dir / "active.pid"
+        partial = self.cache / (self.verified_pkg.name + ".part")
+        partial.write_bytes(b"incomplete")
+        for reason in ("PROCESS_KILLED", "DOWNLOAD_INTERRUPTED", "USER_CANCELLED"):
+            self.assertEqual(self.sh(f"write_active_pid_marker; write_state FAILED download {reason}").returncode, 0)
+            for setup, refusal in (
+                ("runner_process_still_alive() { return 0; }", "UPGRADE_PROCESS_ACTIVE"),
+                ("current_installed_manifest_sha256() { echo none; }", "SYSTEM_MODIFIED_UNEXPECTEDLY"),
+                ("printf invalid > \"$probe_dir/plan\"", "STATE_CONTRADICTION"),
+            ):
+                for action in ("plan", "cleanup", "execute"):
+                    with self.subTest(reason=reason, action=action, refusal=refusal):
+                        state = (self.probe_dir / "upgrade-state.env").read_bytes()
+                        runner = marker.read_bytes()
+                        result = self.sh(setup + "\nrecover_upgrade " + action)
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn("READ_ONLY=1", result.stdout)
+                        self.assertIn("FAILURE_REASON=" + refusal, result.stdout)
+                        self.assertEqual(marker.read_bytes(), runner)
+                        self.assertEqual((self.probe_dir / "upgrade-state.env").read_bytes(), state)
+                        self.assertEqual(partial.read_bytes(), b"incomplete")
+                (self.probe_dir / "plan").write_bytes(b"base=2\n")
 
     def test_26_state_updated_at_and_readonly_reject_preserves_lock_pid_and_state(self):
         before = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
