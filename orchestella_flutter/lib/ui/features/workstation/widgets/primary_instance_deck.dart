@@ -161,8 +161,16 @@ class PrimaryInstanceDeck extends StatelessWidget {
         final narrow = room < 274 * scale && !compactHeader;
         final showMark = room >= 228 * scale;
         final type = Theme.of(context).textTheme;
+        // Move only a unique host qualifier. A colliding host may require an
+        // engine or short ID in the title to keep the command target clear.
+        final host = current.hostname.trim();
+        final splitHost =
+            compact &&
+            !compactHeader &&
+            host.isNotEmpty &&
+            instanceLabel == '${current.name} · $host';
         final title = Text(
-          instanceLabel ?? current.name,
+          splitHost ? current.name : instanceLabel ?? current.name,
           key: const ValueKey('primary_instance_name'),
           style: type.titleLarge?.copyWith(
             color: theme.text,
@@ -172,9 +180,11 @@ class PrimaryInstanceDeck extends StatelessWidget {
           ),
         );
         final detail = Text(
-          hostConnected
-              ? current.engineLabel
-              : '${current.engineLabel} · 等待主机连接',
+          [
+            if (splitHost) host,
+            current.engineLabel,
+            if (!hostConnected) '等待主机连接',
+          ].join(' · '),
           key: const ValueKey('primary_engine'),
           semanticsLabel:
               '${current.hostname}，${current.engineLabel}，$desktopStatus，'

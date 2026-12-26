@@ -3,6 +3,7 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../core/glass/prism_controls.dart';
+import '../../../core/surfaces/equal_height_row.dart';
 import '../../../core/surfaces/optical_dial.dart';
 import '../../../core/surfaces/optical_surface_card.dart';
 import '../../../core/theme/optical_tokens.dart';
@@ -20,6 +21,7 @@ class TelemetryMeterStrip extends StatelessWidget {
     this.showStorageDistribution = true,
     this.storageOnly = false,
     this.showStorageDial = true,
+    this.besideSession = false,
   });
 
   final TelemetrySnapshot telemetry;
@@ -29,6 +31,10 @@ class TelemetryMeterStrip extends StatelessWidget {
   final bool showStorageDistribution;
   final bool storageOnly;
   final bool showStorageDial;
+  final bool besideSession;
+
+  static double minimumRowWidth(BuildContext context) =>
+      280 * MediaQuery.textScalerOf(context).scale(12) / 12;
 
   @override
   Widget build(BuildContext context) {
@@ -45,8 +51,7 @@ class TelemetryMeterStrip extends StatelessWidget {
     final storage = resourceUsage(t, memory: false);
     // Dart DateTime covers 100 million days on either side of the epoch.
     final maxEpoch = const Duration(days: 100000000).inMilliseconds;
-    final timestamp =
-        t.sampledAtEpochMs > 0 && t.sampledAtEpochMs <= maxEpoch
+    final timestamp = t.sampledAtEpochMs > 0 && t.sampledAtEpochMs <= maxEpoch
         ? DateTime.fromMillisecondsSinceEpoch(t.sampledAtEpochMs)
         : null;
     final time = timestamp == null
@@ -100,10 +105,28 @@ class TelemetryMeterStrip extends StatelessWidget {
       if (!storageOnly) ...stats.take(2),
       if (showStorageDial) stats.last,
     ];
+    final key = ValueKey(
+      storageOnly ? 'workstation_storage_section' : 'telemetry_meter_strip',
+    );
+    final gauges = LayoutBuilder(
+      builder: (context, box) {
+        if (box.maxWidth < minimumRowWidth(context)) {
+          return Column(spacing: 12, children: visible);
+        }
+        return EqualHeightRow(spacing: 12, children: visible);
+      },
+    );
+    if (besideSession && selection == null) {
+      return Semantics(
+        key: key,
+        container: true,
+        explicitChildNodes: true,
+        label: '系统遥测',
+        child: gauges,
+      );
+    }
     return Column(
-      key: ValueKey(
-        storageOnly ? 'workstation_storage_section' : 'telemetry_meter_strip',
-      ),
+      key: key,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 8,
       children: [
@@ -162,19 +185,7 @@ class TelemetryMeterStrip extends StatelessWidget {
             gauge: stats[selection!.index],
           )
         else
-          LayoutBuilder(
-            builder: (context, box) {
-              final narrow =
-                  box.maxWidth <
-                  280 * MediaQuery.textScalerOf(context).scale(12) / 12;
-              if (narrow) return Column(spacing: 12, children: visible);
-              return Row(
-                spacing: 12,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [for (final item in visible) Expanded(child: item)],
-              );
-            },
-          ),
+          gauges,
         if (showStorageDistribution &&
             selection == ResourceKind.storage &&
             storage != null)
@@ -237,18 +248,14 @@ class _Gauge extends StatelessWidget {
         fontWeight: FontWeight.w700,
       ),
     );
+    final diameter = 66.0 * scale.clamp(1, 1.45);
+    final coreGrid = cores != null && cores! > 0
+        ? UnitLightGrid.cores(count: cores!, assigned: assigned, compact: true)
+        : null;
     final dial = SizedBox.square(
-      dimension: 66 * scale.clamp(1, 1.45),
+      dimension: diameter,
       child: cores != null
-          ? Center(
-              child: cores! > 0
-                  ? UnitLightGrid.cores(
-                      count: cores!,
-                      assigned: assigned,
-                      compact: true,
-                    )
-                  : number,
-            )
+          ? Center(child: coreGrid ?? number)
           : OpticalDial(
               fraction: fraction,
               color: color,
@@ -298,6 +305,7 @@ class _Gauge extends StatelessWidget {
                 );
               }
               return Column(
+                mainAxisAlignment: MainAxisAlignment.center,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   if (box.maxWidth < 24 + 56 * scale)
@@ -316,13 +324,24 @@ class _Gauge extends StatelessWidget {
                         ),
                       ],
                     ),
-                  Center(child: dial),
+                  const SizedBox(height: 4),
                   if (pending)
-                    Text(
-                      detail,
-                      textAlign: TextAlign.center,
-                      style: type.bodySmall,
-                    ),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(minHeight: diameter),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          coreGrid ?? number,
+                          Text(
+                            detail,
+                            textAlign: TextAlign.center,
+                            style: type.bodySmall,
+                          ),
+                        ],
+                      ),
+                    )
+                  else
+                    Center(child: dial),
                 ],
               );
             },

@@ -393,6 +393,10 @@ class OrchestellaGlassHost extends StatelessWidget {
       (_GlassPolicy.of(context)?.capturing ?? false) &&
       !OrchestellaGlassGroup.isNested(context);
 
+  static bool samplesBackdrop(OpticalGlassResolution resolution) =>
+      resolution.effectiveTier != OpticalGlassTier.solid &&
+      resolution.fallbackReason != 'frame_budget_exceeded';
+
   static OpticalGlassResolution resolve(
     BuildContext context,
     OpticalGlassTier? override,
@@ -491,12 +495,14 @@ class OpticalGlassPane extends StatelessWidget {
     required this.child,
     this.borderRadius = const BorderRadius.all(Radius.circular(24)),
     this.padding = EdgeInsets.zero,
+    this.pill = false,
     this.tierOverride,
     this.onResolvedTier,
   });
   final Widget child;
   final BorderRadius borderRadius;
   final EdgeInsetsGeometry padding;
+  final bool pill;
   final OpticalGlassTier? tierOverride;
   final ValueChanged<OpticalGlassResolution>? onResolvedTier;
 
@@ -510,8 +516,7 @@ class OpticalGlassPane extends StatelessWidget {
       padding: padding,
       child: OrchestellaGlassGroup(isInsideGlass: true, child: child),
     );
-    if (tier == OpticalGlassTier.solid ||
-        resolution.fallbackReason == 'frame_budget_exceeded') {
+    if (!OrchestellaGlassHost.samplesBackdrop(resolution)) {
       return DecoratedBox(
         key: ValueKey(
           tier == OpticalGlassTier.solid ? 'optical_solid' : 'optical_satin',
@@ -532,6 +537,9 @@ class OpticalGlassPane extends StatelessWidget {
         borderRadius: borderRadius,
         style: frost
             ? frostedStyle(theme)
+            : pill
+            ? prism.LiquidGlassStyle.pill(prism.Theme.of(context).colorScheme)
+                  .copyWith(blur: 6)
             : prism.LiquidGlassStyle.regular(
                 prism.Theme.of(context).colorScheme,
               ),

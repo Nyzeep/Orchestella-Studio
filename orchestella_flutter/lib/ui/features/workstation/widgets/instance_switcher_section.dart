@@ -22,6 +22,7 @@ class InstanceSwitcherSection extends StatefulWidget {
     required this.onCreateInstance,
     this.onClearRecent,
     this.hasOtherInstances = false,
+    this.inline = false,
     this.allInstances,
   });
 
@@ -31,6 +32,7 @@ class InstanceSwitcherSection extends StatefulWidget {
   final VoidCallback onCreateInstance;
   final Future<UndoRecentHistory?> Function()? onClearRecent;
   final bool hasOtherInstances;
+  final bool inline;
   final List<InstanceSummary>? allInstances;
 
   @override
@@ -159,8 +161,15 @@ class _InstanceSwitcherSectionState extends State<InstanceSwitcherSection>
       widget.allInstances ?? widget.instances,
     ),
     grouped: widget.instances.length > _preview,
+    inline: _inline,
     onSelect: () => widget.onSelectInstance(item.id),
   );
+
+  bool get _inline =>
+      widget.inline &&
+      widget.instances.isNotEmpty &&
+      widget.instances.length <= _preview &&
+      _notice == null;
 
   Widget _rows(Iterable<InstanceSummary> entries) {
     final items = entries.toList(growable: false);
@@ -271,6 +280,20 @@ class _InstanceSwitcherSectionState extends State<InstanceSwitcherSection>
             ),
           );
 
+    if (_inline) {
+      return OpticalSurfaceCard(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Row(
+          spacing: 12,
+          children: [
+            title,
+            for (final item in instances) Expanded(child: _tile(item)),
+            ?clear,
+            all,
+          ],
+        ),
+      );
+    }
     return OpticalSurfaceCard(
       padding: instances.isEmpty
           ? const EdgeInsets.symmetric(horizontal: 16, vertical: 12)
@@ -464,6 +487,7 @@ class _InstanceTile extends StatefulWidget {
     required this.displayName,
     required this.onSelect,
     required this.grouped,
+    required this.inline,
   });
 
   final InstanceSummary instance;
@@ -471,6 +495,7 @@ class _InstanceTile extends StatefulWidget {
   final VoidCallback onSelect;
 
   final bool grouped;
+  final bool inline;
 
   @override
   State<_InstanceTile> createState() => _InstanceTileState();
@@ -559,17 +584,18 @@ class _InstanceTileState extends State<_InstanceTile> {
             duration: OpticalTheme.motionOff(context)
                 ? Duration.zero
                 : const Duration(milliseconds: 140),
-            child: Padding(
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 48),
               padding: EdgeInsets.symmetric(
-                vertical: 8,
+                vertical: widget.inline ? 4 : 8,
                 horizontal: widget.grouped ? 4 : 0,
               ),
               child: Row(
-                spacing: 12,
+                spacing: widget.inline ? 8 : 12,
                 children: [
                   icon,
                   Expanded(child: info),
-                  arrow,
+                  if (!widget.inline) arrow,
                 ],
               ),
             ),

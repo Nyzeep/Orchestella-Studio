@@ -183,59 +183,50 @@ class _DistrosScreenState extends State<DistrosScreen> {
                         !_loading &&
                         (_entries.isEmpty ||
                             _entries.any((entry) => !entry.creatable));
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: 8,
-                      children: [
-                        Semantics(
-                          button: true,
-                          enabled: canFilter,
-                          selected: _filter == _DistroFilter.cachedImage,
-                          label: _filter == _DistroFilter.cachedImage
-                              ? '显示全部镜像'
-                              : '筛选已缓存镜像',
-                          value: description,
-                          child: InkWell(
-                            key: const ValueKey('catalog_cache_dial'),
-                            borderRadius: BorderRadius.circular(12),
-                            onTap: !canFilter
-                                ? null
-                                : () => setState(() {
-                                    _filter =
-                                        _filter == _DistroFilter.cachedImage
-                                        ? _DistroFilter.all
-                                        : _DistroFilter.cachedImage;
-                                  }),
-                            child: ExcludeSemantics(
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 10,
-                                ),
-                                child: CapacityRow(
-                                  asset: OrchestellaIconAssets.icSymHardDisk,
-                                  label: '本地镜像',
-                                  value: canFilter
-                                      ? '$cachedCount / $total'
-                                      : '—',
-                                  detail: _loading
-                                      ? description
-                                      : canFilter
-                                      ? '已缓存 / 官方镜像'
-                                      : '暂无官方镜像',
-                                  hero: true,
-                                  units: canFilter
-                                      ? UnitLightGrid.images(
-                                          count: total,
-                                          cached: cachedCount,
-                                        )
-                                      : null,
-                                ),
-                              ),
+                    final summary = Semantics(
+                      button: true,
+                      enabled: canFilter,
+                      selected: _filter == _DistroFilter.cachedImage,
+                      label: _filter == _DistroFilter.cachedImage
+                          ? '显示全部镜像'
+                          : '筛选已缓存镜像',
+                      value: description,
+                      child: InkWell(
+                        key: const ValueKey('catalog_cache_dial'),
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: !canFilter
+                            ? null
+                            : () => setState(() {
+                                _filter = _filter == _DistroFilter.cachedImage
+                                    ? _DistroFilter.all
+                                    : _DistroFilter.cachedImage;
+                              }),
+                        child: ExcludeSemantics(
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 10),
+                            child: CapacityRow(
+                              asset: OrchestellaIconAssets.icSymHardDisk,
+                              label: '本地镜像',
+                              value: canFilter ? '$cachedCount / $total' : '—',
+                              detail: _loading
+                                  ? description
+                                  : canFilter
+                                  ? '已缓存 / 官方镜像'
+                                  : '暂无官方镜像',
+                              hero: true,
+                              units: canFilter
+                                  ? UnitLightGrid.images(
+                                      count: total,
+                                      cached: cachedCount,
+                                    )
+                                  : null,
                             ),
                           ),
                         ),
-                        if (canCreate)
-                          prism.FilledButton.icon(
+                      ),
+                    );
+                    final create = canCreate
+                        ? prism.FilledButton.icon(
                             key: const ValueKey('distros_open_wizard_btn'),
                             onPressed: () => widget.viewModel.openWizard(),
                             style: SessionCommands.style(theme),
@@ -245,17 +236,43 @@ class _DistrosScreenState extends State<DistrosScreen> {
                               color: theme.signalInk,
                             ),
                             label: const Text('选择发行版'),
-                          ),
-                        if (recheck)
-                          OutlinedButton(
-                            style: OutlinedButton.styleFrom(
-                              minimumSize: const Size(48, 48),
-                              shape: SessionCommands.shape(theme),
-                            ),
-                            onPressed: _loadCatalog,
-                            child: const Text('重新检查'),
-                          ),
-                      ],
+                          )
+                        : null;
+                    return LayoutBuilder(
+                      builder: (context, box) {
+                        if (widget.compact &&
+                            !recheck &&
+                            create != null &&
+                            box.maxWidth >=
+                                600 *
+                                    MediaQuery.textScalerOf(context).scale(14) /
+                                    14) {
+                          return Row(
+                            spacing: 16,
+                            children: [
+                              Expanded(child: summary),
+                              create,
+                            ],
+                          );
+                        }
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          spacing: 8,
+                          children: [
+                            summary,
+                            ?create,
+                            if (recheck)
+                              OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: const Size(48, 48),
+                                  shape: SessionCommands.shape(theme),
+                                ),
+                                onPressed: _loadCatalog,
+                                child: const Text('重新检查'),
+                              ),
+                          ],
+                        );
+                      },
                     );
                   },
                 ),
@@ -269,6 +286,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 CatalogSearch(
+                  compact: widget.compact,
                   fieldKey: const ValueKey('distros_search_field'),
                   controller: _searchCtrl,
                   hint: '搜索发行版名称或版本',

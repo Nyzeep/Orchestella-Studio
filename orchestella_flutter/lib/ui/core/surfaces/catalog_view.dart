@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../glass/traveling_glass_tabs.dart';
 import '../theme/optical_tokens.dart';
+import 'equal_height_row.dart';
 
 /// Lazy rows let long names, error explanations and scaled text set card height.
 class CatalogView extends StatelessWidget {
@@ -93,16 +94,13 @@ class CatalogView extends StatelessWidget {
                     padding: const EdgeInsets.only(bottom: 12),
                     child: columns == 1
                         ? itemBuilder(context, first)
-                        : Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            spacing: 20,
+                        : EqualHeightRow(
                             children: [
-                              Expanded(child: itemBuilder(context, first)),
-                              Expanded(
-                                child: first + 1 < itemCount
-                                    ? itemBuilder(context, first + 1)
-                                    : const SizedBox.shrink(),
-                              ),
+                              itemBuilder(context, first),
+                              if (first + 1 < itemCount)
+                                itemBuilder(context, first + 1)
+                              else
+                                const SizedBox.shrink(),
                             ],
                           ),
                   );
@@ -116,6 +114,47 @@ class CatalogView extends StatelessWidget {
   }
 }
 
+/// Keep one search field mounted when rotation changes the filter layout.
+/// Reserve 320 dp for search and 360 dp for the longest set of filter tabs.
+class CatalogToolbar extends StatelessWidget {
+  const CatalogToolbar({
+    super.key,
+    required this.search,
+    required this.filters,
+    required this.inline,
+  });
+
+  final Widget search;
+  final Widget? filters;
+  final bool inline;
+
+  static bool fits(BuildContext context, double width) =>
+      width >= 688 * MediaQuery.textScalerOf(context).scale(14) / 14;
+
+  @override
+  Widget build(BuildContext context) => Flex(
+    direction: inline ? Axis.horizontal : Axis.vertical,
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: inline
+        ? CrossAxisAlignment.center
+        : CrossAxisAlignment.stretch,
+    spacing: 8,
+    children: [
+      Flexible(
+        flex: 8,
+        fit: inline ? FlexFit.tight : FlexFit.loose,
+        child: search,
+      ),
+      if (filters case final controls?)
+        Flexible(
+          flex: 9,
+          fit: inline ? FlexFit.tight : FlexFit.loose,
+          child: controls,
+        ),
+    ],
+  );
+}
+
 class CatalogSearch extends StatelessWidget {
   const CatalogSearch({
     super.key,
@@ -123,6 +162,7 @@ class CatalogSearch extends StatelessWidget {
     this.clearKey,
     this.trailing,
     this.focusNode,
+    this.compact = false,
     required this.controller,
     required this.hint,
     required this.onQueryChanged,
@@ -133,6 +173,7 @@ class CatalogSearch extends StatelessWidget {
   final Key? clearKey;
   final Widget? trailing;
   final FocusNode? focusNode;
+  final bool compact;
   final TextEditingController controller;
   final String hint;
   final ValueChanged<String> onQueryChanged;
@@ -147,69 +188,68 @@ class CatalogSearch extends StatelessWidget {
           ? BorderSide(color: theme.controlBorder)
           : BorderSide.none,
     );
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        TextField(
-          key: fieldKey,
-          controller: controller,
-          focusNode: focusNode,
-          onChanged: onQueryChanged,
-          textInputAction: TextInputAction.search,
-          decoration: InputDecoration(
-            hintText: hint,
-            hintStyle: TextStyle(color: theme.textDim, fontSize: 14),
-            prefixIcon: Icon(Icons.search_rounded, color: theme.textDim),
-            suffixIcon: controller.text.isEmpty && trailing == null
-                ? null
-                : Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (controller.text.isNotEmpty)
-                        Tooltip(
-                          message: '清空搜索',
-                          child: Semantics(
-                            button: true,
-                            child: InkWell(
-                              key: clearKey,
-                              customBorder: const CircleBorder(),
-                              onTap: () {
-                                controller.clear();
-                                onQueryChanged('');
-                                focusNode?.requestFocus();
-                              },
-                              child: SizedBox.square(
-                                dimension: 48,
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  size: 20,
-                                  color: theme.bubbleInk,
-                                ),
-                              ),
+    final field = TextField(
+      key: fieldKey,
+      controller: controller,
+      focusNode: focusNode,
+      onChanged: onQueryChanged,
+      textInputAction: TextInputAction.search,
+      decoration: InputDecoration(
+        hintText: hint,
+        hintStyle: TextStyle(color: theme.textDim, fontSize: 14),
+        prefixIcon: Icon(Icons.search_rounded, color: theme.textDim),
+        suffixIcon: controller.text.isEmpty && trailing == null
+            ? null
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (controller.text.isNotEmpty)
+                    Tooltip(
+                      message: '清空搜索',
+                      child: Semantics(
+                        button: true,
+                        child: InkWell(
+                          key: clearKey,
+                          customBorder: const CircleBorder(),
+                          onTap: () {
+                            controller.clear();
+                            onQueryChanged('');
+                            focusNode?.requestFocus();
+                          },
+                          child: SizedBox.square(
+                            dimension: 48,
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 20,
+                              color: theme.bubbleInk,
                             ),
                           ),
                         ),
-                      ?trailing,
-                    ],
-                  ),
-            filled: true,
-            fillColor: theme.bubble,
-            contentPadding: const EdgeInsets.symmetric(
-              vertical: 12,
-              horizontal: 18,
-            ),
-            border: outline,
-            enabledBorder: outline,
-            focusedBorder: outline.copyWith(
-              borderSide: BorderSide(color: theme.focusRing, width: 2),
-            ),
-          ),
+                      ),
+                    ),
+                  ?trailing,
+                ],
+              ),
+        filled: true,
+        fillColor: theme.bubble,
+        contentPadding: const EdgeInsets.symmetric(
+          vertical: 12,
+          horizontal: 18,
         ),
-        if (filters.isNotEmpty) ...[
-          const SizedBox(height: 8),
-          CatalogFilterBar(children: filters),
-        ],
-      ],
+        border: outline,
+        enabledBorder: outline,
+        focusedBorder: outline.copyWith(
+          borderSide: BorderSide(color: theme.focusRing, width: 2),
+        ),
+      ),
+    );
+    if (filters.isEmpty) return field;
+    return LayoutBuilder(
+      builder: (context, box) => CatalogToolbar(
+        search: field,
+        filters: CatalogFilterBar(children: filters),
+        inline: compact && CatalogToolbar.fits(context, box.maxWidth),
+      ),
     );
   }
 }
