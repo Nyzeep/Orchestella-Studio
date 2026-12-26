@@ -1814,6 +1814,13 @@ public class TerminalActivity extends ComponentActivity {
             try {
                 requestInstancePower(targetId, owner, force);
                 message = R.string.terminal_power_requested;
+            } catch (ArchPowerGuard.Blocked blocked) {
+                ui.post(() -> {
+                    if (!isFinishing() && !isDestroyed() && targetId.equals(instanceId)) {
+                        Toast.makeText(this, blocked.getMessage(), Toast.LENGTH_LONG).show();
+                    }
+                });
+                return;
             } catch (IOException | RuntimeException failure) {
                 android.util.Log.w("TerminalActivity", "instance stop request failed", failure);
                 message = force ? R.string.terminal_power_force_unconfirmed : R.string.toast_operation_failed;

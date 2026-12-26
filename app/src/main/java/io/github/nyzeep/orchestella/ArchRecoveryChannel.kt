@@ -83,6 +83,8 @@ internal class ArchRecoveryChannel private constructor(
             }
             try {
                 reply.success(handle(call, instanceId, slot))
+            } catch (e: ArchPowerGuard.Blocked) {
+                reply.error("BUSY", e.message, null)
             } catch (e: IllegalArgumentException) {
                 reply.error("BAD_REQUEST", e.message ?: "无效的恢复请求参数", null)
             } catch (_: Exception) {
@@ -268,7 +270,27 @@ internal class ArchRecoveryChannel private constructor(
             !InstanceLaunchGuard.isSuperseded(instanceId, generation) &&
             ExecutionSessionRegistry.stopIntent(instanceId, session) == StopIntent.NONE
 
-        check(current())
+        val reservation = if (action == "resume" || action == "cleanup") {
+            checkNotNull(ArchPowerGuard.of(session)).reserveUpgrade()
+        } else null
+        return reservation.use {
+            check(current())
+            exchange(session, instanceId, generation, action, expectedOpId, confirmation, slot,
+                instance.rootVolume(), ::current)
+        }
+    }
+
+    private fun exchange(
+        session: ExecutionSession,
+        instanceId: String,
+        generation: String,
+        action: String,
+        expectedOpId: String?,
+        confirmation: ArchRecoveryProtocol.Snapshot?,
+        slot: InstanceSlot,
+        rootVolume: java.nio.file.Path,
+        current: () -> Boolean,
+    ): Map<String, Any?> {
         val hub = checkNotNull(session.secondaryTerminals()) { "secondary PTY unavailable" }
         val pty = hub.open(132, 32)
         val timeoutSeconds = if (action == "resume") 1800L else 45L
@@ -317,7 +339,7 @@ internal class ArchRecoveryChannel private constructor(
                         slot.inFlightStage = "FINALIZED"
                     }
                 },
-                current = ::current,
+                current = current,
             )
         }
         val snapshot = try {
@@ -327,7 +349,7 @@ internal class ArchRecoveryChannel private constructor(
             task.cancel(true)
             pty.close()
         }
-        val verified = ArchRecoveryProtocol.checkColdCopy(snapshot, instance.rootVolume())
+        val verified = ArchRecoveryProtocol.checkColdCopy(snapshot, rootVolume)
         check(current())
         slot.lastSnapshot = verified
         slot.inspectionId = if (verified.allowedActions.isEmpty()) null else UUID.randomUUID().toString()

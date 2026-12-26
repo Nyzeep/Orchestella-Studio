@@ -1363,6 +1363,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
             final UmlLaunchSpec spec;
             final String kernelProfileId;
+            final boolean archGuest;
             final UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunch;
             final StartedGpuBackend startedGpu;
             final boolean userGpuEnabled = config.gpuAccelerationEnabled();
@@ -1373,6 +1374,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 ResolvedLaunchBinaries binaries = verifyAndResolveBinaries(
                         parameters, plan.runtimeProfile(), plan.requireRootfsSeed());
                 kernelProfileId = binaries.runtimeProfile().profileDescriptor().profileId();
+                archGuest = "arch".equals(binaries.runtimeProfile().distroId());
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile =
                         binaries.runtimeProfile().profileDescriptor().profile();
                 // W02·03: single validated CPU selection point — requested (metadata) is
@@ -1614,6 +1616,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         UmlDistroCapabilityCatalog.resolveRuntimeProfile(
                                 distroId, resolveDistroVersionOrNull(parameters.rootfsFileName), kernelProfile);
                 kernelProfileId = runtimeProfile.profileDescriptor().profileId();
+                archGuest = "arch".equals(runtimeProfile.distroId());
                 // W02·03: same single validated CPU selection point for the ephemeral path.
                 // See the persistent-branch note: a null hardwareConfig resolves to the
                 // 2-core default and an SMP payload emits ncpus=2 for it.
@@ -1759,6 +1762,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     endpointRegistry,
                     startedGpu.daemonPid(),
                     true);
+            if (archGuest && BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
+                    && ArchPowerGuard.isProbeHost(parameters.hostname)) {
+                session.archGuard = ArchPowerGuard.create(session, parameters.instanceId, generation);
+            }
             liveSessionRef.set(session);
             if (startedGpu.compositorBridge() != null) {
                 session.attachHostCompositorBridge(startedGpu.compositorBridge());
@@ -2581,7 +2588,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     }
 
     /** Standalone UML session owning PTY, Bridge v1 client, ephemeral root, and reservation. */
-    public static final class Session implements ExecutionSession, RuntimeOwnedSession {
+    public static final class Session implements ExecutionSession, RuntimeOwnedSession, ArchPowerGuard.Owner {
+        private ArchPowerGuard archGuard;
+
+        @Override public ArchPowerGuard archPowerGuard() { return archGuard; }
         @Override public TerminalPtyHub secondaryTerminals() {
             return handle instanceof TerminalPtyHub.Source source ? source.terminalHub() : null;
         }
@@ -3344,8 +3354,16 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             return supervisor.isRuntimeAlive();
         }
 
+        private boolean protectedArchOwner() {
+            // The exit watcher must still release channels and the root after
+            // waitFor(). isRuntimeAlive() also counts a held root reservation.
+            return archGuard != null && handle.isAlive() && !archGuard.canTerminateLiveGuest()
+                    && ExecutionSessionRegistry.get(instanceId) == this;
+        }
+
         @Override
         public RuntimeProcessSupervisor.StopResult stopRuntime(long graceMs) {
+            if (protectedArchOwner()) return RuntimeProcessSupervisor.StopResult.UNCONFIRMED;
             timeline.mark(LaunchTimeline.Stage.STOP_REQUESTED);
             stageObserver.onGate(ProductionStageRecorder.Stage.STOP_REQUESTED);
             UmlRuntimeSupervisor.StopEvidence evidence = supervisor.stop(graceMs);
@@ -3410,6 +3428,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
         @Override
         public void terminate() throws IOException {
+            ArchPowerGuard.power(this, true, this::terminateChecked);
+        }
+
+        private void terminateChecked() throws IOException {
             synchronized (terminateLock) {
                 GuestPoweroffOutcome poweroffOutcome;
                 String failureDetail = null;
@@ -3486,6 +3508,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
         @Override
         public void close() {
+            if (protectedArchOwner()) return;
             if (!closed.compareAndSet(false, true)) {
                 return;
             }

@@ -596,6 +596,13 @@ public class OrchestellaForegroundService extends Service {
         if (ACTION_STOP.equals(action)) {
             String stopId = intent.getStringExtra(EXTRA_INSTANCE_ID);
             String stopGen = intent.getStringExtra(EXTRA_SESSION_GENERATION);
+            // This intent retires a notification and wake lease, not the VM.
+            // Only a confirmed exit may release a live Arch launch's protection.
+            for (Map.Entry<String, String> entry : binding.generationByInstance().entrySet()) {
+                if (stopId == null ? entry.getValue() != null : !stopId.equals(entry.getKey())) continue;
+                ExecutionSession owner = ExecutionSessionRegistry.get(entry.getKey());
+                if (ArchPowerGuard.keepsLease(owner)) return START_NOT_STICKY;
+            }
             Map<String, String> beforeGenerations = stopId == null ? binding.generationByInstance() : null;
             ForegroundSessionBinding.StopOutcome outcome = binding.stopLease(stopId, stopGen);
             if (stopId != null) {

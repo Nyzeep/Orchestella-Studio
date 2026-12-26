@@ -100,9 +100,11 @@ public final class ExecutionSessionRegistry {
     public static void requestStop(String instanceId, ExecutionSession expected,
             PersistentTerminalSessionPool.StopIntent intent,
             PersistentTerminalSessionPool.ExitAction action) throws IOException {
-        if (!PersistentTerminalSessionPool.getInstance().requestStop(instanceId, expected, intent, action)) {
-            throw new IOException("运行会话已变化");
-        }
+        ArchPowerGuard.power(expected, intent == PersistentTerminalSessionPool.StopIntent.FORCE, () -> {
+            if (!PersistentTerminalSessionPool.getInstance().requestStop(instanceId, expected, intent, action)) {
+                throw new IOException("运行会话已变化");
+            }
+        });
     }
 
     public static PersistentTerminalSessionPool.StopIntent stopIntent(String instanceId, ExecutionSession expected) {
