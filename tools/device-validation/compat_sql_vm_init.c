@@ -17,6 +17,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#define GUEST_HOME "/home"
 #define LOADER "/lib/liborchestella_musl.so"
 #define APP "/lib/liborchestella_sql.so"
 #define SQLITE "/lib/liborchestella_sqlite.so"
@@ -604,9 +605,9 @@ static int check_large_project_exchange(void) {
         LFAIL("reply_pub");
     }
 
-    if (!send_cmd_expect(in, out, "cd Demo", 0, "/home/Demo", "")) LFAIL("cd");
-    if (!send_cmd_expect(in, out, "wc -c dir/file", 0, "/home/Demo", "2097159\n")) LFAIL("wc");
-    if (!send_cmd_expect(in, out, "cp dir/file out", 0, "/home/Demo", "")) LFAIL("cp");
+    if (!send_cmd_expect(in, out, "cd Demo", 0, GUEST_HOME "/Demo", "")) LFAIL("cd");
+    if (!send_cmd_expect(in, out, "wc -c dir/file", 0, GUEST_HOME "/Demo", "2097159\n")) LFAIL("wc");
+    if (!send_cmd_expect(in, out, "cp dir/file out", 0, GUEST_HOME "/Demo", "")) LFAIL("cp");
 
     // OCP1 snapshot Demo and verify both dir/file and out byte-identically.
     uint32_t snap[3] = {htonl(0x4f435031), htonl(4), htonl(0xffffffffu)};
@@ -652,7 +653,7 @@ static int check_large_project_exchange(void) {
     unsigned char back[3];
     if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 0 || size != 3 ||
         fread(back, 1, 3, out) != 3 || memcmp(back, small, 3) != 0) LFAIL("ocx_r_reply");
-    if (!send_cmd_expect(in, out, "pwd", 0, "/home/Demo", "/home/Demo")) LFAIL("pwd");
+    if (!send_cmd_expect(in, out, "pwd", 0, GUEST_HOME "/Demo", GUEST_HOME "/Demo")) LFAIL("pwd");
 
     fclose(in); fclose(out);
     if (waitpid(pid, &status, 0) != pid || status != 0) LFAIL("wait");
@@ -776,7 +777,7 @@ static int check_interrupted_stream(void) {
     unsigned rc, size;
     char cwd_buf[128], slot[128];
     snprintf(slot, sizeof slot, "%s/compat-stream-v1/.compat-%d", work, pid);
-    if (!fwrite(req, sizeof req, 1, in) || fputs("/home/out", in) < 0 || fflush(in) ||
+    if (!fwrite(req, sizeof req, 1, in) || fputs(GUEST_HOME "/out", in) < 0 || fflush(in) ||
         !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc || size) return 0;
     uint32_t chunk[] = {htonl(4), 0};
     if (!fwrite(chunk, sizeof chunk, 1, in) || fflush(in)) return 0;
@@ -787,7 +788,7 @@ static int check_interrupted_stream(void) {
     if (waitpid(other, &status, 0) != other || status || access(slot, F_OK)) return 0;
     if (!start_broker_pipe(work, &pid, &in, &out) || !access(slot, F_OK)) return 0;
     if (!send_cmd_expect(in, out, "ls /home", 0, "/home", "")) return 0;
-    if (!ocw1_write_buf(in, out, "/home/out", (const unsigned char *)"ok", 2, 0, NULL)) return 0;
+    if (!ocw1_write_buf(in, out, GUEST_HOME "/out", (const unsigned char *)"ok", 2, 0, NULL)) return 0;
     fclose(in); fclose(out);
     if (waitpid(pid, &status, 0) != pid || status) return 0;
     puts("STREAM_RECONNECT_OK active_preserved=1 abandoned_removed=1 retry=1");
@@ -809,19 +810,19 @@ static int check_chunked_streams(void) {
     const unsigned sizes[] = {0, 65535, 65536, 65537, 256 * 1024, 1024 * 1024};
     for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
         char path[64];
-        snprintf(path, sizeof path, "/home/s%u", sizes[i]);
+        snprintf(path, sizeof path, GUEST_HOME "/s%u", sizes[i]);
         if (!ocw1_write_buf(in, out, path, src, sizes[i], 0, NULL)) return 0;
         if (!ocr1_read_verify(in, out, path, src, sizes[i])) return 0;
     }
     // Duplicate destination refused with code 4 (File exists).
     unsigned want_exists = 4;
-    if (!ocw1_write_buf(in, out, "/home/s65536", src, 65536, 0, &want_exists)) return 0;
-    if (!ocw1_write_buf(in, out, "/home/S65536", src, 1, 0, &want_exists)) return 0;
-    if (!ocr1_read_verify(in, out, "/home/s65536", src, 65536)) return 0;
+    if (!ocw1_write_buf(in, out, GUEST_HOME "/s65536", src, 65536, 0, &want_exists)) return 0;
+    if (!ocw1_write_buf(in, out, GUEST_HOME "/S65536", src, 1, 0, &want_exists)) return 0;
+    if (!ocr1_read_verify(in, out, GUEST_HOME "/s65536", src, 65536)) return 0;
     // Cancel mid-stream via chunkLen == 0 leaves no target file and keeps session alive.
     unsigned want_cancel = 1;
-    if (!ocw1_write_buf(in, out, "/home/cancelled", src, 256 * 1024, 65536, &want_cancel)) return 0;
-    if (!send_cmd_expect(in, out, "cat /home/cancelled", 1, "/home", "No such file or directory")) return 0;
+    if (!ocw1_write_buf(in, out, GUEST_HOME "/cancelled", src, 256 * 1024, 65536, &want_cancel)) return 0;
+    if (!send_cmd_expect(in, out, "cat " GUEST_HOME "/cancelled", 1, "/home", "No such file or directory")) return 0;
     if (!send_cmd_expect(in, out, "pwd", 0, "/home", "/home")) return 0;
 
     // Real ARM64 minigzip compress + decompress round-trip for 256 KiB and 1 MiB!
@@ -835,8 +836,8 @@ static int check_chunked_streams(void) {
         if (!run_elf_cli_large("minigzip", d_args, gz, gz_len, dec, sizeof dec, &dec_len)) return 0;
         if (dec_len != sz || memcmp(dec, src, sz) != 0) return 0;
         char gz_path[64], dec_path[64];
-        snprintf(gz_path, sizeof gz_path, "/home/mgz_%u.gz", sz);
-        snprintf(dec_path, sizeof dec_path, "/home/mgz_%u.out", sz);
+        snprintf(gz_path, sizeof gz_path, GUEST_HOME "/mgz_%u.gz", sz);
+        snprintf(dec_path, sizeof dec_path, GUEST_HOME "/mgz_%u.out", sz);
         if (!ocw1_write_buf(in, out, gz_path, gz, gz_len, 0, NULL)) return 0;
         if (!ocw1_write_buf(in, out, dec_path, dec, dec_len, 0, NULL)) return 0;
         if (!ocr1_read_verify(in, out, dec_path, src, sz)) return 0;
@@ -851,22 +852,22 @@ static int check_chunked_streams(void) {
     char *md_args[] = {"--github", NULL};
     if (!run_elf_cli_large("md2html", md_args, md_in, mpos, gz, sizeof gz, &html_len)) return 0;
     if (html_len <= 65536u || memcmp(gz, "<h1>Heading</h1>\n", 17) != 0) return 0;
-    if (!ocw1_write_buf(in, out, "/home/big.html", gz, html_len, 0, NULL)) return 0;
-    if (!ocr1_read_verify(in, out, "/home/big.html", gz, html_len)) return 0;
+    if (!ocw1_write_buf(in, out, GUEST_HOME "/big.html", gz, html_len, 0, NULL)) return 0;
+    if (!ocr1_read_verify(in, out, GUEST_HOME "/big.html", gz, html_len)) return 0;
 
     // 4 MiB exact write+read passes, and 4 MiB + 1 byte ends session cleanly (fatal 2) with zero file!
     static unsigned char four_mb[4u * 1024u * 1024u];
     four_mb[0] = 0x5a;
     four_mb[sizeof four_mb - 1] = 0xa5;
-    if (!ocw1_write_buf(in, out, "/home/four_m", four_mb, sizeof four_mb, 0, NULL)) return 0;
-    if (!ocr1_read_verify(in, out, "/home/four_m", four_mb, sizeof four_mb)) return 0;
+    if (!ocw1_write_buf(in, out, GUEST_HOME "/four_m", four_mb, sizeof four_mb, 0, NULL)) return 0;
+    if (!ocr1_read_verify(in, out, GUEST_HOME "/four_m", four_mb, sizeof four_mb)) return 0;
 
     // Verify 4 MiB + 1 on OCW1 header returns fatal rc=2 and creates no file.
     uint32_t over[3] = {htonl(0x4f435731), htonl(11), htonl(4u * 1024u * 1024u + 1u)};
-    if (!fwrite(over, sizeof over, 1, in) || fputs("/home/overm", in) < 0 || fflush(in)) return 0;
+    if (!fwrite(over, sizeof over, 1, in) || fputs(GUEST_HOME "/overm", in) < 0 || fflush(in)) return 0;
     fclose(in); fclose(out);
     if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 2) return 0;
-    if (access("/work-stream/compat-lab-v1/home/overm", F_OK) == 0) return 0;
+    if (access("/work-stream/compat-lab-v1" GUEST_HOME "/overm", F_OK) == 0) return 0;
     printf("CHUNKED_STREAM_VM_OK md_html_bytes=%u four_mb=pass\n", html_len);
     return 1;
 }

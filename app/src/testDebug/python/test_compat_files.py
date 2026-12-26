@@ -11,6 +11,7 @@ import unittest
 
 
 BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
+GUEST_HOME = b"/home/"
 EACH = 4 * 1024 * 1024
 COUNT = 192
 MAX_BODY = 1 + COUNT * 66 + 2 * EACH
@@ -337,7 +338,7 @@ class CompatProjectsTest(CompatSessionCase):
             try:
                 self.assertEqual(read_reply(proc)[0], 0)
                 for sz in (0, 65535, 65536, 65537, 256 * 1024, 1024 * 1024, EACH):
-                    path = f"/home/stream-{sz}".encode()
+                    path = GUEST_HOME + f"stream-{sz}".encode()
                     payload = (bytes(range(256)) * ((sz // 256) + 1))[:sz]
                     proc.stdin.write(struct.pack(">3I", 0x4f435731, len(path), sz) + path)
                     proc.stdin.flush()
@@ -363,13 +364,13 @@ class CompatProjectsTest(CompatSessionCase):
                     self.assertEqual(bytes(got), payload)
 
                 # Duplicate write refused with code 4.
-                dup = b"/home/stream-65536"
+                dup = GUEST_HOME + b"stream-65536"
                 proc.stdin.write(struct.pack(">3I", 0x4f435731, len(dup), 65536) + dup)
                 proc.stdin.flush()
                 self.assertEqual(read_reply(proc)[0], 4)
 
                 # Mid-stream cancel cleans temporary file and leaves session intact.
-                cancel = b"/home/cancel-me"
+                cancel = GUEST_HOME + b"cancel-me"
                 proc.stdin.write(struct.pack(">3I", 0x4f435731, len(cancel), 256 * 1024) + cancel)
                 proc.stdin.flush()
                 self.assertEqual(read_reply(proc), (0, b""))
@@ -385,7 +386,7 @@ class CompatProjectsTest(CompatSessionCase):
                     proc.kill()
 
         # 4 MiB + 1 byte rejected fatally without creating a file.
-        over = b"/home/over-4m"
+        over = GUEST_HOME + b"over-4m"
         proc = subprocess.run([self.shell], cwd=self.base, env={},
                               input=struct.pack(">3I", 0x4f435731, len(over), EACH + 1) + over,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
