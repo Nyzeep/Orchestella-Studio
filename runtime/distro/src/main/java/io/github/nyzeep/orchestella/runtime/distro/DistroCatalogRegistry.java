@@ -91,6 +91,16 @@ public final class DistroCatalogRegistry {
         return manifest;
     }
 
+    /** Versioned QA manifests are not QEMU migration targets. Keep legacy Noble aliases. */
+    public synchronized boolean supportsQemuMigration(String distroId, String version) {
+        DistroManifest target = get(distroId);
+        if (target == null) return false;
+        if ("ubuntu".equals(target.id())) {
+            return OfficialUbuntuCatalog.isLegacyUbuntu2404Version(version);
+        }
+        return get(distroId, version) == target;
+    }
+
     public synchronized DistroManifest require(String distroId, String version) {
         DistroManifest manifest = get(distroId, version);
         if (manifest == null) {

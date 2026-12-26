@@ -56,6 +56,36 @@ void main() {
     }
   });
 
+  testWidgets('Ubuntu local QA selection survives rotation without QEMU hints', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(412, 910));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _UbuntuBridge();
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    await tester.tap(workspaceTarget('dock_item_distros'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('distro_install_ubuntu-26.04')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('对应 QEMU'), findsNothing);
+    for (final id in ['ubuntu', 'ubuntu-26.04']) {
+      final choice = find.byKey(ValueKey('wizard_distro_$id'));
+      await tester.ensureVisible(choice);
+      await tester.pumpAndSettle();
+      await tester.tap(choice);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('arm64-root.tar.xz'),
+          id == 'ubuntu' ? findsNothing : findsOneWidget);
+      expect(bridge.nativeInstallRequests, isEmpty);
+    }
+    await tester.binding.setSurfaceSize(const Size(910, 412));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('UML 26.04.1'), findsWidgets);
+    await tester.tap(find.byKey(const ValueKey('wizard_native_install')));
+    await tester.pumpAndSettle();
+    expect(bridge.nativeInstallRequests.single.$2, 'ubuntu-26.04');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('catalog distinguishes a QA seed from a retired QEMU image', (tester) async {
     await tester.binding.setSurfaceSize(const Size(412, 910));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -577,6 +607,19 @@ class _UmlCatalogBridge extends FakeWorkspaceBridgeService {
       ..supportsUml = true
       ..creatable = true
       ..refusalReason = null,
+  ];
+}
+
+class _UbuntuBridge extends _CapabilityBridge {
+  @override
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() async => [
+    _catalogMatrix(qemu: {'ubuntu'}).first..version = '24.04',
+    _catalogMatrix(qemu: {}, qaReviewId: 'ubuntu').first
+      ..id = 'ubuntu-26.04'
+      ..displayName = 'Ubuntu 26.04.1 LTS (QA)'
+      ..version = '26.04.1'
+      ..rootfsFileName = 'ubuntu-26.04-server-cloudimg-arm64-root.tar.xz'
+      ..umlCandidateVersion = '26.04.1',
   ];
 }
 

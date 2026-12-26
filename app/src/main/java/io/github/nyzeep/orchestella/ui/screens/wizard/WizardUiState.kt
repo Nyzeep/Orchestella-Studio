@@ -57,6 +57,7 @@ data class WizardUiState(
     /** 设备低于 Full Linux 最低支持地板时的显式拒绝说明（W3-05 / R-05）。 */
     val deviceFloorRefusal: String? = null,
     val distroVersion: String = "",
+    val localArchiveVerified: Boolean = false,
     val availability: DecisionAvailability = DecisionAvailability.unknown(),
     val submissionNotice: String? = null,
 ) {
@@ -98,6 +99,8 @@ data class WizardUiState(
                 stepIndex = model.stepIndex,
                 totalSteps = model.totalSteps,
                 distroVersion = manifestOrNull(model, strategyProjection.strategyUi)?.version() ?: model.distroVersion,
+                localArchiveVerified = OfficialUbuntuCatalog.isUbuntu2604(model.distroId, model.distroVersion) &&
+                    facts.inputs[OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME] == VerificationState.VERIFIED_READY,
                 availability = availability(model, facts, strategyProjection, storageUi, hardwareUi),
                 submissionNotice = facts.submissionNotice,
                 storage = storageUi,
@@ -134,7 +137,8 @@ data class WizardUiState(
                         admitted.offerMode == ExecutionStrategyAdmissionEvaluator.OfferMode.OPT_IN ||
                         decision.recommendation?.strategy == chosen)),
                 input, if (!facts.storageKnown || facts.storageCheckPending) null else
-                    (storage.gate == StorageGate.Ready && storage.diskSizeGb >= storage.minimumDiskGb && hardwareError == null), explanation)
+                    (storage.gate == StorageGate.Ready && storage.diskSizeGb >= storage.minimumDiskGb && hardwareError == null),
+                explanation, localOnly = OfficialUbuntuCatalog.isUbuntu2604(model.distroId, model.distroVersion))
         }
 
         // ---------- 存储步 ----------
@@ -1345,13 +1349,15 @@ data class DecisionAvailability(val tier: AvailabilityTier, val reason: String) 
 }
 
 internal fun availabilityFor(strategy: FullLinuxContract.ExecutionStrategy?, verified: Boolean,
-    seed: VerificationState?, space: Boolean?, detail: String?): DecisionAvailability {
+    seed: VerificationState?, space: Boolean?, detail: String?, localOnly: Boolean = false): DecisionAvailability {
     fun answer(tier: AvailabilityTier, message: String) =
         DecisionAvailability(tier, listOfNotNull(message, detail?.takeIf { it.isNotBlank() }).joinToString(" "))
     return when {
         strategy == null || !verified -> answer(AvailabilityTier.Unavailable, "此路径尚未通过本机或当前通道验证。")
         space == false -> answer(AvailabilityTier.Missing, "请调整硬件或存储预算后重新检查。")
         seed == null || space == null -> answer(AvailabilityTier.Unavailable, "本地输入或资源尚未核实。")
+        localOnly && seed != VerificationState.VERIFIED_READY -> answer(AvailabilityTier.Missing,
+            "请导入匹配本版本的 ARM64 cloudimg 根文件系统归档，大小和 SHA-256 均须一致。")
         seed != VerificationState.VERIFIED_READY -> answer(AvailabilityTier.Missing,
             if (seed == VerificationState.NOT_STAGED) "尚无本地种子；可在向导检查联网，提交后下载并校验。"
             else "本地输入未通过校验；请在向导检查镜像与联网。")

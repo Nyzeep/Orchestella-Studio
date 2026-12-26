@@ -34,7 +34,7 @@ class ArchRecoveryCard extends StatefulWidget {
 }
 
 class _InFlightRecoveryEntry {
-  const _InFlightRecoveryEntry({
+  _InFlightRecoveryEntry({
     required this.instanceId,
     required this.action,
     required this.sessionGeneration,
@@ -47,7 +47,7 @@ class _InFlightRecoveryEntry {
   final String action;
   final String sessionGeneration;
   final String operationId;
-  final _ArchRecoverySnapshot lastConfirmed;
+  _ArchRecoverySnapshot lastConfirmed;
   final Future<Map<Object?, Object?>?> result;
 }
 
@@ -64,6 +64,9 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
   String? _pendingAction;
   String? _error;
   bool _confirming = false;
+  bool _expanded = false;
+  bool _confirmationExpired = false;
+  final _dialogKey = GlobalKey();
   int _revision = 0;
   Timer? _progressTimer;
   bool _readingProgress = false;
@@ -98,6 +101,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       _revision++;
       _progressTimer?.cancel();
       _snapshot = null;
+      _expanded = false;
       _error = null;
       _pendingAction = null;
       _channelUnavailable = false;
@@ -124,6 +128,17 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_confirming && state != AppLifecycleState.resumed) {
+      _confirmationExpired = true;
+    }
+    if (_confirming && state == AppLifecycleState.resumed && _confirmationExpired) {
+      // Retire the dialog on return so a stale confirmation never appears actionable.
+      final dialog = _dialogKey.currentContext;
+      if (dialog != null && ModalRoute.of(dialog)?.isCurrent == true) {
+        Navigator.of(dialog).pop();
+      }
+      return;
+    }
     if (state == AppLifecycleState.resumed &&
         !_channelUnavailable &&
         _pendingAction == null &&
@@ -172,8 +187,20 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       final parsed = _ArchRecoverySnapshot.fromMap(raw);
       setState(() {
         _hasResponded = true;
+        if (_snapshot?.operationId != parsed.operationId ||
+            _snapshot?.sessionGeneration != parsed.sessionGeneration) {
+          _expanded = false;
+        }
         _snapshot = parsed;
       });
+      // A native command can outlive the Flutter engine that submitted it.
+      // Only poll its state. The new engine must never re-submit the action.
+      if (parsed.inFlight && widget.isRunning) {
+        _progressTimer?.cancel();
+        _progressTimer = Timer(const Duration(seconds: 2), () {
+          if (mounted && rev == _revision) unawaited(_inspect());
+        });
+      }
     } on MissingPluginException {
       if (!mounted || rev != _revision) return;
       setState(() {
@@ -204,14 +231,12 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
   Future<void> _confirmAndRun(String action) async {
     final id = widget.instanceId;
     final snap = _snapshot;
-    if (snap == null ||
-        snap.operationId == null ||
-        snap.sessionGeneration.isEmpty ||
-        snap.inFlight ||
+    if (!widget.isRunning ||
+        snap == null ||
+        !snap.allows(action) ||
         _pendingAction != null ||
         _confirming ||
-        _globalInFlightActions.containsKey(id) ||
-        !snap.allowedActions.contains(action)) {
+        _globalInFlightActions.containsKey(id)) {
       return;
     }
     final expectedGen = snap.sessionGeneration;
@@ -226,7 +251,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       'resume' => (
         '按同一事务继续下载与升级',
         '事务 ${snap.shortOpId} 上次确认：计划内完整缓存 ${snap.plannedCachedPackages}/${snap.plannedPackages} 包。'
-            '点击「取消」不做任何改动。'
+            '请确认已在实例外保存完整冷备。点击「取消」不做任何改动。'
             '\n\n• 可安全中止阶段：下载、残片清理与验签阶段中断后保留已验签包；'
             '\n• 不可取消阶段：进入系统安装（INSTALL_UPGRADE / INSTALL_PROBE）后不可取消，严禁强杀或强删 db.lck；若安装中断须停机从宿主外部冷备恢复。',
         '确认继续',
@@ -240,21 +265,36 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     };
     if (title.isEmpty) return;
 
+    _confirmationExpired = false;
     setState(() => _confirming = true);
-    final confirmed = await OpticalConfirmDialog.show(
-      context,
-      title: title,
-      message: message,
-      confirmLabel: confirmLabel,
-      cancelLabel: '取消',
+    final confirmed = await showOpticalDialog<String>(
+      context: context,
+      builder: (_) => OpticalConfirmDialog(
+        key: _dialogKey,
+        title: title,
+        message: message,
+        confirmLabel: confirmLabel,
+        cancelLabel: '取消',
+      ),
     );
     if (!mounted) return;
     setState(() => _confirming = false);
+    if (_confirmationExpired) {
+      await _inspect();
+      if (mounted && id == widget.instanceId && _error == null) {
+        setState(() {
+          _error = '已离开应用，原确认已过期。请核对最新状态后重新确认。';
+        });
+      }
+      return;
+    }
     final currentSnap = _snapshot;
     if (confirmed == null ||
         rev != _revision ||
         id != widget.instanceId ||
         currentSnap == null ||
+        !currentSnap.allows(action) ||
+        currentSnap.inspectionId != snap.inspectionId ||
         currentSnap.sessionGeneration != expectedGen ||
         currentSnap.operationId != expectedOpId ||
         _pendingAction != null ||
@@ -268,6 +308,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
         'instanceId': id,
         'sessionGeneration': expectedGen,
         'expectedOperationId': expectedOpId,
+        'inspectionId': snap.inspectionId,
       },
     );
     _globalInFlightActions[id] = _InFlightRecoveryEntry(
@@ -316,7 +357,10 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
             raw['activeAction'] != _globalInFlightActions[id]?.action) {
           return;
         }
-        setState(() => _snapshot = _ArchRecoverySnapshot.fromMap(raw));
+        final next = _ArchRecoverySnapshot.fromMap(raw);
+        if (_snapshot?.installationSeen == true && !next.installationSeen) return;
+        _globalInFlightActions[id]!.lastConfirmed = next;
+        setState(() => _snapshot = next);
       } on PlatformException {
         // The original request owns the final receipt. Keep the last confirmed read.
       } on MissingPluginException {
@@ -349,7 +393,8 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
         });
         return;
       }
-      if (parsed.sessionGeneration != expectedGen ||
+      if (parsed.inFlight || parsed.staleSnapshot ||
+          parsed.sessionGeneration != expectedGen ||
           parsed.operationId != expectedOpId) {
         setState(() {
           _snapshot = null;
@@ -399,17 +444,9 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     final primaryInk = OpticalSurfaceCard.inkOnCard(context, theme.text);
     final dimInk = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
     final busy = activeAction != null || _confirming || (snap?.inFlight == true);
-    final isStaleInFlight =
-        snap != null && (snap.inFlight || snap.staleSnapshot || activeEntry != null);
-    final nonCancellableInstall =
-        snap != null &&
-        (snap.installStarted ||
-            snap.installEverStarted ||
-            snap.phaseClass == 'transaction' ||
-            snap.stage == 'INSTALL_UPGRADE' ||
-            snap.stage == 'INSTALL_PROBE');
-
-    final statusColor = switch (snap?.category) {
+    final stale = snap?.staleSnapshot == true || snap?.inFlight == true;
+    final installing = snap?.installationSeen == true && activeAction == 'resume';
+    final statusColor = installing ? theme.statusError : switch (snap?.category) {
       'DOWNLOAD_RESUMABLE' => theme.signal,
       'COMPLETED' => theme.statusRunning,
       'BACKUP_RESTORABLE' ||
@@ -451,160 +488,88 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
             ],
           ),
           const SizedBox(height: 8),
-          Text(
-            '先读取实例中的升级记录。继续升级前，请确认已在实例外保存完整冷备。',
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(color: dimInk),
-          ),
-          const SizedBox(height: 10),
-          if (activeAction != null) ...[
-            Semantics(
-              liveRegion: true,
-              child: Text(
-                switch (activeAction) {
-                  'inspect' => '正在执行只读状态检查…',
-                  'cleanup' => '正在清理本事务残片文件…',
-                  'resume' =>
-                    nonCancellableInstall
-                        ? '正在安装升级（不可取消，请勿强杀或强删 db.lck）…'
-                        : '正在按同一事务续跑下载、验签与升级…（完成后复查）',
-                  'verify_backup' => '正在只读校验备份清单…',
-                  _ => '正在处理…',
-                },
-                key: const ValueKey('arch_recovery_busy_text'),
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: primaryInk,
-                ),
-              ),
-            ),
-            const SizedBox(height: 8),
-          ],
-          if (_error != null) ...[
+          if (_error != null)
             OpticalErrorBanner(
               key: const ValueKey('arch_recovery_error_banner'),
               message: _error!,
             ),
-            const SizedBox(height: 8),
-          ],
           if (snap != null) ...[
-            Text(
-              isStaleInFlight
-                  ? '正在核对 · 上次确认：${snap.categoryTitle}'
-                  : snap.categoryTitle,
-              key: const ValueKey('arch_recovery_category_label'),
-              style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                color: OpticalSurfaceCard.inkOnCard(context, statusColor),
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            if (snap.showPhaseBadge) ...[
-              const SizedBox(height: 6),
-              Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                children: [
-                  Container(
-                    key: const ValueKey('arch_recovery_phase_badge'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: theme.surfaceRaised,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      nonCancellableInstall
-                          ? '安装阶段 · 不可取消'
-                          : isStaleInFlight || !snap.cancellable
-                          ? '正在核对阶段，请勿中止'
-                          : '下载阶段 · 可安全中止',
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: OpticalSurfaceCard.inkOnCard(
-                          context,
-                          nonCancellableInstall ? theme.statusError : theme.signal,
-                        ),
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-            const SizedBox(height: 6),
-            if (snap.lastActionSummary != null) ...[
-              if (snap.lastActionSucceeded == false)
-                OpticalErrorBanner(
-                  key: const ValueKey('arch_recovery_action_result'),
-                  message: snap.lastActionSummary!,
-                )
-              else
-                OpticalInfoBanner(
-                  key: const ValueKey('arch_recovery_action_result'),
-                  message: snap.lastActionSummary!,
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                snap.headline(activeAction),
+                key: ValueKey(activeAction == null
+                    ? 'arch_recovery_category_label'
+                    : 'arch_recovery_busy_text'),
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  color: OpticalSurfaceCard.inkOnCard(context, statusColor),
+                  fontWeight: FontWeight.w700,
                 ),
-              const SizedBox(height: 8),
-            ],
-            _InfoLine(
-              key: const ValueKey('arch_recovery_progress_line'),
-              label: isStaleInFlight ? '上次确认进度' : '已验证进度',
-              value: snap.progressSummary(isStaleInFlight: isStaleInFlight),
-            ),
-            _InfoLine(
-              key: const ValueKey('arch_recovery_cache_space'),
-              label: '可用空间',
-              value: snap.spaceSummary(),
-            ),
-            _InfoLine(
-              label: '事务状态',
-              value:
-                  '${isStaleInFlight ? '上次确认阶段' : '阶段'} ${snap.localizedStage}'
-                  ' · 事务 ${snap.shortOpId}'
-                  '${snap.dbLockPresent ? ' · 存在 db.lck' : ''}',
-            ),
-            _InfoLine(
-              key: const ValueKey('arch_recovery_last_refresh'),
-              label: '上次刷新',
-              value: snap.formattedRefreshTime,
-            ),
-            if (!isStaleInFlight && snap.localizedRemainingWork != null)
-              _InfoLine(
-                key: const ValueKey('arch_recovery_remaining_work'),
-                label: isStaleInFlight ? '上次确认待处理' : '剩余工作',
-                value: snap.localizedRemainingWork!,
               ),
-            if (snap.refusalReason != null && snap.refusalReason!.isNotEmpty)
+            ),
+            if (snap.plannedPackages > 0 || activeAction == 'resume')
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  snap.progressSummary,
+                  key: const ValueKey('arch_recovery_progress_line'),
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: primaryInk),
+                ),
+              ),
+            if (!stale && activeAction == null && snap.refusalReason != null)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: OpticalErrorBanner(
                   key: const ValueKey('arch_recovery_refusal_banner'),
-                  message: '拒绝原因：${snap.refusalReason!}',
+                  message: snap.dbLockPresent
+                      ? '数据库已锁定，请勿强删 db.lck。'
+                      : snap.installationSeen
+                      ? '安装状态未确认，禁止重试升级。'
+                      : '本次检查未通过，已阻止自动重试。',
                 ),
               ),
-            Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                '下一步：${snap.nextStep}',
-                key: const ValueKey('arch_recovery_next_step'),
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: primaryInk,
+            if (installing || activeAction == null && snap.category != 'COMPLETED')
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  installing
+                      ? '请等待完成，严禁强杀进程或强删 db.lck。'
+                      : stale
+                      ? '进度已过期，请重新只读检查。'
+                      : snap.allows('resume')
+                      ? snap.resumeHint
+                      : snap.nextStep,
+                  key: const ValueKey('arch_recovery_next_step'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(color: primaryInk),
                 ),
               ),
-            ),
+            if (!stale && activeAction == null && snap.lastActionSucceeded == false)
+              const OpticalErrorBanner(
+                key: ValueKey('arch_recovery_action_result'),
+                message: '操作未确认，请展开详情并重新只读检查。',
+              ),
+            if (!stale && activeAction == null && snap.lastActionSucceeded == true &&
+                snap.lastActionSummary != null)
+              OpticalInfoBanner(
+                key: const ValueKey('arch_recovery_action_result'),
+                message: snap.lastActionSummary!,
+              ),
           ],
           const SizedBox(height: 12),
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: OutlinedButton(
-                  key: const ValueKey('arch_recovery_inspect_btn'),
-                  onPressed: busy ? null : _inspect,
-                  child: const Text('只读检查'),
+              if (activeAction == null)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: OutlinedButton(
+                    key: const ValueKey('arch_recovery_inspect_btn'),
+                    onPressed: busy ? null : _inspect,
+                    child: const Text('只读检查'),
+                  ),
                 ),
-              ),
-              if (snap != null && snap.allowedActions.contains('cleanup'))
+              if (widget.isRunning && snap?.allows('cleanup') == true)
                 ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: 48),
                   child: OutlinedButton(
@@ -613,7 +578,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
                     child: const Text('仅清理残片'),
                   ),
                 ),
-              if (snap != null && snap.allowedActions.contains('resume'))
+              if (widget.isRunning && snap?.allows('resume') == true)
                 ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: 48),
                   child: FilledButton(
@@ -622,7 +587,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
                     child: const Text('继续下载与升级'),
                   ),
                 ),
-              if (snap != null && snap.allowedActions.contains('verify_backup'))
+              if (widget.isRunning && snap?.allows('verify_backup') == true)
                 ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: 48),
                   child: OutlinedButton(
@@ -633,8 +598,49 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
                     child: const Text('校验配置与元数据'),
                   ),
                 ),
+              if (snap != null)
+                Semantics(
+                  expanded: _expanded,
+                  child: TextButton(
+                    key: const ValueKey('arch_recovery_details_btn'),
+                    style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                    onPressed: () => setState(() => _expanded = !_expanded),
+                    child: Text(_expanded ? '收起详情' : '展开详情'),
+                  ),
+                ),
             ],
           ),
+          if (snap != null && _expanded) ...[
+            _InfoLine(
+              label: '事务',
+              value: '${snap.shortOpId} · ${snap.localizedStage}'
+                  '${snap.dbLockPresent ? ' · 存在 db.lck' : ''}',
+            ),
+            _InfoLine(
+              label: stale ? '上次确认' : '缓存',
+              value: '计划内完整包 ${snap.plannedCachedPackages} · 残片 ${snap.partialFiles}',
+            ),
+            _InfoLine(
+              key: const ValueKey('arch_recovery_cache_space'),
+              label: '可用空间',
+              value: snap.spaceSummary(),
+            ),
+            _InfoLine(
+              key: const ValueKey('arch_recovery_last_refresh'),
+              label: '上次刷新',
+              value: snap.formattedRefreshTime,
+            ),
+            if (!stale && snap.localizedRemainingWork != null)
+              _InfoLine(
+                key: const ValueKey('arch_recovery_remaining_work'),
+                label: '剩余工作',
+                value: snap.localizedRemainingWork!,
+              ),
+            if (!stale && snap.refusalReason != null)
+              _InfoLine(label: '拒绝原因', value: snap.refusalReason!),
+            if (!stale && snap.lastActionSucceeded == false && snap.lastActionSummary != null)
+              _InfoLine(label: '操作结果', value: snap.lastActionSummary!),
+          ],
         ],
       ),
     );
@@ -664,6 +670,8 @@ class _InfoLine extends StatelessWidget {
 
 class _ArchRecoverySnapshot {
   const _ArchRecoverySnapshot({
+    required this.inspectionId,
+    required this.stateValid,
     required this.instanceId,
     required this.sessionGeneration,
     required this.category,
@@ -694,11 +702,12 @@ class _ArchRecoverySnapshot {
     required this.inFlight,
     required this.activeAction,
     required this.staleSnapshot,
-    required this.cancellable,
   });
 
   factory _ArchRecoverySnapshot.fromMap(Map<Object?, Object?> map) =>
       _ArchRecoverySnapshot(
+        inspectionId: map['inspectionId'] as String?,
+        stateValid: map['stateValid'] == true && map['qaOnly'] == true,
         instanceId: map['instanceId'] as String? ?? '',
         sessionGeneration: map['sessionGeneration'] as String? ?? '',
         category: map['category'] as String? ?? 'UNSUPPORTED',
@@ -732,9 +741,10 @@ class _ArchRecoverySnapshot {
         inFlight: map['inFlight'] == true,
         activeAction: map['activeAction'] as String?,
         staleSnapshot: map['staleSnapshot'] == true,
-        cancellable: map['cancellable'] == true,
       );
 
+  final String? inspectionId;
+  final bool stateValid;
   final String instanceId;
   final String sessionGeneration;
   final String category;
@@ -765,10 +775,11 @@ class _ArchRecoverySnapshot {
   final bool inFlight;
   final String? activeAction;
   final bool staleSnapshot;
-  final bool cancellable;
 
   _ArchRecoverySnapshot asLastConfirmedInFlight(String action) =>
       _ArchRecoverySnapshot(
+        inspectionId: null,
+        stateValid: stateValid,
         instanceId: instanceId,
         sessionGeneration: sessionGeneration,
         category: category,
@@ -791,7 +802,7 @@ class _ArchRecoverySnapshot {
         remainingWork: remainingWork,
         refusalReason: refusalReason,
         nextStep: '操作进行中，以下数值为上次确认快照；完成后将自动重新只读核对。',
-        allowedActions: allowedActions,
+        allowedActions: const [],
         lastActionSucceeded: lastActionSucceeded,
         lastActionSummary: lastActionSummary,
         stateUpdatedAtUtc: stateUpdatedAtUtc,
@@ -799,7 +810,6 @@ class _ArchRecoverySnapshot {
         inFlight: true,
         activeAction: action,
         staleSnapshot: true,
-        cancellable: false,
       );
 
   String get shortOpId {
@@ -808,18 +818,46 @@ class _ArchRecoverySnapshot {
     return op.length > 12 ? op.substring(0, 12) : op;
   }
 
-  bool get showPhaseBadge {
-    if (category == 'COMPLETED' ||
-        category == 'UNSUPPORTED' ||
-        category == 'UNINITIALIZED') {
+  String get resumeHint {
+    const backup = '继续升级前，请确认已在实例外保存完整冷备。';
+    return failureReason == 'MIRROR_UNREACHABLE' || failureReason == 'REPOSITORY_DRIFT'
+        ? '$nextStep$backup'
+        : backup;
+  }
+
+  bool get installationSeen =>
+      installStarted || installEverStarted || installCompleted ||
+      phaseClass == 'transaction' || stage == 'INSTALL_UPGRADE' ||
+      stage == 'INSTALL_PROBE' || stage == 'FINALIZED';
+
+  bool allows(String action) {
+    if (!stateValid || staleSnapshot || inFlight || dbLockPresent ||
+        sessionGeneration.isEmpty || (operationId?.isEmpty ?? true) ||
+        (inspectionId?.isEmpty ?? true) || !allowedActions.contains(action)) {
       return false;
     }
-    return installStarted ||
-        installEverStarted ||
-        phaseClass == 'transaction' ||
-        phaseClass == 'download' ||
-        cancellable;
+    if (action == 'verify_backup') return true;
+    return category == 'DOWNLOAD_RESUMABLE' && phaseClass == 'download' &&
+        !installationSeen && (action != 'cleanup' || partialFiles > 0);
   }
+
+  String headline(String? action) => switch (action) {
+    'inspect' => '正在只读检查',
+    'cleanup' => '正在清理残片',
+    'verify_backup' => '正在校验配置与元数据',
+    'resume' when stage == 'FINALIZED' => '正在复查安装结果',
+    'resume' when installationSeen => '正在安装 · 不可取消',
+    'resume' => switch (stage) {
+      'DOWNLOAD' => '正在下载',
+      'VERIFY' => '正在验签',
+      'BACKUP' => '正在备份配置与元数据',
+      'SYNC' => '正在同步仓库',
+      'PLAN' => '正在计算升级计划',
+      _ => '正在核对升级进度',
+    },
+    _ when inFlight || staleSnapshot => '等待重新检查',
+    _ => categoryTitle,
+  };
 
   String get localizedStage => switch (stage) {
     'PREFLIGHT' => '预检中（PREFLIGHT）',
@@ -841,18 +879,11 @@ class _ArchRecoverySnapshot {
     _ => '正在核对（$stage）',
   };
 
-  String progressSummary({required bool isStaleInFlight}) {
-    if (plannedPackages <= 0) {
-      return isStaleInFlight ? '正在核对（暂无有效计划包数）' : '暂无有效计划包数（正在核对）';
+  String get progressSummary {
+    if (plannedPackages <= 0 || verifiedPackages < 0 || verifiedPackages > plannedPackages) {
+      return '正在核对验签数量';
     }
-    final remaining = (plannedPackages - verifiedPackages).clamp(
-      0,
-      plannedPackages,
-    );
-    final base =
-        '已验签 $verifiedPackages / 计划 $plannedPackages 包 · 剩余 $remaining 包'
-        '（计划内完整缓存 $plannedCachedPackages · 残片 $partialFiles）';
-    return isStaleInFlight ? '上次确认：$base（进行中，未核定最终计数）' : base;
+    return '已验签 $verifiedPackages / 计划 $plannedPackages 包';
   }
 
   String spaceSummary() {

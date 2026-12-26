@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.wizard
 
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import java.nio.file.Files
 import java.security.MessageDigest
 import org.junit.Assert.*
@@ -42,5 +43,28 @@ class WizardRootfsImportTest {
             WizardRootfsImport.stage(manifest, path, { throw WizardDeployment.Stopped() }) { bytes.inputStream() }
         }
         assertTrue(temp.root.list()!!.isEmpty())
+    }
+
+    @Test fun wrongUbuntuSelectionCannotReplaceEitherCacheEvenWithValidBytes() {
+        val noble = OfficialUbuntuCatalog.ubuntuUmlFull()
+        val resolute = OfficialUbuntuCatalog.ubuntu2604CloudImg()
+        val root = temp.root.toPath()
+        val old = Files.write(root.resolve(noble.rootfsFileName()), byteArrayOf(24))
+        val qa = Files.write(root.resolve(resolute.rootfsFileName()), byteArrayOf(26))
+        for ((expected, wrong) in listOf(noble to qa, resolute to old)) {
+            val selected = DistroManifest("ubuntu", expected.version(), "aarch64", expected.source().toString(),
+                expected.rootfsFileName(), manifest.sha256(), manifest.sizeBytes())
+            assertThrows(WizardRootfsImport.IncompatibleArchive::class.java) {
+                WizardRootfsImport.stage(selected, wrong, {}) { bytes.inputStream() }
+            }
+            assertThrows(WizardRootfsImport.IncompatibleArchive::class.java) {
+                WizardRootfsImport.stage(expected, root.resolve(expected.rootfsFileName()), {}) {
+                    Files.newInputStream(wrong)
+                }
+            }
+            assertArrayEquals(byteArrayOf(24), Files.readAllBytes(old))
+            assertArrayEquals(byteArrayOf(26), Files.readAllBytes(qa))
+            assertEquals(2, temp.root.list()!!.size)
+        }
     }
 }

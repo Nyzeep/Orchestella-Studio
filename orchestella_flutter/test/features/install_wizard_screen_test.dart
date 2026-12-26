@@ -162,6 +162,32 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  for (final cached in [false, true]) {
+    testWidgets('Ubuntu QA uses the pinned local archive, cache ready $cached', (tester) async {
+      host.data.addAll({
+        'step': 3,
+        'name': 'Ubuntu',
+        'version': '26.04.1',
+        'distro': 'ubuntu-26.04',
+        'engine': 'UML',
+        'strategy': 'USER_MODE_KERNEL',
+        'strategies': ['USER_MODE_KERNEL'],
+        'umlCandidateLocalImportOnly': true,
+        'umlCandidateCacheReady': cached,
+        'umlCandidateArchiveName': 'ubuntu-26.04-server-cloudimg-arm64-root.tar.xz',
+        'umlCandidateShaPrefix': 'ba571e764a70',
+      });
+      await open(tester, size: const Size(360, 800), scale: 1.3);
+      await tap(tester, 'next');
+      expect(find.textContaining('联网下载'), findsNothing);
+      expect(find.textContaining(cached ? '重新校验本版本' : 'ba571e764a70'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('confirm_dialog_confirm_btn')));
+      await tester.pumpAndSettle();
+      expect(host.calls.last, cached ? 'create' : 'archive');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('QA engine choice names the separate UML candidate', (
     tester,
   ) async {
