@@ -128,7 +128,9 @@ def _make_synthetic_ubuntu_cloudimg(
         _add_file(tf, "etc/machine-id", machine_id)
         passwd = b"root:x:0:0:root:/root:/bin/bash\n"
         if include_default_user:
-            passwd += b"ubuntu:x:1000:1000:Ubuntu:/home/ubuntu:/bin/bash\n"
+            guest_user = "ubuntu"
+            guest_home = f"/home/{guest_user}"
+            passwd += f"{guest_user}:x:1000:1000:Ubuntu:{guest_home}:/bin/bash\n".encode("ascii")
         _add_file(tf, "etc/passwd", passwd)
         _add_file(
             tf,

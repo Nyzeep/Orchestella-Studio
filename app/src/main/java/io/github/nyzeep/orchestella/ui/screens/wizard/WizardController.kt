@@ -477,10 +477,9 @@ class WizardController internal constructor(
     override fun goNext() {
         if (!model.canGoNext()) return
         when (model.currentStep) {
-            InstanceCreationWizardModel.CreationStep.STEP_STORAGE -> {
-                WizardDistroCatalog.all.firstOrNull { it.id == model.distroId }
-                    ?.let { selectDistro(it.id) }
-            }
+            // The selector already committed both fields. Re-selecting by the
+            // canonical ID alone would silently replace resolute with noble.
+            InstanceCreationWizardModel.CreationStep.STEP_STORAGE -> Unit
             InstanceCreationWizardModel.CreationStep.STEP_HARDWARE -> {
                 val hardwareError = hardwareValidationMessage()
                 if (hardwareError != null) {
