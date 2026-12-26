@@ -226,6 +226,42 @@ if test "$SCENE" = late; then echo '[uml-vk] wayland=failed' >&2; fi
 
 
 class NestedDesktopTest(unittest.TestCase):
+    def test_full_session_waits_for_unfocused_onboarding_and_rechecks_at_exit(self):
+        foot = {"id": 1, "pid": 77, "app_id": session.APP, "is_focused": True}
+        bar = [{"namespace": "dms:bar"}]
+        for title in ("Welcome", "What's New"):
+            popup = {"app_id": "dev.duxlabs.shell", "title": title, "is_focused": False}
+            self.assertFalse(session.ready([foot, popup], bar))
+            self.assertTrue(session.ready([foot, dict(popup, app_id="other")], bar))
+            self.assertTrue(session.ready([foot, dict(popup, title="Settings")], bar))
+            with patch.object(session, "query", side_effect=[[foot, popup], bar, [foot], bar]), \
+                    patch.object(session.time, "sleep") as pause:
+                self.assertTrue(session.wait_for_clients(lambda: True, foot_pid=77))
+                pause.assert_called_once()
+            with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, OE_QA_FOOT_EOF="1"), \
+                    patch.object(session, "query", return_value=[foot, popup]), \
+                    patch.object(session, "_request_foot_eof") as send, patch.object(session, "stop"):
+                for raw in (0, 230):
+                    child = Mock(pid=77, returncode=raw)
+                    shell = Mock(returncode=0)
+                    child.poll.return_value = shell.poll.return_value = None
+                    code = session._finish_clients(Path(directory), "full", 0, foot=child, dms=shell)
+                    self.assertEqual(code, raw or 2)
+                    self.assertEqual(session._read_duration_done(Path(directory)/"duration-done"), code)
+                send.assert_not_called()
+
+    def test_late_dms_prompt_fails_timed_session_even_without_automated_input(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True), \
+                patch.object(session, "query") as query, patch.object(session, "stop"):
+            foot, shell = Mock(returncode=0), Mock(returncode=0)
+            foot.poll.return_value = shell.poll.return_value = None
+            prompt = {"app_id": "dev.duxlabs.shell", "title": "Welcome"}
+            for windows, expected in (([prompt], 2), (None, 2), ([dict(prompt, title="Settings")], 0)):
+                query.return_value = windows
+                self.assertEqual(session._finish_clients(Path(directory), "full", 0, foot=foot, dms=shell), expected)
+            query.side_effect = subprocess.TimeoutExpired("niri", 4)
+            self.assertEqual(session._finish_clients(Path(directory), "full", 0, foot=foot, dms=shell), 2)
+
     def test_qa_eof_requires_own_single_focused_foot_and_idle_shell(self):
         child = Mock(pid=81)
         child.poll.return_value = None
@@ -1060,14 +1096,24 @@ class NestedDesktopTest(unittest.TestCase):
             self.assertEqual(requests[0], b"")
             self.assertEqual(json.loads(requests[2]), {"Action": {"Quit": {"skip_confirmation": True}}})
 
+    def test_quad_control_does_not_leak_into_a_normal_desktop(self):
+        env = session.configured({"WAYLAND_DISPLAY": "wayland-0", "OE_PRESENT_FLIP_DIAGONAL": "1"}, None, False)
+        self.assertNotIn("OE_PRESENT_FLIP_DIAGONAL", env)
+        for flags in ([], ["--compare-reads"], ["--mode", "niri-only", "--compare-reads", "--gl-finish"]):
+            with patch.object(sys, "argv", ["niri", "--flip-diagonal", *flags]), \
+                    patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+                session.main()
+            self.assertIn("--flip-diagonal requires", err.getvalue())
+
     def test_presenter_reads_survive_full_monitor_only_as_bounded_receipts(self):
         reads = ("[uml-vk] presenter_reads seq=3 blue=8611,0,8611 diff=8611 repeat_diff=0 "
                  "first_blue=976,173 first_diff=976,173")
         empty = ("[uml-vk] presenter_reads seq=64 blue=0,0,0 diff=0 repeat_diff=0 "
                  "first_blue=-1,-1 first_diff=-1,-1")
         unsupported = "[uml-vk] presenter_reads seq=1 unsupported=1908,1401"
-        valid = [reads, empty, unsupported]
-        invalid = [reads + " private", empty.replace("seq=64", "seq=65"),
+        flipped = "[uml-vk] presenter_quad diagonal=flipped"
+        valid = [reads, empty, unsupported, flipped]
+        invalid = [flipped + " extra", reads + " private", empty.replace("seq=64", "seq=65"),
                    reads.replace("8611", "123456789"), unsupported + " private",
                    unsupported.replace("1908", "fffffffff"), empty.replace("-1", "-2")]
         with patch("sys.stdout", new_callable=io.StringIO) as captured:

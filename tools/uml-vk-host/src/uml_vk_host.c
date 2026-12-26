@@ -345,6 +345,9 @@ typedef struct HostCmdDetail {
     uint32_t draw_indexed_mask;
     uint32_t draw_blend_mask;
     uint32_t draw_depth_mask;
+    uint32_t draw_over_mask; /* static premultiplied source-over, RGBA */
+    uint64_t draw_bind_hash[16];
+    uint32_t color_restarts;
 } HostCmdDetail;
 
 typedef struct HostCmdStats {
@@ -377,6 +380,7 @@ typedef struct HostRpMeta {
     uint32_t init_lay0;
     uint32_t final_lay0;
     uint32_t clear_override_mask;
+    bool restartable;
 } HostRpMeta;
 
 typedef struct HostImgMeta {
@@ -439,6 +443,7 @@ typedef struct HostPipeMeta {
     uint64_t fs_hash;
     uint8_t  blend_enable;
     uint8_t  depth_test;
+    bool     source_over;
 } HostPipeMeta;
 
 #define HOST_META_RING      64u
@@ -634,6 +639,15 @@ static const char *host_isolated_env(const char *name) {
 static bool host_diag_force_linear_images_env(void) {
     const char *env = host_isolated_env("ORCHESTELLA_VK_DIAG_FORCE_LINEAR_IMAGES");
     return env && strcmp(env, "1") == 0;
+}
+
+typedef enum { COLOR_KEEP, COLOR_BACKGROUND, COLOR_EACH_OVER } HostColorMode;
+
+static HostColorMode host_color_mode(void) {
+    const char *env = host_isolated_env("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY");
+    if (env && strcmp(env, "1") == 0) return COLOR_BACKGROUND;
+    if (env && strcmp(env, "each") == 0) return COLOR_EACH_OVER;
+    return COLOR_KEEP;
 }
 
 static bool host_diag_force_load_clear_env(void) {
@@ -917,7 +931,8 @@ static bool host_meta_lookup_desc(HostDevice *hd, uint64_t id, HostDescMeta *out
 
 static void host_meta_record_rp_ex(HostDevice *hd, uint64_t id, uint32_t att_count,
                                    uint32_t fmt0, uint32_t load0, uint32_t store0,
-                                   uint32_t init0, uint32_t final0, uint32_t clear_override_mask) {
+                                   uint32_t init0, uint32_t final0, uint32_t clear_override_mask,
+                                   bool simple_color) {
     if (!hd || (!hd->trace_sync && clear_override_mask == 0u) || id == 0u) return;
     pthread_mutex_lock(&hd->diag_lock);
     HostRpMeta *m = &hd->rp_meta[hd->rp_meta_cursor++ % HOST_META_RING];
@@ -925,6 +940,9 @@ static void host_meta_record_rp_ex(HostDevice *hd, uint64_t id, uint32_t att_cou
     m->load_op0 = load0; m->store_op0 = store0;
     m->init_lay0 = init0; m->final_lay0 = final0;
     m->clear_override_mask = clear_override_mask;
+    m->restartable = simple_color && att_count == 1u && !clear_override_mask &&
+        load0 == VK_ATTACHMENT_LOAD_OP_LOAD && store0 == VK_ATTACHMENT_STORE_OP_STORE &&
+        init0 == final0 && init0 == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (hd->trace_sync) {
         HostLifeEvent *ev = &hd->life_ring[hd->life_cursor++ % HOST_LIFE_RING];
         ev->id = id; ev->gen = 0u; ev->submit_seq = hd->submit_seq;
@@ -938,7 +956,7 @@ static void host_meta_record_rp_ex(HostDevice *hd, uint64_t id, uint32_t att_cou
 static void host_meta_record_rp(HostDevice *hd, uint64_t id, uint32_t att_count,
                                 uint32_t fmt0, uint32_t load0, uint32_t store0,
                                 uint32_t init0, uint32_t final0) {
-    host_meta_record_rp_ex(hd, id, att_count, fmt0, load0, store0, init0, final0, 0u);
+    host_meta_record_rp_ex(hd, id, att_count, fmt0, load0, store0, init0, final0, 0u, true);
 }
 #endif
 
@@ -990,8 +1008,20 @@ static uint64_t host_meta_lookup_sm_hash(HostDevice *hd, uint64_t id) {
     return h;
 }
 
+static bool host_source_over(const VkPipelineColorBlendStateCreateInfo *state) {
+    if (!state || state->logicOpEnable || state->attachmentCount != 1u || !state->pAttachments)
+        return false;
+    const VkPipelineColorBlendAttachmentState *a = state->pAttachments;
+    return a->blendEnable && a->colorWriteMask == (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT) &&
+        a->colorBlendOp == VK_BLEND_OP_ADD && a->alphaBlendOp == VK_BLEND_OP_ADD &&
+        a->srcColorBlendFactor == VK_BLEND_FACTOR_ONE && a->srcAlphaBlendFactor == VK_BLEND_FACTOR_ONE &&
+        a->dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
+        a->dstAlphaBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+}
+
 static void host_meta_record_pipe(HostDevice *hd, uint64_t id, uint64_t vs_hash, uint64_t fs_hash,
-                                  bool blend_enable, bool depth_test) {
+                                  bool blend_enable, bool depth_test, bool source_over) {
     if (!hd || (!hd->trace_sync && hd->diag_skip_fs_hash == 0u) || id == 0u) return;
     pthread_mutex_lock(&hd->diag_lock);
     uint32_t gen = ++hd->res_gen_seq;
@@ -999,6 +1029,7 @@ static void host_meta_record_pipe(HostDevice *hd, uint64_t id, uint64_t vs_hash,
     m->id = id; m->gen = gen; m->vs_hash = vs_hash; m->fs_hash = fs_hash;
     m->blend_enable = blend_enable ? 1u : 0u;
     m->depth_test = depth_test ? 1u : 0u;
+    m->source_over = source_over;
     pthread_mutex_unlock(&hd->diag_lock);
 }
 
@@ -1307,6 +1338,7 @@ static void host_cmd_stats_aggregate(HostDevice *hd, const uint64_t *cb_ids,
                 od->desc_ver_hash = host_fnv1a64_mix_u64(od->desc_ver_hash, sd->desc_ver_hash);
             }
             od->draws_skipped += sd->draws_skipped;
+            od->color_restarts += sd->color_restarts;
             for (uint32_t d = 0u; d < sd->draw_detail_count && d < 16u && od->draw_detail_count < 16u; ++d) {
                 uint32_t dst_i = od->draw_detail_count++;
                 od->draw_cnt[dst_i] = sd->draw_cnt[d];
@@ -1316,8 +1348,10 @@ static void host_cmd_stats_aggregate(HostDevice *hd, const uint64_t *cb_ids,
                 od->draw_pipe_id[dst_i] = sd->draw_pipe_id[d];
                 od->draw_pipe_gen[dst_i] = sd->draw_pipe_gen[d];
                 od->draw_desc_ver[dst_i] = sd->draw_desc_ver[d];
+                od->draw_bind_hash[dst_i] = sd->draw_bind_hash[d];
                 if (sd->draw_indexed_mask & (1u << d)) od->draw_indexed_mask |= (1u << dst_i);
                 if (sd->draw_blend_mask & (1u << d)) od->draw_blend_mask |= (1u << dst_i);
+                if (sd->draw_over_mask & (1u << d)) od->draw_over_mask |= (1u << dst_i);
                 if (sd->draw_depth_mask & (1u << d)) od->draw_depth_mask |= (1u << dst_i);
             }
             break;
@@ -1498,11 +1532,26 @@ static uint32_t host_record_submit_ex(HostDevice *hd, uint8_t kind, uint64_t wai
                 seq, (unsigned long long)submit_meta->valued_sem_id, (unsigned long long)sig_val, cmds, (int)vr,
                 (unsigned long long)submit_meta->cb_ids[0], submit_meta->cb_recordings[0],
                 (unsigned long long)submit_meta->cb_ids[1], submit_meta->cb_recordings[1],
-                cmd_stats->rps + cmd_stats->dyn_rend, (unsigned long long)dt->att_img_id[0],
+                cmd_stats->rps + cmd_stats->dyn_rend + dt->color_restarts, (unsigned long long)dt->att_img_id[0],
                 dt->att_img_gen[0], dt->fb_width, dt->fb_height, dt->rp_load_op, dt->rp_store_op,
                 cmd_stats->draws, dt->draw_blend_mask, dt->desc_last_ver, dt->draws_skipped,
                 dt->rp_fmt, submit_meta->sig_sem_count,
                 (unsigned long long)hd->id, hd->trace_generation);
+        if (cmd_stats->draws >= 3u && dt->rp_att_count == 1u) {
+            fprintf(stderr, "[uml-vk-host] color_pass dev=%llu@g%u seq=%u att=%llu@g%u kind=%u "
+                    "layout=%u,%u restarts=%u over=%x indexed=%x depth=%x\n",
+                    (unsigned long long)hd->id, hd->trace_generation, seq,
+                    (unsigned long long)dt->att_img_id[0], dt->att_img_gen[0], dt->rp_kind,
+                    dt->rp_init_lay, dt->rp_final_lay, dt->color_restarts, dt->draw_over_mask,
+                    dt->draw_indexed_mask, dt->draw_depth_mask);
+            for (uint32_t i = 0; i < dt->draw_detail_count && i < 16u; ++i)
+                fprintf(stderr, "[uml-vk-host] color_draw dev=%llu@g%u seq=%u i=%u count=%u,%u "
+                        "vs=%016llx fs=%016llx pipe=%llu@g%u desc_v=%u bind=%016llx\n",
+                        (unsigned long long)hd->id, hd->trace_generation, seq, i,
+                        dt->draw_cnt[i], dt->draw_inst[i], (unsigned long long)dt->draw_vs_hash[i],
+                        (unsigned long long)dt->draw_fs_hash[i], (unsigned long long)dt->draw_pipe_id[i],
+                        dt->draw_pipe_gen[i], dt->draw_desc_ver[i], (unsigned long long)dt->draw_bind_hash[i]);
+        }
     }
     return seq;
 }
@@ -1670,6 +1719,7 @@ typedef struct HostMem {
     VkDeviceMemory  mem;
     uint64_t        size;
     uint32_t        mem_type;
+    uint64_t        dedicated_image;
     bool            is_coherent;
     void           *mapped;
 } HostMem;
@@ -1781,6 +1831,24 @@ static HostMem *lookup_mem(const HostSession *s, uint64_t dev_id, uint64_t mem_i
     void *aux = NULL;
     if (!uml_vk_ht_lookup_owned(&s->ht, mem_id, UML_VK_HT_DEVICE_MEMORY, dev_id, NULL, &aux)) return NULL;
     return (HostMem *)aux;
+}
+
+/* Protocol IDs contain the slot generation. Report successful binds only,
+ * with no mapped bytes, native handles or addresses. */
+static void host_trace_color_bind(HostSession *s, HostDevice *hd, uint64_t img_id,
+                                  uint64_t mem_id, uint64_t offset) {
+    if (!g_isolated_diagnostics || !hd->trace_sync) return;
+    HostImgMeta im;
+    if (!host_meta_lookup_img(hd, img_id, &im) || im.gen > HOST_SHADER_RING ||
+        !(im.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
+    HostMem *m = lookup_mem(s, hd->id, mem_id);
+    if (!m) return;
+    fprintf(stderr, "[uml-vk-host] color_bind dev=%llu@g%u att=%llu@g%u size=%ux%u "
+            "fmt=%u tiling=%u usage=%x mem=%llu type=%u bytes=%llu offset=%llu dedicated=%u\n",
+            (unsigned long long)hd->id, hd->trace_generation, (unsigned long long)img_id,
+            im.gen, im.width, im.height, im.fmt, im.tiling, im.usage,
+            (unsigned long long)mem_id, m->mem_type, (unsigned long long)m->size,
+            (unsigned long long)offset, m->dedicated_image == img_id ? 1u : 0u);
 }
 
 static HostQueue *lookup_queue(const HostSession *s, uint64_t dev_id, uint64_t q_id) {
@@ -3452,6 +3520,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         hm->mem = mem;
         hm->size = alloc_size;
         hm->mem_type = mem_type;
+        hm->dedicated_image = has_ded ? ded_img_id : 0;
         if (mem_type < hd->mem_props.memoryTypeCount) {
             hm->is_coherent = (hd->mem_props.memoryTypes[mem_type].propertyFlags &
                                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
@@ -3958,16 +4027,18 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
     case OP_BIND_IMAGE_MEM: {
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
         uint64_t img_raw = 0u, mem_raw = 0u;
+        uint64_t img_id = rr_u64(&r), mem_id = rr_u64(&r);
         void *cmeta = NULL;
         if (!hd || !hd->fn.vkBindImageMemory ||
-            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_IMAGE, hd->id, &img_raw, &cmeta) ||
-            !uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
+            !uml_vk_ht_lookup_owned(&s->ht, img_id, UML_VK_HT_IMAGE, hd->id, &img_raw, &cmeta) ||
+            !uml_vk_ht_lookup_owned(&s->ht, mem_id, UML_VK_HT_DEVICE_MEMORY, hd->id, &mem_raw, NULL)) {
             return VK_ERROR_DEVICE_LOST;
         }
         uint64_t off = rr_u64(&r);
         if (r.err) return VK_ERROR_UNKNOWN;
         VkResult vr = hd->fn.vkBindImageMemory(hd->dev, (VkImage)img_raw, (VkDeviceMemory)mem_raw, off);
         if (vr == VK_SUCCESS && cmeta) ((CompImageMeta *)cmeta)->bound = true;
+        if (vr == VK_SUCCESS) host_trace_color_bind(s, hd, img_id, mem_id, off);
         return vr;
     }
     case OP_BIND_IMAGE_MEMORY2: {
@@ -3975,6 +4046,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         uint32_t cnt = rr_u32(&r);
         if (r.err || !hd || cnt > VKREM_MAX_BIND_INFOS) return VK_ERROR_OUT_OF_HOST_MEMORY;
         VkBindImageMemoryInfo infos[VKREM_MAX_BIND_INFOS];
+        RemReader bindings = r;
         void *cmetas[VKREM_MAX_BIND_INFOS];
         memset(infos, 0, sizeof(infos));
         memset(cmetas, 0, sizeof(cmetas));
@@ -4005,6 +4077,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         if (vr == VK_SUCCESS) {
             for (uint32_t i = 0u; i < cnt; ++i) {
                 if (cmetas[i]) ((CompImageMeta *)cmetas[i])->bound = true;
+                if (g_isolated_diagnostics && hd->trace_sync) {
+                    uint64_t img_id = rr_u64(&bindings), mem_id = rr_u64(&bindings);
+                    host_trace_color_bind(s, hd, img_id, mem_id, rr_u64(&bindings));
+                }
             }
         }
         return vr;
@@ -4860,7 +4936,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                                    acnt ? (uint32_t)atts[0].storeOp : 0u,
                                    acnt ? (uint32_t)atts[0].initialLayout : 0u,
                                    acnt ? (uint32_t)atts[0].finalLayout : 0u,
-                                   clear_override_mask);
+                                   clear_override_mask, !flags && acnt == 1 && scnt == 1 &&
+                                   !atts[0].flags && atts[0].samples == VK_SAMPLE_COUNT_1_BIT &&
+                                   !subs[0].flags && !subs[0].inputAttachmentCount &&
+                                   !subs[0].pDepthStencilAttachment && !subs[0].pResolveAttachments &&
+                                   subs[0].colorAttachmentCount == 1 && !subs[0].pColorAttachments[0].attachment &&
+                                   subs[0].pColorAttachments[0].layout == atts[0].initialLayout);
             rb_u64(resp, id);
         }
         return vr;
@@ -4982,7 +5063,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                                    acnt ? (uint32_t)atts[0].storeOp : 0u,
                                    acnt ? (uint32_t)atts[0].initialLayout : 0u,
                                    acnt ? (uint32_t)atts[0].finalLayout : 0u,
-                                   clear_override_mask);
+                                   clear_override_mask, !flags && acnt == 1 && scnt == 1 &&
+                                   !atts[0].flags && atts[0].samples == VK_SAMPLE_COUNT_1_BIT &&
+                                   !subs[0].flags && !subs[0].viewMask && !subs[0].inputAttachmentCount &&
+                                   !subs[0].pDepthStencilAttachment && !subs[0].pResolveAttachments &&
+                                   subs[0].colorAttachmentCount == 1 && !subs[0].pColorAttachments[0].attachment &&
+                                   subs[0].pColorAttachments[0].layout == atts[0].initialLayout);
             rb_u64(resp, id);
         }
         return vr;
@@ -5171,6 +5257,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         uint64_t pipe_vs_hash[VKREM_MAX_PIPELINE_BATCH] = {0};
         uint64_t pipe_fs_hash[VKREM_MAX_PIPELINE_BATCH] = {0};
         bool pipe_blend[VKREM_MAX_PIPELINE_BATCH] = {false};
+        bool pipe_over[VKREM_MAX_PIPELINE_BATCH] = {false};
         bool pipe_depth[VKREM_MAX_PIPELINE_BATCH] = {false};
         memset(gpcis, 0, sizeof(gpcis));
         TempArena ta = {0};
@@ -5401,6 +5488,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     cb->pAttachments = ca;
                 }
                 g->pColorBlendState = cb;
+                pipe_over[i] = host_source_over(cb);
                 pipe_blend[i] = (cb->attachmentCount > 0u && cb->pAttachments &&
                                  cb->pAttachments[0].blendEnable == VK_TRUE);
             }
@@ -5455,7 +5543,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     return VK_ERROR_OUT_OF_HOST_MEMORY;
                 }
                 ids[inserted++] = id;
-                host_meta_record_pipe(hd, id, pipe_vs_hash[i], pipe_fs_hash[i], pipe_blend[i], pipe_depth[i]);
+                host_meta_record_pipe(hd, id, pipe_vs_hash[i], pipe_fs_hash[i], pipe_blend[i], pipe_depth[i], pipe_over[i]);
                 rb_u64(resp, id);
             }
         }

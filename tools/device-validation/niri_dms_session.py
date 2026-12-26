@@ -119,6 +119,13 @@ binds {
 """
 
 
+def _dms_onboarding(windows):
+    # An unfocused floating dialog can still cover the terminal. Match the
+    # same two DMS prompts as the private profile. Never dismiss other apps.
+    return any(isinstance(w, dict) and w.get("app_id") == "dev.duxlabs.shell"
+               and w.get("title") in ("Welcome", "What's New") for w in windows)
+
+
 def ready(windows, layers, mode="full"):
     """Count only our own nested terminal and/or the shell's actual named surfaces."""
     has_term = any(w.get("app_id") == APP for w in windows)
@@ -129,7 +136,7 @@ def ready(windows, layers, mode="full"):
         return has_term
     if mode in ("dms-only", "dms-diag"):
         return has_bar
-    return has_term and has_bar
+    return has_term and has_bar and not _dms_onboarding(windows)
 
 
 def physical_gpu(summary):
@@ -456,6 +463,7 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None, quit_log
                 continue
             if (PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line) or PRESENTER_DIAG.fullmatch(line)
                     or PRESENTER_READS.fullmatch(line)
+                    or line == "[uml-vk] presenter_quad diagonal=flipped"
                     or re.fullmatch(r"\[uml-vk\] presenter_config rgba=\d{1,2}(?:,\d{1,2}){3}", line)):
                 print(f"Niri {line}", flush=True)
                 continue
@@ -902,14 +910,25 @@ def _finish_clients(folder, mode, rc, **children):
     # Never mask foot exit 230 or SIGKILL (-9/137) as success.
     close_ipc = os.environ.get("OE_CLOSE_FOOT_VIA_IPC") == "1"
     quit_ipc = os.environ.get("OE_NIRI_QUIT_ON_EXIT") == "1"
+    # A prompt can arrive well after the first bar. Check again before any
+    # timed full-session logout, without recording titles or sending input.
+    blocked = False
+    if mode == "full" and rc == 0 and "foot" in children and "dms" in children:
+        try:
+            windows = query("windows")
+            blocked = not isinstance(windows, list) or _dms_onboarding(windows)
+            status = "invalid" if not isinstance(windows, list) else "present" if blocked else "absent"
+        except (sp.SubprocessError, ValueError, OSError):
+            blocked, status = True, "unavailable"
+        print(f"[session-ipc] request=windows phase=end onboarding={status}", flush=True)
     for name, child in children.items():
         live = child.poll() is None
         logout = name == "foot" and os.environ.get("OE_QA_FOOT_EOF") == "1"
         closed = False
         close_reason = ""
-        if logout and live and rc == 0:
+        if logout and live and rc == 0 and not blocked:
             closed = _request_foot_eof(child)
-        elif name == "foot" and close_ipc and live and rc == 0:
+        elif name == "foot" and close_ipc and live and rc == 0 and not blocked:
             closed, close_reason = _request_close_foot_window(child, require_focus=True)
         stop(child)
         raw = child.returncode
@@ -926,6 +945,8 @@ def _finish_clients(folder, mode, rc, **children):
         elif not live or raw not in (0, -15, 143):
             # Explicitly preserve exit 230 (Debian foot on SIGTERM) and SIGKILL as failure.
             rc = rc or raw or 2
+    if blocked and rc == 0:
+        rc = 2
     if quit_ipc and rc == 0:
         sock = _nested_socket()
         if not sock or sock.parent != folder.parent:
@@ -1099,7 +1120,7 @@ def configured(env, prefix, native, qt_gl=False, zink_descriptors=None):
                 "PS1", "PROMPT_COMMAND", "BASH_ENV", "ENV", "PROMPT_DIRTRIM",
                 "OE_CLOSE_FOOT_VIA_IPC", "OE_NIRI_QUIT_ON_EXIT", "OE_QA_FOOT_EOF",
                 "OE_PRESENT_GL_FINISH", "OE_PRESENT_TRACE_REGIONS", "OE_PRESENT_NATIVE_CONFIG",
-                "OE_PRESENT_COMPARE_READS",
+                "OE_PRESENT_COMPARE_READS", "OE_PRESENT_FLIP_DIAGONAL",
                 "MESA_GL_VERSION_OVERRIDE", "MESA_GLES_VERSION_OVERRIDE", "MESA_LOADER_DRIVER_OVERRIDE",
                 "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "MESA_VK_DEVICE_SELECT",
                 "ZINK_DESCRIPTORS", "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN",
@@ -1236,6 +1257,8 @@ def main():
     parser.add_argument("--gl-finish", action="store_true", help="finish draws before isolated readback")
     parser.add_argument("--compare-reads", action="store_true",
                         help="trace RGBA/BGRA/RGBA on the same frame, presenting only the first read")
+    parser.add_argument("--flip-diagonal", action="store_true",
+                        help="change only the instanced strip diagonal in an isolated Niri overview")
     parser.add_argument("--native-config", action="store_true",
                         help="compare the original EGL format selection in a timed readback run")
     parser.add_argument("--zink-descriptors", choices=ZINK_DESC_MODES, default=None,
@@ -1251,6 +1274,9 @@ def main():
         parser.error("--duration must be between 0 and 600 seconds")
     if args.qa_foot_eof and args.qa_close_foot:
         parser.error("choose a single QA terminal exit method")
+    if args.flip_diagonal and (args.mode != "niri-only" or not args.compare_reads or args.native_config
+                               or args.gl_finish or args.zink_descriptors or args.fallback_software):
+        parser.error("--flip-diagonal requires niri-only --compare-reads without other presenter overrides")
     if (args.trace_regions or args.gl_finish or args.native_config or args.compare_reads) and (
             not args.readback or not args.run_id or not args.duration or args.check or args.probe):
         parser.error("presenter diagnostics require a timed, named --driver --readback session")
@@ -1338,6 +1364,8 @@ def run_session(parser, args, runtime):
     if args.driver and args.readback:
         if getattr(args, "compare_reads", False):
             env["OE_PRESENT_COMPARE_READS"] = "1"
+        if getattr(args, "flip_diagonal", False):
+            env["OE_PRESENT_FLIP_DIAGONAL"] = "1"
         if getattr(args, "trace_regions", False) or getattr(args, "compare_reads", False):
             env["OE_PRESENT_TRACE_REGIONS"] = "1"
         if getattr(args, "gl_finish", False):
