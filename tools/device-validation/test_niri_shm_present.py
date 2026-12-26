@@ -19,7 +19,7 @@ import unittest
 import niri_dms_session as session
 
 
-def draw():
+def draw(scene=None):
     """Load the same platform and damage entrypoints used by Smithay."""
     ptr, uint, integer = c.c_void_p, c.c_uint, c.c_int
     wl = c.CDLL("libwayland-client.so.0")
@@ -65,7 +65,10 @@ def draw():
     assert ctx, "no GLES 3 context"
     assert window, "no Wayland EGL window"
     assert target, "no EGL surface"
-    for i in range(5):
+    if scene is not None:
+        assert current(egl, target, target, ctx)
+        scene(proc, lambda rect: swap(egl, target, (integer * 4)(*rect), 1))
+    for i in range(5 if scene is None else 0):
         if i == 2:
             wegl.wl_egl_window_resize(ptr(window), 192, 96, 0, 0)
         assert current(egl, target, target, ctx)
@@ -89,7 +92,7 @@ def draw():
     proc("eglTerminate", uint, ptr)(egl)
 
 
-def receive_frames(peer):
+def receive_frames(peer, *, full=False):
     """Minimal compositor for the test child. Only two globals are available."""
     objects = {1: "wl_display"}
     pending, pools, buffers = {}, {}, {}
@@ -142,14 +145,22 @@ def receive_frames(peer):
                     buf, off, w, h, stride, fmt = struct.unpack("=IIIIII", body)
                     assert w in (128, 192) and h == 96 and fmt in (0, 1)
                     objects[buf] = "wl_buffer"
-                    buffers[buf] = (os.dup(pools[obj]), off + 8 * stride + 32, w)
+                    buffers[buf] = (os.dup(pools[obj]), off, w, stride)
                 elif name == "wl_surface" and op == 1:
                     pending[obj] = arg
                 elif name == "wl_surface" and op == 6 and obj in pending:
                     buf = pending.pop(obj)
                     if obj == target:
-                        fd, offset, width = buffers[buf]
-                        frames.append((width, os.pread(fd, 3, offset)))
+                        fd, offset, width, stride = buffers[buf]
+                        if full:
+                            assert width == 128 and stride == width * 4
+                            pixels = os.pread(fd, 96 * stride, offset)
+                            assert len(pixels) == 96 * stride
+                            rgb = bytearray(width * 96 * 3)
+                            rgb[0::3], rgb[1::3], rgb[2::3] = pixels[2::4], pixels[1::4], pixels[0::4]
+                            frames.append(bytes(rgb))
+                        else:
+                            frames.append((width, os.pread(fd, 3, offset + 8 * stride + 32)))
                     event(buf, 0, b"")
                 elif (name == "wl_shm_pool" and op == 1) or (name == "wl_buffer" and op == 0):
                     os.close(pools.pop(obj) if name == "wl_shm_pool" else buffers.pop(obj)[0])
@@ -166,6 +177,11 @@ def receive_frames(peer):
 @unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("NIRI_SHM_TEST_LIBRARY"),
                      "set NIRI_SHM_TEST_LIBRARY to a native test build")
 class WindowTest(unittest.TestCase):
+    def test_gray_shadow_matrix(self):
+        import gfx_shadow_probe
+        result = gfx_shadow_probe.run_pairs(1)
+        self.assertTrue(result["ok"], result)
+
     def test_real_gles_swaps_reach_the_original_wayland_surface(self):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root)

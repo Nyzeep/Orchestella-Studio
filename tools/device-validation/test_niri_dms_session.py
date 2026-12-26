@@ -229,7 +229,7 @@ class NestedDesktopTest(unittest.TestCase):
     def test_qa_eof_requires_own_single_focused_foot_and_idle_shell(self):
         child = Mock(pid=81)
         child.poll.return_value = None
-        win = {"app_id":session.APP, "pid":81, "is_focused":True}
+        win = {"app_id":session.APP, "pid":81, "id":7, "is_focused":True}
         env = dict(WAYLAND_DISPLAY="wayland-1", OE_PARENT="wayland-0", NIRI_SOCKET="niri.wayland-1.55.sock")
         with patch.dict(os.environ, env), patch.object(session, "query") as query, \
                 patch.object(session, "_foreground_bash", return_value=True) as shell, \
@@ -246,6 +246,9 @@ class NestedDesktopTest(unittest.TestCase):
                 self.assertFalse(session._request_foot_eof(child))
             with patch.dict(os.environ, NIRI_SOCKET="niri.wayland-2.55.sock"):
                 self.assertFalse(session._request_foot_eof(child))
+            query.side_effect = [[win], [dict(win, id=9)]]
+            self.assertFalse(session._request_foot_eof(child))
+            query.side_effect = None
             send.assert_not_called()
             self.assertTrue(session._request_foot_eof(child))
             self.assertEqual(send.call_args.args[0], ["wtype", "-M", "ctrl", "-k", "d", "-m", "ctrl"])
@@ -967,6 +970,49 @@ class NestedDesktopTest(unittest.TestCase):
                 patch.object(session, "_request_desktop_quit", return_value=False):
             self.assertEqual(session._finish_clients(Path(d), "full", 0), 2)
             self.assertEqual(session._read_duration_done(Path(d) / "duration-done"), 2)
+
+    def test_quit_waits_for_clients_and_uses_only_nested_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "session"
+            folder.mkdir()
+            env = dict(XDG_RUNTIME_DIR=tmp, OE_PARENT="wayland-0", WAYLAND_DISPLAY="wayland-1",
+                       NIRI_SOCKET=str(folder.parent / "niri.wayland-1.555.sock"), OE_NIRI_QUIT_ON_EXIT="1")
+            proc = Mock(pid=222, returncode=0)
+            proc.poll.return_value = None
+            proc.wait.return_value = 0
+            with patch.dict(os.environ, env), patch.object(session.sp, "run") as run, \
+                    patch.object(session.os, "getpgid", return_value=222, create=True) as group, \
+                    patch.object(Path, "is_socket", return_value=True), \
+                    patch.object(session, "_group_gone", return_value=True), \
+                    patch.object(session, "stop_session", return_value=False):
+                self.assertEqual(session._finish_clients(folder, "full", 0), 0)
+                run.assert_not_called()
+                self.assertEqual(session._read_duration_done(folder / "duration-done"), 0)
+                def quit_now(*args, **kwargs):
+                    self.assertEqual(kwargs["env"]["NIRI_SOCKET"], env["NIRI_SOCKET"])
+                    self.assertEqual(session._read_duration_done(folder / "duration-done"), 0)
+                    proc.poll.return_value = 0
+                run.side_effect = quit_now
+                result = session.wait_for_software_desktop_detail(proc, folder, 1, quit_env=env)
+                self.assertTrue(result["cleanup_ok"])
+                self.assertEqual((result["client_rc"], result["proc_rc"]), (0, 0))
+                group.assert_called_with(555)
+                run.assert_called_once()
+                run.reset_mock()
+                for failure in ("exited", "group", "ipc", "timeout", "client"):
+                    proc.poll.return_value = 0 if failure == "exited" else None
+                    group.return_value = 333 if failure == "group" else 222
+                    run.side_effect = OSError() if failure == "ipc" else None
+                    proc.wait.side_effect = subprocess.TimeoutExpired([], 3) if failure == "timeout" else None
+                    if failure == "client":
+                        session._write_duration_done(folder, 230)
+                    result = session.wait_for_software_desktop_detail(proc, folder, 1, quit_env=env)
+                    self.assertFalse(result["cleanup_ok"], failure)
+                    self.assertNotEqual(result["rc"], 0)
+                    if failure == "client":
+                        self.assertEqual(result["client_rc"], 230)
+                    self.assertEqual(run.call_count, int(failure in ("ipc", "timeout")))
+                    run.reset_mock()
 
     def test_presenter_diagnostics_survive_monitor_without_arbitrary_text(self):
         msg = ("[uml-vk] presenter_diag seq=3 w=1280 h=800 hash=1234567890abcdef "

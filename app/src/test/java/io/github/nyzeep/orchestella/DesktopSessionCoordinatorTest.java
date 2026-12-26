@@ -215,6 +215,8 @@ public final class DesktopSessionCoordinatorTest {
     private static final class DirectExecutor implements java.util.concurrent.ScheduledExecutorService {
         boolean rejectSubmissions;
         boolean deferExecutions;
+        boolean deferTimers;
+        final List<Runnable> timers = new ArrayList<>();
         final List<Runnable> deferredCommands = new ArrayList<>();
 
         private void checkReject() {
@@ -233,7 +235,8 @@ public final class DesktopSessionCoordinatorTest {
         @Override public java.util.concurrent.ScheduledFuture<?> schedule(Runnable command, long delay,
                 TimeUnit unit) {
             checkReject();
-            command.run();
+            if (deferTimers) timers.add(command);
+            else command.run();
             return null;
         }
 
@@ -434,6 +437,71 @@ public final class DesktopSessionCoordinatorTest {
         assertTrue(requests.contains("ORCHESTELLA/DISPLAY MODE 1080 2400 2.0"));
         assertTrue(requests.lastIndexOf("ORCHESTELLA/DISPLAY MODE 2400 1080 2.0")
                 > requests.lastIndexOf("ORCHESTELLA/DISPLAY MODE 1080 2400 2.0"));
+    }
+
+    @Test
+    public void rejectedImeRestoreRetriesOnceWithoutAnotherLayoutAndNeedsFullFrame() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        ScriptedClient client = new ScriptedClient("ORCHESTELLA/OK display",
+                "ORCHESTELLA/ERROR resize-unavailable", "ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+        DirectExecutor worker = new DirectExecutor();
+        worker.deferTimers = true;
+        DesktopSessionCoordinator c = coordinator(session, new FakeHost(), new RecordingFailureSink(), worker);
+        c.onForeground(2166, 386);
+        c.negotiateOnce(session, c.generationForTest());
+        c.reconcileForegroundViewport(2166, 1080);
+        DisplayResizeDebounce surface = new DisplayResizeDebounce(
+                (w, h) -> c.requestLiveResize(w, h, 1.25), 0, (delay, task) -> () -> {});
+        surface.requestResize(2166, 1080);
+        surface.requestResize(2166, 1080);
+        assertEquals(1, surface.getDispatchedCount());
+        assertFalse(c.latestResizeTelemetry().isCompositorApplied());
+        assertEquals("A queued request can be rejected after debounce", 1, worker.timers.size());
+        worker.timers.remove(0).run();
+        assertEquals(3, c.latestResizeTelemetry().generation());
+        assertTrue(c.latestResizeTelemetry().isCompositorApplied());
+        c.confirmFrame(frameOf(2166, 386));
+        assertFalse(c.latestResizeTelemetry().isFirstFramePresented());
+        c.confirmFrame(frameOf(2166, 1080));
+        assertTrue(c.latestResizeTelemetry().isFirstFramePresented());
+        assertTrue(worker.timers.isEmpty());
+    }
+
+    @Test
+    public void rejectedImeRestoreCannotOutliveLayoutOrLifecycleOrRetryForever() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+        for (String scenario : List.of("layout", "background", "newer", "rejected")) {
+            ScriptedClient client = new ScriptedClient(
+                    "ORCHESTELLA/ERROR resize-unavailable", "ORCHESTELLA/ERROR resize-unavailable");
+            session.client = client.client;
+            assertTrue(client.client.handshake(TOKEN).accepted());
+            DirectExecutor worker = new DirectExecutor();
+            worker.deferTimers = true;
+            DesktopSessionCoordinator c = coordinator(session, new FakeHost(), new RecordingFailureSink(), worker);
+            c.onForeground(2166, 1080);
+            assertTrue(c.requestLiveResize(2166, 1080, 1.25));
+            assertEquals(1, worker.timers.size());
+            if (scenario.equals("layout")) c.reconcileForegroundViewport(2166, 386);
+            if (scenario.equals("background")) {
+                c.onBackground();
+                c.onForeground(2166, 1080);
+            }
+            if (scenario.equals("newer")) c.enqueueResize(2166, 1080, 1.25);
+            worker.timers.remove(0).run();
+            assertEquals(scenario, scenario.equals("rejected") ? 2 : 1,
+                    client.requests().split("DISPLAY MODE", -1).length - 1);
+            assertTrue(worker.timers.isEmpty());
+            assertFalse(c.latestResizeTelemetry().isCompositorApplied());
+            c.onActivityDestroyed();
+        }
     }
 
     @Test

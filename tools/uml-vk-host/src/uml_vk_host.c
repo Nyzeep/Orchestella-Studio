@@ -349,6 +349,7 @@ typedef struct HostCmdDetail {
 
 typedef struct HostCmdStats {
     uint64_t      cb_id;
+    uint32_t      recording;
     uint32_t      stream_len;
     uint32_t      ops;
     uint32_t      draws;
@@ -468,6 +469,7 @@ typedef struct HostSubmitMeta {
     uint64_t sig_sem_id;
     uint32_t submit_tid_sig;
     uint64_t cb_ids[4];
+    uint32_t cb_recordings[4];
     uint32_t cb_id_count;
     uint32_t batch_trace_count;
     HostBatchTrace batches[HOST_BATCH_TRACE_CAP];
@@ -816,10 +818,12 @@ static void host_meta_record_img_ex(HostDevice *hd, uint64_t id, uint32_t fmt,
     pthread_mutex_unlock(&hd->diag_lock);
 }
 
+#ifdef UML_VK_HOST_TEST
 static void host_meta_record_img(HostDevice *hd, uint64_t id, uint32_t fmt,
                                  uint32_t w, uint32_t h, uint32_t usage) {
     host_meta_record_img_ex(hd, id, fmt, w, h, usage, 0u, false);
 }
+#endif
 
 static bool host_meta_lookup_img(HostDevice *hd, uint64_t id, HostImgMeta *out) {
     if (!hd || id == 0u) return false;
@@ -840,6 +844,8 @@ static void host_meta_record_view(HostDevice *hd, uint64_t id, uint64_t img_id, 
     HostViewMeta *m = &hd->view_meta[hd->view_meta_cursor++ % HOST_SHADER_RING];
     m->id = id; m->img_id = img_id; m->img_gen = img_gen; m->fmt = fmt;
     pthread_mutex_unlock(&hd->diag_lock);
+    host_life_record(hd, "view_create", id, (uint32_t)(id >> 32), (uint32_t)img_id,
+                     img_gen, fmt, (uint32_t)(img_id >> 32));
 }
 
 static bool host_meta_lookup_view(HostDevice *hd, uint64_t id, HostViewMeta *out) {
@@ -860,6 +866,7 @@ static void host_meta_record_desc_alloc(HostDevice *hd, uint64_t id) {
     HostDescMeta *m = &hd->desc_meta[hd->desc_meta_cursor++ % HOST_SHADER_RING];
     m->id = id; m->gen = gen; m->update_ver = 0u; m->content_hash = 0u;
     pthread_mutex_unlock(&hd->diag_lock);
+    host_life_record(hd, "ds_alloc", id, gen, 0u, 0u, 0u, 0u);
 }
 
 static void host_meta_record_desc_update(HostDevice *hd, uint64_t id, uint64_t content_hash) {
@@ -869,7 +876,9 @@ static void host_meta_record_desc_update(HostDevice *hd, uint64_t id, uint64_t c
         if (hd->desc_meta[i].id == id) {
             hd->desc_meta[i].update_ver++;
             hd->desc_meta[i].content_hash = host_fnv1a64_mix_u64(hd->desc_meta[i].content_hash, content_hash);
+            uint32_t gen = hd->desc_meta[i].gen, version = hd->desc_meta[i].update_ver;
             pthread_mutex_unlock(&hd->diag_lock);
+            host_life_record(hd, "ds_update", id, gen, version, 0u, 0u, 0u);
             return;
         }
     }
@@ -909,11 +918,13 @@ static void host_meta_record_rp_ex(HostDevice *hd, uint64_t id, uint32_t att_cou
     pthread_mutex_unlock(&hd->diag_lock);
 }
 
+#ifdef UML_VK_HOST_TEST
 static void host_meta_record_rp(HostDevice *hd, uint64_t id, uint32_t att_count,
                                 uint32_t fmt0, uint32_t load0, uint32_t store0,
                                 uint32_t init0, uint32_t final0) {
     host_meta_record_rp_ex(hd, id, att_count, fmt0, load0, store0, init0, final0, 0u);
 }
+#endif
 
 static void host_meta_record_fb(HostDevice *hd, uint64_t id, uint32_t w, uint32_t h, uint32_t layers,
                                 uint32_t att_count, const uint64_t *att_view_ids) {
@@ -1154,15 +1165,35 @@ static uint64_t host_monotonic_ns(void) {
 static void host_cmd_stats_store(HostDevice *hd, const HostCmdStats *st) {
     if (!hd || !st || st->cb_id == 0u) return;
     pthread_mutex_lock(&hd->diag_lock);
+    HostCmdStats *slot = NULL;
     for (uint32_t i = 0u; i < HOST_CB_STATS_CAP; ++i) {
         if (hd->cb_stats[i].cb_id == st->cb_id) {
-            hd->cb_stats[i] = *st;
-            pthread_mutex_unlock(&hd->diag_lock);
-            return;
+            slot = &hd->cb_stats[i];
+            break;
         }
     }
-    hd->cb_stats[hd->cb_stats_cursor % HOST_CB_STATS_CAP] = *st;
-    hd->cb_stats_cursor++;
+    if (!slot) slot = &hd->cb_stats[hd->cb_stats_cursor++ % HOST_CB_STATS_CAP];
+    *slot = *st;
+    slot->recording = ++hd->res_gen_seq;
+    pthread_mutex_unlock(&hd->diag_lock);
+}
+
+/* Snapshot before dropping the session lock. The same handle may be re-recorded
+ * immediately after completion, before a later timeline timeout dumps the ring. */
+static void host_capture_recordings(HostDevice *hd, HostSubmitMeta *meta,
+                                    const uint64_t *ids, uint32_t count) {
+    meta->cb_id_count = count < 4u ? count : 4u;
+    pthread_mutex_lock(&hd->diag_lock);
+    for (uint32_t k = 0; k < meta->cb_id_count; k++) {
+        meta->cb_ids[k] = ids[k];
+        meta->cb_recordings[k] = 0u;
+        if (!hd->trace_sync) continue;
+        for (uint32_t i = 0; i < HOST_CB_STATS_CAP; i++) {
+            if (hd->cb_stats[i].cb_id != ids[k]) continue;
+            meta->cb_recordings[k] = hd->cb_stats[i].recording;
+            break;
+        }
+    }
     pthread_mutex_unlock(&hd->diag_lock);
 }
 
@@ -1440,6 +1471,21 @@ static uint32_t host_record_submit_ex(HostDevice *hd, uint8_t kind, uint64_t wai
         hd->last_ok_cmds = cmds;
     }
     pthread_mutex_unlock(&hd->diag_lock);
+    /* A visual fault can occur without a wait timeout. Use the caller's
+     * immutable snapshots, never a ring slot after dropping the lock. */
+    if (g_isolated_diagnostics && hd->trace_sync && seq <= 128u && sig_val && cmd_stats &&
+            submit_meta && submit_meta->sig_sem_count == 1u) {
+        const HostCmdDetail *dt = &cmd_stats->detail;
+        fprintf(stderr, "[uml-vk-host] render_submit seq=%u sem=%llu sig=%llu cmds=%u vr=%d "
+                "cb0=%llu@r%u cb1=%llu@r%u passes=%u first_att=%llu@g%u fb=%ux%u "
+                "load=%u store=%u draw=%u blend_mask=%x desc_v=%u skipped=%u\n",
+                seq, (unsigned long long)submit_meta->sig_sem_id, (unsigned long long)sig_val, cmds, (int)vr,
+                (unsigned long long)submit_meta->cb_ids[0], submit_meta->cb_recordings[0],
+                (unsigned long long)submit_meta->cb_ids[1], submit_meta->cb_recordings[1],
+                cmd_stats->rps + cmd_stats->dyn_rend, (unsigned long long)dt->att_img_id[0],
+                dt->att_img_gen[0], dt->fb_width, dt->fb_height, dt->rp_load_op, dt->rp_store_op,
+                cmd_stats->draws, dt->draw_blend_mask, dt->desc_last_ver, dt->draws_skipped);
+    }
     return seq;
 }
 
@@ -1530,8 +1576,8 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                 (last_done_seq > 0u && st->seq + 2u >= last_done_seq && st->seq <= first_pend_seq + 1u));
             if (emit_detail) {
                 for (uint32_t k = 0; k < st->meta.cb_id_count && k < 4u; ++k) {
-                    fprintf(stderr, "[uml-vk-host] submit_cb seq=%u idx=%u id=%llu\n",
-                            st->seq, k, (unsigned long long)st->meta.cb_ids[k]);
+                    fprintf(stderr, "[uml-vk-host] submit_cb seq=%u idx=%u id=%llu recording=%u\n",
+                            st->seq, k, (unsigned long long)st->meta.cb_ids[k], st->meta.cb_recordings[k]);
                 }
                 fprintf(stderr,
                         "[uml-vk-host] submit_sig seq=%u rp_att=%u rp_fmt=%u load=%u store=%u lay=%u->%u "
@@ -1576,7 +1622,7 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
         }
     }
     if (hd->trace_sync && life_total > 0u) {
-        uint32_t lstart = life_total > 24u ? life_total - 24u : 0u;
+        uint32_t lstart = life_total > HOST_LIFE_RING ? life_total - HOST_LIFE_RING : 0u;
         for (uint32_t li = lstart; li < life_total; ++li) {
             const HostLifeEvent *ev = &life[li % HOST_LIFE_RING];
             if (ev->kind[0] == '\0') continue;
@@ -2344,6 +2390,7 @@ static VkResult destroy_host_device_locked(HostSession *s, HostDevice *hd) {
             int wrc = pthread_cond_timedwait(&hd->drain_cond, &s->lock, &dl);
             if (wrc == ETIMEDOUT) break;
         }
+        if (hd->quarantined) return VK_ERROR_DEVICE_LOST;
         if (hd->in_flight_ops > 0u) {
             /* In-flight GPU/driver op did not drain within budget: quarantine hd
              * without destroying any child handles or VkDevice underneath live work. */
@@ -2441,6 +2488,35 @@ static void destroy_session_locked(HostSession *s) {
         uml_vk_quota_release_handle(&g_quota);
     }
     uml_vk_ht_destroy(&s->ht);
+}
+
+/* The pre-allocation query and the actual create must describe the same image. */
+static bool host_apply_linear_override(HostSession *s, HostDevice *hd, VkImageCreateInfo *ici) {
+    if (hd->diag_force_linear_images &&
+        ici->imageType == VK_IMAGE_TYPE_2D &&
+        ici->tiling == VK_IMAGE_TILING_OPTIMAL &&
+        ici->samples == VK_SAMPLE_COUNT_1_BIT &&
+        !host_fmt_is_depth_stencil(ici->format) &&
+        (ici->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0u &&
+        (ici->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u &&
+        s->ifn.vkGetPhysicalDeviceImageFormatProperties) {
+        VkImageFormatProperties ifp;
+        memset(&ifp, 0, sizeof(ifp));
+        if (s->ifn.vkGetPhysicalDeviceImageFormatProperties(
+                hd->phys, ici->format, ici->imageType, VK_IMAGE_TILING_LINEAR,
+                ici->usage, ici->flags, &ifp) == VK_SUCCESS &&
+            ici->extent.width <= ifp.maxExtent.width &&
+            ici->extent.height <= ifp.maxExtent.height &&
+            ici->extent.depth <= ifp.maxExtent.depth &&
+            ici->mipLevels <= ifp.maxMipLevels &&
+            ici->arrayLayers <= ifp.maxArrayLayers &&
+            (ifp.sampleCounts & ici->samples) != 0u) {
+            ici->tiling = VK_IMAGE_TILING_LINEAR;
+            return true;
+        }
+    }
+    return false;
 }
 
 /* -------------------------------------------------------------------------
@@ -3733,31 +3809,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             ici.pNext = &flci;
         }
         if (r.err) return VK_ERROR_UNKNOWN;
-        bool linear_override = false;
-        if (hd->diag_force_linear_images &&
-            ici.imageType == VK_IMAGE_TYPE_2D &&
-            ici.tiling == VK_IMAGE_TILING_OPTIMAL &&
-            ici.samples == VK_SAMPLE_COUNT_1_BIT &&
-            !host_fmt_is_depth_stencil(ici.format) &&
-            (ici.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0u &&
-            (ici.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u &&
-            s->ifn.vkGetPhysicalDeviceImageFormatProperties) {
-            VkImageFormatProperties ifp;
-            memset(&ifp, 0, sizeof(ifp));
-            if (s->ifn.vkGetPhysicalDeviceImageFormatProperties(
-                    hd->phys, ici.format, ici.imageType, VK_IMAGE_TILING_LINEAR,
-                    ici.usage, ici.flags, &ifp) == VK_SUCCESS &&
-                ici.extent.width <= ifp.maxExtent.width &&
-                ici.extent.height <= ifp.maxExtent.height &&
-                ici.extent.depth <= ifp.maxExtent.depth &&
-                ici.mipLevels <= ifp.maxMipLevels &&
-                ici.arrayLayers <= ifp.maxArrayLayers &&
-                (ifp.sampleCounts & ici.samples) != 0u) {
-                ici.tiling = VK_IMAGE_TILING_LINEAR;
-                linear_override = true;
-            }
-        }
+        bool linear_override = host_apply_linear_override(s, hd, &ici);
         VkImage img = VK_NULL_HANDLE;
         VkResult vr = hd->fn.vkCreateImage(hd->dev, &ici, NULL, &img);
         if (vr == VK_SUCCESS) {
@@ -3845,6 +3897,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         ici.initialLayout = (VkImageLayout)rr_u32(&r);
         VkImageAspectFlagBits plane_aspect = (VkImageAspectFlagBits)rr_u32(&r);
         if (r.err) return VK_ERROR_UNKNOWN;
+        (void)host_apply_linear_override(s, hd, &ici);
         VkMemoryDedicatedRequirements ded = { .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
         VkMemoryRequirements2 mr2 = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
@@ -3976,6 +4029,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         uint64_t id = rr_u64(&r);
         uint64_t raw = 0u;
         if (hd && session_ht_remove_owned(s, id, UML_VK_HT_IMAGE_VIEW, hd->id, &raw, NULL) && raw && hd->fn.vkDestroyImageView) {
+            host_life_record(hd, "view_free", id, (uint32_t)(id >> 32), 0u, 0u, 0u, 0u);
             hd->fn.vkDestroyImageView(hd->dev, (VkImageView)raw, NULL);
         }
         return VK_SUCCESS;
@@ -4350,7 +4404,6 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 }
                 ids[inserted++] = id;
                 host_meta_record_desc_alloc(hd, id);
-                host_life_record(hd, "ds_alloc", id, 0u, cnt, 0u, 0u, 0u);
                 rb_u64(resp, id);
             }
         }
@@ -4372,7 +4425,9 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             uint64_t raw = 0u;
             if (session_ht_remove_owned(s, ds_id, UML_VK_HT_DESCRIPTOR_SET, hd->id, &raw, NULL) && raw) {
                 sets[valid++] = (VkDescriptorSet)raw;
-                host_life_record(hd, "ds_free", ds_id, 0u, 0u, 0u, 0u, 0u);
+                HostDescMeta dm;
+                uint32_t gen = host_meta_lookup_desc(hd, ds_id, &dm) ? dm.gen : 0u;
+                host_life_record(hd, "ds_free", ds_id, gen, 0u, 0u, 0u, 0u);
             }
         }
         if (valid == 0u) return VK_SUCCESS;
@@ -5574,7 +5629,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         uint32_t valid = 0u;
         for (uint32_t i = 0u; i < cnt; ++i) {
             uint64_t raw = 0u;
-            if (session_ht_remove_owned(s, rr_u64(&r), UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL) && raw) {
+            uint64_t cb_id = rr_u64(&r);
+            if (session_ht_remove_owned(s, cb_id, UML_VK_HT_COMMAND_BUFFER, hd->id, &raw, NULL) && raw) {
+                host_cmd_stats_reset(hd, cb_id);
+                host_life_record(hd, "cb_free", cb_id, (uint32_t)(cb_id >> 32), 0u, 0u, 0u, 0u);
                 cbs[valid++] = (VkCommandBuffer)(uintptr_t)raw;
             }
         }
@@ -5594,7 +5652,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkResult vr = hd->fn.vkResetCommandBuffer((VkCommandBuffer)(uintptr_t)cb_raw, flags);
         if (vr == VK_SUCCESS) {
             host_cmd_stats_reset(hd, cb_id);
-            host_life_record(hd, "cb_reset", cb_id, 0u, flags, 0u, 0u, 0u);
+            host_life_record(hd, "cb_reset", cb_id, (uint32_t)(cb_id >> 32), flags, 0u, 0u, 0u);
         }
         return vr;
     }
@@ -5640,8 +5698,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         memset(&cmd_stats, 0, sizeof(cmd_stats));
         cmd_stats.cb_id = cb_id;
         cmd_stats.stream_len = stream_len;
+        host_cmd_stats_reset(hd, cb_id);
         vr = host_replay_cmd_stream(s, hd, cb, stream, stream_len, &fail_op, &fail_off, &cmd_stats);
-        host_cmd_stats_store(hd, &cmd_stats);
         if (cmd_stats.detail.draws_skipped > 0u) {
             fprintf(stderr, "[uml-vk-host] draw_cap_applied cb=%llu cap=%u total_draws=%u skipped=%u\n",
                     (unsigned long long)cb_id, hd->diag_max_draws,
@@ -5657,6 +5715,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         vr = hd->fn.vkEndCommandBuffer(cb);
         if (vr != VK_SUCCESS) {
             host_record_first_fail(hd, "cmd_stream", "end", 0u, vr);
+        } else {
+            host_cmd_stats_store(hd, &cmd_stats);
         }
         return vr;
     }
@@ -5810,7 +5870,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             uint64_t raw = 0u;
             uint64_t sid = rr_u64(&r);
             if (!uml_vk_ht_lookup_owned(&s->ht, sid, UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
-            if (cnt == 1u) waited_id = sid;
+            if (i == 0u) waited_id = sid;
             sems[i] = (VkSemaphore)raw;
             vals[i] = rr_u64(&r);
         }
@@ -5833,10 +5893,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             host_dump_recent_submits(hd, "wait_sem", vr);
         } else if (cnt > 0u && !hd->destroying) {
             if (vr == VK_SUCCESS) {
-                host_wait_stall_reset_sem(hd, (uint64_t)(uintptr_t)sems[0], vals[0]);
+                host_wait_stall_reset_sem(hd, waited_id, vals[0]);
             } else if (vr == VK_TIMEOUT && hd->trace_sync) {
                 uint64_t waited_ms = 0u;
-                if (host_wait_stall_should_log_sem(hd, (uint64_t)(uintptr_t)sems[0],
+                if (waited_id && host_wait_stall_should_log_sem(hd, waited_id,
                                                    vals[0], timeout, &waited_ms)) {
                     uint64_t cur = 0u;
                     VkResult cvr = hd->fn.vkGetSemaphoreCounterValueKHR
@@ -5844,9 +5904,9 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                                        : VK_ERROR_EXTENSION_NOT_PRESENT;
                     if (cvr == VK_SUCCESS) {
                         fprintf(stderr,
-                                "[uml-vk-host] timeline_timeout target=%llu current=%llu count=%u waited_ms=%llu\n",
+                                "[uml-vk-host] timeline_timeout target=%llu current=%llu count=%u waited_ms=%llu sem=%llu\n",
                                 (unsigned long long)vals[0], (unsigned long long)cur,
-                                cnt, (unsigned long long)waited_ms);
+                                cnt, (unsigned long long)waited_ms, (unsigned long long)waited_id);
                     } else {
                         fprintf(stderr,
                                 "[uml-vk-host] timeline_timeout target=%llu current=err:%d count=%u waited_ms=%llu\n",
@@ -5854,7 +5914,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                                 (unsigned long long)waited_ms);
                     }
                     host_dump_recent_submits_sig(hd, "timeline_timeout", VK_TIMEOUT,
-                                                 vals[0], cur, cvr == VK_SUCCESS ? waited_id : 0u);
+                                                 vals[0], cur, cvr == VK_SUCCESS && cnt == 1u ? waited_id : 0u);
                 }
             }
         }
@@ -6069,6 +6129,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkQueue q = hq->queue;
         PFN_vkQueueSubmit fn = hd->fn.vkQueueSubmit;
         PFN_vkQueueWaitIdle wait_idle_fn = hd->diag_serialize_submit ? hd->fn.vkQueueWaitIdle : NULL;
+        HostSubmitMeta smeta = {0};
+        host_capture_recordings(hd, &smeta, cb_ids, cu);
+        HostCmdStats agg_stats;
+        host_cmd_stats_aggregate(hd, cb_ids, cu, &agg_stats);
         bool split_batches = hd->diag_split_submit_batches && scnt > 1u;
         HostBatchTrace batch_traces[HOST_BATCH_TRACE_CAP];
         uint32_t bt_count = 0u;
@@ -6127,10 +6191,6 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             uint64_t max_w = 0u, max_s = 0u;
             for (uint32_t i = 0u; i < wvu; ++i) if (wvals[i] > max_w) max_w = wvals[i];
             for (uint32_t i = 0u; i < svu; ++i) if (svals[i] > max_s) max_s = svals[i];
-            HostCmdStats agg_stats;
-            host_cmd_stats_aggregate(hd, cb_ids, cu, &agg_stats);
-            HostSubmitMeta smeta;
-            memset(&smeta, 0, sizeof(smeta));
             smeta.queue_id = q_id;
             smeta.batch_count = scnt;
             smeta.wait_sem_count = wu;
@@ -6138,8 +6198,6 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             smeta.wait_sem_id = wu ? wsem_ids[0] : 0u;
             smeta.sig_sem_id = su ? ssem_ids[0] : 0u;
             smeta.submit_tid_sig = host_current_tid_sig(s);
-            smeta.cb_id_count = cu > 4u ? 4u : cu;
-            for (uint32_t i = 0u; i < smeta.cb_id_count; ++i) smeta.cb_ids[i] = cb_ids[i];
             smeta.batch_trace_count = bt_count;
             if (bt_count > 0u) memcpy(smeta.batches, batch_traces, bt_count * sizeof(HostBatchTrace));
             uint32_t seq = host_record_submit_ex(hd, 1u, max_w, max_s, cu, vr, &agg_stats, &smeta);
@@ -6236,6 +6294,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkQueue q = hq->queue;
         PFN_vkQueueSubmit2KHR fn = hd->fn.vkQueueSubmit2KHR;
         PFN_vkQueueWaitIdle wait_idle_fn = hd->diag_serialize_submit ? hd->fn.vkQueueWaitIdle : NULL;
+        HostSubmitMeta smeta = {0};
+        host_capture_recordings(hd, &smeta, cb_ids, cu);
+        HostCmdStats agg_stats;
+        host_cmd_stats_aggregate(hd, cb_ids, cu, &agg_stats);
         bool split_batches = hd->diag_split_submit_batches && scnt > 1u;
         HostBatchTrace batch_traces[HOST_BATCH_TRACE_CAP];
         uint32_t bt_count = 0u;
@@ -6286,10 +6348,6 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             uint64_t max_w = 0u, max_s = 0u;
             for (uint32_t i = 0u; i < wu; ++i) if (wsems[i].value > max_w) max_w = wsems[i].value;
             for (uint32_t i = 0u; i < su; ++i) if (ssems[i].value > max_s) max_s = ssems[i].value;
-            HostCmdStats agg_stats;
-            host_cmd_stats_aggregate(hd, cb_ids, cu, &agg_stats);
-            HostSubmitMeta smeta;
-            memset(&smeta, 0, sizeof(smeta));
             smeta.queue_id = q_id;
             smeta.batch_count = scnt;
             smeta.wait_sem_count = wu;
@@ -6297,8 +6355,6 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             smeta.wait_sem_id = wu ? wsem_ids[0] : 0u;
             smeta.sig_sem_id = su ? ssem_ids[0] : 0u;
             smeta.submit_tid_sig = host_current_tid_sig(s);
-            smeta.cb_id_count = cu > 4u ? 4u : cu;
-            for (uint32_t i = 0u; i < smeta.cb_id_count; ++i) smeta.cb_ids[i] = cb_ids[i];
             smeta.batch_trace_count = bt_count;
             if (bt_count > 0u) memcpy(smeta.batches, batch_traces, bt_count * sizeof(HostBatchTrace));
             uint32_t seq = host_record_submit_ex(hd, 2u, max_w, max_s, cu, vr, &agg_stats, &smeta);

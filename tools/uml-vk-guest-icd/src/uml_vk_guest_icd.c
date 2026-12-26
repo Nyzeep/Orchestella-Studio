@@ -50,6 +50,11 @@ typedef struct IcdQueue    IcdQueue;
 typedef struct IcdCmdBuf   IcdCmdBuf;
 typedef struct IcdRetiredWsi IcdRetiredWsi;
 
+typedef struct SyncedSpan {
+    uint64_t begin, end;
+    struct SyncedSpan *next;
+} SyncedSpan;
+
 typedef struct IcdMem {
     uint64_t       remote_id;
     uint64_t       size;
@@ -61,6 +66,7 @@ typedef struct IcdMem {
     uint64_t       mapped_size;
     bool           gpu_dirty;
     bool           can_gpu_write;
+    SyncedSpan    *synced;
     uint8_t       *shadow;
     uint8_t       *last_synced;
     struct IcdMem *next;
@@ -144,6 +150,7 @@ struct IcdDevice {
     bool             batch_rpc_enabled;
     bool             async_present_enabled;
     bool             trace_wayland;
+    bool             trace_regions;
     bool             perf_trace;
     bool             scene_trace;
     atomic_bool      descriptor_failed;
@@ -773,8 +780,7 @@ static VkResult mem_push_range(IcdDevice *dev, IcdMem *m, uint64_t off, uint64_t
     return VK_SUCCESS;
 }
 
-static VkResult mem_push_dirty_chunks(IcdDevice *dev, IcdMem *m, uint64_t base, uint64_t len) {
-    if (!m->shadow || !m->last_synced || len == 0u) return VK_SUCCESS;
+static VkResult mem_push_changes(IcdDevice *dev, IcdMem *m, uint64_t base, uint64_t len) {
     const uint64_t CHUNK = 4096u;
     uint64_t pos = base;
     uint64_t end = base + len;
@@ -810,6 +816,63 @@ static VkResult mem_push_dirty_chunks(IcdDevice *dev, IcdMem *m, uint64_t base, 
         } else {
             pos += step;
         }
+    }
+    return VK_SUCCESS;
+}
+
+static void free_synced_spans(SyncedSpan *span) {
+    while (span) {
+        SyncedSpan *next = span->next;
+        free(span);
+        span = next;
+    }
+}
+
+/* The local shadow starts at zero. Device memory need not, even for
+ * transparent black. Seed only new gaps in the requested half-open range.
+ * A remap or extension must not retransmit all previous pages. */
+static VkResult mem_push_dirty_chunks(IcdDevice *dev, IcdMem *m, uint64_t base, uint64_t len) {
+    if (!m->shadow || !m->last_synced || !len) return VK_SUCCESS;
+    if (m->gpu_dirty) return mem_push_changes(dev, m, base, len);
+    const uint64_t end = base + len;
+    SyncedSpan **link = &m->synced;
+    while (*link && (*link)->end < base) link = &(*link)->next;
+    SyncedSpan *first = *link;
+    if (!first || first->begin > end) {
+        SyncedSpan *added = malloc(sizeof(*added));
+        if (!added) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        VkResult vr = mem_push_range(dev, m, base, len);
+        if (vr != VK_SUCCESS) {
+            free(added);
+            return vr;
+        }
+        *added = (SyncedSpan){base, end, first};
+        *link = added;
+        return VK_SUCCESS;
+    }
+    uint64_t pos = base;
+    for (SyncedSpan *span = first; span && span->begin < end && pos < end; span = span->next) {
+        if (pos < span->begin) {
+            VkResult vr = mem_push_range(dev, m, pos, span->begin - pos);
+            if (vr != VK_SUCCESS) return vr;
+            pos = span->begin;
+        }
+        uint64_t right = span->end < end ? span->end : end;
+        VkResult vr = mem_push_changes(dev, m, pos, right - pos);
+        if (vr != VK_SUCCESS) return vr;
+        pos = right;
+    }
+    if (pos < end) {
+        VkResult vr = mem_push_range(dev, m, pos, end - pos);
+        if (vr != VK_SUCCESS) return vr;
+    }
+    if (base < first->begin) first->begin = base;
+    if (end > first->end) first->end = end;
+    while (first->next && first->next->begin <= first->end) {
+        SyncedSpan *next = first->next;
+        if (next->end > first->end) first->end = next->end;
+        first->next = next->next;
+        free(next);
     }
     return VK_SUCCESS;
 }
@@ -873,7 +936,13 @@ static VkResult refresh_coherent(IcdDevice *dev, VkSemaphore semaphore, uint64_t
             if (vr != VK_SUCCESS) break;
             /* One satisfied fence can predate another write to the same
              * allocation. Only a whole-device idle retires all such writes. */
-            if (idle && m->mapped_size == m->size) m->gpu_dirty = false;
+            if (idle && m->mapped_size == m->size) {
+                if (!m->synced) m->synced = calloc(1, sizeof(*m->synced));
+                if (!m->synced) continue; /* Retain conservative GPU merge on OOM. */
+                free_synced_spans(m->synced->next);
+                *m->synced = (SyncedSpan){0, m->size, NULL};
+                m->gpu_dirty = false;
+            }
         }
     }
     if (vr == VK_SUCCESS && semaphore) {
@@ -1761,6 +1830,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             const char *trace = getenv("ORCHESTELLA_VK_WAYLAND_TRACE");
             const char *perf_env = getenv("ORCHESTELLA_VK_PERF_TRACE");
             dev->trace_wayland = trace && !strcmp(trace, "1");
+            const char *regions = getenv("OE_PRESENT_TRACE_REGIONS");
+            dev->trace_regions = dev->trace_wayland && regions && !strcmp(regions, "1");
             dev->perf_trace = perf_env && !strcmp(perf_env, "1");
             const char *scene = getenv("ORCHESTELLA_VK_SCENE_TRACE");
             dev->scene_trace = dev->trace_wayland && scene && !strcmp(scene, "1");
@@ -1847,6 +1918,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyDevice(
         dev->mems = m->next;
         free(m->shadow);
         free(m->last_synced);
+        free_synced_spans(m->synced);
         free(m);
     }
     while (dev->bufs) {
@@ -2049,6 +2121,7 @@ static VKAPI_ATTR void VKAPI_CALL icd_FreeMemory(
         *pp = m->next;
         free(m->shadow);
         free(m->last_synced);
+        free_synced_spans(m->synced);
         free(m);
     }
     pthread_mutex_unlock(&dev->mem_lock);
@@ -4667,6 +4740,11 @@ static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req,
     trace.result = vr;
     dev->recent[n % SUBMIT_HISTORY] = trace;
     pthread_mutex_unlock(&dev->batch_lock);
+    if (dev->trace_regions && timeline && trace.seq <= 128u && trace.signal_value) {
+        fprintf(stderr, "[uml-vk] render_submit seq=%u sem=%llu sig=%llu cmds=%u vr=%d\n",
+                trace.seq, (unsigned long long)trace.signal_sem, (unsigned long long)trace.signal_value,
+                trace.commands, (int)vr);
+    }
     if (vr == VK_SUCCESS) {
         icd_record_last_ok(dev, trace.op_kind, trace.seq, trace.signal_value, trace.commands);
     } else {

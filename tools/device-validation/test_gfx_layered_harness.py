@@ -27,6 +27,40 @@ QT_SW_LOG = "OpenGL VENDOR: Mesa RENDERER: llvmpipe (LLVM 19) VERSION: 4.5"
 
 
 class GfxLayeredHarnessTest(unittest.TestCase):
+    def test_timeline_boundary_uses_one_semaphore_and_independent_observations(self):
+        from gfx_timeline import compare_wait
+        guest = "[session-meta] run_id=g\n[uml-vk] timeline current=42 target=45 count=1\n"
+        host = ("[host-meta] run_id=g\n"
+                "[uml-vk-host] timeline_pair target=45 current=42 last_completed_seq=42 first_incomplete_seq=43 sem=91\n"
+                "[uml-vk-host] timeline_timeout current=42 target=45 count=1 waited_ms=1019 sem=91\n"
+                "[uml-vk-host] timeline_timeout current=42 target=45 count=1 waited_ms=6023 sem=91\n")
+        for seq in (42, 43):
+            fields = f"seq={seq} sig={seq} wait=0 kind=legacy cmds=1 vr=0"
+            guest += f"Niri [uml-vk] qdetail {fields} tl=1 same=1\n"
+            host += (f"[uml-vk-host] submit {fields} q=4 ssem=91:1 batches=1\n"
+                     f"[uml-vk-host] submit_batch seq={seq} idx=0 sc=1 cc=1 cb0=7 ssem=91:{seq}\n"
+                     f"[uml-vk-host] submit_cb seq={seq} idx=0 id=7 recording={seq}\n"
+                     f"[uml-vk-host] submit_sig seq={seq} att0=5@g{seq} desc_v=2 desc_h=abc "
+                     "rp_fmt=37 fb=630x674 load=2 store=0 lay=2->2 rp_id=8 fb_id=9 skipped=0\n"
+                     f"[uml-vk-host] submit_bar seq={seq} idx=0 kind=2 res=5@g{seq}\n")
+        report = compare_wait(guest, host, "g")
+        self.assertEqual(report["status"], "stalled")
+        self.assertTrue(report["first_pending"]["attachment_barrier_match"])
+        self.assertIn("cb", report["changes"])
+        self.assertEqual(compare_wait(guest.replace("same=1", "same=0"), host, "g")["status"], "unverified")
+        shifted = compare_wait(guest.replace("seq=42", "seq=10").replace("seq=43", "seq=12"),
+                               host.replace("seq=42", "seq=10").replace("seq=43", "seq=12"), "g")
+        self.assertEqual(shifted["first_pending"]["seq"], 12)
+        self.assertFalse(shifted["consecutive"])
+        for old, new in (("6023", "1019"), ("ssem=91:1", "ssem=92:1"), ("91:43", "91:44"),
+                         ("cb0=7", "cb0=8"), ("count=1", "count=2"), ("6023 sem=91", "6023 sem=93"),
+                         ("run_id=g", "run_id=old run_id=g"), ("skipped=0", "skipped=1"),
+                         ("run_id=g", "run_id=b"), ("recording=43", "recording=abc"),
+                         ("sig=43", "sig=44"), ("vr=0", "vr=-4")):
+            result = compare_wait(guest, host.replace(old, new), "g")
+            self.assertTrue(result["stop"])
+            self.assertEqual(result["status"], "unverified", old)
+
     # --- Mandatory R14 B0 counterexamples ---
     def test_counterexample_l3_l4_l5_stall_and_bad_cleanup_must_not_pass(self):
         bad_log = "\n".join([

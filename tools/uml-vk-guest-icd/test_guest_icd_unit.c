@@ -129,6 +129,7 @@ typedef struct MockHostState {
     uint32_t        seen_hostfs_read;
     uint32_t        seen_inline_read;
     uint32_t        seen_mem_write;
+    uint64_t        uploaded_bytes;
     uint32_t        total_rpc_packets;
     uint32_t        seen_batch_rpcs;
     uint32_t        seen_batched_inner_ops;
@@ -679,6 +680,7 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         (void)rr_u64(&r); (void)rr_u64(&r);
         uint64_t off = rr_u64(&r), sz = rr_u64(&r);
         if (off + sz > m->mem_store_size) return VK_ERROR_MEMORY_MAP_FAILED;
+        m->uploaded_bytes += sz;
         if ((req_flags & VKREM_FLAG_HOSTFS) && m->hostfs_dir[0] != '\0') {
             uint32_t seq = rr_u32(&r);
             char fname[64];
@@ -1901,10 +1903,12 @@ static void test_mapped_readback(MockHostState *mock, VkDevice dev, VkQueue queu
      * uniform in the same page must leave that result untouched. */
     mock->mem_store[11] = 0x91;
     pixels[16] = 0x87;
+    uint64_t before_upload = mock->uploaded_bytes;
     value = 5;
     assert(submit(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
     assert(mock->mem_store[3] == 0x82 && mock->mem_store[4] == 0xa5 && mock->mem_store[6] == 0x53);
     assert(mock->mem_store[11] == 0x91 && mock->mem_store[16] == 0x87);
+    assert(mock->uploaded_bytes - before_upload == 2u); /* bytes 6 and 16 only */
     /* Diagnostic reads must never turn an unfinished signal into success.
      * The mock accepts submit 5 while its completed counter stays at 4. */
     int logs[2], saved = dup(STDERR_FILENO);
@@ -1974,6 +1978,44 @@ static void test_mapped_readback(MockHostState *mock, VkDevice dev, VkQueue queu
     free_sem(dev, sem, NULL);
     destroy(dev, buf, NULL);
     puts("PASS test_mapped_readback");
+}
+
+static void test_partial_remap(MockHostState *mock, VkDevice dev, VkFence fence, PFN_vkGetDeviceProcAddr get) {
+    PFN_vkAllocateMemory alloc = (PFN_vkAllocateMemory)get(dev, "vkAllocateMemory");
+    PFN_vkMapMemory map = (PFN_vkMapMemory)get(dev, "vkMapMemory");
+    PFN_vkUnmapMemory unmap = (PFN_vkUnmapMemory)get(dev, "vkUnmapMemory");
+    PFN_vkFreeMemory release = (PFN_vkFreeMemory)get(dev, "vkFreeMemory");
+    PFN_vkWaitForFences wait = (PFN_vkWaitForFences)get(dev, "vkWaitForFences");
+    VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                 .allocationSize = 8192, .memoryTypeIndex = 1};
+    VkDeviceMemory mem;
+    assert(alloc(dev, &info, NULL, &mem) == VK_SUCCESS);
+    uint8_t expected[8192];
+    memset(expected, 0xa5, sizeof(expected));
+    memcpy(mock->mem_store, expected, sizeof(expected));
+    const struct { uint32_t off, size, fill, sent; } cases[] = {
+        {128, 256, 0, 256}, {128, 256, 0, 0}, {4096, 1024, 0, 1024},
+        {128, 256, 0, 0},                    /* disjoint remap back */
+        {384, 256, 0, 256}, {64, 576, 0, 64}, /* adjacent, then extend left */
+        {64, 5056, 0, 3456},                 /* bridge only the remaining gap */
+        {64, 5056, 0, 0}, {256, 64, 9, 64}, {256, 64, 0, 64}, {64, 5056, 0, 0},
+    };
+    uint64_t initial = mock->uploaded_bytes;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        uint32_t off = cases[i].off, size = cases[i].size;
+        uint64_t before = mock->uploaded_bytes;
+        void *ptr = NULL;
+        assert(map(dev, mem, off, size, 0, &ptr) == VK_SUCCESS);
+        memset(ptr, cases[i].fill, size);
+        memset(expected + off, cases[i].fill, size);
+        unmap(dev, mem);
+        assert(wait(dev, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
+        assert(!memcmp(mock->mem_store, expected, sizeof(expected)));
+        assert(mock->uploaded_bytes - before == cases[i].sent);
+    }
+    printf("PASS test_partial_remap uploaded=%llu initial=5056 changes=128\n",
+           (unsigned long long)(mock->uploaded_bytes - initial));
+    release(dev, mem, NULL);
 }
 
 static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
@@ -2048,9 +2090,15 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     VkBuffer buf = VK_NULL_HANDLE;
     assert(fn_cb(dev, &bci, NULL, &buf) == VK_SUCCESS);
 
+    test_partial_remap(&mock, dev, fence, fn_gdpa);
+    uint32_t writes_before = mock.seen_mem_write;
     void *ptr = NULL;
     assert(fn_mm(dev, mem, 0u, 8192u, 0u, &ptr) == VK_SUCCESS);
+    /* A recycled allocation can contain arbitrary bytes. The first page
+     * contains valid zero values, including a transparent black shadow. */
+    memset(mock.mem_store, 0xff, 4096u);
     memset(ptr, 0x3Cu, 8192u);
+    memset(ptr, 0, 4096u);
     VkMappedMemoryRange mmr = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = mem, .offset = 0u, .size = 8192u };
 
     uint32_t rpc_before = mock.total_rpc_packets;
@@ -2072,7 +2120,8 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     assert(fn_wf(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
 
     uint32_t rpc_after_frame = mock.total_rpc_packets - rpc_before;
-    assert(mock.seen_mem_write == 1u);
+    assert(memcmp(mock.mem_store, ptr, 8192u) == 0);
+    assert(mock.seen_mem_write - writes_before == 1u);
     assert(mock.seen_batch_rpcs >= 1u);
     assert(mock.seen_batched_inner_ops >= 4u);
     /* ResetCmdBuf + EndCmdBuf + MemWrite + FlushRanges*2 + ResetFences + QueueSubmit + WaitForFences = 8 ops -> coalesced into 1 RPC packet */
@@ -2082,7 +2131,7 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     ((uint8_t *)ptr)[4096] ^= 0xFFu;
     assert(fn_fl(dev, 1u, &mmr) == VK_SUCCESS);
     assert(fn_wf(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS);
-    assert(mock.seen_mem_write == 2u);
+    assert(mock.seen_mem_write - writes_before == 2u);
 
     test_concurrent_timeline_signal(&mock, dev, q, fn_gdpa);
     test_mapped_readback(&mock, dev, q, mem, ptr, fn_gdpa);
