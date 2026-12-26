@@ -754,12 +754,19 @@ public final class UmlPersistentGuestScripts {
                 """;
     }
 
-    static String debianUmlNetworkUnit() {
+    static String debianUmlNetworkUnit(String distroId, String version) {
+        // Fedora 45 can reach basic.target after all three passt attempts have expired.
+        String early = "fedora".equals(distroId) && "45".equals(version) ? """
+                DefaultDependencies=no
+                Conflicts=shutdown.target
+                Before=shutdown.target
+                """ : "";
         return """
                 [Unit]
                 Description=Orchestella UML Passt Network and Forwarder
                 Requires=orchestella-uml-creds.service
                 After=orchestella-uml-creds.service network-pre.target
+                """ + early + """
 
                 [Service]
                 Type=simple

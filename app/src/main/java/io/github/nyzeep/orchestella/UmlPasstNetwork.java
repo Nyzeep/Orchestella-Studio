@@ -81,7 +81,11 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private static final String LOOPBACK = PortForwardingRule.LOOPBACK_ADDRESS;
     private static final String UNREACHABLE_RESOLVER = "192.0.2.53";
     private static final int START_ATTEMPTS = 3;
-    private static final long START_TIMEOUT_MS = 8_000L;
+    static final long START_TIMEOUT_MS = 8_000L;
+    // Older Fedora volumes reached network.service at ~49.45s. Never rewrite their units.
+    static long initialTimeoutMs(String distro, String version, boolean assembled) {
+        return assembled && "fedora".equals(distro) && "45".equals(version) ? 60_000L : START_TIMEOUT_MS;
+    }
     private static final long HEALTHY_INTERVAL_MS = 30_000L;
     private static final int AUTH_TIMEOUT_MS = 2_000;
     private static final int CONNECT_TIMEOUT_MS = 500;
@@ -131,6 +135,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private String executable;
     private HostRoute route;
     private int attemptCount;
+    private long nextReadinessTimeoutMs = START_TIMEOUT_MS;
     private int relayLeaseSeq;
     private long authenticationEpoch;
     private Runnable loopbackReadyListener;
@@ -156,14 +161,14 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             LoopbackEndpointRegistry endpointRegistry,
             boolean allowHostLoopbackForGpu) {
         this(context, runtimeDir, instanceId, generation, token, guestSocket, endpointRegistry,
-                allowHostLoopbackForGpu, NetworkLimitPolicy.defaults());
+                allowHostLoopbackForGpu, NetworkLimitPolicy.defaults(), START_TIMEOUT_MS);
     }
 
     UmlPasstNetwork(Context context, Path runtimeDir, String instanceId, String generation,
             String token, ParcelFileDescriptor guestSocket,
             LoopbackEndpointRegistry endpointRegistry,
             boolean allowHostLoopbackForGpu,
-            NetworkLimitPolicy limitPolicy) {
+            NetworkLimitPolicy limitPolicy, long initialNetworkTimeout) {
         this(
                 runtimeDir,
                 context.getFilesDir().toPath().resolve("network"),
@@ -178,6 +183,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 endpointRegistry,
                 allowHostLoopbackForGpu,
                 limitPolicy);
+        nextReadinessTimeoutMs = initialNetworkTimeout;
     }
 
     UmlPasstNetwork(
@@ -481,8 +487,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 if (closed || !next.equals(route)) cancelAttemptLocked(true);
             }
             if (!active.cancelled) {
+                long timeoutMs = nextReadinessTimeoutMs;
+                nextReadinessTimeoutMs = START_TIMEOUT_MS;
                 readiness = new Thread(
-                        () -> confirmReadiness(active, readinessFile),
+                        () -> confirmReadiness(active, readinessFile, timeoutMs),
                         "uml-passt-readiness-" + instanceId);
                 readiness.setDaemon(true);
                 readiness.start();
@@ -630,8 +638,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         return args.toArray(new String[0]);
     }
 
-    private void confirmReadiness(Attempt candidate, Path pidFile) {
-        long deadline = monotonicMillis() + START_TIMEOUT_MS;
+    private void confirmReadiness(Attempt candidate, Path pidFile, long timeoutMs) {
+        long deadline = monotonicMillis() + timeoutMs;
         boolean sawHelper = false;
         while (monotonicMillis() < deadline) {
             synchronized (lock) {

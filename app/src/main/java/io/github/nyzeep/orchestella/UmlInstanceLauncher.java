@@ -1377,11 +1377,15 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             final StartedGpuBackend startedGpu;
             final boolean userGpuEnabled = config.gpuAccelerationEnabled();
             final boolean allowHostLoopbackForGpu;
+            long initialNetworkTimeout = UmlPasstNetwork.START_TIMEOUT_MS;
             if (persistentVolumeMode) {
                 UmlBootPlan plan = resolvePersistentBootPlan(
                         parameters, requestedDistroId, rootVolumePath);
                 ResolvedLaunchBinaries binaries = verifyAndResolveBinaries(
                         parameters, plan.runtimeProfile(), plan.requireRootfsSeed());
+                initialNetworkTimeout = UmlPasstNetwork.initialTimeoutMs(
+                        binaries.runtimeProfile().distroId(), binaries.runtimeProfile().version(),
+                        plan.bootMode() == UmlBootPlan.BootMode.ASSEMBLED_REBOOT);
                 kernelProfileId = binaries.runtimeProfile().profileDescriptor().profileId();
                 archGuest = "arch".equals(binaries.runtimeProfile().distroId());
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile =
@@ -1716,7 +1720,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 network = new UmlPasstNetwork(
                         context, runtimeDir, parameters.instanceId, generation,
                         parameters.bridgeToken, spawnedNetworkSocket, endpointRegistry,
-                        allowHostLoopbackForGpu, limitPolicy);
+                        allowHostLoopbackForGpu, limitPolicy, initialNetworkTimeout);
                 spawnedNetworkSocket = null;
                 spawnedNetwork = network;
             } else {

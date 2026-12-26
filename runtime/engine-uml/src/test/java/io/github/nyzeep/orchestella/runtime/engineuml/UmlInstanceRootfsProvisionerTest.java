@@ -1171,6 +1171,14 @@ public final class UmlInstanceRootfsProvisionerTest {
                         String generated = Files.readString(stageDir.resolve("um-command.sh"));
                         script.set(generated);
                         assertTrue(Files.isRegularFile(stageDir.resolve("guest-assets/etc/machine-id")));
+                        String network = Files.readString(stageDir.resolve(
+                                "guest-assets/etc/systemd/system/orchestella-uml-network.service"));
+                        assertTrue(network.contains("Requires=orchestella-uml-creds.service"));
+                        assertTrue(network.contains("After=orchestella-uml-creds.service network-pre.target"));
+                        for (String directive : List.of("DefaultDependencies=no", "Conflicts=shutdown.target",
+                                "Before=shutdown.target")) {
+                            assertEquals(distroId.equals("fedora"), network.lines().anyMatch(directive::equals));
+                        }
                         writeValidExt4Magic(spec.ubd0Path(), 8L * 1024L * 1024L * 1024L);
                         return new FakeProvisionProcess(
                                 0, extractSuccessTokenFromScript(generated) + "\n", false, true);

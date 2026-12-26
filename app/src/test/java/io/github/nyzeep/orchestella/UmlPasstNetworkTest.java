@@ -35,6 +35,14 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 public final class UmlPasstNetworkTest {
+    @Test
+    public void onlyAssembledFedora45MayNeedTheLateBasicTarget() {
+        assertEquals(60_000L, UmlPasstNetwork.initialTimeoutMs("fedora", "45", true));
+        assertEquals(8_000L, UmlPasstNetwork.initialTimeoutMs("fedora", "45", false));
+        assertEquals(8_000L, UmlPasstNetwork.initialTimeoutMs("fedora", "43", true));
+        assertEquals(8_000L, UmlPasstNetwork.initialTimeoutMs("ubuntu", "26.04.1", true));
+    }
+
     private static final String TOKEN =
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
