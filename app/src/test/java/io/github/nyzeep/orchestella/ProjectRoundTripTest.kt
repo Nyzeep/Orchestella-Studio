@@ -49,6 +49,7 @@ class ProjectRoundTripTest {
     private val guestHome = "/home"
     private var rootName = "synth-proj"
     private var extraCaseConflict = false
+    private var disguisedParent = false
     private var racedName: String? = null
     private var beforeSecondWrite: (() -> Unit)? = null
     private var unknownLength = false
@@ -134,7 +135,11 @@ class ProjectRoundTripTest {
                         cursor.addRow(arrayOf<Any?>("conflict-case", "NOTES.MD", "text/markdown", 1L))
                     }
                 } else {
-                    val name = if (target == backingRoot) rootName else target.name
+                    val name = when {
+                        target == backingRoot -> rootName
+                        disguisedParent && target.isDirectory -> ".hidden"
+                        else -> target.name
+                    }
                     val mime = if (target.isDirectory) Document.MIME_TYPE_DIR else "application/octet-stream"
                     val size: Long? = if (target.isDirectory || name == racedName || unknownLength) null else target.length()
                     cursor.addRow(arrayOf<Any?>(id, name, mime, size))
@@ -167,6 +172,66 @@ class ProjectRoundTripTest {
 
     private fun safTree(valid: () -> Unit = { if (revoked) throw PhoneDocuments.AccessDenied() }) =
         AndroidProjectTree(app.contentResolver, tree, valid)
+
+    @Test fun foregroundInputReadsOnlySelectedDocumentsWithoutBorrowingAPersistentLink() {
+        val dir = File(backingRoot, "资料").apply { mkdir() }
+        val doc = File(dir, "notes 1.md").apply { writeText("live") }
+        File(dir, ".env").writeText("hidden")
+        val other = Copy("other", emptyMap())
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read or write) {
+            store.set(other, ProjectLink(tree, "copy", ProjectRules.digest(emptyMap()), allowWrite = true))
+        }
+        val originalGrants = app.contentResolver.persistedUriPermissions.map { it.uri }
+        val terminal = PhoneInput()
+        val folder = PhoneFolder(app.contentResolver, tree) {}
+        var sessionRead = true
+        val lease = terminal.connect({ sessionRead }, folder::toolStream)
+        fun read(path: String, list: Boolean = false): ByteArray {
+            val out = java.io.ByteArrayOutputStream()
+            lease.read(list, path, ProjectRules.EACH) { data, count -> out.write(data, 0, count) }
+            return out.toByteArray()
+        }
+        assertEquals("notes 1.md\n", read("资料", true).decodeToString())
+        assertThrows(IOException::class.java) { read("资料/.env") }
+        assertEquals("live", read("资料/notes 1.md").decodeToString())
+        disguisedParent = true
+        assertThrows(IOException::class.java) { read("资料/notes 1.md") }
+        assertThrows(IOException::class.java) { read("资料", true) }
+        disguisedParent = false
+        val next = ByteArray(65537) { it.toByte() }
+        doc.writeBytes(next)
+        unknownLength = true
+        assertArrayEquals(next, read("资料/notes 1.md"))
+        sessionRead = false
+        assertThrows(PhoneDocuments.AccessDenied::class.java) { read("资料/notes 1.md") }
+        assertTrue(terminal.current() == null)
+        assertEquals(originalGrants, app.contentResolver.persistedUriPermissions.map { it.uri })
+        store.checkAccess(other, store.get(other)!!, write = true)
+        assertArrayEquals(next, doc.readBytes())
+        assertEquals(listOf(".env", "notes 1.md"), dir.list()!!.sorted())
+        store.set(other, null)
+    }
+
+    @Test fun changingTreeIdentityOrLosingProviderAccessDoesNotReturnStaleBytes() {
+        File(backingRoot, "notes.md").writeText("safe")
+        val folder = PhoneFolder(app.contentResolver, tree) {}
+        val lease = PhoneInput().connect({ true }, folder::toolStream)
+        fun read() = lease.read(false, "notes.md", 65536) { _, _ -> }
+        assertEquals(4L, read())
+        val pending = folder.toolStream(false, "notes.md")
+        File(backingRoot, "notes.md").appendText(" update")
+        assertThrows(IOException::class.java) { pending.use { it.readBytes() } }
+        rootName = "renamed"
+        assertThrows(IOException::class.java) { read() }
+        rootName = "synth-proj"
+        extraCaseConflict = true
+        assertThrows(IOException::class.java) { read() }
+        extraCaseConflict = false
+        revoked = true
+        assertThrows(IOException::class.java) { read() }
+        assertTrue(app.contentResolver.persistedUriPermissions.none { it.uri == tree })
+    }
 
     @Test fun markdownCsvFullRoundTripWithDiffPreviewConflictAndReimportByteCompare() {
         // 1. Seed synthetic SAF document tree with Markdown + CSV.

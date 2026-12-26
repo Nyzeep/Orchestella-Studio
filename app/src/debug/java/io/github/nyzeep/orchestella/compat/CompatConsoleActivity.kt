@@ -484,6 +484,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                         result.copy(output = result.output +
                             "\nfiles 从手机导入或导出 /home 文件（最多 64 KiB）" +
                             "\nprojects 浏览手机目录、管理项目和模板（单文件 4 MiB，项目 8 MiB）" +
+                              "\nphone 按需读取手机文件、直接转换或压缩，输入 phone 查看示例" +
                             "\n用 wc -c 文件名 查看字节数，或用 cp 源文件 目标文件 复制。" +
                             "\nedit [文件] 编辑文本、.lua、.sh 或 .sql 脚本" +
                             "\napps 查看查询、压缩、编码与校验命令" +

@@ -1,99 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package io.github.nyzeep.orchestella.compat
 
+import io.github.nyzeep.orchestella.PhoneInput
 import io.github.nyzeep.orchestella.ProjectRules
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.util.concurrent.TimeUnit
 import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-
-/**
- * Structured first-error tracker for bundled CLI invocations.
- * Separates launch, argument, library-load, stdin-pipe, exit, stderr, and
- * pipeline-tail states so cleanup or an early EPIPE never masks root cause.
- */
-internal data class CliRunDiagnostic(
-    val manifestId: String,
-    val startError: String? = null,
-    val argsError: String? = null,
-    val libLoadError: String? = null,
-    val stdinWriteError: String? = null,
-    val stdoutOverflow: Boolean = false,
-    val stdoutReadFailed: Boolean = false,
-    val outputLimitBytes: Int = CompatFiles.LIMIT,
-    val exitCode: Int? = null,
-    val stderrBytes: ByteArray = ByteArray(0),
-    val stdoutBytes: ByteArray = ByteArray(0),
-    val interrupted: Boolean = false,
-    val reaped: Boolean? = null,
-    val pipeTailStatus: Int? = null,
-) {
-    fun resolve(): Resolved {
-        if (startError != null) return Resolved(122, "$manifestId · $startError", "start", reaped)
-        if (argsError != null) return Resolved(2, "$manifestId · $argsError", "args", reaped)
-        if (libLoadError != null) return Resolved(122, "$manifestId · $libLoadError", "lib_load", reaped)
-        if (interrupted && exitCode == null) {
-            return Resolved(124, "$manifestId · 执行中断。", "interrupted", reaped)
-        }
-        val code = exitCode
-        if (code == 122) {
-            val detail = stderrBytes.takeIf { it.isNotEmpty() }?.toString(Charsets.UTF_8)?.trim()
-                ?.takeIf { it.isNotEmpty() }
-            val text = if (detail != null) {
-                "$manifestId · 加载失败或运行限制拒绝: $detail"
-            } else {
-                "$manifestId · 加载失败、ELF/环境校验拒绝或无法确认运行限制。"
-            }
-            return Resolved(122, text, "lib_load", reaped)
-        }
-        if (stdoutOverflow) {
-            val limitLabel = if (outputLimitBytes >= 1024 * 1024) {
-                "${outputLimitBytes / (1024 * 1024)} MiB"
-            } else {
-                "${outputLimitBytes / 1024} KiB"
-            }
-            return Resolved(1, "$manifestId · 输出超过 $limitLabel。", "output_limit", reaped)
-        }
-        if (code == 124 || code == 137 || code == 142 || code == 152) {
-            return Resolved(124, "$manifestId · 执行超出时间或资源限制。", "timeout", reaped)
-        }
-        // Preserve child's real exit code and stderr even if stdin hit EPIPE
-        // (e.g. `echo '# Hi' | md2html --nope > never.html` exits 1 before reading stdin).
-        if (code != null && code != 0) {
-            val merged = if (stderrBytes.isNotEmpty()) stderrBytes else stdoutBytes
-            val text = if (merged.isEmpty()) {
-                "$manifestId · 执行失败（退出码 $code）。".toByteArray(Charsets.UTF_8)
-            } else merged
-            return Resolved(code, text, "exit", reaped)
-        }
-        if (stdoutReadFailed) return Resolved(1, "$manifestId · 输出读取失败，未保存。", "stdout_pipe", reaped)
-        if (stdinWriteError != null) {
-            return Resolved(1, "$manifestId · 输入未完整送达（$stdinWriteError）。", "stdin_pipe", reaped)
-        }
-        if (code == null) {
-            return Resolved(1, "$manifestId · 未取得退出状态。", "exit_missing", reaped)
-        }
-        return Resolved(0, stdoutBytes, "ok", reaped)
-    }
-
-    class Resolved(
-        val exitCode: Int,
-        val payload: ByteArray,
-        val firstErrorStage: String,
-        val reaped: Boolean?,
-    ) {
-        constructor(exitCode: Int, text: String, firstErrorStage: String, reaped: Boolean?) :
-            this(exitCode, text.toByteArray(Charsets.UTF_8), firstErrorStage, reaped)
-    }
-}
 
 /**
  * Explicit bounded chunked-stream request:
@@ -106,6 +27,7 @@ internal data class CompatStreamRequest(
     val args: List<String>,
     val input: String,
     val output: String,
+    val fromPhone: Boolean = false,
 ) {
     companion object {
         const val PREFIX = "apps --stream"
@@ -135,14 +57,16 @@ internal data class CompatStreamRequest(
 
         fun parse(line: String, cwd: String): ParseResult {
             val trimmed = line.trim()
-            if (trimmed != PREFIX && !trimmed.startsWith("$PREFIX ")) return ParseResult.NotStream
-            if (trimmed == PREFIX) {
-                return ParseResult.Invalid("用法: apps --stream <minigzip|md2html> [选项] < 输入文件 > 新输出文件\n" + formatCapabilities())
+            val prefix = if (trimmed.startsWith(CompatPhone.STREAM)) CompatPhone.STREAM else PREFIX
+            val phone = prefix == CompatPhone.STREAM
+            if (trimmed != prefix && !trimmed.startsWith("$prefix ")) return ParseResult.NotStream
+            if (trimmed == prefix) {
+                return ParseResult.Invalid("用法: $prefix <minigzip|md2html> [选项] < 输入文件 > 新输出文件\n" + formatCapabilities())
             }
             if (">>" in trimmed) {
                 return ParseResult.Invalid("分块流仅支持 > 新建输出文件，不支持 >> 追加。")
             }
-            val rest = trimmed.removePrefix("$PREFIX ").trim()
+            val rest = trimmed.removePrefix("$prefix ").trim()
             val outParts = splitUnquoted(rest, '>') ?: return ParseResult.Invalid("引号未闭合。")
             if (outParts.size != 2) {
                 return ParseResult.Invalid("分块流必须显式指定 > 新输出文件。")
@@ -158,9 +82,11 @@ internal data class CompatStreamRequest(
             if (inParts.size != 2) {
                 return ParseResult.Invalid("分块流必须显式指定 < 输入文件。")
             }
-            val input = CompatScript.resolvePath(inParts[1], cwd)
+            val input = if (phone) {
+                CompatPhone.path(inParts[1]) ?: return ParseResult.Invalid("请输入手机目录内的非隐藏相对路径。")
+            } else CompatScript.resolvePath(inParts[1], cwd)
                 ?: return ParseResult.Invalid("输入路径仅限 /home 或 /tmp 下的有效文件名。")
-            if (input == output) {
+            if (!phone && input == output) {
                 return ParseResult.Invalid("输入与输出文件不能相同。")
             }
             val tokens = UpstreamCliRequest.tokenize(inParts[0].trim())
@@ -177,7 +103,7 @@ internal data class CompatStreamRequest(
             if (args.any { it.toByteArray(Charsets.UTF_8).size > 512 }) {
                 return ParseResult.Invalid("单个参数超过 512 字节。")
             }
-            return ParseResult.Valid(CompatStreamRequest(app, args, input, output))
+            return ParseResult.Valid(CompatStreamRequest(app, args, input, output, phone))
         }
 
         private fun splitUnquoted(text: String, sep: Char): List<String>? {
@@ -298,18 +224,19 @@ internal object CompatChunkedStream {
         totalSize: Long,
         source: InputStream,
         cancelled: () -> Boolean = { false },
+        cwd: String = CompatFiles.HOME,
     ): StreamResult {
         val pathBytes = path.toByteArray(Charsets.UTF_8)
         require(pathBytes.size in 1..1023) { "Invalid stream path" }
         if (totalSize < 0 || totalSize > MAX_BYTES) {
-            return StreamResult(CompatFiles.TOO_LARGE, 0L, 0, "File or output too large")
+            return StreamResult(CompatFiles.TOO_LARGE, 0L, 0, "File or output too large", cwd)
         }
         fun stopping() = cancelled() || Thread.currentThread().isInterrupted
-        if (stopping()) return StreamResult(1, 0, 0, "Stream cancelled")
+        if (stopping()) return StreamResult(1, 0, 0, "Stream cancelled", cwd)
         // OCW1 commits as soon as the advertised length arrives, even for zero.
         // Check EOF before the final frame so a changed spool cannot be truncated.
         fun exactEnd() = try { source.read() == -1 } catch (_: IOException) { false }
-        if (totalSize == 0L && !exactEnd()) return StreamResult(1, 0, 0, "输出缓存已变化，未保存。")
+        if (totalSize == 0L && !exactEnd()) return StreamResult(1, 0, 0, "输出缓存已变化，未保存。", cwd)
         output.writeInt(MAGIC_WRITE)
         output.writeInt(pathBytes.size)
         output.writeInt(totalSize.toInt())
@@ -367,7 +294,9 @@ internal object CompatChunkedStream {
     ): Long? {
         val buffer = ByteArray(CHUNK_BYTES)
         var total = 0L
-        FileOutputStream(outFile).use { sink ->
+        // Only write the file reserved by execute. A delayed reader must never
+        // recreate a deleted spool after an early provider/transport failure.
+        Files.newOutputStream(outFile.toPath(), StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { sink ->
             while (true) {
                 if (cancelled() || Thread.currentThread().isInterrupted) {
                     throw IOException("Stream cancelled")
@@ -400,17 +329,23 @@ internal object CompatChunkedStream {
         cancelled: () -> Boolean,
         startChild: (UpstreamCliApp, List<String>) -> Process,
         onCwd: (String) -> Unit,
+        phone: PhoneInput.Lease? = null,
+        cwd: String = CompatFiles.HOME,
     ): CompatResult {
         val startNs = System.nanoTime()
         fun finish(code: Int, text: String, cwd: String) =
             CompatResult(code, text, (System.nanoTime() - startNs) / 1000, cwd)
 
+        val source = if (request.fromPhone) {
+            phone?.takeIf { it.valid() } ?: return finish(1, CompatPhone.CONNECT, cwd)
+        } else null
+        fun stopped() = cancelled() || source?.valid() == false
         val spool = try {
             File.createTempFile("compat-stream-", ".tmp", spoolDir)
         } catch (_: IOException) {
-            return finish(1, "无法创建缓存，请检查可用空间。", CompatFiles.HOME)
+            return finish(1, "无法创建缓存，请检查可用空间。", cwd)
         }
-        var currentCwd = CompatFiles.HOME
+        var currentCwd = cwd
         try {
             val child = try {
                 startChild(request.app, request.args)
@@ -442,25 +377,36 @@ internal object CompatChunkedStream {
             }, "CompatStreamStdout").apply { isDaemon = true; start() }
 
             val stderrReader = Thread({
-                stderrBytes.set(try {
-                    readBoundedBytes(child.errorStream, 16384) ?: "stderr exceeds 16 KiB".toByteArray()
-                } catch (_: IOException) {
-                    ByteArray(0)
-                })
+                stderrBytes.set(CompatCliIo.stderr(child.errorStream))
             }, "CompatStreamStderr").apply { isDaemon = true; start() }
 
             val brokerRead: StreamResult
             val exitCode: Int
             try {
                 val stdin = child.outputStream
-                // Framing failures must reach withWatchdog, even after EPIPE.
-                brokerRead = readTo(brokerIn, brokerOut, request.input, cancelled = cancelled) { buf, off, len ->
+                fun send(buf: ByteArray, off: Int, len: Int) {
                     if (stdinErr.get() == null) {
                         try {
                             stdin.write(buf, off, len)
                         } catch (e: IOException) {
                             stdinErr.set(e.message ?: "broken pipe")
                         }
+                    }
+                }
+                brokerRead = if (source == null) {
+                    // Framing failures must reach withWatchdog, even after EPIPE.
+                    readTo(brokerIn, brokerOut, request.input, cancelled = cancelled, onChunk = ::send)
+                } else {
+                    var chunks = 0
+                    try {
+                        val count = source.read(false, request.input, MAX_BYTES) { bytes, size ->
+                            send(bytes, 0, size)
+                            chunks++
+                        }
+                        StreamResult(0, count, chunks, cwd = currentCwd)
+                    } catch (e: IOException) {
+                        // No broker request was sent. Keep the terminal usable after a SAF failure.
+                        return finish(1, CompatPhone.problem(e, "4 MiB"), currentCwd)
                     }
                 }
                 currentCwd = brokerRead.cwd
@@ -477,20 +423,15 @@ internal object CompatChunkedStream {
                 Thread.currentThread().interrupt()
                 throw IOException("Stream interrupted", e)
             } finally {
-                if (child.isAlive) child.destroyForcibly()
-                try {
-                    child.waitFor(500, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                }
-                for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
-                    try { pipe.close() } catch (_: IOException) { /* Already closed. */ }
+                CompatCliIo.close(child)
+                if (stdoutReader.isAlive) {
+                    try { stdoutReader.join(1000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
                 }
             }
             if (brokerRead.exitCode != 0) {
                 return finish(brokerRead.exitCode, "读取失败 · ${brokerRead.message}", currentCwd)
             }
-            if (cancelled()) return finish(1, "已取消，未保存。", currentCwd)
+            if (stopped()) return finish(1, "操作已取消或共享已断开，未保存。", currentCwd)
             if (outErr.get() != null || stdoutReader.isAlive) {
                 return finish(1, "输出读取或缓存写入失败，请检查可用空间。", currentCwd)
             }
@@ -511,7 +452,7 @@ internal object CompatChunkedStream {
                 return finish(1, "${request.app.manifestId} · 流式输出读取失败。", currentCwd)
             }
             val writeResult = FileInputStream(spool).use { stream ->
-                writeFrom(brokerIn, brokerOut, request.output, outBytes, stream, cancelled)
+                writeFrom(brokerIn, brokerOut, request.output, outBytes, stream, ::stopped, currentCwd)
             }
             currentCwd = writeResult.cwd
             onCwd(currentCwd)
@@ -529,18 +470,5 @@ internal object CompatChunkedStream {
         } finally {
             spool.delete()
         }
-    }
-
-    private fun readBoundedBytes(stream: InputStream, limit: Int): ByteArray? {
-        val bytes = ByteArray(limit + 1)
-        var size = 0
-        while (size < bytes.size) {
-            val n = stream.read(bytes, size, bytes.size - size)
-            if (n < 0) break
-            size += n
-        }
-        if (size < bytes.size) return bytes.copyOf(size)
-        while (stream.read(bytes) > 0) { /* drain without accumulating */ }
-        return null
     }
 }

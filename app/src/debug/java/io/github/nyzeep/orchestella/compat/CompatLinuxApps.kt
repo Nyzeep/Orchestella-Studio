@@ -274,7 +274,7 @@ internal class UpstreamCliRequest(
                 if (tokens.isEmpty() || tokens.size - 1 > MAX_ARGS) return null
                 val name = tokens.first()
                 val args = tokens.drop(1)
-                if (args.any { it.length > MAX_ARG_LEN }) return null
+                if (args.any { it.toByteArray().size > MAX_ARG_LEN }) return null
                 val cli = UpstreamCliApp.named(name)
                 if (cli != null) {
                     stages.add(RequestStage.Cli(cli, args))

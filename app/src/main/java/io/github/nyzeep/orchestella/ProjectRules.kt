@@ -11,6 +11,7 @@ internal typealias ProjectFiles = Map<String, ByteArray?>
 internal interface ProjectTarget {
     val bindingKey: String
     val basePath: String
+    val phoneInput: PhoneInput? get() = null
     fun current(): Boolean
     @Throws(IOException::class)
     fun publish(name: String, entries: ProjectFiles)

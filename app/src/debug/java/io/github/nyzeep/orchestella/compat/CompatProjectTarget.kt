@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.compat
 
+import io.github.nyzeep.orchestella.PhoneInput
 import io.github.nyzeep.orchestella.ProjectFiles
 import io.github.nyzeep.orchestella.ProjectProblem
 import io.github.nyzeep.orchestella.ProjectRules
@@ -11,6 +12,7 @@ import java.io.InterruptedIOException
 /** One picker target stays bound to its original child, even while the activity is stopped. */
 internal class CompatProjectTarget(
     private val connected: () -> Boolean,
+    override val phoneInput: PhoneInput = PhoneInput(),
     private val transfer: (Request) -> Reply,
 ) : ProjectTarget {
     override val bindingKey = "lite"

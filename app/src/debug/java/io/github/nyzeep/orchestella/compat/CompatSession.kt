@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.compat
 
 import android.content.Context
+import io.github.nyzeep.orchestella.PhoneInput
 import io.github.nyzeep.orchestella.ProjectProblem
 import io.github.nyzeep.orchestella.ProjectTarget
 import io.github.nyzeep.orchestella.flutterbridge.CompatLaunchPolicy
@@ -32,6 +33,7 @@ class CompatSession(context: Context) : Closeable {
     private val process = AtomicReference<Process?>()
     private val toolProcess = AtomicReference<Process?>()
     private val closed = AtomicBoolean()
+    private val phoneInput = PhoneInput()
     private var cwd = "/home"
 
     @Synchronized
@@ -80,6 +82,7 @@ class CompatSession(context: Context) : Closeable {
     internal fun projectTarget(onDisconnect: () -> Unit): ProjectTarget {
         val owner = process.get()
         return CompatProjectTarget(
+            phoneInput = phoneInput,
             connected = {
                 val same = owner != null && process.get() === owner && !closed.get()
                 if (same && !owner.isAlive) {
@@ -126,6 +129,10 @@ class CompatSession(context: Context) : Closeable {
                     executeChunkedStream(child, streamParse.request, startNs)
                 CompatStreamRequest.ParseResult.NotStream -> error("unreachable")
             }
+        }
+        if (LinuxRequest.command(line) == "phone") {
+            if (closed.get() || !child.isAlive) throw IOException("No active session")
+            return CompatPhone.preview(line, cwd, phoneInput.current())
         }
         val request = LinuxRequest.parse(if (line == "apps --license") "sql --license" else line, cwd)
         val cliRequest = if (request == null) UpstreamCliRequest.parse(line, cwd) else null
@@ -443,6 +450,7 @@ class CompatSession(context: Context) : Closeable {
         streamRequest: CompatStreamRequest,
         started: Long,
     ): CompatResult {
+        val source = if (streamRequest.fromPhone) phoneInput.current() else null
         fun result(code: Int, text: String) = CompatResult(code, text, (System.nanoTime() - started) / 1000, cwd)
         val directory = CompatLaunchPolicy.shell(app)?.parentFile
             ?: return result(122, "无法确认随包应用的安装目录。")
@@ -468,6 +476,8 @@ class CompatSession(context: Context) : Closeable {
                             .also { toolProcess.set(it) }
                     },
                     onCwd = { cwd = it },
+                    phone = source,
+                    cwd = cwd,
                 )
             } finally {
                 toolProcess.getAndSet(null)?.let { if (it.isAlive) it.destroyForcibly() }
@@ -496,7 +506,7 @@ class CompatSession(context: Context) : Closeable {
         var payload = ByteArray(0)
         try {
             child.outputStream.close()
-            val out = readBounded(child.inputStream, 16384)
+            val out = CompatCliIo.bounded(child.inputStream, 16384)
             if (out == null) {
                 exitCode = 1
                 payload = "依赖列表过长".toByteArray()
@@ -547,81 +557,17 @@ class CompatSession(context: Context) : Closeable {
         }
         toolProcess.set(child)
         val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
-        var stderrBytes = ByteArray(0)
-        val stderrReader = Thread {
-            stderrBytes = try {
-                readBounded(child.errorStream, 16384) ?: "stderr exceeds 16 KiB".toByteArray()
-            } catch (_: IOException) {
-                ByteArray(0) // The process may have been closed by the watchdog.
-            }
-        }.apply { isDaemon = true; start() }
-        var stdinWriteError: String? = null
-        var stdoutBytes = ByteArray(0)
-        var stdoutOverflow = false
-        var stdoutReadFailed = false
-        var childExitCode: Int? = null
-        var interrupted = false
         try {
-            if (closed.get()) return error(1, "会话已关闭。")
-            // Do not let an early child exit (e.g. md2html --nope printing to stderr
-            // and exiting 1 before reading stdin) throw EPIPE and overwrite the real error.
-            try {
-                child.outputStream.use { if (inputData.isNotEmpty()) it.write(inputData) }
-            } catch (e: IOException) {
-                stdinWriteError = e.message ?: "broken pipe"
+            if (closed.get()) {
+                CompatCliIo.close(child)
+                return error(1, "会话已关闭。")
             }
-            val out = try {
-                readBounded(child.inputStream, CompatScript.MAX_BYTES)
-            } catch (_: IOException) {
-                stdoutReadFailed = true
-                ByteArray(0)
-            }
-            if (out == null) {
-                stdoutOverflow = true
-                child.destroyForcibly()
-            } else {
-                stdoutBytes = out
-            }
-            childExitCode = child.waitFor()
-            stderrReader.join(500)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-            interrupted = true
+            val resolved = CompatCliIo.exchange(child, manifestId, inputData)
+            return result(resolved.exitCode, resolved.payload, reaped = resolved.reaped)
         } finally {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
-            child.destroyForcibly()
-            try { child.waitFor(500, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-            for (pipe in listOf(child.inputStream, child.errorStream, child.outputStream)) {
-                try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
-            }
         }
-        val resolved = CliRunDiagnostic(
-            manifestId = manifestId,
-            stdinWriteError = stdinWriteError,
-            stdoutOverflow = stdoutOverflow,
-            stdoutReadFailed = stdoutReadFailed,
-            outputLimitBytes = CompatScript.MAX_BYTES,
-            exitCode = childExitCode,
-            stderrBytes = stderrBytes,
-            stdoutBytes = stdoutBytes,
-            interrupted = interrupted,
-            reaped = !child.isAlive,
-        ).resolve()
-        return result(resolved.exitCode, resolved.payload, reaped = resolved.reaped)
-    }
-
-    private fun readBounded(stream: java.io.InputStream, limit: Int): ByteArray? {
-        val bytes = ByteArray(limit + 1)
-        var size = 0
-        while (size < bytes.size) {
-            val n = stream.read(bytes, size, bytes.size - size)
-            if (n < 0) break
-            size += n
-        }
-        return if (size == bytes.size) null else bytes.copyOf(size)
     }
 
     private fun textData(bytes: ByteArray): Boolean =
@@ -760,6 +706,7 @@ class CompatSession(context: Context) : Closeable {
 
     override fun close() {
         closed.set(true)
+        phoneInput.disconnect()
         toolProcess.getAndSet(null)?.destroyForcibly()
         process.getAndSet(null)?.destroyForcibly()
     }
