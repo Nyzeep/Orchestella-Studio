@@ -12,9 +12,11 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/reboot.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define GUEST_HOME "/home"
@@ -713,6 +715,9 @@ static int ocr1_read_verify(FILE *in, FILE *out, const char *path, const unsigne
     return got == want_len;
 }
 
+enum cli_result { CLI_FAILED, CLI_OK, CLI_OVERFLOW };
+static long last_peak_kib;
+
 static int run_elf_cli_large(const char *manifest_id, char *const extra[],
                              const unsigned char *in_buf, unsigned in_len,
                              unsigned char *out_buf, unsigned out_cap, unsigned *out_len) {
@@ -752,17 +757,22 @@ static int run_elf_cli_large(const char *manifest_id, char *const extra[],
     close(in_p[1]);
     unsigned total = 0;
     ssize_t n;
-    while (total < out_cap && (n = read(out_p[0], out_buf + total, out_cap - total)) > 0)
+    unsigned char extra_byte;
+    for (;;) {
+        unsigned want = out_cap - total;
+        if (want > 65536u) want = 65536u;
+        n = read(out_p[0], want ? out_buf + total : &extra_byte, want ? want : 1);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 || !want) break;
         total += (unsigned)n;
-    char extra_byte;
-    if (total == out_cap && read(out_p[0], &extra_byte, 1) > 0) {
-        close(out_p[0]); close(err_p[0]);
-        waitpid(feeder, NULL, 0); waitpid(child, NULL, 0);
-        return 0;
     }
     close(out_p[0]); close(err_p[0]);
     int fstat_v = 0;
-    if (waitpid(feeder, &fstat_v, 0) != feeder || waitpid(child, &status, 0) != child) return 0;
+    struct rusage usage;
+    if (waitpid(feeder, &fstat_v, 0) != feeder || wait4(child, &status, 0, &usage) != child) return 0;
+    if (n < 0 || fstat_v != 0) return CLI_FAILED;
+    last_peak_kib = usage.ru_maxrss;
+    if (n > 0) return CLI_OVERFLOW;
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
     *out_len = total;
     return 1;
@@ -800,9 +810,10 @@ static int check_chunked_streams(void) {
     int pid = 0, status = 0;
     FILE *in = NULL, *out = NULL;
     if (!start_broker_pipe("/work-stream", &pid, &in, &out)) return 0;
-    static unsigned char src[1024 * 1024];
-    static unsigned char gz[1024 * 1024 + 65536];
-    static unsigned char dec[1024 * 1024 + 64];
+    enum { file_limit = 4 * 1024 * 1024 };
+    static unsigned char src[file_limit + 1];
+    static unsigned char gz[file_limit];
+    static unsigned char dec[file_limit];
     for (unsigned i = 0; i < sizeof src; ++i) src[i] = (unsigned char)('A' + (i % 26));
     src[sizeof src - 1] = '\n';
 
@@ -825,15 +836,18 @@ static int check_chunked_streams(void) {
     if (!send_cmd_expect(in, out, "cat " GUEST_HOME "/cancelled", 1, "/home", "No such file or directory")) return 0;
     if (!send_cmd_expect(in, out, "pwd", 0, "/home", "/home")) return 0;
 
-    // Real ARM64 minigzip compress + decompress round-trip for 256 KiB and 1 MiB!
-    const unsigned stream_sizes[] = {256 * 1024, 1024 * 1024};
+    // Measure each real ARM64 process separately from the broker and PID 1.
+    const unsigned stream_sizes[] = {65535, 65536, 65537, 256 * 1024, 1024 * 1024, file_limit};
     for (unsigned i = 0; i < sizeof stream_sizes / sizeof stream_sizes[0]; ++i) {
         unsigned sz = stream_sizes[i];
         unsigned gz_len = 0, dec_len = 0;
-        if (!run_elf_cli_large("minigzip", NULL, src, sz, gz, sizeof gz, &gz_len)) return 0;
+        struct timespec start, end;
+        if (clock_gettime(CLOCK_MONOTONIC, &start)) return 0;
+        if (run_elf_cli_large("minigzip", NULL, src, sz, gz, sizeof gz, &gz_len) != CLI_OK) return 0;
+        long compress_peak = last_peak_kib;
         if (gz_len < 18 || gz[0] != 0x1f || gz[1] != 0x8b) return 0;
         char *d_args[] = {"-d", NULL};
-        if (!run_elf_cli_large("minigzip", d_args, gz, gz_len, dec, sizeof dec, &dec_len)) return 0;
+        if (run_elf_cli_large("minigzip", d_args, gz, gz_len, dec, sizeof dec, &dec_len) != CLI_OK) return 0;
         if (dec_len != sz || memcmp(dec, src, sz) != 0) return 0;
         char gz_path[64], dec_path[64];
         snprintf(gz_path, sizeof gz_path, GUEST_HOME "/mgz_%u.gz", sz);
@@ -841,7 +855,20 @@ static int check_chunked_streams(void) {
         if (!ocw1_write_buf(in, out, gz_path, gz, gz_len, 0, NULL)) return 0;
         if (!ocw1_write_buf(in, out, dec_path, dec, dec_len, 0, NULL)) return 0;
         if (!ocr1_read_verify(in, out, dec_path, src, sz)) return 0;
+        if (clock_gettime(CLOCK_MONOTONIC, &end)) return 0;
+        long us = (end.tv_sec - start.tv_sec) * 1000000L + (end.tv_nsec - start.tv_nsec) / 1000L;
+        printf("ARM64_ROUNDTRIP bytes=%u gzip=%u elapsed_us=%ld compress_peak_kib=%ld decompress_peak_kib=%ld verified=1\n",
+               sz, gz_len, us, compress_peak, last_peak_kib);
     }
+
+    // A small valid compressed input can exceed the output budget by one byte.
+    // Generate the fixture outside the broker, refuse it before OCW1 publication.
+    unsigned fixture_len, refused_len = 0;
+    char *inflate[] = {"-d", NULL};
+    if (run_elf_cli_large("minigzip", NULL, src, sizeof src, gz, sizeof gz, &fixture_len) != CLI_OK ||
+        run_elf_cli_large("minigzip", inflate, gz, fixture_len, dec, sizeof dec, &refused_len) != CLI_OVERFLOW ||
+        refused_len || memcmp(dec, src, sizeof dec)) return 0;
+    puts("ARM64_OUTPUT_REJECTED bytes=4194305");
 
     // Real ARM64 md2html --github on 256 KiB Markdown!
     static unsigned char md_in[256 * 1024];
@@ -850,7 +877,7 @@ static int check_chunked_streams(void) {
     while (mpos + line_len <= sizeof md_in) { memcpy(md_in + mpos, line, line_len); mpos += line_len; }
     unsigned html_len = 0;
     char *md_args[] = {"--github", NULL};
-    if (!run_elf_cli_large("md2html", md_args, md_in, mpos, gz, sizeof gz, &html_len)) return 0;
+    if (run_elf_cli_large("md2html", md_args, md_in, mpos, gz, sizeof gz, &html_len) != CLI_OK) return 0;
     if (html_len <= 65536u || memcmp(gz, "<h1>Heading</h1>\n", 17) != 0) return 0;
     if (!ocw1_write_buf(in, out, GUEST_HOME "/big.html", gz, html_len, 0, NULL)) return 0;
     if (!ocr1_read_verify(in, out, GUEST_HOME "/big.html", gz, html_len)) return 0;

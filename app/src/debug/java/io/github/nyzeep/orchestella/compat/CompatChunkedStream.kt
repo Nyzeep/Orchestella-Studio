@@ -306,6 +306,10 @@ internal object CompatChunkedStream {
         }
         fun stopping() = cancelled() || Thread.currentThread().isInterrupted
         if (stopping()) return StreamResult(1, 0, 0, "Stream cancelled")
+        // OCW1 commits as soon as the advertised length arrives, even for zero.
+        // Check EOF before the final frame so a changed spool cannot be truncated.
+        fun exactEnd() = try { source.read() == -1 } catch (_: IOException) { false }
+        if (totalSize == 0L && !exactEnd()) return StreamResult(1, 0, 0, "输出缓存已变化，未保存。")
         output.writeInt(MAGIC_WRITE)
         output.writeInt(pathBytes.size)
         output.writeInt(totalSize.toInt())
@@ -337,7 +341,10 @@ internal object CompatChunkedStream {
                 return abort("缓存读取失败，未保存。")
             }
             if (n <= 0) return abort("Unexpected EOF in spool file")
-            if (sent + n == totalSize && stopping()) return abort("Stream cancelled")
+            if (sent + n == totalSize) {
+                if (!exactEnd()) return abort("输出缓存已变化，未保存。")
+                if (stopping()) return abort("Stream cancelled")
+            }
             output.writeInt(n)
             output.write(buffer, 0, n)
             sent += n
@@ -369,7 +376,7 @@ internal object CompatChunkedStream {
                 val toRead = minOf(buffer.size.toLong(), remaining + 1L).toInt()
                 val n = stream.read(buffer, 0, toRead)
                 if (n < 0) break
-                if (n == 0) continue
+                if (n == 0) throw IOException("Stream stalled")
                 if (n.toLong() > remaining) return null
                 sink.write(buffer, 0, n)
                 total += n

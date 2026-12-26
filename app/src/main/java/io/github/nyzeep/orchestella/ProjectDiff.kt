@@ -5,6 +5,17 @@ import java.util.Locale
 /** Pure diff and conflict summary between a phone SAF tree snapshot and a Linux workspace copy. */
 internal object ProjectDiff {
     private const val TEXT_LIMIT = 64 * 1024
+    // Store file fingerprints only. Missing, directory and empty file are distinct.
+    fun index(files: ProjectFiles): Map<String, String> {
+        ProjectRules.check(files)
+        return files.mapValues { (_, bytes) ->
+            if (bytes == null) "dir" else ProjectRules.digest(mapOf("file" to bytes))
+        }
+    }
+
+    enum class Side(val label: String) {
+        PHONE("只在手机改动"), LINUX("只在 Linux 改动"), BOTH("双方改动"), UNKNOWN(""),
+    }
     enum class Kind(val marker: String, val label: String) {
         ADDED("+", "新增"),
         MODIFIED("~", "修改"),
@@ -19,6 +30,8 @@ internal object ProjectDiff {
         val isDirectory: Boolean,
         val isBinary: Boolean,
         val linePreview: List<String>,
+        val side: Side = Side.UNKNOWN,
+        val alternate: String? = null,
     ) {
         fun formatSummary(): String {
             val delta = when {
@@ -33,7 +46,9 @@ internal object ProjectDiff {
                     "$before -> $after B (${sign}$diff B)"
                 }
             }
-            return "${kind.marker} $path [${kind.label} · $delta]"
+            val origin = if (side == Side.UNKNOWN) "" else "${side.label} · "
+            val copy = alternate?.let { " · Linux 版另存为 $it" }.orEmpty()
+            return "${kind.marker} $path [$origin${kind.label} · $delta$copy]"
         }
     }
 
@@ -51,8 +66,14 @@ internal object ProjectDiff {
         val entries: List<Entry>,
         val caseConflicts: List<Pair<String, String>>,
         val hasStructuralChange: Boolean,
+        val combined: ProjectFiles?,
     ) {
         fun formatPreview(maxEntries: Int = 8, maxChars: Int = 900): String = buildString {
+            if (entries.any { it.side != Side.UNKNOWN }) {
+                appendLine(listOf(Side.PHONE, Side.LINUX, Side.BOTH).joinToString(" · ") { side ->
+                    "${side.label} ${entries.count { it.side == side }}"
+                })
+            }
             appendLine("原件位置: $sourceLabel")
             appendLine("Linux 副本: $copyPath（独立快照副本，非读写挂载）")
             appendLine("写回状态: $unwrittenStatus")
@@ -67,7 +88,7 @@ internal object ProjectDiff {
                 append("差异明细: 两端文件内容一致。")
                 return@buildString
             }
-            appendLine("差异明细 (${entries.size} 项):")
+            appendLine("差异明细 (${entries.size} 项，手机 → Linux):")
             var shown = 0
             for (entry in entries) {
                 if (shown >= maxEntries || length >= maxChars) {
@@ -96,6 +117,7 @@ internal object ProjectDiff {
         baseDigest: String,
         phone: ProjectFiles,
         linux: ProjectFiles,
+        base: Map<String, String>? = null,
     ): Report {
         val phoneDigest = ProjectRules.digest(phone)
         val linuxDigest = ProjectRules.digest(linux)
@@ -151,6 +173,22 @@ internal object ProjectDiff {
                 }
             }
         }
+        val conflicts = findCaseConflicts(allKeys)
+        val changes = if (base == null) entries else {
+            val a = index(phone)
+            val b = index(linux)
+            entries.map { entry ->
+                entry.copy(side = when (base[entry.path]) {
+                    a[entry.path] -> Side.LINUX
+                    b[entry.path] -> Side.PHONE
+                    else -> Side.BOTH
+                })
+            }
+        }
+        val alternates = mutableMapOf<String, String>()
+        val combined = if (state == ProjectRules.State.CONFLICT && base != null && conflicts.isEmpty()) {
+            combine(phone, linux, changes, alternates)
+        } else null
         return Report(
             sourceLabel = sourceLabel,
             copyPath = copyPath,
@@ -162,10 +200,48 @@ internal object ProjectDiff {
             linuxTotalBytes = linux.values.sumOf { (it?.size ?: 0).toLong() },
             phoneDigestPrefix = phoneDigest.take(12),
             linuxDigestPrefix = linuxDigest.take(12),
-            entries = entries,
-            caseConflicts = findCaseConflicts(allKeys),
+            entries = changes.sortedByDescending { it.side == Side.BOTH }.map {
+                if (combined == null) it else it.copy(alternate = alternates[it.path])
+            },
+            caseConflicts = conflicts,
             hasStructuralChange = hasStructural,
+            combined = combined,
         )
+    }
+
+    /** Only for a NEW directory. Never propagate a deletion, choose a winner by
+     * mtime or replace a different type. An ambiguous union falls back to two trees. */
+    private fun combine(
+        phone: ProjectFiles, linux: ProjectFiles, changes: List<Entry>, alternates: MutableMap<String, String>,
+    ): ProjectFiles? {
+        val result = (linux + phone).toMutableMap()
+        val reserved = result.keys.mapTo(mutableSetOf()) { it.lowercase(Locale.ROOT) }
+        for (entry in changes) {
+            val path = entry.path
+            if (path !in phone || path !in linux) continue
+            if (phone[path] == null || linux[path] == null) return null
+            when (entry.side) {
+                Side.PHONE -> Unit
+                Side.LINUX -> result[path] = linux[path]
+                Side.BOTH -> {
+                    val leaf = path.substringAfterLast('/')
+                    val prefix = path.removeSuffix(leaf)
+                    val stem = leaf.trimStart('.')
+                    val copy = (1..ProjectRules.COUNT).firstNotNullOfOrNull { i ->
+                        val suffix = if (i == 1) ".linux" else ".linux-$i"
+                        val candidate = prefix + stem.take(60 - suffix.length).trimEnd('.') + suffix
+                        candidate.takeIf { reserved.add(it.lowercase(Locale.ROOT)) }
+                    } ?: return null
+                    result[copy] = linux[path]
+                    alternates[path] = copy
+                }
+                Side.UNKNOWN -> return null
+            }
+        }
+        return try {
+            ProjectRules.check(result)
+            result
+        } catch (_: ProjectProblem) { null }
     }
 
     fun findCaseConflicts(paths: Collection<String>): List<Pair<String, String>> {

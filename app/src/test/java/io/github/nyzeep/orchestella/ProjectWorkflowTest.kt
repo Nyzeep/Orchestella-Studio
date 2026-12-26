@@ -49,6 +49,28 @@ class ProjectWorkflowTest {
         assertTrue(ProjectRules.changes(sample, sample).isEmpty())
     }
 
+    @Test fun threeWaySaveAsKeepsIndependentChangesAndBothConflictingVersions() {
+        fun files(vararg entries: Pair<String, String>) = entries.associate { it.first to it.second.toByteArray() }
+        val base = files("a" to "v1", "b" to "v1", "c" to "v1", "d" to "v1", "e" to "v1")
+        val phone = files("a" to "new", "b" to "v1", "c" to "phone", "e" to "same", "c.linux" to "other")
+        val linux = files("a" to "v1", "b" to "new", "c" to "linux", "d" to "rescue", "e" to "same")
+        val diff = ProjectDiff.compare("phone", "copy", ProjectRules.digest(base), phone, linux, ProjectDiff.index(base))
+        val merged = requireNotNull(diff.combined)
+        assertEquals("new", merged.getValue("a")!!.decodeToString())
+        assertEquals("new", merged.getValue("b")!!.decodeToString())
+        assertEquals("phone", merged.getValue("c")!!.decodeToString())
+        assertEquals("other", merged.getValue("c.linux")!!.decodeToString())
+        assertEquals("linux", merged.getValue("c.linux-2")!!.decodeToString())
+        assertEquals("rescue", merged.getValue("d")!!.decodeToString())
+        assertEquals("same", merged.getValue("e")!!.decodeToString())
+        assertTrue(diff.formatPreview().contains("双方改动 2"))
+        assertTrue(diff.formatPreview().contains("c.linux-2"))
+        assertTrue(diff.formatPreview().contains("只在手机"))
+        assertEquals(null, ProjectDiff.compare("p", "l", ProjectRules.digest(base), phone, linux).combined)
+        val aliased = phone + ("B" to byteArrayOf()) - "b"
+        assertEquals(null, ProjectDiff.compare("p", "l", ProjectRules.digest(base), aliased, linux, ProjectDiff.index(base)).combined)
+    }
+
     @Test fun templatesAreOfflineAndUseRestrictedServerDefaults() {
         val lite = ProjectTemplates.available(true)
         val server = ProjectTemplates.available(false)

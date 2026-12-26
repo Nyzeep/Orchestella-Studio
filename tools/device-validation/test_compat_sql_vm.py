@@ -72,6 +72,13 @@ class CompatSqlVmTest(unittest.TestCase):
                 # Guest init only emits the fixed, non-user test workload.
                 print(guest.stdout.decode("utf-8", errors="replace"), flush=True)
             self.assertEqual(guest.returncode, 0, guest.stdout[-1024:])
+            for size in (65535, 65536, 65537, 262144, 1048576, 4194304):
+                self.assertIn(f"ARM64_ROUNDTRIP bytes={size} ".encode(), guest.stdout)
+                if "-v" in sys.argv or "--verbose" in sys.argv:
+                    # The guest checks memcmp after decompression and broker readback.
+                    source = (b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" * (size // 26 + 1))[:size]
+                    print(f"fixture bytes={size} sha256={hashlib.sha256(source).hexdigest()}")
+            self.assertIn(b"ARM64_OUTPUT_REJECTED bytes=4194305", guest.stdout.splitlines())
             self.assertIn(b"COMPAT_SQL_VM_OK", guest.stdout.splitlines(), guest.stdout[-1024:])
 
 
