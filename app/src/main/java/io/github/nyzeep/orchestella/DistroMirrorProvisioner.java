@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -64,6 +65,8 @@ public final class DistroMirrorProvisioner {
             return "/etc/apt/sources.list.d/ubuntu.sources";
         }
         switch (id) {
+            case "void":
+                return OfficialVoidCatalog.CONFIG;
             case "alpine":
                 return "/etc/apk/repositories";
             case "arch":
@@ -127,6 +130,8 @@ public final class DistroMirrorProvisioner {
                     source);
         }
         switch (id) {
+            case "void":
+                return "repository=" + OfficialVoidCatalog.REPOSITORY + "\n";
             case "alpine":
                 return generateAlpineRepositories(distroVersion, source);
             case "arch":
@@ -152,11 +157,13 @@ public final class DistroMirrorProvisioner {
         String id = distroId != null ? distroId.trim().toLowerCase(Locale.ROOT) : "debian";
         List<String> list = new ArrayList<>();
         if (OfficialUbuntuCatalog.isUbuntu2604Selector(id)) {
-            list.add("http://archive.ubuntu.com/ubuntu/");
-            list.add("http://security.ubuntu.com/ubuntu/");
+            list.add("https://archive.ubuntu.com/ubuntu/");
+            list.add("https://security.ubuntu.com/ubuntu/");
             return Collections.unmodifiableList(list);
         }
         switch (id) {
+            case "void":
+                return Collections.singletonList(OfficialVoidCatalog.REPOSITORY);
             case "alpine":
                 String branch = alpineBranch(distroVersion);
                 // Alpine apk fetches every repository line on `apk update` rather than treating
@@ -188,8 +195,8 @@ public final class DistroMirrorProvisioner {
                 break;
             case "ubuntu":
                 if (OfficialUbuntuCatalog.UBUNTU_2604_CODENAME.equals(parseUbuntuCodename(distroVersion))) {
-                    list.add("http://archive.ubuntu.com/ubuntu/");
-                    list.add("http://security.ubuntu.com/ubuntu/");
+                    list.add("https://archive.ubuntu.com/ubuntu/");
+                    list.add("https://security.ubuntu.com/ubuntu/");
                     break;
                 }
                 if (source == MirrorSource.MULTI_TIER) {
@@ -398,13 +405,13 @@ public final class DistroMirrorProvisioner {
             // signed apt_lists (archive.ubuntu.com/ubuntu & security.ubuntu.com/ubuntu serve arm64).
             return "# Ubuntu 26.04.1 LTS (resolute) Deb822 Signed-By configuration\n"
                     + "Types: deb\n"
-                    + "URIs: http://archive.ubuntu.com/ubuntu/\n"
+                    + "URIs: https://archive.ubuntu.com/ubuntu/\n"
                     + "Suites: resolute resolute-updates resolute-backports\n"
                     + "Components: main restricted universe multiverse\n"
                     + "Architectures: arm64\n"
                     + "Signed-By: " + UBUNTU_ARCHIVE_KEYRING_PATH + "\n\n"
                     + "Types: deb\n"
-                    + "URIs: http://security.ubuntu.com/ubuntu/\n"
+                    + "URIs: https://security.ubuntu.com/ubuntu/\n"
                     + "Suites: resolute-security\n"
                     + "Components: main restricted universe multiverse\n"
                     + "Architectures: arm64\n"

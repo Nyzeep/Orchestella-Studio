@@ -56,7 +56,7 @@ void main() {
     }
   });
 
-  testWidgets('Ubuntu local QA selection survives rotation without QEMU hints', (tester) async {
+  testWidgets('Ubuntu QA selection survives rotation without QEMU hints', (tester) async {
     await tester.binding.setSurfaceSize(const Size(412, 910));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     final bridge = _UbuntuBridge();
@@ -64,6 +64,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(workspaceTarget('dock_item_distros'));
     await tester.pumpAndSettle();
+    expect(find.text('Ubuntu 26.04.1 LTS (QA)'), findsOneWidget);
+    expect(find.textContaining('(QA) 26.04.1'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('distro_install_ubuntu-26.04')));
     await tester.pumpAndSettle();
     expect(find.textContaining('对应 QEMU'), findsNothing);
@@ -79,7 +81,8 @@ void main() {
     }
     await tester.binding.setSurfaceSize(const Size(910, 412));
     await tester.pumpAndSettle();
-    expect(find.textContaining('UML 26.04.1'), findsWidgets);
+    expect(find.textContaining('从官方源下载或导入'), findsOneWidget);
+    expect(find.textContaining('(QA) 26.04.1'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('wizard_native_install')));
     await tester.pumpAndSettle();
     expect(bridge.nativeInstallRequests.single.$2, 'ubuntu-26.04');
@@ -98,6 +101,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('distro_card_debian')), findsNothing);
     expect(find.text('UML 45 · 仅限测试'), findsOneWidget);
+    expect(find.textContaining('· QEMU 43'), findsOneWidget);
     expect(find.textContaining('QEMU 43 已停止维护'), findsOneWidget);
     expect(find.text('UML'), findsNothing);
     await tester.tap(find.byKey(const ValueKey('distro_install_fedora')));

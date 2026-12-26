@@ -71,6 +71,6 @@ public record UmlDistroRuntimeProfile(
     }
 
     public UmlDistroCapabilityCatalog.PackageManagerSpec packageManagerSpec() {
-        return UmlDistroCapabilityCatalog.packageManagerSpecFor(distroId);
+        return UmlDistroCapabilityCatalog.packageManagerSpecFor(distroId, version);
     }
 }

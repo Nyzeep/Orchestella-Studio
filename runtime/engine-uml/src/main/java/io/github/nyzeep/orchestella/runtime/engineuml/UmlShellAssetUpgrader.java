@@ -147,7 +147,7 @@ public final class UmlShellAssetUpgrader {
     /** Stages a BusyBox entry point and its authoritative payload for an exclusive mounted root. */
     public static void stageGuestRefresh(Path bundleDir, UmlDistroRuntimeProfile runtimeProfile)
             throws IOException {
-        boolean nativeSystemd = runtimeProfile.usesNativeSystemdInit();
+        boolean usesProfileD = runtimeProfile.requiresGuestAgent();
         List<Entry> entries = managedEntries(runtimeProfile);
         Files.createDirectories(bundleDir);
         if (!Files.isDirectory(bundleDir, LinkOption.NOFOLLOW_LINKS)) {
@@ -162,7 +162,7 @@ public final class UmlShellAssetUpgrader {
                 StandardOpenOption.CREATE_NEW);
 
         StringBuilder script = new StringBuilder(GUEST_REFRESH_PREAMBLE);
-        if (nativeSystemd) {
+        if (usesProfileD) {
             script.append("check_directory etc/profile.d\n");
         }
         script.append("disable=$root/etc/orchestella/shell/").append(UmlGuestShellAssets.DISABLE_MARKER)
@@ -232,7 +232,7 @@ public final class UmlShellAssetUpgrader {
             throws IOException {
         Objects.requireNonNull(profile, "profile");
         List<Entry> entries = managedEntries(profile);
-        return applyToMountedRoot(rootDir, profile.usesNativeSystemdInit(), entries);
+        return applyToMountedRoot(rootDir, profile.requiresGuestAgent(), entries);
     }
 
     public static RefreshResult applyToMountedRoot(Path rootDir) throws IOException {
@@ -319,20 +319,20 @@ public final class UmlShellAssetUpgrader {
     }
 
     private static List<Entry> managedEntries(UmlDistroRuntimeProfile runtimeProfile) {
-        boolean nativeSystemd = runtimeProfile.usesNativeSystemdInit();
-        if (!nativeSystemd && !"alpine".equals(runtimeProfile.distroId())) {
+        boolean usesProfileD = runtimeProfile.requiresGuestAgent();
+        if (!usesProfileD && !"alpine".equals(runtimeProfile.distroId())) {
             throw new IllegalArgumentException("Unsupported profile for shell refresh");
         }
-        return managedEntries(nativeSystemd);
+        return managedEntries(usesProfileD);
     }
 
-    private static List<Entry> managedEntries(boolean nativeSystemd) {
+    private static List<Entry> managedEntries(boolean usesProfileD) {
         List<Entry> entries = new ArrayList<>();
         for (UmlGuestShellAssets.Asset asset : UmlGuestShellAssets.bundle()) {
             entries.add(new Entry(
                     "etc/orchestella/shell/" + asset.fileName(), asset.content(), ""));
         }
-        if (nativeSystemd) {
+        if (usesProfileD) {
             entries.add(new Entry(
                     "etc/profile.d/00-orchestella-env.sh", UmlGuestShellAssets.profileEnvLoader(), ""));
             entries.add(new Entry(

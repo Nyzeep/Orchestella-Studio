@@ -36,6 +36,27 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 public final class UmlInstanceRootfsProvisionerTest {
+    @Test
+    public void voidStagesSupervisedRunitServicesAndNativeAccountWithoutSystemdOrApt() {
+        var profile = UmlDistroCapabilityCatalog.resolveRuntimeProfile("void", "20250202-musl",
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        var guest = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                null, "orchdev", "temporary-value", true, null, null);
+        String script = UmlInstanceRootfsProvisioner.buildProvisionGuestScript(
+                "test-void", profile, profile.verdict().expectedSha256(), "test-volume",
+                tempFolder.getRoot().toPath(), profile.verdict().expectedFileName(), guest);
+        for (String expected : List.of("xzcat", "check_decomp", "musl_loader", "verify_xbps",
+                "/etc/runit/runsvdir/default", "setup-creds.sh", "guest-agent-launcher.sh",
+                "setsid -c", "uml-network.sh", "runit-stopped", "usermod -p '!' root",
+                "useradd -m -s /bin/bash 'orchdev'", "chpasswd", "visudo", "verify_init")) {
+            assertTrue(expected, script.contains(expected));
+        }
+        assertFalse(script.contains("temporary-value"));
+        assertFalse(script.contains("systemd"));
+        assertFalse(script.contains("/etc/apt/"));
+        assertFalse(script.contains("cp /guest-assets/um-command.sh"));
+    }
+
     private static final String ALPINE_PIN =
             "6bf491907b705caa5fc65773fbbc1d0954530b6c455d4446f670a4c1fdcea489";
     private static final long ALPINE_SIZE = 3_981_043L;

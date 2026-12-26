@@ -71,7 +71,7 @@ class InstallWizardProjectionTest {
         assertEquals(context.getString(R.string.wizard_gpu_note_unavailable), hardware["gpuNote"])
     }
 
-    @Test fun ubuntu2604CandidateProjectsResoluteLocalImportWithoutLabelingUbuntu2404AsQa() {
+    @Test fun ubuntu2604CandidateProjectsResoluteDownloadWithoutLabelingUbuntu2404AsQa() {
         val base = WizardUiState.of(WizardQualifiedQaFixture.model(), WizardQualifiedQaFixture.facts)
         val qa26State = base.copy(
             storage = base.storage.copy(selectedDistroId = "ubuntu"),
@@ -82,7 +82,7 @@ class InstallWizardProjectionTest {
         assertEquals("26.04.1", qa26Snapshot["umlCandidateVersion"])
         assertEquals("resolute", qa26Snapshot["umlCandidateCodename"])
         assertEquals("tar.xz", qa26Snapshot["umlCandidateArchiveFormat"])
-        assertEquals(true, qa26Snapshot["umlCandidateLocalImportOnly"])
+        assertEquals(false, qa26Snapshot["umlCandidateLocalImportOnly"])
         assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", qa26Snapshot["umlCandidateArchiveName"])
         assertEquals("ba571e764a70", qa26Snapshot["umlCandidateShaPrefix"])
 
@@ -97,6 +97,35 @@ class InstallWizardProjectionTest {
         assertEquals(false, legacy24Snapshot["umlCandidateLocalImportOnly"])
         assertNull(legacy24Snapshot["umlCandidateArchiveName"])
         assertEquals(false, legacy24Snapshot["umlCandidateCacheReady"])
+    }
+
+    @Test fun voidMuslIsUmlOnlyWithNativeRepositoryAndIndependentCache() {
+        val model = io.github.nyzeep.orchestella.InstanceCreationWizardModel(
+            distroId = "void",
+            distroVersion = "20250202-musl",
+            hardwareProfile = WizardQualifiedQaFixture.model().hardwareProfile,
+            initialStep = CreationStep.STEP_STARTUP_TASKS,
+        )
+        val facts = WizardQualifiedQaFixture.facts.copy(distroCandidateValidationEnabled = true)
+        val state = WizardUiState.of(model, facts)
+        val snapshot = state.snapshot()
+        assertEquals("void", snapshot["distro"])
+        assertEquals("USER_MODE_KERNEL", snapshot["strategy"])
+        assertEquals(listOf("USER_MODE_KERNEL"), snapshot["strategies"])
+        assertEquals("Void XBPS (musl)", snapshot["manager"])
+        assertEquals("/usr/share/xbps.d/00-repository-main.conf", snapshot["managerPath"])
+        assertEquals("void-aarch64-musl-ROOTFS-20250202.tar.xz", snapshot["umlCandidateArchiveName"])
+        assertEquals("8f66e05401a9", snapshot["umlCandidateShaPrefix"])
+        assertEquals(false, snapshot["umlCandidateCacheReady"])
+        assertEquals(false, snapshot["umlCandidateLocalImportOnly"])
+        assertEquals(4, state.storage.minimumDiskGb)
+        assertEquals("void", state.storage.selectedDistro?.id)
+        for (blocked in listOf(facts.copy(umlPreflight = null), facts.copy(distroCandidateValidationEnabled = false),
+            facts.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = true))) {
+            val denied = WizardUiState.of(model, blocked)
+            assertNull(denied.snapshot()["strategy"])
+            assertFalse(denied.canProceed)
+        }
     }
 
     @Test fun ubuntu2604WizardStateProjectsOptInQaCandidateAndFourGibMinimum() {
@@ -177,6 +206,6 @@ class InstallWizardProjectionTest {
         assertEquals("ubuntu-26.04", snapshot["distro"])
         assertEquals("resolute", snapshot["umlCandidateCodename"])
         assertEquals("tar.xz", snapshot["umlCandidateArchiveFormat"])
-        assertEquals(true, snapshot["umlCandidateLocalImportOnly"])
+        assertEquals(false, snapshot["umlCandidateLocalImportOnly"])
     }
 }

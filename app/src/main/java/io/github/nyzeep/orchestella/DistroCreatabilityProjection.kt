@@ -190,7 +190,6 @@ object DistroCreatabilityProjection {
                 runCatching { OfficialUbuntuCatalog.resolveCodename(catalogManifest?.version() ?: umlVerdict.version()) }
                     .getOrNull()
             } else null,
-            requiresLocalQaImport = OfficialUbuntuCatalog.isUbuntu2604(umlVerdict.distroId(), umlVerdict.version()),
         )
     }
 
@@ -245,7 +244,6 @@ object DistroCreatabilityProjection {
                 refusalReason = "Distro '$normalized' version '$distroVersion' is not registered in DistroCatalogRegistry for strategy $strategy.",
                 status = UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED,
                 codename = if (isQa2604) OfficialUbuntuCatalog.UBUNTU_2604_CODENAME else null,
-                requiresLocalQaImport = isQa2604,
             )
         }
         val umlVerdict = UmlDistroCapabilityCatalog.evaluate(normalized, distroVersion, kernelProfile)
@@ -253,7 +251,7 @@ object DistroCreatabilityProjection {
             hostPageSizeBytes.toLong(),
             isolatedQaEnabled && allowIsolated16kValidation,
         )
-        val qaAllowed = isolatedQaEnabled && pageBucketAllowed && umlVerdict.canRunInQa(true)
+        val qaAllowed = isolatedQaEnabled && pageBucketAllowed && umlVerdict.allowsHostPageSize(hostPageSizeBytes) && umlVerdict.canRunInQa(true)
         val verificationState = if (!qaAllowed && !umlVerdict.isCreatable()) {
             VerificationState.DISABLED
         } else if (!pageBucketAllowed || (!isolatedQaEnabled && !publicUmlProfileAllowed)) {
@@ -295,7 +293,6 @@ object DistroCreatabilityProjection {
             refusalReason = refusalReason,
             status = umlVerdict.status(),
             codename = resolvedCodename,
-            requiresLocalQaImport = OfficialUbuntuCatalog.isUbuntu2604(umlVerdict.distroId(), umlVerdict.version()),
         )
     }
 
@@ -405,7 +402,6 @@ object DistroCreatabilityProjection {
                     codename = if (verdict.distroId() == "ubuntu") {
                         runCatching { OfficialUbuntuCatalog.resolveCodename(verdict.version()) }.getOrNull()
                     } else null,
-                    requiresLocalQaImport = OfficialUbuntuCatalog.isUbuntu2604(verdict.distroId(), verdict.version()),
                 )
             }
     }

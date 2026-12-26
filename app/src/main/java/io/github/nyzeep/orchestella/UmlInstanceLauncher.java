@@ -1414,6 +1414,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                 parameters.hasSudo,
                                 parameters.mirrorConfigFileName,
                                 parameters.mirrorConfigFileContent);
+                    } else if (binaries.runtimeProfile().requiresGuestAgent()) {
+                        guestProvisionSpec = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                null, parameters.guestUser, parameters.guestPassword, parameters.hasSudo,
+                                parameters.mirrorConfigFileName, parameters.mirrorConfigFileContent);
                     } else if (parameters.mirrorConfigFileName != null
                             && parameters.mirrorConfigFileContent != null) {
                         guestProvisionSpec = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
@@ -2419,6 +2423,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             return null;
         }
         String trimmed = rootfsFileName.trim();
+        var musl = io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.musl();
+        if (musl.rootfsFileName().equals(trimmed)) return musl.version();
         if (io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME
                         .equals(trimmed)
                 || io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604Selector(trimmed)) {
@@ -2431,6 +2437,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         if (rootfsFileName == null || rootfsFileName.isBlank()) {
             return null;
         }
+        if (io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.musl().rootfsFileName()
+                .equals(rootfsFileName.trim())) return "void";
         if (io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604Selector(rootfsFileName)
                 || io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME
                         .equals(rootfsFileName.trim())) {

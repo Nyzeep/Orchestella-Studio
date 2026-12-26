@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.runtime.engineuml;
 
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -71,6 +72,7 @@ public final class UmlInstanceRootfsProvisioner {
     public static final long DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS = 600_000L;
     /** Ubuntu 26.04.1 cloudimg carries 54,747 entries (~1.24 GiB unpacked blocks) over xz. */
     public static final long DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS = 1_200_000L;
+    public static final long VOID_MIN_ROOT_VOLUME_BYTES = 4L * 1024L * 1024L * 1024L;
     public static final long UBUNTU_2604_MIN_ROOT_VOLUME_BYTES = 4L * 1024L * 1024L * 1024L;
     // Bounds the measured 1,296,531,456 unpacked 4 KiB block bytes across 54,747 cloudimg entries.
     private static final long UBUNTU_2604_ARCHIVE_DATA_BLOCK_BYTES = 1_408L * 1024L * 1024L;
@@ -828,6 +830,9 @@ public final class UmlInstanceRootfsProvisioner {
             }
             return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
         }
+        if ("void".equals(runtimeProfile.distroId()) && sparseCapacityBytes < VOID_MIN_ROOT_VOLUME_BYTES) {
+            throw new ProvisionException(REASON_INSUFFICIENT_SPACE, "Void requires at least 4 GiB for XBPS");
+        }
         if (!"arch".equals(runtimeProfile.distroId())) {
             return Math.addExact(sparseCapacityBytes, DEFAULT_STAGING_HEADROOM_BYTES);
         }
@@ -978,6 +983,16 @@ public final class UmlInstanceRootfsProvisioner {
                     "Ubuntu 24.04 refuses Ubuntu 26.04/cloudimg seed archive: " + tarName);
         }
         GuestProvisionSpec guestSpec = request.guestProvisionSpec();
+        if ("void".equals(runtimeProfile.distroId())) {
+            var pin = runtimeProfile.verdict();
+            if (!tarName.equals(pin.expectedFileName()) || !pin.version().equals(seed.distroVersion())
+                    || !pin.expectedSha256().equals(seed.expectedSha256())
+                    || pin.expectedSizeBytes() != seed.expectedSizeBytes()
+                    || (guestSpec != null && guestSpec.hasMirrorConfig())) {
+                throw new ProvisionException(REASON_SEED_UNVERIFIED,
+                        "Void requires the signed musl ROOTFS and its native XBPS configuration");
+            }
+        }
         if (guestSpec != null && guestSpec.hasMirrorConfig() && !isRpmFamily(runtimeProfile.distroId())
                 && !"arch".equals(runtimeProfile.distroId())) {
             String nonCommentMirror = stripCommentLines(
@@ -1114,7 +1129,21 @@ public final class UmlInstanceRootfsProvisioner {
         String distroId = runtimeProfile.distroId();
         boolean arch = "arch".equals(distroId);
         boolean rpmFamily = isRpmFamily(distroId);
-        boolean usesSystemd = runtimeProfile.usesNativeSystemdInit();
+        if ("void".equals(distroId)) {
+            // The shared initramfs predates runit and would force poweroff on an unknown PID 1.
+            // Only replace the disposable provisioning copy, never the shared toolchain.
+            Path agent = request.seedInput().verifiedTarPath().resolveSibling(OfficialVoidCatalog.AGENT);
+            if (!Files.isRegularFile(agent, LinkOption.NOFOLLOW_LINKS)
+                    || Files.size(agent) != OfficialVoidCatalog.AGENT_SIZE) {
+                throw new ProvisionException(REASON_SEED_UNVERIFIED, "Missing isolated runit guest agent");
+            }
+            Path staged = stageDir.resolve("opt/droidlayer/guest-agent");
+            Files.copy(agent, staged, StandardCopyOption.REPLACE_EXISTING);
+            if (!OfficialVoidCatalog.AGENT_SHA256.equals(sha256Hex(staged, request))) {
+                throw new ProvisionException(REASON_CHECKSUM_MISMATCH, "Void runit agent digest mismatch");
+            }
+            applyModeBestEffort(staged, 0755);
+        }
         List<String> requiredTools = runtimeProfile.requiresGuestAgent()
                 ? List.of("sbin/mkfs.ext4", "etc/mke2fs.conf", "bin/busybox", "opt/droidlayer/guest-agent")
                 : List.of("sbin/mkfs.ext4", "etc/mke2fs.conf", "bin/busybox");
@@ -1134,7 +1163,7 @@ public final class UmlInstanceRootfsProvisioner {
         applyModeBestEffort(guestAssets.resolve("etc"), 0755);
         applyModeBestEffort(etcOrch, 0755);
 
-        if (usesSystemd) {
+        if (runtimeProfile.requiresGuestAgent()) {
             Path usrLibOrch = guestAssets.resolve("usr/lib/orchestella");
             Path profileD = guestAssets.resolve("etc/profile.d");
             Path systemdSystem = guestAssets.resolve("etc/systemd/system");
@@ -1496,7 +1525,7 @@ public final class UmlInstanceRootfsProvisioner {
         return cancelled;
     }
 
-    private static String buildProvisionGuestScript(
+    static String buildProvisionGuestScript(
             String instanceId,
             UmlDistroRuntimeProfile runtimeProfile,
             String rootfsSha256,
@@ -1507,8 +1536,8 @@ public final class UmlInstanceRootfsProvisioner {
         String okLine = expectedSuccessLine(instanceId, runtimeProfile.distroId(), rootfsSha256, volumeId);
         String safeParent = shellQuote(tarParentDir.toAbsolutePath().toString());
         String safeSeedTar = shellQuote("/mnt/seed/" + tarFileName);
-        if (runtimeProfile.usesNativeSystemdInit()) {
-            return buildNativeSystemdProvisionGuestScript(
+        if (runtimeProfile.requiresGuestAgent()) {
+            return buildNativeProvisionGuestScript(
                     okLine, safeParent, safeSeedTar, tarFileName, runtimeProfile, guestSpec);
         }
         return buildAlpineProvisionGuestScript(okLine, safeParent, safeSeedTar, guestSpec);
@@ -1564,7 +1593,7 @@ public final class UmlInstanceRootfsProvisioner {
                 + buildProvisionFinish(okLine);
     }
 
-    private static String buildNativeSystemdProvisionGuestScript(
+    private static String buildNativeProvisionGuestScript(
             String okLine,
             String safeParent,
             String safeSeedTar,
@@ -1573,6 +1602,7 @@ public final class UmlInstanceRootfsProvisioner {
             GuestProvisionSpec guestSpec) {
         boolean arch = "arch".equals(runtimeProfile.distroId());
         boolean rpmFamily = isRpmFamily(runtimeProfile.distroId());
+        boolean runit = "void".equals(runtimeProfile.distroId());
         boolean ubuntu2604 = isUbuntu2604(runtimeProfile);
         String lower = tarFileName.toLowerCase(Locale.ROOT);
         String decompCmd;
@@ -1594,7 +1624,7 @@ public final class UmlInstanceRootfsProvisioner {
                         safeParent,
                         "acl,user_xattr",
                         true,
-                        arch,
+                        arch || runit || ubuntu2604,
                         ubuntu2604 ? UBUNTU_2604_STAGE1_TMPFS_SIZE : "192m"))
                 .append("stream_tar() {\n")
                 .append("    rm -f /tmp/decomp.rc\n")
@@ -1608,17 +1638,18 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("    fi\n")
                 .append("    [ \"${decomp_rc:-1}\" -eq 0 ] || fail_prov decomp \"${decomp_rc:-1}\"\n")
                 .append("}\n")
-                .append(arch ? archTarExtraction() : (rpmFamily ? rpmTarExtraction() : gnuTarExtraction()))
+                .append(runit ? voidTarExtraction() : arch ? archTarExtraction()
+                        : rpmFamily ? rpmTarExtraction() : gnuTarExtraction())
                 .append("\"$BB\" echo 'ORCHESTELLA_PROVISION_STEP=stage2_done'\n")
                 .append("\"$BB\" rm -rf /tmp/gnutar /tmp/decomp.rc\n")
-                .append(arch
+                .append(arch || runit || ubuntu2604
                         ? "\"$BB\" umount /mnt/seed || fail_prov unmount_seed $?\n"
                         : "\"$BB\" umount /mnt/seed || :\n")
                 .append("\"$BB\" mkdir -p /mnt/target/etc/orchestella /mnt/target/usr/lib/orchestella ")
                 .append("/mnt/target/usr/local/lib/orchestella /mnt/target/var/lib/orchestella/provision ")
                 .append("/mnt/target/var/lib/orchestella/features ")
-                .append("/mnt/target/etc/profile.d /mnt/target/etc/systemd/system/multi-user.target.wants ")
-                .append("/mnt/target/etc/systemd/network /mnt/target/tmp /mnt/target/run /mnt/target/root ")
+                .append(runit ? "" : "/mnt/target/etc/systemd/system/multi-user.target.wants /mnt/target/etc/systemd/network ")
+                .append("/mnt/target/etc/profile.d /mnt/target/tmp /mnt/target/run /mnt/target/root ")
                 .append("/mnt/target/proc /mnt/target/sys /mnt/target/dev /mnt/target/dev/pts /mnt/target/sys/fs/cgroup\n")
                 .append("\"$BB\" chmod 1777 /mnt/target/tmp 2>/dev/null || :\n")
                 .append("\"$BB\" chmod 0700 /mnt/target/var/lib/orchestella/features || fail_prov chmod_features_dir $?\n")
@@ -1647,8 +1678,11 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("    [ -f \"$shell_asset\" ] || continue\n")
                 .append("    \"$BB\" cp \"$shell_asset\" \"/mnt/target/etc/orchestella/shell/${shell_asset##*/}\" || fail_prov cp_shell_asset $?\n")
                 .append("    \"$BB\" chmod 0644 \"/mnt/target/etc/orchestella/shell/${shell_asset##*/}\"\n")
-                .append("done\n")
-                .append("\"$BB\" cp /guest-assets/etc/systemd/network/10-orchestella-vec0.network /mnt/target/etc/systemd/network/10-orchestella-vec0.network || fail_prov cp_netd $?\n")
+                .append("done\n");
+        if (runit) {
+            sb.append(prepareVoidGuest());
+        } else {
+            sb.append("\"$BB\" cp /guest-assets/etc/systemd/network/10-orchestella-vec0.network /mnt/target/etc/systemd/network/10-orchestella-vec0.network || fail_prov cp_netd $?\n")
                 .append("\"$BB\" chmod 0644 /mnt/target/etc/systemd/network/10-orchestella-vec0.network\n")
                 .append("for unit in orchestella-uml-creds.service orchestella-guest-agent.service ")
                 .append("orchestella-uml-network.service orchestella-console.service orchestella-systemd-ready.service; do\n")
@@ -1658,8 +1692,9 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("done\n")
                 .append("for masked in console-getty.service serial-getty@ttyS0.service getty@tty1.service systemd-networkd-wait-online.service; do\n")
                 .append("    \"$BB\" ln -sf /dev/null \"/mnt/target/etc/systemd/system/$masked\" || :\n")
-                .append("done\n")
-                .append("\"$BB\" cp /guest-assets/var/lib/orchestella/provision/state /mnt/target/var/lib/orchestella/provision/state || fail_prov cp_prov_state $?\n")
+                .append("done\n");
+        }
+        sb.append("\"$BB\" cp /guest-assets/var/lib/orchestella/provision/state /mnt/target/var/lib/orchestella/provision/state || fail_prov cp_prov_state $?\n")
                 .append("\"$BB\" chmod 0644 /mnt/target/var/lib/orchestella/provision/state\n")
                 .append("\"$BB\" cp /guest-assets/etc/orchestella/provision-marker /mnt/target/etc/orchestella/provision-marker || fail_prov cp_marker $?\n")
                 .append("\"$BB\" chmod 0644 /mnt/target/etc/orchestella/provision-marker\n")
@@ -1688,11 +1723,11 @@ public final class UmlInstanceRootfsProvisioner {
         if (rpmFamily) {
             sb.append(prepareRpmGuest(runtimeProfile.distroId()));
         }
-        String accountTools = arch ? "/usr/bin/" : "/usr/sbin/";
+        String accountTools = arch || runit ? "/usr/bin/" : "/usr/sbin/";
         if (guestSpec != null && guestSpec.hasOrdinaryUser()) {
             String user = guestSpec.defaultUser();
             String safeUser = shellQuote(user);
-            if (arch) {
+            if (arch || runit) {
                 sb.append("if \"$BB\" chroot /mnt/target /usr/bin/id -u ")
                         .append(safeUser).append(" >/dev/null 2>&1; then\n")
                         .append("    fail_prov account_conflict 1\n")
@@ -1728,7 +1763,7 @@ public final class UmlInstanceRootfsProvisioner {
             sb.append("\"$BB\" chroot /mnt/target ").append(accountTools)
                     .append("chpasswd < /guest-assets/etc/orchestella/.provision-chpasswd || fail_prov chpasswd $?\n");
         }
-        if (arch) {
+        if (arch || runit) {
             sb.append("\"$BB\" rm -f /mnt/target/etc/shadow- /mnt/target/etc/gshadow- ")
                     .append("/mnt/target/etc/passwd- /mnt/target/etc/group- || fail_prov clear_account_backups $?\n");
         }
@@ -1776,7 +1811,7 @@ public final class UmlInstanceRootfsProvisioner {
                         .append("done\n");
             }
         }
-        if (!arch && !rpmFamily) {
+        if (!arch && !rpmFamily && !runit) {
             sb.append(": > /mnt/target/etc/machine-id 2>/dev/null || :\n")
                     .append("\"$BB\" chmod 0444 /mnt/target/etc/machine-id 2>/dev/null || :\n")
                     .append("\"$BB\" rm -f /mnt/target/var/lib/dbus/machine-id 2>/dev/null || :\n");
@@ -1793,6 +1828,62 @@ public final class UmlInstanceRootfsProvisioner {
         return guestSpec != null
                 && (guestSpec.hasOrdinaryUser() || (arch && "root".equals(guestSpec.defaultUser())))
                 && guestSpec.guestPassword() != null && !guestSpec.guestPassword().isEmpty();
+    }
+
+    private static String voidTarExtraction() {
+        // The musl loader points into /usr/lib64, itself a relative symlink to lib.
+        // Use Void's GNU tar for the real extraction, including hard links and file capabilities.
+        return """
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=stage1_gnutar'
+                "$BB" mkdir -p /tmp/gnutar/mnt/target || fail_prov prepare_gnutar $?
+                stream_tar | "$BB" tar -xpf - -C /tmp/gnutar ./lib ./usr/lib ./usr/lib64 ./usr/bin/tar || fail_prov musl_tar $?
+                check_decomp
+                "$BB" chroot /tmp/gnutar /usr/bin/tar --version >/dev/null || fail_prov musl_loader $?
+                "$BB" echo 'ORCHESTELLA_PROVISION_STEP=bind_and_stage2'
+                "$BB" mount --bind /mnt/target /tmp/gnutar/mnt/target || fail_prov bind_target $?
+                stream_tar | "$BB" chroot /tmp/gnutar /usr/bin/tar --numeric-owner -xpf - --xattrs --xattrs-include='*' -C /mnt/target
+                tar_rc=$?
+                "$BB" umount /tmp/gnutar/mnt/target || fail_prov unbind_target $?
+                check_decomp
+                [ "$tar_rc" -eq 0 ] || fail_prov untar "$tar_rc"
+                """;
+    }
+
+    private static String prepareVoidGuest() {
+        return """
+                root=/mnt/target
+                [ -x "$root/usr/bin/runit-init" ] && [ -x "$root/etc/runit/2" ] || fail_prov verify_runit 1
+                [ -x "$root/usr/bin/xbps-install" ] && [ -x "$root/usr/bin/xbps-query" ] || fail_prov verify_xbps 1
+                [ -s "$root/usr/lib/libc.so" ] && [ -s "$root/etc/ssl/certs/ca-certificates.crt" ] || fail_prov verify_musl 1
+                "$BB" grep -Fxq 'repository=https://repo-default.voidlinux.org/current/aarch64' \
+                    "$root/usr/share/xbps.d/00-repository-main.conf" || fail_prov verify_repo 1
+                set -- "$root"/var/db/xbps/keys/*.plist
+                [ -s "$1" ] || fail_prov verify_keys 1
+                # Never retain the upstream root password or expose stock virtual-console logins.
+                "$BB" chroot "$root" /usr/bin/usermod -p '!' root || fail_prov lock_root $?
+                services="$root/etc/runit/runsvdir/default"
+                [ -d "$services" ] || fail_prov verify_runsvdir 1
+                "$BB" rm -f "$services"/agetty-tty* || fail_prov remove_getty $?
+                # Early stage 3 precedes the filesystem shutdown scripts. QA verifies the previous boot ID.
+                marker="$root/etc/runit/shutdown.d/00-orchestella.sh"
+                [ -d "$root/etc/runit/shutdown.d" ] && [ ! -e "$marker" ] || fail_prov shutdown_hook 1
+                "$BB" printf '%s\\n' 'cat /proc/sys/kernel/random/boot_id > /var/lib/orchestella/provision/runit-stopped' \
+                    > "$marker" || fail_prov shutdown_hook $?
+                # Stage 2 runs rc.local synchronously before runsvdir. Credentials change on every boot.
+                "$BB" printf '\\n/usr/lib/orchestella/setup-creds.sh\\n' >> "$root/etc/rc.local" || fail_prov rc_local $?
+                "$BB" chmod 0755 "$root/etc/rc.local" || fail_prov rc_mode $?
+                for svc in agent network console; do
+                    dir="$services/orchestella-$svc"
+                    "$BB" mkdir "$dir" || fail_prov runit_dir $?
+                    case "$svc" in
+                        agent) command='test -s /run/orchestella/bridge.token && exec /usr/lib/orchestella/guest-agent-launcher.sh' ;;
+                        network) command='exec /usr/lib/orchestella/uml-network.sh' ;;
+                        console) command='exec /usr/bin/setsid -c /etc/orchestella/login-shell.sh 0<>/dev/tty0 1>&0 2>&0' ;;
+                    esac
+                    "$BB" printf '#!/bin/sh\\n%s\\n' "$command" > "$dir/run" || fail_prov runit_write $?
+                    "$BB" chmod 0755 "$dir/run" || fail_prov runit_mode $?
+                done
+                """;
     }
 
     private static String gnuTarExtraction() {

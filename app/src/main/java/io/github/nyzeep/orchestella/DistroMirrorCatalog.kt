@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.network.download.MirrorPriorityList
 
 /**
@@ -53,6 +54,12 @@ object DistroMirrorCatalog {
 
     fun mirrorsFor(manifest: DistroManifest): List<String> {
         val source = manifest.source().toString()
+        val isolated = UmlDistroCapabilityCatalog.isolatedSeed(manifest.id(), manifest.version())
+        if (isolated != null) {
+            require(manifest.source() == isolated.source() && manifest.sha256() == isolated.sha256() &&
+                manifest.rootfsFileName() == isolated.rootfsFileName() && manifest.sizeBytes() == isolated.sizeBytes())
+            return listOf(source)
+        }
         val candidates = when (manifest.id()) {
             "alpine" -> if (source.contains("://dl-cdn.alpinelinux.org/")) {
                 listOf(
