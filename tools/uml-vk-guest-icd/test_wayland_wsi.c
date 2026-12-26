@@ -460,6 +460,8 @@ int main(void) {
     IcdSwapchainImage app = {.wl_buffer = (struct wl_buffer *)other, .wl_busy = true};
     assert(g_wl.proxy_add_listener(other, (void (**)(void))&g_wsi_buffer_listener, &app) == 0);
     release_buffer(pair[1], &app);
+    chain.images[1].trace_seq = 42u;
+    chain.images[1].trace_commit_ns = wait_now_ns();
     release_buffer(pair[1], &chain.images[1]);
     info.timeout = 0;
     mock.reject_signal_submit = true;
@@ -468,6 +470,7 @@ int main(void) {
     mock.reject_signal_submit = false;
     assert(icd_AcquireNextImage2KHR((VkDevice)&dev, &info, &idx) == VK_SUCCESS);
     assert(idx == 1 && mock.seen_empty_signal_submit == 1 && chain.images[0].wl_busy);
+    assert(chain.images[1].trace_seq == 0u);
     assert(app.wl_busy && wl_display_dispatch_pending(display) > 0 && !app.wl_busy);
     g_wl.proxy_destroy(other);
     info.semaphore = (VkSemaphore)2;

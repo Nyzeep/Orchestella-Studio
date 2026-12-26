@@ -36,6 +36,9 @@ static void *(*new_queue)(void *), *(*wrap)(void *);
 static void (*destroy_queue)(void *), (*destroy_wrap)(void *), (*destroy_proxy)(void *);
 static void (*set_queue)(void *, void *);
 static int (*roundtrip)(void *, void *), (*flush)(void *);
+static int (*dispatch_pending)(void *, void *);
+static uint32_t (*proxy_id)(void *);
+static const void *callback_if;
 static int (*listen)(void *, void (**)(void), void *);
 static const void *registry_if, *compositor_if, *surface_if, *shm_if, *pool_if, *buffer_if;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -57,6 +60,9 @@ static void load_api(void) {
     LOAD(set_queue, wl_proxy_set_queue);
     LOAD(roundtrip, wl_display_roundtrip_queue);
     LOAD(flush, wl_display_flush);
+    LOAD(dispatch_pending, wl_display_dispatch_queue_pending);
+    LOAD(proxy_id, wl_proxy_get_id);
+    LOAD(callback_if, wl_callback_interface);
     LOAD(listen, wl_proxy_add_listener);
     LOAD(registry_if, wl_registry_interface);
     LOAD(compositor_if, wl_compositor_interface);
@@ -78,6 +84,8 @@ static _Thread_local struct {
     void *display, *queue, *shm, *compositor, *target, *hidden, *window;
     EGLSurface surface;
     bool reported, mixed;
+    void *frame;
+    unsigned seq, frame_seq;
 } win;
 
 static void global(void *unused, void *registry, uint32_t name, const char *type, uint32_t version) {
@@ -94,6 +102,7 @@ static void removed(void *data, void *registry, uint32_t name) {
 }
 
 static void release_window(void) {
+    if (win.frame) destroy_proxy(win.frame);
     if (win.hidden) marshal(win.hidden, 0, NULL, 1, 1); /* wl_surface.destroy */
     if (win.shm) destroy_proxy(win.shm);
     if (win.compositor) destroy_proxy(win.compositor);
@@ -219,6 +228,29 @@ static bool read_pixels(uint8_t *data, int w, int h) {
     return true;
 }
 
+static void frame_done(void *unused, void *cb, uint32_t time_ms) {
+    (void)unused; (void)time_ms;
+    if (cb == win.frame) {
+        fprintf(stderr, "[uml-vk] presenter_done surface=%u seq=%u\n", proxy_id(win.target), win.frame_seq);
+        win.frame = NULL;
+    }
+    destroy_proxy(cb);
+}
+
+/* Request a callback on the actual Winit target. Never wait for it in the
+ * render loop, and never count a hidden EGL callback as output evidence. */
+static bool request_frame(void) {
+    if (win.frame) return true;
+    void *wrapper = wrap(win.target);
+    if (!wrapper) return false;
+    set_queue(wrapper, win.queue);
+    win.frame = marshal(wrapper, 3, callback_if, 1, 0, NULL);
+    destroy_wrap(wrapper);
+    static void (*listener[])(void) = {(void (*)(void))frame_done};
+    win.frame_seq = win.seq;
+    return win.frame && listen(win.frame, listener, NULL) == 0;
+}
+
 static EGLBoolean draw_window(EGLDisplay d, EGLSurface surface, const EGLint *damage, EGLint count,
                               const char *swap_name) {
     if (!init() || !win.window || surface != win.surface || !surface) return EGL_FALSE;
@@ -237,13 +269,14 @@ static EGLBoolean draw_window(EGLDisplay d, EGLSurface surface, const EGLint *da
     if (!win.reported) fprintf(stderr, "[uml-vk] presenter=reading\n");
     bool ok = data != MAP_FAILED && read_pixels(data, w, h);
     bool mixed = false;
-    if (ok && !win.mixed) {
+    uint64_t hash = ((uint64_t)0xcbf29ce4u << 32) | 0x84222325u;
+    if (ok && (!win.mixed || win.seq < 64u)) {
         const uint32_t *pixels = data;
-        for (int i = 1; i < w * h; i += (w * h) / 1024 + 1) {
-            if ((pixels[i] ^ pixels[0]) & 0xffffffu) {
-                mixed = true;
-                break;
-            }
+        /* Fixed grid so a resize of a uniform frame isn't a pixel change. */
+        for (int k = 0; k < 1024; ++k) {
+            int i = ((k / 32) * h / 32) * w + (k % 32) * w / 32;
+            hash = (hash ^ (pixels[i] & 0xffffffu)) * 1099511628211ull;
+            if ((pixels[i] ^ pixels[0]) & 0xffffffu) mixed = true;
         }
     }
     if (data != MAP_FAILED) munmap(data, bytes);
@@ -261,6 +294,11 @@ static EGLBoolean draw_window(EGLDisplay d, EGLSurface surface, const EGLint *da
     void *buf = marshal(pool, 0, buffer_if, 1, 0, NULL, 0, w, h, w * 4, 0u);
     marshal(pool, 1, NULL, 1, 1);
     if (!buf) return EGL_FALSE;
+    ++win.seq;
+    if (dispatch_pending(win.display, win.queue) < 0 || (win.seq <= 64u && !request_frame())) {
+        marshal(buf, 0, NULL, 1, 1);
+        return EGL_FALSE;
+    }
     marshal(win.target, 1, NULL, 1, 0, buf, 0, 0);
     marshal(win.target, 2, NULL, 1, 0, 0, 0, INT32_MAX, INT32_MAX);
     marshal(win.target, 6, NULL, 1, 0);
@@ -268,7 +306,12 @@ static EGLBoolean draw_window(EGLDisplay d, EGLSurface surface, const EGLint *da
     marshal(buf, 0, NULL, 1, 1);
     if (flush(win.display) < 0 && errno != EAGAIN) return EGL_FALSE;
     if (!win.reported) fprintf(stderr, "[uml-vk] presenter=readback\n");
-    if (!win.reported || mixed) fprintf(stderr, "[uml-vk] presenter=%s\n", mixed ? "mixed" : "flat");
+    if (win.seq <= 64u) {
+        fprintf(stderr, "[uml-vk] presenter_commit surface=%u seq=%u width=%d height=%d hash=%016llx\n",
+                proxy_id(win.target), win.seq, w, h, (unsigned long long)hash);
+    }
+    if (!win.reported || (mixed && !win.mixed))
+        fprintf(stderr, "[uml-vk] presenter=%s\n", mixed ? "mixed" : "flat");
     win.mixed |= mixed;
     win.reported = true;
     return EGL_TRUE;

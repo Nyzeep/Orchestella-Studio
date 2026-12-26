@@ -241,7 +241,9 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertEqual(l2_rep.perf.scene_queue_present_p95_us, 25000)
         for old, new in (("acked=1", "acked=0"), ("window_id=31 samples=", "samples="),
                          ("screenshot_ok=1", ""), ("distinct=3 screenshot_ok", "distinct=4 screenshot_ok"),
-                         ("gpu_completed=300", "gpu_completed=0"), ("queue_accepted=300", "queue_accepted=1")):
+                         ("gpu_completed=300", "gpu_completed=0"), ("queue_accepted=300", "queue_accepted=1"),
+                         ("readback_mismatch=0", ""), ("readback_distinct=300", "readback_distinct=310"),
+                         ("close_requested=0", "close_requested=1")):
             with self.subTest(old=old):
                 self.assertNotEqual(harness.parse_layer_log("L2", l2.replace(old, new)).status, "pass")
         headless = l2.split("[display-sample]")[0]
@@ -286,6 +288,18 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         self.assertTrue(l3_rep.ipc_listening)
         self.assertTrue(l3_rep.ipc_response_ok)
         self.assertEqual(l3_rep.session_mode, "niri-only")
+        # Hidden EGL swap counters never stand in for real Winit target commits.
+        copied = l3_solo + "\n[uml-vk] presenter=readback\n[uml-vk] presenter=mixed"
+        self.assertNotEqual(harness.parse_layer_log("L3", copied).status, "pass")
+        copied += ("\n[uml-vk] presenter_commit surface=32 seq=1 width=64 height=64 hash=0000000000000001"
+                   "\n[uml-vk] presenter_done surface=32 seq=1"
+                   "\n[uml-vk] presenter_commit surface=32 seq=2 width=64 height=64 hash=0000000000000002")
+        mapped = harness.parse_layer_log("L3", copied)
+        self.assertEqual((mapped.status, mapped.window_mapped, mapped.frames_verified), ("pass", True, 2))
+        for broken in (copied.replace("presenter_done", "absent"), copied.replace("surface=32 seq=2", "surface=44 seq=2"),
+                       copied.replace("hash=0000000000000002", "hash=0000000000000001")):
+            self.assertNotEqual(harness.parse_layer_log("L3", broken).status, "pass")
+        self.assertEqual(harness.parse_layer_log("L3", l3_solo + "\n[uml-vk-host] isolated_exit remaining=0 quarantine=1").status, "fail")
         outer = harness.parse_layer_log("L3", l3_solo, exit_code=124)
         self.assertEqual((outer.exit_reason, outer.session_exit_reason), ("outer_timeout", "duration_completed"))
         self.assertEqual(harness.parse_layer_log("L3", l3_solo, exit_code=124, prereq_passed=False).status, "fail")
