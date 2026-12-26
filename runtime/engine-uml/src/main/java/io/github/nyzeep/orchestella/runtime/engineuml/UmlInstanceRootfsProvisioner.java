@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.runtime.engineuml;
 
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -64,9 +65,26 @@ public final class UmlInstanceRootfsProvisioner {
             "uml-provision-unsupported-archive-format";
     public static final String REASON_ARCH_MIRROR_OVERRIDE = "uml-provision-arch-mirror-override";
     public static final String REASON_ARCH_SUDO_UNAVAILABLE = "uml-provision-arch-sudo-unavailable";
+    public static final String REASON_APT_SUITE_MISMATCH = "uml-provision-apt-suite-mismatch";
 
     public static final long DEFAULT_PROVISION_TIMEOUT_MS = 120_000L;
     public static final long DEFAULT_DEBIAN_PROVISION_TIMEOUT_MS = 600_000L;
+    /** Ubuntu 26.04.1 cloudimg carries 54,747 entries (~1.24 GiB unpacked blocks) over xz. */
+    public static final long DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS = 1_200_000L;
+    public static final long UBUNTU_2604_MIN_ROOT_VOLUME_BYTES = 4L * 1024L * 1024L * 1024L;
+    // Bounds the measured 1,296,531,456 unpacked 4 KiB block bytes across 54,747 cloudimg entries.
+    private static final long UBUNTU_2604_ARCHIVE_DATA_BLOCK_BYTES = 1_408L * 1024L * 1024L;
+    private static final long UBUNTU_2604_MIN_EXT4_HEADROOM_BYTES = 256L * 1024L * 1024L;
+    private static final long UBUNTU_2604_UPGRADE_HEADROOM_BYTES = 1_024L * 1024L * 1024L;
+    // Measured usr/lib/aarch64-linux-gnu payload in Ubuntu 26.04.1 cloudimg is 253.1 MiB,
+    // exceeding the default 192m stage-1 tmpfs budget.
+    private static final String UBUNTU_2604_STAGE1_TMPFS_SIZE = "512m";
+    private static final Pattern UBUNTU_NOBLE_OR_JAMMY_SUITE =
+            Pattern.compile("(?i)\\b(noble|jammy)(-[a-z]+)?\\b");
+    private static final Pattern UBUNTU_RESOLUTE_OR_JAMMY_SUITE =
+            Pattern.compile("(?i)\\b(resolute|jammy)(-[a-z]+)?\\b");
+    private static final Pattern DEB822_SIGNED_BY_LINE =
+            Pattern.compile("(?im)^Signed-By:\\s+\\S+");
     /** Arch assembles a 49k-entry libarchive rootfs and then an upgrade-capable ext4 tree. */
     public static final long DEFAULT_ARCH_PROVISION_TIMEOUT_MS = 1_500_000L;
     /** RPM-family assembly streams a glibc userspace and then verifies DNF/account policy. */
@@ -794,6 +812,22 @@ public final class UmlInstanceRootfsProvisioner {
             }
             return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
         }
+        if (isUbuntu2604(runtimeProfile)) {
+            long metadataBytes =
+                    Math.max(UBUNTU_2604_MIN_EXT4_HEADROOM_BYTES, sparseCapacityBytes / 32L);
+            long upgradeReadyBytes =
+                    UBUNTU_2604_ARCHIVE_DATA_BLOCK_BYTES
+                            + metadataBytes
+                            + UBUNTU_2604_UPGRADE_HEADROOM_BYTES;
+            long minimumVolumeBytes = Math.max(UBUNTU_2604_MIN_ROOT_VOLUME_BYTES, upgradeReadyBytes);
+            if (sparseCapacityBytes < minimumVolumeBytes) {
+                throw new ProvisionException(
+                        REASON_INSUFFICIENT_SPACE,
+                        "Ubuntu 26.04.1 requires a guest disk of at least "
+                                + minimumVolumeBytes + " bytes");
+            }
+            return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
+        }
         if (!"arch".equals(runtimeProfile.distroId())) {
             return Math.addExact(sparseCapacityBytes, DEFAULT_STAGING_HEADROOM_BYTES);
         }
@@ -810,6 +844,15 @@ public final class UmlInstanceRootfsProvisioner {
                             + " bytes including " + ARCH_UPGRADE_HEADROOM_BYTES + " bytes for upgrade");
         }
         return Math.addExact(upgradeReadyBytes, DEFAULT_STAGING_HEADROOM_BYTES);
+    }
+
+    private static boolean isUbuntu2604(UmlDistroRuntimeProfile profile) {
+        return OfficialUbuntuCatalog.isUbuntu2604(profile.distroId(), profile.version());
+    }
+
+    private static boolean isUbuntu2404(UmlDistroRuntimeProfile profile) {
+        return "ubuntu".equals(profile.distroId())
+                && OfficialUbuntuCatalog.isLegacyUbuntu2404Version(profile.version());
     }
 
     /** Distributions whose userspace is an RPM database driven by DNF or Zypper. */
@@ -896,6 +939,7 @@ public final class UmlInstanceRootfsProvisioner {
         try {
             UmlDistroCapabilityCatalog.requireProvisionable(
                     seed.distroId(),
+                    seed.distroVersion(),
                     request.kernelProfile(),
                     request.candidateValidationAllowed());
         } catch (UmlDistroCapabilityCatalog.DistroNotCreatableException refused) {
@@ -916,8 +960,47 @@ public final class UmlInstanceRootfsProvisioner {
                     REASON_PARTIAL_INPUT, "refusing unverified .part download file: " + tarName);
         }
         UmlDistroRuntimeProfile runtimeProfile =
-                UmlDistroCapabilityCatalog.resolveRuntimeProfile(seed.distroId(), request.kernelProfile());
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                        seed.distroId(), seed.distroVersion(), request.kernelProfile());
+        String lowerTarName = tarName.toLowerCase(Locale.ROOT);
+        if (isUbuntu2604(runtimeProfile)
+                && (lowerTarName.contains("24.04")
+                        || lowerTarName.contains("ubuntu-base-24.04")
+                        || !(lowerTarName.endsWith(".tar.xz") || lowerTarName.endsWith(".txz")))) {
+            throw new ProvisionException(
+                    REASON_UNSUPPORTED_ARCHIVE_FORMAT,
+                    "Ubuntu 26.04.1 requires a .tar.xz cloudimg archive, got: " + tarName);
+        }
+        if (isUbuntu2404(runtimeProfile)
+                && (lowerTarName.contains("26.04") || lowerTarName.contains("cloudimg"))) {
+            throw new ProvisionException(
+                    REASON_UNSUPPORTED_ARCHIVE_FORMAT,
+                    "Ubuntu 24.04 refuses Ubuntu 26.04/cloudimg seed archive: " + tarName);
+        }
         GuestProvisionSpec guestSpec = request.guestProvisionSpec();
+        if (guestSpec != null && guestSpec.hasMirrorConfig() && !isRpmFamily(runtimeProfile.distroId())
+                && !"arch".equals(runtimeProfile.distroId())) {
+            String nonCommentMirror = stripCommentLines(
+                    new String(guestSpec.mirrorConfigBytes(), StandardCharsets.UTF_8));
+            if (guestSpec.mirrorConfigFileName().endsWith(".sources")
+                    && !DEB822_SIGNED_BY_LINE.matcher(nonCommentMirror).find()) {
+                throw new ProvisionException(
+                        REASON_APT_SUITE_MISMATCH,
+                        "Deb822 .sources mirror config must declare Signed-By");
+            }
+            if (isUbuntu2604(runtimeProfile)
+                    && UBUNTU_NOBLE_OR_JAMMY_SUITE.matcher(nonCommentMirror).find()) {
+                throw new ProvisionException(
+                        REASON_APT_SUITE_MISMATCH,
+                        "refusing noble/jammy APT suite for Ubuntu 26.04.1 (resolute)");
+            }
+            if (isUbuntu2404(runtimeProfile)
+                    && UBUNTU_RESOLUTE_OR_JAMMY_SUITE.matcher(nonCommentMirror).find()) {
+                throw new ProvisionException(
+                        REASON_APT_SUITE_MISMATCH,
+                        "refusing resolute/jammy APT suite for Ubuntu 24.04 (noble)");
+            }
+        }
         if ("arch".equals(runtimeProfile.distroId()) && guestSpec != null) {
             if (guestSpec.hasMirrorConfig()) {
                 throw new ProvisionException(
@@ -1027,7 +1110,7 @@ public final class UmlInstanceRootfsProvisioner {
         applyModeBestEffort(stageDir, 0755);
         toolchainStager.stageInto(stageDir);
         UmlDistroRuntimeProfile runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
-                request.seedInput().distroId(), request.kernelProfile());
+                request.seedInput().distroId(), request.seedInput().distroVersion(), request.kernelProfile());
         String distroId = runtimeProfile.distroId();
         boolean arch = "arch".equals(distroId);
         boolean rpmFamily = isRpmFamily(distroId);
@@ -1266,7 +1349,7 @@ public final class UmlInstanceRootfsProvisioner {
             Consumer<ProvisionPhase> progress)
             throws IOException {
         UmlDistroRuntimeProfile runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
-                request.seedInput().distroId(), request.kernelProfile());
+                request.seedInput().distroId(), request.seedInput().distroVersion(), request.kernelProfile());
         int provisionMemMb = runtimeProfile.provisionMemMb();
         UmlLaunchSpec spec = UmlLaunchSpec.builder()
                 .kernelPath(request.kernelPath())
@@ -1490,6 +1573,7 @@ public final class UmlInstanceRootfsProvisioner {
             GuestProvisionSpec guestSpec) {
         boolean arch = "arch".equals(runtimeProfile.distroId());
         boolean rpmFamily = isRpmFamily(runtimeProfile.distroId());
+        boolean ubuntu2604 = isUbuntu2604(runtimeProfile);
         String lower = tarFileName.toLowerCase(Locale.ROOT);
         String decompCmd;
         if (lower.endsWith(".tar.xz") || lower.endsWith(".txz")) {
@@ -1506,7 +1590,12 @@ public final class UmlInstanceRootfsProvisioner {
             };
         }
         StringBuilder sb = new StringBuilder();
-        sb.append(buildProvisionPreamble(safeParent, "acl,user_xattr", true, arch))
+        sb.append(buildProvisionPreamble(
+                        safeParent,
+                        "acl,user_xattr",
+                        true,
+                        arch,
+                        ubuntu2604 ? UBUNTU_2604_STAGE1_TMPFS_SIZE : "192m"))
                 .append("stream_tar() {\n")
                 .append("    rm -f /tmp/decomp.rc\n")
                 .append("    ").append(decompCmd).append("\n")
@@ -1643,19 +1732,49 @@ public final class UmlInstanceRootfsProvisioner {
             sb.append("\"$BB\" rm -f /mnt/target/etc/shadow- /mnt/target/etc/gshadow- ")
                     .append("/mnt/target/etc/passwd- /mnt/target/etc/group- || fail_prov clear_account_backups $?\n");
         }
+        if (ubuntu2604) {
+            // Cloudimg enables cloud-init units and ships build-time APT lists/locks.
+            // Mask cloud-init so UML boots cleanly without stalling or overwriting identity,
+            // and drop stale lists/locks before the guest performs signed APT updates.
+            sb.append("for masked_cloud in cloud-init-local.service cloud-init-main.service ")
+                    .append("cloud-init-network.service cloud-config.service cloud-final.service ")
+                    .append("cloud-init-hotplugd.socket; do\n")
+                    .append("    \"$BB\" ln -sf /dev/null \"/mnt/target/etc/systemd/system/$masked_cloud\" || :\n")
+                    .append("done\n")
+                    .append("\"$BB\" rm -rf /mnt/target/var/lib/apt/lists/* ")
+                    .append("/mnt/target/var/lib/dpkg/lock /mnt/target/var/lib/dpkg/lock-frontend ")
+                    .append("/mnt/target/var/lib/apt/lists/lock /mnt/target/var/cache/apt/archives/lock 2>/dev/null || :\n");
+        }
         if (!arch && !rpmFamily && guestSpec != null && guestSpec.hasMirrorConfig()) {
             String mirrorName = guestSpec.mirrorConfigFileName();
-            sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt /mnt/target/var/lib/orchestella/apt-backup\n")
-                    .append("\"$BB\" cp /guest-assets/etc/apt/").append(mirrorName)
-                    .append(" /mnt/target/etc/apt/").append(mirrorName)
-                    .append(" || fail_prov cp_mirror $?\n")
-                    .append("\"$BB\" chmod 0644 /mnt/target/etc/apt/").append(mirrorName).append("\n")
-                    .append("for deb822 in ubuntu.sources debian.sources; do\n")
-                    .append("    if [ -e \"/mnt/target/etc/apt/sources.list.d/$deb822\" ]; then\n")
-                    .append("        \"$BB\" mv \"/mnt/target/etc/apt/sources.list.d/$deb822\" ")
-                    .append("\"/mnt/target/var/lib/orchestella/apt-backup/$deb822\" || fail_prov backup_deb822 $?\n")
-                    .append("    fi\n")
-                    .append("done\n");
+            if (mirrorName.endsWith(".sources")) {
+                sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt/sources.list.d /mnt/target/var/lib/orchestella/apt-backup\n")
+                        .append("for deb822 in ubuntu.sources debian.sources; do\n")
+                        .append("    if [ -e \"/mnt/target/etc/apt/sources.list.d/$deb822\" ]; then\n")
+                        .append("        \"$BB\" mv \"/mnt/target/etc/apt/sources.list.d/$deb822\" ")
+                        .append("\"/mnt/target/var/lib/orchestella/apt-backup/$deb822\" || fail_prov backup_deb822 $?\n")
+                        .append("    fi\n")
+                        .append("done\n")
+                        .append("if [ -e /mnt/target/etc/apt/sources.list ]; then\n")
+                        .append("    \"$BB\" mv /mnt/target/etc/apt/sources.list /mnt/target/var/lib/orchestella/apt-backup/sources.list || fail_prov backup_sources_list $?\n")
+                        .append("fi\n")
+                        .append("\"$BB\" cp /guest-assets/etc/apt/").append(mirrorName)
+                        .append(" /mnt/target/etc/apt/sources.list.d/").append(mirrorName)
+                        .append(" || fail_prov cp_mirror $?\n")
+                        .append("\"$BB\" chmod 0644 /mnt/target/etc/apt/sources.list.d/").append(mirrorName).append("\n");
+            } else {
+                sb.append("\"$BB\" mkdir -p /mnt/target/etc/apt /mnt/target/var/lib/orchestella/apt-backup\n")
+                        .append("\"$BB\" cp /guest-assets/etc/apt/").append(mirrorName)
+                        .append(" /mnt/target/etc/apt/").append(mirrorName)
+                        .append(" || fail_prov cp_mirror $?\n")
+                        .append("\"$BB\" chmod 0644 /mnt/target/etc/apt/").append(mirrorName).append("\n")
+                        .append("for deb822 in ubuntu.sources debian.sources; do\n")
+                        .append("    if [ -e \"/mnt/target/etc/apt/sources.list.d/$deb822\" ]; then\n")
+                        .append("        \"$BB\" mv \"/mnt/target/etc/apt/sources.list.d/$deb822\" ")
+                        .append("\"/mnt/target/var/lib/orchestella/apt-backup/$deb822\" || fail_prov backup_deb822 $?\n")
+                        .append("    fi\n")
+                        .append("done\n");
+            }
         }
         if (!arch && !rpmFamily) {
             sb.append(": > /mnt/target/etc/machine-id 2>/dev/null || :\n")
@@ -1882,6 +2001,15 @@ public final class UmlInstanceRootfsProvisioner {
 
     private static String buildProvisionPreamble(
             String safeParent, String ext4MountOpts, boolean mountTmpfs, boolean readOnlySeed) {
+        return buildProvisionPreamble(safeParent, ext4MountOpts, mountTmpfs, readOnlySeed, "192m");
+    }
+
+    private static String buildProvisionPreamble(
+            String safeParent,
+            String ext4MountOpts,
+            boolean mountTmpfs,
+            boolean readOnlySeed,
+            String tmpfsSize) {
         return "#!/bin/busybox sh\n"
                 + "set -u\n"
                 + "BB=/bin/busybox\n"
@@ -1898,7 +2026,7 @@ public final class UmlInstanceRootfsProvisioner {
                 + "}\n"
                 + "\"$BB\" mkdir -p /tmp /mnt/target /mnt/seed /dev\n"
                 + (mountTmpfs
-                        ? "\"$BB\" mount -t tmpfs -o size=192m,mode=1777 tmpfs /tmp || fail_prov mount_tmpfs $?\n"
+                        ? "\"$BB\" mount -t tmpfs -o size=" + tmpfsSize + ",mode=1777 tmpfs /tmp || fail_prov mount_tmpfs $?\n"
                         : "")
                 + "[ -b /dev/ubda ] || \"$BB\" mknod -m 0660 /dev/ubda b 98 0 || fail_prov ubda_node $?\n"
                 + "MKE2FS_CONFIG=/etc/mke2fs.conf /sbin/mkfs.ext4 -F -q -m 1 -L orchestella-root /dev/ubda || fail_prov mkfs $?\n"
@@ -1934,17 +2062,35 @@ public final class UmlInstanceRootfsProvisioner {
 
     private static String formatProvisionMarker(ProvisionRequest request, String volumeId) {
         UmlDistroRuntimeProfile runtimeProfile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
-                request.seedInput().distroId(), request.kernelProfile());
+                request.seedInput().distroId(), request.seedInput().distroVersion(), request.kernelProfile());
+        Path seedFile = request.seedInput().verifiedTarPath().getFileName();
+        String sourceFile = seedFile != null ? seedFile.toString() : "";
+        String codenameLine = "ubuntu".equals(runtimeProfile.distroId())
+                ? "distro_codename=" + OfficialUbuntuCatalog.resolveCodename(runtimeProfile.version()) + "\n"
+                : "";
         return "marker_version=" + PROVISION_MARKER_VERSION + "\n"
                 + "instance_id=" + request.instanceId() + "\n"
                 + "distro_id=" + runtimeProfile.distroId() + "\n"
                 + "distro_version=" + request.seedInput().distroVersion() + "\n"
+                + codenameLine
+                + "source_file=" + sourceFile + "\n"
+                + "archive_format=" + runtimeProfile.archiveFormat().name() + "\n"
                 + "rootfs_sha256=" + request.seedInput().expectedSha256().toLowerCase(Locale.ROOT) + "\n"
                 + "kernel_profile=" + runtimeProfile.profileDescriptor().profileId() + "\n"
                 + "init_path=" + runtimeProfile.markerInitPath() + "\n"
                 + "volume_id=" + volumeId + "\n"
                 + "shell_bundle=" + UmlGuestShellAssets.bundleVersion() + "\n"
                 + "format=RAW_SPARSE_EXT4\n";
+    }
+
+    private static String stripCommentLines(String text) {
+        StringBuilder out = new StringBuilder(text.length());
+        for (String line : text.split("\\r?\\n")) {
+            if (!line.trim().startsWith("#")) {
+                out.append(line).append('\n');
+            }
+        }
+        return out.toString();
     }
 
     private static void createSparseFile(Path path, long sizeBytes) throws IOException {

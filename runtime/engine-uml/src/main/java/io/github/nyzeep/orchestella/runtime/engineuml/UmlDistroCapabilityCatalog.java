@@ -6,6 +6,7 @@ import io.github.nyzeep.orchestella.runtime.distro.OfficialArchCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialFedoraCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialOpenSuseCatalog;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialRockyLinuxCatalog;
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog;
 import java.io.IOException;
 import java.util.List;
 import java.util.Locale;
@@ -182,9 +183,32 @@ public final class UmlDistroCapabilityCatalog {
                     "https://download.opensuse.org/distribution/leap/16.1/repo/oss/",
                     true));
 
+    private static final PackageManagerSpec UBUNTU_2604_PACKAGE_MANAGER_SPEC =
+            new PackageManagerSpec(
+                    "ubuntu-apt-deb822",
+                    "apt-get",
+                    "Ubuntu 26.04.1 APT (Deb822)",
+                    "/etc/apt/sources.list.d/ubuntu.sources",
+                    "http://archive.ubuntu.com/ubuntu/",
+                    true);
+
     public static PackageManagerSpec packageManagerSpecFor(String distroId) {
         String normalized = distroId == null ? "" : distroId.trim().toLowerCase(Locale.ROOT);
+        if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
+            return UBUNTU_2604_PACKAGE_MANAGER_SPEC;
+        }
         return PACKAGE_MANAGER_SPECS.get(normalized);
+    }
+
+    public static PackageManagerSpec packageManagerSpecFor(String distroId, String version) {
+        if (OfficialUbuntuCatalog.isUbuntu2604(distroId, version)) {
+            return UBUNTU_2604_PACKAGE_MANAGER_SPEC;
+        }
+        String normalized = distroId == null ? "" : distroId.trim().toLowerCase(Locale.ROOT);
+        if ("ubuntu".equals(normalized) && !OfficialUbuntuCatalog.isLegacyUbuntu2404Version(version)) {
+            return null;
+        }
+        return packageManagerSpecFor(distroId);
     }
 
     private static final Map<String, DistroManifest> RPM_FULL_PROFILE_MANIFESTS = Map.of(
@@ -426,11 +450,48 @@ public final class UmlDistroCapabilityCatalog {
                 requiredHostPageSizeBytes);
     }
 
+    private static final DistroGateVerdict UBUNTU_2604_FAST_VERDICT = manifestVerdict(
+            OfficialUbuntuCatalog.ubuntu2604CloudImg(),
+            KernelProfile.FAST_UP_ARM64,
+            DistroProfileStatus.REFUSED,
+            0,
+            List.of(
+                    KernelRequirementGap.MISSING_CGROUP_MEMCG,
+                    KernelRequirementGap.MISSING_CGROUP_PIDS,
+                    KernelRequirementGap.MISSING_USER_NS,
+                    KernelRequirementGap.MISSING_PID_NS,
+                    KernelRequirementGap.MISSING_AUTOFS_FS,
+                    KernelRequirementGap.MISSING_BPF_SYSCALL,
+                    KernelRequirementGap.MISSING_PSI,
+                    KernelRequirementGap.MISSING_BUSYBOX_INIT_CONTRACT),
+            "Ubuntu 26.04.1 LTS (resolute) cloudimg requires systemd (MEMCG/CGROUP_PIDS/USER_NS/PID_NS/AUTOFS_FS/BPF_SYSCALL/PSI) and lacks /bin/busybox for embedded init.");
+
+    private static final DistroGateVerdict UBUNTU_2604_FULL_VERDICT = manifestVerdict(
+            OfficialUbuntuCatalog.ubuntu2604CloudImg(),
+            KernelProfile.FULL_SMP_ARM64,
+            DistroProfileStatus.QA_CANDIDATE,
+            4096,
+            List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE),
+            "Ubuntu 26.04.1 LTS (resolute) upstream cloudimg .tar.xz with native systemd /sbin/init and Deb822 Signed-By APT is an isolated 4 KB full-profile QA candidate requiring local QA import (no redistributable release asset).");
+
+    private static final DistroRuntimeSpec UBUNTU_2604_RUNTIME_SPEC = new DistroRuntimeSpec(
+            UmlDistroRuntimeProfile.ArchiveFormat.TAR_XZ,
+            "/sbin/init",
+            true,
+            true,
+            1024,
+            UmlInstanceRootfsProvisioner.DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS);
+
     private UmlDistroCapabilityCatalog() {}
 
     public static DistroGateVerdict evaluate(String distroId, KernelProfile profile) {
         Objects.requireNonNull(profile, "profile");
         String normalized = distroId == null ? "" : distroId.trim().toLowerCase(Locale.ROOT);
+        if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
+            return profile == KernelProfile.FULL_SMP_ARM64
+                    ? UBUNTU_2604_FULL_VERDICT
+                    : UBUNTU_2604_FAST_VERDICT;
+        }
         Map<String, DistroGateVerdict> verdicts =
                 profile == KernelProfile.FULL_SMP_ARM64 ? FULL_SMP_VERDICTS : FAST_UP_VERDICTS;
         DistroGateVerdict known = verdicts.get(normalized);
@@ -449,9 +510,51 @@ public final class UmlDistroCapabilityCatalog {
                 "Distribution '" + normalized + "' has not passed UML " + profile + " verification gates.");
     }
 
+    /**
+     * Evaluates an explicit {@code (distroId, version)} identity against {@code profile}. Legacy
+     * versionless Ubuntu stays pinned to 24.04 ({@code noble}); unknown explicit Ubuntu versions
+     * fail closed as {@link DistroProfileStatus#REFUSED} instead of falling back to 24.04.
+     */
+    public static DistroGateVerdict evaluate(String distroId, String version, KernelProfile profile) {
+        Objects.requireNonNull(profile, "profile");
+        String normalized = distroId == null ? "" : distroId.trim().toLowerCase(Locale.ROOT);
+        if (OfficialUbuntuCatalog.isUbuntu2604(normalized, version)) {
+            return profile == KernelProfile.FULL_SMP_ARM64
+                    ? UBUNTU_2604_FULL_VERDICT
+                    : UBUNTU_2604_FAST_VERDICT;
+        }
+        if ("ubuntu".equals(normalized) || OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
+            if ("ubuntu".equals(normalized) && OfficialUbuntuCatalog.isLegacyUbuntu2404Version(version)) {
+                return evaluate("ubuntu", profile);
+            }
+            return new DistroGateVerdict(
+                    "ubuntu",
+                    version == null || version.isBlank() ? "unknown" : version.trim(),
+                    profile,
+                    DistroProfileStatus.REFUSED,
+                    null,
+                    null,
+                    -1L,
+                    List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE),
+                    "Ubuntu version '" + version + "' has not passed UML " + profile
+                            + " verification gates and will not fall back to 24.04 (noble).");
+        }
+        return evaluate(distroId, profile);
+    }
+
     public static DistroGateVerdict requireCreatable(String distroId, KernelProfile profile)
             throws DistroNotCreatableException {
         DistroGateVerdict verdict = evaluate(distroId, profile);
+        if (!verdict.isCreatable()) {
+            throw new DistroNotCreatableException(verdict);
+        }
+        return verdict;
+    }
+
+    public static DistroGateVerdict requireCreatable(
+            String distroId, String version, KernelProfile profile)
+            throws DistroNotCreatableException {
+        DistroGateVerdict verdict = evaluate(distroId, version, profile);
         if (!verdict.isCreatable()) {
             throw new DistroNotCreatableException(verdict);
         }
@@ -467,6 +570,31 @@ public final class UmlDistroCapabilityCatalog {
             throw new DistroNotCreatableException(verdict);
         }
         return verdict;
+    }
+
+    public static DistroGateVerdict requireProvisionable(
+            String distroId,
+            String version,
+            KernelProfile profile,
+            boolean candidateValidationAllowed)
+            throws DistroNotCreatableException {
+        DistroGateVerdict verdict = evaluate(distroId, version, profile);
+        if (!verdict.canRunInQa(candidateValidationAllowed)) {
+            throw new DistroNotCreatableException(verdict);
+        }
+        return verdict;
+    }
+
+    /**
+     * Separate versioned QA candidates that must not overwrite legacy entries in
+     * {@link #listKnownForProfile(KernelProfile)}.
+     */
+    public static List<DistroGateVerdict> listQaVersionCandidatesForProfile(KernelProfile profile) {
+        Objects.requireNonNull(profile, "profile");
+        if (profile == KernelProfile.FULL_SMP_ARM64) {
+            return List.of(UBUNTU_2604_FULL_VERDICT);
+        }
+        return List.of();
     }
 
     public static List<DistroGateVerdict> listKnownForProfile(KernelProfile profile) {
@@ -576,10 +704,25 @@ public final class UmlDistroCapabilityCatalog {
     public static UmlDistroRuntimeProfile resolveRuntimeProfile(
             String distroId, KernelProfile profile) {
         Objects.requireNonNull(profile, "profile");
-        DistroGateVerdict verdict = evaluate(distroId, profile);
+        return buildRuntimeProfile(evaluate(distroId, profile), profile);
+    }
+
+    public static UmlDistroRuntimeProfile resolveRuntimeProfile(
+            String distroId, String version, KernelProfile profile) {
+        Objects.requireNonNull(profile, "profile");
+        return buildRuntimeProfile(evaluate(distroId, version, profile), profile);
+    }
+
+    private static UmlDistroRuntimeProfile buildRuntimeProfile(
+            DistroGateVerdict verdict, KernelProfile profile) {
         String id = verdict.distroId();
-        DistroRuntimeSpec spec = DISTRO_RUNTIME_SPECS.getOrDefault(id, DEFAULT_RUNTIME_SPEC);
-        String defaultHostname = "qa-uml-" + ("unknown".equals(id) ? "linux" : id);
+        boolean isUbuntu2604 = OfficialUbuntuCatalog.isUbuntu2604(id, verdict.version());
+        DistroRuntimeSpec spec = isUbuntu2604
+                ? UBUNTU_2604_RUNTIME_SPEC
+                : DISTRO_RUNTIME_SPECS.getOrDefault(id, DEFAULT_RUNTIME_SPEC);
+        String defaultHostname = isUbuntu2604
+                ? "qa-uml-ubuntu26"
+                : "qa-uml-" + ("unknown".equals(id) ? "linux" : id);
         // Verified CREATABLE full-profile distros (Alpine, Debian 13, Ubuntu 24.04) are admitted
         // on 4 KB public builds when full-smp-arm64 is bundled; QA_CANDIDATE and REFUSED distros
         // remain strictly restricted to isolated QA validation channels.

@@ -2281,6 +2281,39 @@ public final class UmlKernelAssets {
                 : new StagedSeedProbe(null, StagedSeedStatus.NOT_STAGED, -1L, null);
     }
 
+    /**
+     * Verifies a single user/QA-selected local seed archive against {@code verdict} without
+     * copying it or following symlinks. Refuses incomplete {@code .part} files.
+     */
+    public static StagedSeedProbe verifyLocalQaSeed(
+            Path candidate, UmlDistroCapabilityCatalog.DistroGateVerdict verdict) throws IOException {
+        Objects.requireNonNull(candidate, "candidate");
+        Objects.requireNonNull(verdict, "verdict");
+        String expectedSha = verdict.expectedSha256();
+        long expectedSize = verdict.expectedSizeBytes();
+        if (expectedSha == null || expectedSha.isBlank() || expectedSize <= 0L) {
+            return new StagedSeedProbe(candidate, StagedSeedStatus.NOT_STAGED, -1L, null);
+        }
+        Path fileName = candidate.getFileName();
+        if (fileName != null && fileName.toString().endsWith(".part")) {
+            return new StagedSeedProbe(candidate, StagedSeedStatus.NOT_STAGED, -1L, null);
+        }
+        if (!Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+            return new StagedSeedProbe(candidate, StagedSeedStatus.NOT_STAGED, -1L, null);
+        }
+        long actualSize = Files.size(candidate);
+        if (actualSize != expectedSize) {
+            return new StagedSeedProbe(
+                    candidate, StagedSeedStatus.SIZE_MISMATCH, actualSize, null);
+        }
+        String actualSha = sha256Hex(candidate.toFile());
+        if (!actualSha.equalsIgnoreCase(expectedSha)) {
+            return new StagedSeedProbe(
+                    candidate, StagedSeedStatus.CHECKSUM_MISMATCH, actualSize, actualSha);
+        }
+        return new StagedSeedProbe(candidate, StagedSeedStatus.VERIFIED, actualSize, actualSha);
+    }
+
     private static MessageDigest sha256Digest() {
         try {
             return MessageDigest.getInstance("SHA-256");
