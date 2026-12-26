@@ -56,7 +56,9 @@ internal class ArchRecoveryChannel private constructor(
         messenger,
         CHANNEL_NAME,
         StandardMethodCodec.INSTANCE,
-        messenger.makeBackgroundTaskQueue(),
+        // Long-running PTY actions and read-only status requests share a channel.
+        // The per-instance lock below protects the PTY, not the messenger queue.
+        messenger.makeBackgroundTaskQueue(BinaryMessenger.TaskQueueOptions().setIsSerial(false)),
     )
     @Volatile private var attached = true
 
@@ -128,7 +130,10 @@ internal class ArchRecoveryChannel private constructor(
             else -> "正在核对最新状态，以下为上次确认快照。"
         }
         val requestedGen = call.argument<String>("sessionGeneration")
-        if (!requestedGen.isNullOrBlank() && liveGen.isNotEmpty() && requestedGen != liveGen) {
+        val requestedOp = call.argument<String>("expectedOperationId")
+        if (liveGen.isEmpty() || slot.activeGeneration != liveGen ||
+            (!requestedGen.isNullOrBlank() && requestedGen != liveGen) ||
+            (requestedOp != null && slot.activeOperationId != requestedOp)) {
             return ArchRecoveryProtocol.unsupportedSnapshot(
                 instanceId,
                 liveGen,
@@ -143,7 +148,10 @@ internal class ArchRecoveryChannel private constructor(
                 stage = stage,
                 installStarted = installStarted,
                 installEverStarted = installEverStarted,
-                cancellable = !installStarted && !installEverStarted && last.phaseClass == "download",
+                cancellable = false,
+                remainingWork = "none",
+                refusalReason = null,
+                lastActionSummary = null,
                 verifiedPackages = slot.inFlightVerifiedPackages ?: last.verifiedPackages,
                 cacheDirKib = slot.inFlightCacheKib ?: last.cacheDirKib,
                 refreshedAtUtc = slot.lastProgressAtUtc ?: now,
@@ -190,7 +198,7 @@ internal class ArchRecoveryChannel private constructor(
                 inFlight = true,
                 activeAction = activeAction,
                 staleSnapshot = true,
-                cancellable = activeAction == "resume" && !installStarted,
+                cancellable = false,
             )
         }
         return snapshot.toChannelMap()
@@ -261,7 +269,7 @@ internal class ArchRecoveryChannel private constructor(
                 expectedOpId,
                 onProgress = { progressKv ->
                     slot.lastProgressAtUtc = Instant.now().toString()
-                    progressKv["OPERATION_ID"]?.let { slot.activeOperationId = it }
+                    progressKv["OPERATION_ID"]?.let { check(it == expectedOpId) }
                     progressKv["PACMAN_DOWNLOAD_CACHE_KB"]?.toLongOrNull()?.let {
                         slot.inFlightCacheKib = it
                         slot.inFlightStage = "DOWNLOAD"

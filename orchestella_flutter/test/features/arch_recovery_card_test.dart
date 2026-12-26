@@ -420,6 +420,57 @@ void main() {
   );
 
   testWidgets(
+    'reads progressing stages during a pending resume and rejects foreign receipts',
+    (tester) async {
+      final gate = Completer<Map<String, Object?>>();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var reads = 0;
+      var starts = 0;
+      messenger.setMockMethodCallHandler(archRecoveryChannel, (call) async {
+        if (call.method == 'resume') {
+          starts++;
+          return gate.future;
+        }
+        if (++reads == 1) return _baseSnapshot(category: 'DOWNLOAD_RESUMABLE');
+        expect(call.arguments['expectedOperationId'], _opId);
+        expect(call.arguments['sessionGeneration'], 'gen-1');
+        return _baseSnapshot(
+          category: 'DOWNLOAD_RESUMABLE',
+          stage: reads == 2 ? 'DOWNLOAD' : reads == 3 ? 'VERIFY' : 'INSTALL_UPGRADE',
+          verified: reads == 2 ? 0 : 100,
+          sessionGeneration: reads == 4 ? 'gen-2' : 'gen-1',
+          operationId: reads == 5 ? 'other' : _opId,
+          installStarted: reads >= 4,
+          inFlight: true,
+          activeAction: 'resume',
+          actions: const [],
+        );
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(archRecoveryChannel, null));
+      await tester.pumpWidget(_wrap(const ArchRecoveryCard(
+        instanceId: _instId, instanceName: 'Arch', isRunning: true,
+      )));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('arch_recovery_resume_btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认继续'));
+      await tester.pumpAndSettle();
+      for (final stage in ['DOWNLOAD', 'VERIFY', 'VERIFY', 'VERIFY', 'INSTALL_UPGRADE']) {
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump();
+        expect(find.textContaining('（$stage）'), findsOneWidget);
+        expect(find.textContaining('可安全中止'), findsNothing);
+      }
+      expect(find.textContaining('安装阶段 · 不可取消'), findsOneWidget);
+      expect(starts, 1);
+      gate.complete(_baseSnapshot(category: 'COMPLETED', stage: 'FINALIZED', actions: const []));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 3));
+      expect(reads, 6);
+    },
+  );
+
+  testWidgets(
     'shows non-cancellable install badge and rejects stale sessionGeneration or operationId replies',
     (tester) async {
       final resumeGate = Completer<Map<String, Object?>>();

@@ -65,6 +65,8 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
   String? _error;
   bool _confirming = false;
   int _revision = 0;
+  Timer? _progressTimer;
+  bool _readingProgress = false;
 
   @override
   void initState() {
@@ -94,6 +96,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     if (oldWidget.instanceId != widget.instanceId ||
         oldWidget.isRunning != widget.isRunning) {
       _revision++;
+      _progressTimer?.cancel();
       _snapshot = null;
       _error = null;
       _pendingAction = null;
@@ -134,6 +137,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _progressTimer?.cancel();
     _revision++;
     super.dispose();
   }
@@ -166,15 +170,6 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
         return;
       }
       final parsed = _ArchRecoverySnapshot.fromMap(raw);
-      final prior = _snapshot;
-      if (prior != null &&
-          prior.sessionGeneration.isNotEmpty &&
-          parsed.sessionGeneration.isNotEmpty &&
-          prior.sessionGeneration != parsed.sessionGeneration &&
-          _confirming) {
-        // Session restarted underneath an open confirmation dialog.
-        _snapshot = parsed;
-      }
       setState(() {
         _hasResponded = true;
         _snapshot = parsed;
@@ -300,6 +295,42 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     String expectedOpId,
     Future<Map<Object?, Object?>?> result,
   ) async {
+    bool current() => mounted && rev == _revision && widget.instanceId == id &&
+        identical(_globalInFlightActions[id]?.result, result);
+
+    Future<void> refresh() async {
+      if (!current() || _readingProgress) return;
+      _readingProgress = true;
+      try {
+        final raw = await archRecoveryChannel.invokeMapMethod<Object?, Object?>(
+          'inspect',
+          {
+            'instanceId': id,
+            'sessionGeneration': expectedGen,
+            'expectedOperationId': expectedOpId,
+          },
+        );
+        if (!current() || raw == null || raw['instanceId'] != id ||
+            raw['sessionGeneration'] != expectedGen ||
+            raw['operationId'] != expectedOpId || raw['inFlight'] != true ||
+            raw['activeAction'] != _globalInFlightActions[id]?.action) {
+          return;
+        }
+        setState(() => _snapshot = _ArchRecoverySnapshot.fromMap(raw));
+      } on PlatformException {
+        // The original request owns the final receipt. Keep the last confirmed read.
+      } on MissingPluginException {
+        _progressTimer?.cancel();
+      } finally {
+        _readingProgress = false;
+      }
+    }
+
+    _progressTimer?.cancel();
+    final timer = _progressTimer = Timer.periodic(
+      const Duration(seconds: 2),
+      (_) => unawaited(refresh()),
+    );
     try {
       final raw = await result;
       if (!mounted || rev != _revision || id != widget.instanceId) return;
@@ -319,7 +350,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
         return;
       }
       if (parsed.sessionGeneration != expectedGen ||
-          (parsed.operationId != null && parsed.operationId != expectedOpId)) {
+          parsed.operationId != expectedOpId) {
         setState(() {
           _snapshot = null;
           _error = '回执与当前会话或事务标识不一致，已拒绝套用旧数据，请重新只读检查。';
@@ -342,6 +373,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
         _error = '恢复操作未确认，请先刷新只读检查。';
       });
     } finally {
+      timer.cancel();
       if (identical(_globalInFlightActions[id]?.result, result)) {
         _globalInFlightActions.remove(id);
       }
@@ -483,6 +515,8 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
                     child: Text(
                       nonCancellableInstall
                           ? '安装阶段 · 不可取消'
+                          : isStaleInFlight || !snap.cancellable
+                          ? '正在核对阶段，请勿中止'
                           : '下载阶段 · 可安全中止',
                       style: Theme.of(context).textTheme.labelSmall?.copyWith(
                         color: OpticalSurfaceCard.inkOnCard(
@@ -532,7 +566,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
               label: '上次刷新',
               value: snap.formattedRefreshTime,
             ),
-            if (snap.localizedRemainingWork != null)
+            if (!isStaleInFlight && snap.localizedRemainingWork != null)
               _InfoLine(
                 key: const ValueKey('arch_recovery_remaining_work'),
                 label: isStaleInFlight ? '上次确认待处理' : '剩余工作',
@@ -765,7 +799,7 @@ class _ArchRecoverySnapshot {
         inFlight: true,
         activeAction: action,
         staleSnapshot: true,
-        cancellable: cancellable,
+        cancellable: false,
       );
 
   String get shortOpId {
