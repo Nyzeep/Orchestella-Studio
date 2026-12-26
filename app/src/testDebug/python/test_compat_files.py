@@ -325,6 +325,74 @@ class CompatProjectsTest(CompatSessionCase):
         self.assertEqual(sorted(p.name for p in self.home.parent.iterdir()), ["etc", "home", "tmp"])
         self.assertEqual(self.session(frame), [(0, b"")])
 
+    def test_chunked_stream_ocr1_ocw1_boundaries_cancel_and_no_leftovers(self):
+        def read_reply(proc):
+            magic, rc, cwd_len, size = struct.unpack(">4I", proc.stdout.read(16))
+            self.assertEqual(magic, 0x4f435331)
+            proc.stdout.read(cwd_len)
+            return rc, proc.stdout.read(size)
+
+        with subprocess.Popen([self.shell], cwd=self.base, env={}, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertEqual(read_reply(proc)[0], 0)
+                for sz in (0, 65535, 65536, 65537, 256 * 1024, 1024 * 1024, EACH):
+                    path = f"/home/stream-{sz}".encode()
+                    payload = (bytes(range(256)) * ((sz // 256) + 1))[:sz]
+                    proc.stdin.write(struct.pack(">3I", 0x4f435731, len(path), sz) + path)
+                    proc.stdin.flush()
+                    self.assertEqual(read_reply(proc), (0, b""))
+                    for off in range(0, sz, 65536):
+                        chunk = payload[off:off + 65536]
+                        proc.stdin.write(struct.pack(">I", len(chunk)) + chunk)
+                    proc.stdin.flush()
+                    self.assertEqual(read_reply(proc), (0, b""))
+
+                    proc.stdin.write(struct.pack(">2I", 0x4f435231, len(path)) + path)
+                    proc.stdin.flush()
+                    rc, total_raw = read_reply(proc)
+                    self.assertEqual((rc, struct.unpack(">I", total_raw)[0]), (0, sz))
+                    got = bytearray()
+                    while True:
+                        rc, chunk = read_reply(proc)
+                        self.assertEqual(rc, 0)
+                        if not chunk:
+                            break
+                        self.assertLessEqual(len(chunk), 65536)
+                        got.extend(chunk)
+                    self.assertEqual(bytes(got), payload)
+
+                # Duplicate write refused with code 4.
+                dup = b"/home/stream-65536"
+                proc.stdin.write(struct.pack(">3I", 0x4f435731, len(dup), 65536) + dup)
+                proc.stdin.flush()
+                self.assertEqual(read_reply(proc)[0], 4)
+
+                # Mid-stream cancel cleans temporary file and leaves session intact.
+                cancel = b"/home/cancel-me"
+                proc.stdin.write(struct.pack(">3I", 0x4f435731, len(cancel), 256 * 1024) + cancel)
+                proc.stdin.flush()
+                self.assertEqual(read_reply(proc), (0, b""))
+                proc.stdin.write(struct.pack(">I", 65536) + b"x" * 65536 + struct.pack(">I", 0))
+                proc.stdin.flush()
+                self.assertEqual(read_reply(proc)[0], 1)
+                self.assertFalse((self.home / "cancel-me").exists())
+                self.assertFalse(list(self.home.glob(".compat-*")))
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+        # 4 MiB + 1 byte rejected fatally without creating a file.
+        over = b"/home/over-4m"
+        proc = subprocess.run([self.shell], cwd=self.base, env={},
+                              input=struct.pack(">3I", 0x4f435731, len(over), EACH + 1) + over,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse((self.home / "over-4m").exists())
+        self.assertFalse(list(self.home.glob(".compat-*")))
+
 
 if __name__ == "__main__":
     unittest.main()

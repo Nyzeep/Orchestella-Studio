@@ -174,6 +174,7 @@ static int list_directory(int fd, int for_transfer) {
 }
 
 #include "compat_projects.h"
+#include "compat_stream.h"
 
 static int read_file(int fd) {
     while (used < sizeof(output)) {
@@ -895,6 +896,14 @@ static int run(int argc, char **argv) {
         rc = 0;
         if (n == PROJECT_REQUEST) {
             rc = project_request();
+            if (rc) return rc;
+            continue;
+        } else if (n == STREAM_READ_REQUEST) {
+            rc = stream_read_request();
+            if (rc) return rc;
+            continue;
+        } else if (n == STREAM_WRITE_REQUEST) {
+            rc = stream_write_request();
             if (rc) return rc;
             continue;
         } else if (n == FILE_REQUEST || n == TRANSFER_REQUEST || n == BINARY_REQUEST) {
