@@ -73,12 +73,11 @@ void main() {
     tester,
   ) async {
     final messenger = tester.binding.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      archRecoveryChannel,
-      (_) async => throw MissingPluginException(
-        'No implementation found for method inspect on channel orchestella/arch_recovery/v1',
-      ),
-    );
+    final pending = Completer<void>();
+    messenger.setMockMethodCallHandler(archRecoveryChannel, (_) async {
+      await pending.future;
+      throw MissingPluginException('Arch QA channel unavailable');
+    });
     addTearDown(
       () => messenger.setMockMethodCallHandler(archRecoveryChannel, null),
     );
@@ -91,6 +90,10 @@ void main() {
         ),
       ),
     );
+    expect(find.byKey(const ValueKey('arch_recovery_card')), findsNothing);
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.textContaining('QA 专用'), findsNothing);
+    pending.complete();
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('arch_recovery_card')), findsNothing);
   });
@@ -117,11 +120,17 @@ void main() {
         ),
         (
           'BACKUP_RESTORABLE',
-          '备份可恢复（需按冷备流程还原）',
+          '整盘冷备已核验，可停机恢复',
           '已进入安装阶段，禁止重跑 pacman -Su',
+          <String>[],
+        ),
+        (
+          'METADATA_ONLY',
+          '仅有配置与元数据记录，整盘冷备未核实',
+          '需要整盘冷备',
           ['verify_backup'],
         ),
-        ('COMPLETED', '升级已完成（幂等终态）', null, ['verify_backup']),
+        ('COMPLETED', '升级已完成', null, <String>[]),
         (
           'UNSUPPORTED',
           '当前不支持受控恢复',
@@ -134,6 +143,7 @@ void main() {
           expect(call.method, 'inspect');
           return _baseSnapshot(
             category: item.$1,
+            stage: item.$1 == 'COMPLETED' ? 'FINALIZED' : 'FAILED',
             refusalReason: item.$3,
             actions: item.$4,
           );
@@ -150,6 +160,10 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.text(item.$2), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('arch_recovery_verify_backup_btn')),
+          item.$4.contains('verify_backup') ? findsOneWidget : findsNothing,
+        );
         expect(find.byKey(const ValueKey('arch_recovery_qa_badge')), findsOneWidget);
         expect(find.textContaining('已验签 0 / 计划 100 包'), findsOneWidget);
         expect(find.textContaining('可用空间：'), findsOneWidget);
@@ -241,7 +255,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('升级已完成（幂等终态）'), findsOneWidget);
+      expect(find.text('升级已完成'), findsOneWidget);
       expect(find.textContaining('复用完整包 12 个'), findsOneWidget);
       expect(find.byKey(const ValueKey('arch_recovery_resume_btn')), findsNothing);
     },
@@ -302,5 +316,8 @@ void main() {
 
     resumeGate.complete(_baseSnapshot(category: 'COMPLETED', stage: 'FINALIZED', actions: const []));
     await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('arch_recovery_busy_text')), findsNothing);
+    expect(find.text('升级已完成'), findsOneWidget);
+    expect(calls.where((call) => call.method == 'resume'), hasLength(1));
   });
 }

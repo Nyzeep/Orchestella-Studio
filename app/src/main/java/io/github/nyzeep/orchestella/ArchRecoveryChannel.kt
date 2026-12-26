@@ -26,6 +26,7 @@ internal class ArchRecoveryChannel private constructor(
 ) {
     companion object {
         const val CHANNEL_NAME = "orchestella/arch_recovery/v1"
+        private val inFlight = ConcurrentHashMap<String, AtomicBoolean>()
 
         fun attach(messenger: BinaryMessenger, store: InstanceLifecycle.Store): ArchRecoveryChannel? =
             if (BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE) {
@@ -41,7 +42,6 @@ internal class ArchRecoveryChannel private constructor(
         StandardMethodCodec.INSTANCE,
         messenger.makeBackgroundTaskQueue(),
     )
-    private val inFlight = ConcurrentHashMap<String, AtomicBoolean>()
     @Volatile private var attached = true
 
     init {
@@ -136,7 +136,8 @@ internal class ArchRecoveryChannel private constructor(
             task.cancel(true)
             pty.close()
         }
+        val verified = ArchRecoveryProtocol.checkColdCopy(snapshot, instance.rootVolume())
         check(current())
-        return snapshot.toChannelMap()
+        return verified.toChannelMap()
     }
 }
