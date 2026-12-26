@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import io.github.nyzeep.orchestella.ArchPowerGuard
 import io.github.nyzeep.orchestella.ExecutionSession
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
@@ -15,6 +16,10 @@ internal object FlutterRestartHandoff {
     private const val REPLACED = "运行会话已变化，已取消本次重启。"
 
     fun requestShutdown(session: ExecutionSession) {
+        ArchPowerGuard.power(session, false) { shutdownChecked(session) }
+    }
+
+    private fun shutdownChecked(session: ExecutionSession) {
         val client = session.bridgeClient() ?: throw IOException("控制通道尚未就绪")
         if (!client.isReady) throw IOException("控制通道仍在初始化")
         if (!client.power(BridgeControl.PowerAction.SHUTDOWN).accepted()) throw IOException("Linux 拒绝关机请求")
@@ -43,11 +48,15 @@ internal object FlutterRestartHandoff {
         retainForeground(instanceId, generation).use {
             var sent = false
             try {
-                ExecutionSessionRegistry.requestStop(instanceId, session, StopIntent.GRACEFUL) {
-                    if (!current()) throw IOException(REPLACED)
-                    requestShutdown(session)
-                    sent = true
+                ArchPowerGuard.power(session, requiresCleanState = true) {
+                    ExecutionSessionRegistry.requestStop(instanceId, session, StopIntent.GRACEFUL) {
+                        if (!current()) throw IOException(REPLACED)
+                        requestShutdown(session)
+                        sent = true
+                    }
                 }
+            } catch (blocked: ArchPowerGuard.Blocked) {
+                return blocked.message ?: ArchPowerGuard.UNKNOWN
             } catch (_: IOException) {
                 return "未能确认 Linux 接受关机请求，已取消重启。请检查控制连接。"
             }

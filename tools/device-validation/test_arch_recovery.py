@@ -321,6 +321,142 @@ emit_recovery_summary
         drift = self.sh(f"classify_pacman_failure DOWNLOAD 1 '{log}'")
         self.assertEqual(drift.stdout.strip(), "REPOSITORY_DRIFT")
 
+    def _timeout_download(self, fault=":"):
+        return self.sh("""
+write_active_pid_marker
+write_state DOWNLOAD download NONE
+timeout() {
+    echo "error: failed retrieving file 'firmware.sig' : SSL connection timeout"
+    return 1
+}
+""" + fault + "\nrun_pacman DOWNLOAD 1 3 -Suw\n")
+
+    def test_lost_rename_never_acknowledges_retry_on_download_timeout(self):
+        # Reproduce R17 normal-01's visible disk layout at the receipt boundary.
+        result = self._timeout_download('mv() { return 0; }')
+        self.assertEqual(self._read_state()["STAGE"], "DOWNLOAD")
+        staged, = self.probe_dir.glob(".upgrade-state.*.tmp")
+        self.assertIn("STAGE=FAILED\n", staged.read_text())
+        self.assertIn("RETRY_SAFE=1\n", staged.read_text())
+        self.assertNotIn("RETRY_SAFE=1\n", result.stdout)
+        self.assertEqual(result.returncode, 74, result.stdout + result.stderr)
+        self.assertTrue((self.tx_dir / "active.pid").exists())
+        reopened = self.sh("recover_upgrade plan")
+        self.assertNotEqual(reopened.returncode, 0)
+        self.assertIn("RETRY_SAFE=0\n", reopened.stdout)
+        self.assertIn("POWER_GRACEFUL_ONLY=1\n", reopened.stdout)
+        self.assertNotIn("POWER_GRACEFUL_ONLY=1\n", self.sh("recover_upgrade execute").stdout)
+        (self.var_pacman / "db.lck").touch()
+        self.assertNotIn("POWER_GRACEFUL_ONLY=1\n", self.sh("recover_upgrade plan").stdout)
+        self.assertEqual(self._read_state()["STAGE"], "DOWNLOAD")
+
+    def test_timeout_publishes_committed_failure_before_returning_pacman_code(self):
+        result = self._timeout_download()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        state = self._read_state()
+        self.assertEqual(state["STAGE"], "FAILED")
+        self.assertEqual(state["FAILURE_REASON"], "MIRROR_UNREACHABLE")
+        self.assertEqual(state["RETRY_SAFE"], "1")
+        self.assertFalse((self.tx_dir / "active.pid").exists())
+        self.assertFalse(list(self.probe_dir.glob(".upgrade-state.*")))
+        plan = self.sh("recover_upgrade plan")
+        self.assertEqual(plan.returncode, 0, plan.stdout + plan.stderr)
+        for receipt in (result.stdout, plan.stdout):
+            self.assertIn("UPGRADE_STATE_STAGE=FAILED\n", receipt)
+            self.assertIn("STATE_UPDATED_AT_UTC=" + state["UPDATED_AT_UTC"], receipt)
+            self.assertIn("FAILURE_REASON=MIRROR_UNREACHABLE\n", receipt)
+            self.assertIn("RETRY_SAFE=1\n", receipt)
+        # An old staged record beside even a valid FAILED record blocks all mutations.
+        staged = self.probe_dir / ".upgrade-state.9167.tmp"
+        staged.write_bytes((self.probe_dir / "upgrade-state.env").read_bytes())
+        for action in ("plan", "execute", "cleanup"):
+            refused = self.sh("recover_upgrade " + action)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("RETRY_SAFE=0\n", refused.stdout)
+            self.assertTrue(staged.is_file())
+            self.assertEqual(state, self._read_state())
+
+    def test_io_faults_never_release_runner_or_acknowledge_an_uncommitted_record(self):
+        for fault in (
+            'chmod() { return 1; }',
+            'sync() { case "$1" in *.tmp) return 1;; esac; command sync "$1"; }',
+            'mv() { return 1; }',
+            'sync() { if [ "$1" = "$probe_dir" ] && grep -qx STAGE=FAILED "$state_file"; '
+            'then return 1; fi; command sync "$1"; }',
+            'mv() { command mv "$@"; sed -i "s/^RETRY_SAFE=.*/RETRY_SAFE=0/" "$state_file"; }',
+        ):
+            with self.subTest(fault=fault):
+                result = self._timeout_download(fault)
+                self.assertEqual(result.returncode, 74, result.stdout + result.stderr)
+                self.assertTrue((self.tx_dir / "active.pid").exists())
+                for receipt in (result, self.sh("recover_upgrade plan")):
+                    self.assertNotEqual(receipt.returncode, 0)
+                    self.assertIn("RETRY_SAFE=0\n", receipt.stdout)
+                    self.assertNotIn("RETRY_SAFE=1\n", receipt.stdout)
+                for item in self.probe_dir.glob(".upgrade-state.*"):
+                    item.rmdir() if item.is_dir() else item.unlink()
+
+    def test_timeout_with_plan_drift_cannot_promise_retry(self):
+        result = self._timeout_download('echo drift > "$probe_dir/plan"')
+        self.assertNotIn("RETRY_SAFE=1\n", result.stdout)
+        self.assertIn("RETRY_SAFE=0\n", self.sh("recover_upgrade plan").stdout)
+
+    def test_timeout_preserves_changed_main_file(self):
+        result = self._timeout_download('echo changed > "$state_file"')
+        self.assertEqual(result.returncode, 74, result.stdout)
+        self.assertNotIn("RETRY_SAFE=1\n", result.stdout)
+        self.assertEqual((self.probe_dir / "upgrade-state.env").read_text(), "changed\n")
+        self.assertNotIn("POWER_GRACEFUL_ONLY=1\n", self.sh("recover_upgrade plan").stdout)
+
+    def test_timeout_never_releases_a_foreign_runner(self):
+        result = self._timeout_download('echo foreign > "$probe_dir/transaction/active.pid"')
+        self.assertEqual(result.returncode, 74, result.stdout)
+        self.assertNotIn("RETRY_SAFE=1\n", result.stdout)
+        self.assertEqual(self._read_state()["STAGE"], "DOWNLOAD")
+        self.assertEqual((self.tx_dir / "active.pid").read_text(), "foreign\n")
+        self.assertNotIn("POWER_GRACEFUL_ONLY=1\n", self.sh("recover_upgrade plan").stdout)
+
+    def test_failed_resume_never_echoes_the_authorizing_plans_retry_flag(self):
+        self.assertEqual(self._timeout_download().returncode, 1)
+        lost = self.sh('pgrep() { return 2; }; recover_upgrade plan')
+        self.assertNotEqual(lost.returncode, 0)
+        self.assertIn("RETRY_SAFE=0\n", lost.stdout)
+        result = self.sh(self._full_resume_stubs(fail_install=True) + "\nrecover_upgrade execute", "bash")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAILURE_REASON=INTERRUPTED_TRANSACTION\n", result.stdout)
+        self.assertNotIn("RETRY_SAFE=1\n", result.stdout)
+        self.assertIn("RETRY_SAFE=0\n", result.stdout)
+
+    def test_live_locked_runner_and_orphan_lock_both_block_but_are_distinct(self):
+        lock = self.var_pacman / "db.lck"
+        lock.touch()
+        for stage, phase in (("SYNC", "download"), ("INSTALL_UPGRADE", "transaction")):
+            active = self.sh(f"""
+write_active_pid_marker
+write_state {stage} {phase} NONE
+""")
+            self.assertEqual(active.returncode, 0, active.stderr)
+            marker = self.tx_dir / "active.pid"
+            dead = marker.read_bytes()
+            # Substitute a real live PID plus start ticks from this boot.
+            pid = os.getpid()
+            ticks = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+            boot = hashlib.sha256(Path("/proc/sys/kernel/random/boot_id").read_bytes()).hexdigest()
+            marker.write_text(f"PID={pid}\nOPERATION_ID={self.op_id}\nBOOT_ID_SHA256={boot}\nSTART_TICKS={ticks}\n")
+            live = self.sh("recover_upgrade plan")
+            self.assertIn("RUNNER_STATUS=ACTIVE\n", live.stdout)
+            self.assertIn("FAILURE_REASON=UPGRADE_PROCESS_ACTIVE\n", live.stdout)
+            marker.write_bytes(dead)
+            orphan = self.sh("recover_upgrade plan")
+            self.assertIn("RUNNER_STATUS=STALE\n", orphan.stdout)
+            self.assertIn("FAILURE_REASON=DB_LOCK_ACTIVE\n", orphan.stdout)
+            for reply in (live, orphan):
+                self.assertNotEqual(reply.returncode, 0)
+                self.assertIn("RETRY_SAFE=0\n", reply.stdout)
+                self.assertIn("DB_LOCK_PRESENT=1\n", reply.stdout)
+            self.assertTrue(lock.is_file())
+            self.assertEqual(marker.read_bytes(), dead)
+
     def test_03_cleanup_only_mode_and_part_cleanup_failure(self):
         # Add a second planned package so the test covers cleaning an owned .part
         # while preserving an already-complete cached package.

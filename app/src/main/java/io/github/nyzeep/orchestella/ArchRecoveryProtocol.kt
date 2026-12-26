@@ -28,8 +28,8 @@ internal object ArchRecoveryProtocol {
     private val validActions = setOf("inspect", "cleanup", "resume", "verify_backup")
     private val preInstallStages = setOf("PREFLIGHT", "KEYRING", "SYNC", "PLAN", "DOWNLOAD", "VERIFY", "BACKUP", "FAILED")
 
-    /** Five user-facing categories required by R15 A2 plus diagnostic-only states. */
     enum class Category {
+        RUNNING,
         DOWNLOAD_RESUMABLE,
         INSTALL_STATE_UNKNOWN,
         METADATA_ONLY,
@@ -38,6 +38,8 @@ internal object ArchRecoveryProtocol {
         UNSUPPORTED,
         UNINITIALIZED,
     }
+
+    enum class Power { DENY, SHUTDOWN_ONLY, ALLOW }
 
     data class Snapshot(
         val instanceId: String,
@@ -80,6 +82,8 @@ internal object ArchRecoveryProtocol {
         val activeAction: String? = null,
         val staleSnapshot: Boolean = false,
         val cancellable: Boolean = false,
+        // Never sent back from Flutter. A power request obtains its own live receipt.
+        val power: Power = Power.DENY,
     ) {
         // A live refresh may change disk usage and timestamps. Bind the user's
         // confirmation to the inspected transaction and its actionable contents.
@@ -203,6 +207,14 @@ internal object ArchRecoveryProtocol {
         E='$STATE_FILE'
         echo OE_ARCH_REC:BEGIN
         echo "OE_ARCH_REC:KV INSPECTED_AT_UTC=${'$'}(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
+        # A new QA seed may have no probe yet. Missing state in an existing
+        # transaction, a symlink, or a failed process query is not proof of idle.
+        if [ "$(id -u)" = 0 ] && [ ! -L "${'$'}P" ] && [ ! -e "${'$'}E" ] && [ ! -L "${'$'}E" ] &&
+           [ ! -e "${'$'}P/transaction" ] && [ ! -L "${'$'}P/transaction" ] &&
+           [ ! -e /var/lib/pacman/db.lck ] && [ ! -L /var/lib/pacman/db.lck ]; then
+            pgrep -x pacman >/dev/null 2>&1
+            if [ "${'$'}?" = 1 ]; then echo 'OE_ARCH_REC:KV IDLE_SEED=1'; fi
+        fi
         if [ "$(id -u)" != 0 ] || [ -L "${'$'}P" ] || [ "$(stat -c %u:%a "${'$'}P")" != 0:700 ] ||
            [ ! -f "${'$'}S" ] || [ -L "${'$'}S" ] || [ "$(stat -c %u:%a "${'$'}S")" != 0:700 ]; then
             echo 'OE_ARCH_REC:KV SCRIPT_PRESENT=0'
@@ -477,7 +489,7 @@ internal object ArchRecoveryProtocol {
                 instanceId,
                 generation,
                 "此 Arch 实例未装载 QA 升级恢复脚本（$SCRIPT_PATH）。",
-            )
+            ).copy(power = if (inspectRc == 0 && kv["IDLE_SEED"] == "1") Power.ALLOW else Power.DENY)
         }
         val freeKib = kv["FREE_SPACE_AVAILABLE_KIB"]?.toLongOrNull()
             ?: kv["HOST_DF_AVAIL_KIB"]?.toLongOrNull()
@@ -530,6 +542,7 @@ internal object ArchRecoveryProtocol {
                 stateUpdatedAtUtc = stateUpdatedAtUtc,
                 refreshedAtUtc = refreshedAtUtc,
                 cancellable = false,
+                power = if (inspectRc == 0 && !dbLock && kv["IDLE_SEED"] == "1") Power.ALLOW else Power.DENY,
             )
         }
 
@@ -552,14 +565,27 @@ internal object ArchRecoveryProtocol {
         val recoveryAction = kv["RECOVERY_ACTION"] ?: "INSPECT_STATE"
         val remainingWork = kv["REMAINING_WORK"] ?: "none"
         val opId = kv["OPERATION_ID"]?.takeIf { hex32.matches(it) }
+        val runner = kv["RUNNER_STATUS"]
+        val active = inspectRc == 1 && runner == "ACTIVE" && failure == "UPGRADE_PROCESS_ACTIVE" &&
+            kv["RETRY_SAFE"] == "0" && kv["INSTALL_COMPLETED"] == "0" &&
+            (stage in preInstallStages && phaseClass == "download" && !installStarted && !installEverStarted ||
+                stage in setOf("INSTALL_UPGRADE", "INSTALL_PROBE", "POST_CHECK") &&
+                installStarted && installEverStarted)
+        val idle = runner in setOf("ABSENT", "STALE") && kv["PACMAN_ACTIVE"] == "0" &&
+            kv["DB_LOCK_PRESENT"] == "0"
+        val publicationInterrupted = inspectRc == 1 && !stateValid && opId != null && idle &&
+            failure == "STATE_COMMIT_INCOMPLETE" && kv["READ_ONLY"] == "1" &&
+            kv["RETRY_SAFE"] == "0" && kv["POWER_GRACEFUL_ONLY"] == "1"
         // recover plan deliberately exits 1 for an interrupted installation.
         // Only the read-only metadata check may proceed on this exact receipt.
-        val diagnostic = inspectRc == 1 && stateValid && opId != null && backupReady &&
-            failure == "INTERRUPTED_TRANSACTION" && phaseClass == "transaction" &&
-            stage in setOf("INSTALL_UPGRADE", "INSTALL_PROBE", "FAILED") &&
+        val interrupted = inspectRc == 1 && stateValid && opId != null &&
+            failure == "INTERRUPTED_TRANSACTION" &&
+            (phaseClass == "transaction" && stage in setOf("INSTALL_UPGRADE", "INSTALL_PROBE", "FAILED") ||
+                phaseClass == "post" && stage in setOf("POST_CHECK", "FAILED")) &&
             installStarted && installEverStarted && kv["INSTALL_COMPLETED"] == "0" &&
             kv["DB_LOCK_PRESENT"] == "0" && kv["RETRY_SAFE"] == "0" &&
             recoveryAction == "RESTORE_BACKUP"
+        val diagnostic = interrupted && backupReady && phaseClass == "transaction"
 
         val category: Category
         val refusal: String?
@@ -567,10 +593,26 @@ internal object ArchRecoveryProtocol {
         val actions = mutableListOf<String>()
 
         when {
+            publicationInterrupted -> {
+                category = Category.INSTALL_STATE_UNKNOWN
+                refusal = "状态未完整写入，不能继续升级或清理临时文件。"
+                nextStep = "已确认进程退出且无数据库锁。请正常关机，保留原卷并核对独立整盘冷备。"
+            }
             !stateValid || opId == null -> {
                 category = Category.INSTALL_STATE_UNKNOWN
                 refusal = "状态校验失败（$failure）：已只读中止，未修改任何文件。"
                 nextStep = "请先在终端只读检查状态文件，或通过宿主侧完整冷备恢复。"
+            }
+            active -> {
+                category = Category.RUNNING
+                refusal = null
+                nextStep = if (installStarted) "正在写入系统，请勿停止、重启或删除数据库锁。"
+                    else "升级进程仍在运行，请等待完成。不要重复提交或删除数据库锁。"
+            }
+            runner == "UNVERIFIED" || runner == "ACTIVE" || kv["PACMAN_ACTIVE"] == "1" -> {
+                category = Category.INSTALL_STATE_UNKNOWN
+                refusal = "未能确认升级进程的归属或状态，已阻止操作。"
+                nextStep = "请等待并重新检查，勿停止、重启或删除数据库锁。"
             }
             inspectRc == 0 && !dbLock && (stage == "FINALIZED" && installCompleted && installEverStarted ||
                 stage == "CONFIG_RESTORED" || stage == "ROLLED_BACK") -> {
@@ -584,7 +626,8 @@ internal object ArchRecoveryProtocol {
             }
             dbLock -> {
                 category = Category.INSTALL_STATE_UNKNOWN
-                refusal = "检测到 pacman 数据库锁（db.lck），禁止自动重试或强删 db.lck。"
+                refusal = if (runner == "STALE") "升级进程已失联，数据库锁仍在。禁止重试或删除 db.lck。"
+                    else "检测到 pacman 数据库锁（db.lck），禁止自动重试或强删 db.lck。"
                 nextStep = "先确认 pacman 进程已完全退出并核对系统状态，必要时通过宿主冷备还原。"
             }
             installStarted || installEverStarted || phaseClass == "transaction" -> {
@@ -641,7 +684,8 @@ internal object ArchRecoveryProtocol {
                 }
             }
         }
-        val cancellable = !installStarted && !installEverStarted && !installCompleted &&
+        val cancellable = category == Category.DOWNLOAD_RESUMABLE &&
+            !installStarted && !installEverStarted && !installCompleted &&
             phaseClass == "download" &&
             stage !in setOf("INSTALL_UPGRADE", "INSTALL_PROBE", "FINALIZED", "CONFIG_RESTORED", "ROLLED_BACK")
 
@@ -687,6 +731,20 @@ internal object ArchRecoveryProtocol {
             stateUpdatedAtUtc = stateUpdatedAtUtc,
             refreshedAtUtc = refreshedAtUtc,
             cancellable = cancellable,
+            inFlight = category == Category.RUNNING,
+            activeAction = if (category == Category.RUNNING) "resume" else null,
+            power = when {
+                !idle || opId == null -> Power.DENY
+                publicationInterrupted || interrupted -> Power.SHUTDOWN_ONLY
+                stateValid && inspectRc == 0 && stage == "FAILED" && phaseClass == "download" &&
+                    kv["INSTALL_STARTED"] == "0" && kv["INSTALL_EVER_STARTED"] == "0" &&
+                    kv["INSTALL_COMPLETED"] == "0" && kv["RETRY_SAFE"] == "0" &&
+                    failure in setOf("LOW_DISK_SPACE", "BAD_SIGNATURE", "PART_CLEANUP_FAILED",
+                        "POLICY_VIOLATION", "CONFIG_CHANGED") -> Power.SHUTDOWN_ONLY
+                stateValid && inspectRc == 0 &&
+                    (category == Category.COMPLETED || category == Category.DOWNLOAD_RESUMABLE) -> Power.ALLOW
+                else -> Power.DENY
+            },
         )
     }
 
@@ -694,7 +752,9 @@ internal object ArchRecoveryProtocol {
     // next to the disposable root. Guest metadata cannot attest a cold backup.
     fun checkColdCopy(snapshot: Snapshot, root: Path): Snapshot {
         val op = snapshot.operationId ?: return snapshot
-        if (!snapshot.stateValid || !snapshot.installEverStarted || snapshot.installCompleted ||
+        if (!snapshot.stateValid || snapshot.inFlight || snapshot.dbLockPresent ||
+            snapshot.category != Category.METADATA_ONLY || "verify_backup" !in snapshot.allowedActions ||
+            !snapshot.installEverStarted || snapshot.installCompleted ||
             !hex32.matches(op)) return snapshot
         val copy = root.resolveSibling("${root.fileName}.$op.cold")
         val manifest = copy.resolveSibling("${copy.fileName}.sha256")

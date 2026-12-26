@@ -3263,7 +3263,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 require(mounted.contains("W0207_MOUNTED"), "Arch read-only cache mount failed");
             }
             evidence.put("package_stage", "FAILED");
-            org.json.JSONObject upgraded = w0207RunGuestCheck(live, "packages", "ORC_W0207_PACKAGES_OK", 9_000_000L, evidence);
+            org.json.JSONObject upgraded;
+            try (AutoCloseable ignored = session.archPowerGuard().reserveUpgrade()) {
+                upgraded = w0207RunGuestCheck(live, "packages", "ORC_W0207_PACKAGES_OK", 9_000_000L, evidence);
+            }
             require(upgraded.getInt("UPGRADE_COUNT") > 0 && upgraded.getInt("PACKAGE_SIGNATURE_VERIFIED") == 1
                             && upgraded.getInt("SIGNED_PLAN_COUNT") >= upgraded.getInt("UPGRADE_COUNT")
                             && upgraded.getInt("PENDING_UPGRADES") == 0
@@ -3343,8 +3346,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
             require(Files.notExists(seed), "Arch restore fetched a new seed");
         } finally {
             try {
-                if (restoredId != null) w0204BestEffortStopAndReconcile(target, store, restoredId);
-                if (originalId != null) w0204BestEffortStopAndReconcile(target, store, originalId);
+                w0207FailureStop(target, ui, store, restoredId, evidence);
+                w0207FailureStop(target, ui, store, originalId, evidence);
             } finally {
                 try {
                     if (Files.exists(hiddenSeed)) Files.move(hiddenSeed, seed);
@@ -3499,7 +3502,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             out.putString("w0105_summary", "w0211_recovery_sample_ok");
         } finally {
             try {
-                w0204BestEffortStopAndReconcile(target, store, id);
+                w0207FailureStop(target, ui, store, id, evidence);
             } finally {
                 Files.write(receipt, (evidence.toString(2) + "\n").getBytes(StandardCharsets.UTF_8),
                         StandardOpenOption.CREATE_NEW);
@@ -3524,6 +3527,22 @@ public final class W0105FullValidationProbe extends Instrumentation {
                         && summary.lines().anyMatch(("主机  " + w0207Hostname())::equals)
                         && summary.contains("仅终端") && summary.contains("不额外升级"),
                 "Arch deployment summary must match the fresh QA hostname, official mirror and ordinary account");
+    }
+
+    // A failed packages check must not fall through to terminate/unregister
+    // or turn an unconfirmed guest exit into STOPPED in the instance store.
+    private void w0207FailureStop(Context target, UiDeviceRef ui, InstanceLifecycle.FileStore store,
+            String id, org.json.JSONObject evidence) throws Exception {
+        if (id == null) return;
+        ExecutionSession owner = ExecutionSessionRegistry.get(id);
+        if (owner == null) return;
+        evidence.put("failure_stop", "UNCONFIRMED");
+        if (!(owner instanceof UmlInstanceLauncher.Session session) || session.archPowerGuard() == null) return;
+        try {
+            w0207Stop(target, ui, store, store.load(id), session, "failure_stop", evidence);
+        } catch (Exception failed) {
+            evidence.put("failure_stop_error", failed.getClass().getSimpleName());
+        }
     }
 
     private void w0207Stop(Context target, UiDeviceRef ui, InstanceLifecycle.FileStore store,

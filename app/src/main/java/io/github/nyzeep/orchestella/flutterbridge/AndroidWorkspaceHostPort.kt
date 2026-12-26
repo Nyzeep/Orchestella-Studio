@@ -32,6 +32,7 @@ import io.github.nyzeep.orchestella.GuestConsoleLogWriter
 import io.github.nyzeep.orchestella.HostHardwareDetector
 import io.github.nyzeep.orchestella.InstanceActionSafety
 import io.github.nyzeep.orchestella.InstanceCrashWatchdog
+import io.github.nyzeep.orchestella.ArchPowerGuard
 import io.github.nyzeep.orchestella.InstanceDetailActionRules
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
@@ -230,6 +231,7 @@ class AndroidWorkspaceHostPort(
                 liveSessionAlive = liveAlive,
                 supportsRfbDisplay = session?.capabilityMatrix()?.supportsRfbDisplay() == true,
                 blocked = umlBlocker != null,
+                powerBlockReason = ArchPowerGuard.BUSY.takeIf { ArchPowerGuard.of(session)?.busy == true },
                 statusDetail = when {
                     umlBlocker != null -> umlBlocker
                     status == InstanceStatus.PREPARING ->
@@ -462,6 +464,7 @@ class AndroidWorkspaceHostPort(
             supportsRfbDisplay = session?.capabilityMatrix()?.supportsRfbDisplay() == true,
         )
         val umlBlocker = if (liveAlive) null else umlLaunchBlocker(instance)
+        val powerBlocked = ArchPowerGuard.of(session)?.busy == true
         val summary = InstanceSummary(
             id = instance.id(),
             name = displayName,
@@ -477,10 +480,10 @@ class AndroidWorkspaceHostPort(
             canOpenDesktop = canOpenDesktop,
             canLaunch = umlBlocker == null &&
                 (status == InstanceStatus.STOPPED || status == InstanceStatus.SUSPENDED),
-            canStop = status == InstanceStatus.RUNNING ||
+            canStop = !powerBlocked && (status == InstanceStatus.RUNNING ||
                 (status == InstanceStatus.PREPARING && !launching) ||
-                status == InstanceStatus.DISCONNECTED,
-            statusDetail = umlBlocker ?: when (status) {
+                status == InstanceStatus.DISCONNECTED),
+            statusDetail = if (powerBlocked) ArchPowerGuard.BUSY else umlBlocker ?: when (status) {
                 InstanceStatus.PREPARING -> if (launching) "正在启动 Linux，终端就绪后可连接" else null
                 InstanceStatus.RUNNING -> qemuTerminalStatusDetail(live, instance.isProvisioned)
                 InstanceStatus.DISCONNECTED -> "运行会话已中断，请复位状态或重新启动"

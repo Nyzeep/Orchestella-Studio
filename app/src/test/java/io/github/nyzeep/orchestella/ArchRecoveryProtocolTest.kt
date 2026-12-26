@@ -30,6 +30,41 @@ class ArchRecoveryProtocolTest {
             append("OE_ARCH_REC:ACT_END ").append(rc).append("\r\n")
         }
 
+    @Test fun distinguishesLiveRunnerFromOrphanLockAndLostInstall() {
+        val fields = mapOf(
+            "STATE_VALID" to "1", "OPERATION_ID" to opId, "DB_LOCK_PRESENT" to "1",
+            "UPGRADE_STATE_STAGE" to "INSTALL_UPGRADE", "UPGRADE_PHASE_CLASS" to "transaction",
+            "INSTALL_STARTED" to "1", "INSTALL_EVER_STARTED" to "1", "INSTALL_COMPLETED" to "0",
+            "RETRY_SAFE" to "0", "RUNNER_STATUS" to "ACTIVE", "PACMAN_ACTIVE" to "1",
+            "BACKUP_READY" to "1", "BACKUP_KIND" to "config_and_metadata",
+            "FAILURE_REASON" to "UPGRADE_PROCESS_ACTIVE",
+        )
+        fun inspect(change: Map<String, String>) = ArchRecoveryProtocol.classifySnapshot(
+            instId, gen, 1, fields + change, null, null, null,
+        )
+        val active = inspect(emptyMap())
+        assertEquals("RUNNING", active.category.name)
+        assertTrue(active.inFlight)
+        assertFalse(active.cancellable)
+        assertTrue(active.allowedActions.isEmpty())
+        val download = inspect(mapOf(
+            "UPGRADE_STATE_STAGE" to "SYNC", "UPGRADE_PHASE_CLASS" to "download",
+            "INSTALL_STARTED" to "0", "INSTALL_EVER_STARTED" to "0",
+        ))
+        assertTrue(download.inFlight)
+        assertFalse(download.cancellable)
+        assertTrue(download.allowedActions.isEmpty())
+        val orphan = inspect(mapOf(
+            "RUNNER_STATUS" to "STALE", "PACMAN_ACTIVE" to "0", "FAILURE_REASON" to "DB_LOCK_ACTIVE",
+        ))
+        assertFalse(orphan.inFlight)
+        assertTrue(orphan.refusalReason!!.contains("失联"))
+        assertTrue(orphan.allowedActions.isEmpty())
+        val ambiguous = inspect(mapOf("RUNNER_STATUS" to "UNVERIFIED", "DB_LOCK_PRESENT" to "0"))
+        assertFalse(ambiguous.inFlight)
+        assertTrue(ambiguous.allowedActions.isEmpty())
+    }
+
     @Test fun classifiesDownloadResumableIncludingVerifiedAbruptExit() {
         val wire = ByteArrayOutputStream()
         val reply = ready + inspectBlock(

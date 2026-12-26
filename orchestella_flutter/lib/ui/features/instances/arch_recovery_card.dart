@@ -521,8 +521,8 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
                 padding: const EdgeInsets.only(top: 6),
                 child: OpticalErrorBanner(
                   key: const ValueKey('arch_recovery_refusal_banner'),
-                  message: snap.dbLockPresent
-                      ? '数据库已锁定，请勿强删 db.lck。'
+                  message: snap.dbLockPresent || snap.failureReason == 'STATE_COMMIT_INCOMPLETE'
+                      ? snap.refusalReason!
                       : snap.installationSeen
                       ? '安装状态未确认，禁止重试升级。'
                       : '本次检查未通过，已阻止自动重试。',
@@ -979,6 +979,7 @@ class _ArchRecoverySnapshot {
   }
 
   String get categoryTitle => switch (category) {
+    'RUNNING' => '升级进行中',
     'DOWNLOAD_RESUMABLE' => '下载可继续（同事务安全续跑）',
     'INSTALL_STATE_UNKNOWN' => '安装状态不明（已阻止自动重试）',
     'BACKUP_RESTORABLE' => '整盘冷备已核验，可停机恢复',

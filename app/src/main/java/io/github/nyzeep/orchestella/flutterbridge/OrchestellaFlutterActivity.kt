@@ -18,8 +18,10 @@ import io.flutter.plugin.common.StandardMethodCodec
 import org.json.JSONArray
 import io.github.nyzeep.orchestella.AndroidSafExportAdapter
 import io.github.nyzeep.orchestella.ColdBackupGuard
+import io.github.nyzeep.orchestella.ArchPowerGuard
 import io.github.nyzeep.orchestella.ArchRecoveryChannel
 import io.github.nyzeep.orchestella.DockerServiceChannel
+import io.github.nyzeep.orchestella.ExecutionSession
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
 import io.github.nyzeep.orchestella.HeadlessGuestControl
 import io.github.nyzeep.orchestella.InstanceCrashWatchdog
@@ -722,6 +724,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     private fun delegateInstanceRestart(instanceId: String): HostActionOutcome {
         val source = ExecutionSessionRegistry.getLiveSession(instanceId)
+        archPowerRefusal(source?.rawSession())?.let { return it }
         if (source != null) return enqueueLaunch(instanceId, source)
         return FlutterLifecycleDelegation.restartOffline(
             stopAction = { reconcileOfflineStop(instanceId) },
@@ -833,8 +836,14 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             instanceStore, instanceId, OfflineInstanceStopReset.androidProbe(filesDir),
         )
 
+    private fun archPowerRefusal(session: ExecutionSession?): HostActionOutcome? =
+        if (ArchPowerGuard.of(session)?.busy == true) {
+            HostActionOutcome(false, errorCode = "ARCH_UPGRADE_BUSY", message = ArchPowerGuard.BUSY)
+        } else null
+
     private fun delegateInstanceStop(instanceId: String, force: Boolean): HostActionOutcome {
         val session = ExecutionSessionRegistry.get(instanceId) ?: return reconcileOfflineStop(instanceId)
+        archPowerRefusal(session)?.let { return it }
         val controller = bridgeController
             ?: return HostActionOutcome(false, errorCode = "HOST_DETACHED", message = "请返回工作站后重试")
         val request = controller.stopRequestId(instanceId)
@@ -865,7 +874,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         return HostActionOutcome(
             accepted = true,
             completed = false,
-            message = if (force) "已发送强制断电请求" else "已发送正常关机请求",
+            message = when {
+                ArchPowerGuard.of(session) != null -> "正在核对 Arch 升级状态，确认安全后再关机"
+                force -> "已发送强制断电请求"
+                else -> "已发送正常关机请求"
+            },
         )
     }
 

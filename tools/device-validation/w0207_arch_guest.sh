@@ -41,6 +41,10 @@ state_input_snapshot=
 state_db_lock_present=0
 state_backup_dir=
 state_updated_at_utc=
+committed_state_path=
+committed_state_sha=
+owned_runner_path=
+owned_runner_sha=
 state_error=NONE
 state_detail=
 current_stage=INIT
@@ -94,8 +98,11 @@ db_lock_present() {
 }
 
 active_pacman_pid() {
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -x pacman 2>/dev/null | head -n 1 || :
+    if matches=$(pgrep -x pacman 2>/dev/null); then
+        printf '%s\n' "$matches" | head -n 1
+    elif [ "$?" != 1 ]; then
+        # An unavailable process table is not proof of an idle package manager.
+        echo unknown
     fi
 }
 
@@ -192,13 +199,28 @@ write_active_pid_marker() {
             printf 'START_TICKS=%s\n' "${cur_ticks:-unknown}"
         } > "$tmp_pid"
         chmod 600 "$tmp_pid"
-        sync "$tmp_pid" 2>/dev/null || sync
-        mv -f "$tmp_pid" "$probe_dir/transaction/active.pid"
+        sync "$tmp_pid" && mv -fT "$tmp_pid" "$probe_dir/transaction/active.pid" &&
+            sync "$probe_dir/transaction" && runner_marker_valid || state_commit_error runner
+        owned_runner_path="$probe_dir/transaction/active.pid"
+        owned_runner_sha=$(digest "$owned_runner_path") || state_commit_error runner
+        grep -qx "PID=$$" "$owned_runner_path" || state_commit_error runner
     fi
 }
 
+check_runner_ownership() {
+    [ "$owned_runner_path" = "$probe_dir/transaction/active.pid" ] || return 0
+    runner_marker_valid && [ "$(digest "$owned_runner_path")" = "$owned_runner_sha" ] &&
+        [ -f "$probe_dir/transaction/op.id" ] && [ ! -L "$probe_dir/transaction/op.id" ] &&
+        [ "$(cat "$probe_dir/transaction/op.id")" = "$operation_id" ] || state_commit_error ownership
+}
+
 clear_active_pid_marker() {
-    rm -f -- "$probe_dir/transaction/active.pid" 2>/dev/null || :
+    [ "$owned_runner_path" = "$probe_dir/transaction/active.pid" ] || return 0
+    check_runner_ownership
+    rm -- "$owned_runner_path" &&
+        sync "$probe_dir/transaction" || state_commit_error release
+    owned_runner_path=
+    owned_runner_sha=
 }
 
 runner_marker_valid() {
@@ -242,21 +264,36 @@ runner_process_still_alive() {
     case "$rec_pid" in
         '' | *[!0-9]*) return 1 ;;
     esac
-    if [ "$rec_pid" = "$$" ]; then
-        return 1
-    fi
     cur_boot=$(current_boot_id_sha256)
-    if [ -n "$rec_boot" ] && [ "$rec_boot" != unknown ] && [ "$cur_boot" != unknown ] && [ "$rec_boot" != "$cur_boot" ]; then
+    if ! is_hex64 "$cur_boot"; then return 2; fi
+    if [ "$rec_boot" != "$cur_boot" ]; then
         return 1
     fi
+    # During failure handling we validate input while still owning this marker.
+    if [ "$rec_pid" = "$$" ] && [ "$in_failure" = 1 ]; then return 1; fi
     if ! kill -0 "$rec_pid" 2>/dev/null; then
+        [ ! -d "/proc/$rec_pid" ] || return 2
         return 1
     fi
     live_ticks=$(read_proc_start_ticks "$rec_pid")
-    if [ -n "$rec_ticks" ] && [ "$rec_ticks" != unknown ] && [ -n "$live_ticks" ] && [ "$live_ticks" != "$rec_ticks" ]; then
-        return 1
-    fi
+    case "$live_ticks" in '' | *[!0-9]*) return 2 ;; esac
+    [ "$live_ticks" = "$rec_ticks" ] || return 1
     return 0
+}
+
+runner_status() {
+    marker="$probe_dir/transaction/active.pid"
+    if [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
+        echo ABSENT
+    elif ! runner_marker_valid; then
+        echo UNVERIFIED
+    elif runner_process_still_alive; then
+        echo ACTIVE
+    elif [ "$?" = 1 ]; then
+        echo STALE
+    else
+        echo UNVERIFIED
+    fi
 }
 
 current_installed_manifest_sha256() {
@@ -371,6 +408,21 @@ ensure_operation_id() {
     fi
 }
 
+# Leave interrupted commits visible across guest restarts. A staged file is
+# never authoritative, even when its operation and plan match the main file.
+state_commit_error() {
+    printf 'STATE_VALID=0\nFAILURE_REASON=STATE_COMMIT_FAILED\nRETRY_SAFE=0\nRECOVERY_ACTION=INSPECT_STATE\n'
+    printf 'ORC_W0207_FAILURE=state commit failed at %s\n' "$1" >&2
+    exit 74
+}
+
+state_commit_pending() {
+    for artifact in "$probe_dir"/.upgrade-state.pending "$probe_dir"/.upgrade-state.*.tmp; do
+        if [ -e "$artifact" ] || [ -L "$artifact" ]; then return 0; fi
+    done
+    return 1
+}
+
 write_state() {
     current_stage=$1
     phase_class=$2
@@ -416,7 +468,7 @@ write_state() {
     if [ -d "$probe_dir" ] && [ ! -L "$probe_dir" ]; then
         target_state="$probe_dir/upgrade-state.env"
         tmp_state="$probe_dir/.upgrade-state.$$.tmp"
-        {
+        record=$(
             printf 'STATE_SCHEMA=2\n'
             printf 'OPERATION_ID=%s\n' "$operation_id"
             printf 'RUN_TOKEN=%s\n' "$run_token"
@@ -444,10 +496,33 @@ write_state() {
             printf 'BACKUP_KIND=%s\n' "$backup_kind"
             printf 'BACKUP_DIR=%s\n' "$backup_dir"
             printf 'UPDATED_AT_UTC=%s\n' "$ts"
-        } > "$tmp_state"
-        chmod 600 "$tmp_state"
-        sync "$tmp_state" 2>/dev/null || sync
-        mv -f "$tmp_state" "$target_state"
+        ) || state_commit_error serialize
+        pending="$probe_dir/.upgrade-state.pending"
+        check_runner_ownership
+        if state_commit_pending || [ -L "$target_state" ]; then state_commit_error conflict; fi
+        if [ "$committed_state_path" = "$target_state" ] &&
+           { [ ! -f "$target_state" ] || [ "$(digest "$target_state")" != "$committed_state_sha" ]; }; then
+            state_commit_error drift
+        fi
+        mkdir -m 700 "$pending" && sync "$probe_dir" || state_commit_error begin
+        (set -C; printf '%s\n' "$record" > "$tmp_state") || state_commit_error write
+        chmod 600 "$tmp_state" && sync "$tmp_state" || state_commit_error flush
+        mv -fT "$tmp_state" "$target_state" || state_commit_error replace
+        # fsync(file) alone does not commit the directory entry. Check the
+        # exact bytes before releasing ownership or acknowledging the change.
+        sync "$probe_dir" || state_commit_error directory
+        expected=$(printf '%s\n' "$record" | sha256sum) || state_commit_error checksum
+        [ ! -e "$tmp_state" ] && [ ! -L "$tmp_state" ] && [ -f "$target_state" ] && [ ! -L "$target_state" ] &&
+            [ "$(digest "$target_state")" = "${expected%% *}" ] || state_commit_error readback
+        committed_state_path=$target_state
+        committed_state_sha=${expected%% *}
+        if [ "$current_stage" = FINALIZED ] || [ "$in_failure" = 1 ]; then
+            clear_active_pid_marker
+        fi
+        rmdir "$pending" && sync "$probe_dir" || state_commit_error finish
+        state_updated_at_utc=$ts
+    else
+        state_commit_error workdir
     fi
 }
 
@@ -491,6 +566,8 @@ load_state() {
             '' | *[2367]? | *[2367]) state_fail CORRUPT_STATE "state file is group/world writable"; return 1 ;;
         esac
     fi
+    committed_state_path=$target_state
+    committed_state_sha=$(digest "$target_state") || { state_fail CORRUPT_STATE "cannot read state"; return 1; }
     if grep -q "$(printf '\r')" "$target_state"; then
         state_fail CORRUPT_STATE "state file contains CR characters"
         return 1
@@ -672,11 +749,22 @@ load_state() {
             fi
             ;;
     esac
+    # Validate the main record first. Interrupted publication forbids recovery
+    # but a validated owner is still needed for a safe, graceful shutdown.
+    if [ "$(digest "$target_state")" != "$committed_state_sha" ]; then
+        state_fail STATE_CONTRADICTION "state changed during inspection"
+        return 1
+    fi
+    if state_commit_pending; then
+        state_fail STATE_COMMIT_INCOMPLETE "uncommitted state found; inspect read-only"
+        return 1
+    fi
     return 0
 }
 
 emit_recovery_summary() {
     lock_state=$(db_lock_present)
+    if [ "$lock_state" = 1 ]; then last_retry_safe=0; fi
     part_count=$(find "$cache" -maxdepth 2 -type f -name '*.part' 2>/dev/null | wc -l | tr -d ' ' || printf '0')
     pkg_count=$(count_complete_cache_packages)
     planned_cached_count=$(count_planned_cached_packages)
@@ -855,9 +943,14 @@ fail_with() {
     fi
     if [ "$in_failure" = 0 ]; then
         in_failure=1
-        clear_active_pid_marker
         if [ "$install_started" = 1 ] && [ "$reason" != "BAD_SIGNATURE" ] && [ "$reason" != "CONFIG_CHANGED" ]; then
             reason=INTERRUPTED_TRANSACTION
+        fi
+        # Check the pinned inputs before write_state can recalculate a payload
+        # hash. Never promise a retry that a fresh recover plan would reject.
+        if [ -n "$state_updated_at_utc" ] && [ "$(compute_retry_safe "$reason")" = 1 ] &&
+           ! (current_stage=FAILED; last_failure=$reason; verify_retry_inputs trapped); then
+            reason=STATE_CONTRADICTION
         fi
         write_state FAILED "$phase_class" "$reason"
         emit_recovery_summary
@@ -1743,7 +1836,6 @@ complete_upgrade_pipeline() {
     state > "$probe_dir/baseline"
     cat "$probe_dir/baseline"
     record_boot packages
-    clear_active_pid_marker
     write_state FINALIZED done NONE
     emit_recovery_summary
     printf 'UPGRADE_FINAL_STAGE=FINALIZED\n'
@@ -1761,7 +1853,7 @@ upgrade_and_install() {
     operation_id=$(generate_operation_id)
     (set -C; printf '%s\n' "$operation_id" > "$probe_dir/transaction/op.id") || reject 'cannot persist operation id'
     chmod 600 "$probe_dir/transaction/op.id"
-    sync "$probe_dir/transaction/op.id" 2>/dev/null || sync
+    sync "$probe_dir/transaction/op.id" && sync "$probe_dir/transaction" || state_commit_error identity
     write_active_pid_marker
     write_state PREFLIGHT download NONE
     if [ "$(db_lock_present)" = 1 ]; then
@@ -1799,6 +1891,17 @@ recover_upgrade() {
             ;;
     esac
     if ! load_state; then
+        if [ "$action" = plan ] && [ "$state_error" = STATE_COMMIT_INCOMPLETE ] &&
+           [ -f "$probe_dir/transaction/op.id" ] && [ ! -L "$probe_dir/transaction" ] &&
+           [ "$(db_lock_present)" = 0 ] && [ -z "$(active_pacman_pid)" ]; then
+            runner=$(runner_status)
+            case "$runner" in
+                STALE | ABSENT)
+                    printf 'POWER_GRACEFUL_ONLY=1\nRUNNER_STATUS=%s\nPACMAN_ACTIVE=0\nDB_LOCK_PRESENT=0\nOPERATION_ID=%s\n' \
+                        "$runner" "$operation_id"
+                    ;;
+            esac
+        fi
         printf 'STATE_VALID=0\nREAD_ONLY=1\nUPGRADE_STATE_STAGE=INVALID\nFAILURE_REASON=%s\nRETRY_SAFE=0\nRECOVERY_ACTION=INSPECT_STATE\nREMAINING_WORK=%s\n' \
             "$state_error" "$state_detail"
         return 1
@@ -1806,6 +1909,22 @@ recover_upgrade() {
     printf 'STATE_VALID=1\n'
     lock_state=$(db_lock_present)
     live_pid=$(active_pacman_pid || :)
+    runner=$(runner_status)
+    printf 'RUNNER_STATUS=%s\n' "$runner"
+    if [ -n "$live_pid" ]; then echo PACMAN_ACTIVE=1; else echo PACMAN_ACTIVE=0; fi
+    if [ "$runner" = ACTIVE ] || [ "$runner" = UNVERIFIED ]; then
+        if [ "$runner" = ACTIVE ]; then
+            last_failure=UPGRADE_PROCESS_ACTIVE
+        else
+            last_failure=STATE_CONTRADICTION
+        fi
+        last_retry_safe=0
+        last_recovery=INSPECT_LOCK_AND_PROCESS
+        last_remaining='upgrade runner is active or its identity cannot be verified; wait and inspect'
+        emit_recovery_summary
+        printf 'READ_ONLY=1\n'
+        return 1
+    fi
     if [ -n "$live_pid" ]; then
         last_failure=DB_LOCK_ACTIVE
         last_retry_safe=0
@@ -1866,12 +1985,13 @@ recover_upgrade() {
             return 1
         fi
     fi
-    emit_recovery_summary
     if [ "$action" = plan ]; then
+        emit_recovery_summary
         printf 'READ_ONLY=1\n'
         return 0
     fi
     if [ "$last_retry_safe" != 1 ]; then
+        emit_recovery_summary
         printf 'READ_ONLY=1\nSAFE_RETRY_EXECUTED=0\nRETRY_RESUMED=0\n'
         printf 'ORC_W0207_FAILURE=refusing unsafe retry for %s\n' "$last_failure" >&2
         return 1
@@ -1883,6 +2003,9 @@ recover_upgrade() {
         printf 'READ_ONLY=1\nRETRY_SAFE=0\nFAILURE_REASON=STATE_CONTRADICTION\n'
         return 1
     fi
+    # The read-only plan is no longer current once mutation begins. In
+    # particular, do not leak its RETRY_SAFE=1 into a failed action receipt.
+    printf 'OPERATION_ID=%s\n' "$operation_id"
     if [ "$action" = cleanup ]; then
         if ! cleanup_partial_downloads; then
             write_state FAILED "$phase_class" PART_CLEANUP_FAILED

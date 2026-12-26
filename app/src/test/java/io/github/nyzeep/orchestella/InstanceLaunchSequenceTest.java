@@ -140,6 +140,30 @@ public final class InstanceLaunchSequenceTest {
     }
 
     @Test
+    public void archTerminalPowerNeverRunsAgainstAnActiveUpgrade() throws Exception {
+        class Installing extends ExitSession implements ArchPowerGuard.Owner {
+            Installing() { super(0); }
+            final ArchPowerGuard guard = new ArchPowerGuard(() -> {
+                throw new AssertionError("an upgrade owns the guest");
+            });
+            @Override public ArchPowerGuard archPowerGuard() { return guard; }
+        }
+        Installing owner = new Installing();
+        String id = "arch-power-qa";
+        ExecutionSessionRegistry.register(id, owner);
+        try (AutoCloseable ignored = owner.guard.reserveUpgrade()) {
+            for (boolean force : new boolean[]{false, true}) {
+                org.junit.Assert.assertThrows(ArchPowerGuard.Blocked.class,
+                        () -> TerminalActivity.requestInstancePower(id, owner, force));
+            }
+            assertEquals(0, owner.terminations);
+            assertEquals(PersistentTerminalSessionPool.StopIntent.NONE, ExecutionSessionRegistry.stopIntent(id, owner));
+        } finally {
+            ExecutionSessionRegistry.unregister(id, owner);
+        }
+    }
+
+    @Test
     public void terminalForceStopMakesOnlyItsConfirmedNonzeroExitIntentional() throws Exception {
         Path dir = temporaryFolder.newFolder("force-stop").toPath();
         InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(dir);
