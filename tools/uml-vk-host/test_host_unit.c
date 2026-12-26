@@ -1532,7 +1532,16 @@ static void test_host_wait_stall_and_cmd_stats(void) {
           hd.recent_submits[0].cmd_stats.events == 1u);
 
     /* Reset clears CB stats cleanly */
+    hd.trace_sync = true;
+    HostSubmitMeta first = {0}, next = {0};
+    host_capture_recordings(&hd, &first, ids, 1);
+    CHECK(first.cb_recordings[0] != 0u);
+    host_cmd_stats_store(&hd, &st1);
+    host_capture_recordings(&hd, &next, ids, 1);
+    CHECK(next.cb_ids[0] == first.cb_ids[0] && next.cb_recordings[0] > first.cb_recordings[0]);
     host_cmd_stats_reset(&hd, 101u);
+    host_capture_recordings(&hd, &next, ids, 1);
+    CHECK(next.cb_recordings[0] == 0u && first.cb_recordings[0] != 0u);
     host_cmd_stats_aggregate(&hd, ids, 1u, &agg);
     CHECK(agg.ops == 0u);
 
@@ -2204,6 +2213,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_create_image(
     return VK_SUCCESS;
 }
 
+static VKAPI_ATTR void VKAPI_CALL mock_image_requirements(
+        VkDevice d, const VkDeviceImageMemoryRequirements *info, VkMemoryRequirements2 *out) {
+    (void)d;
+    g_r16_last_img_tiling = info->pCreateInfo->tiling;
+    out->memoryRequirements.size = 4096u;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_create_rp(
         VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
     (void)d; (void)a;
@@ -2218,12 +2234,16 @@ static VKAPI_ATTR void VKAPI_CALL mock_r16_begin_rp(
     g_r16_last_begin_rp_clear_cnt = bi->clearValueCount;
 }
 
+static HostDevice *completed_device;
+static HostCmdStats rerecorded;
+
 static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_queue_submit(
         VkQueue q, uint32_t cnt, const VkSubmitInfo *sis, VkFence fence) {
     (void)q; (void)sis;
     g_r16_submit_calls++;
     g_r16_submit_last_cnt = cnt;
     g_r16_submit_last_fence = fence;
+    if (completed_device) host_cmd_stats_store(completed_device, &rerecorded);
     if (fence != VK_NULL_HANDLE) g_r16_submit_nonnull_fences++;
     if (fail_second_submit && g_r16_submit_calls == 2u) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     return VK_SUCCESS;
@@ -2265,10 +2285,22 @@ static void test_split_submit_partial_failure(uint32_t opcode) {
         rb_u64(&req, cb);
         if (opcode == OP_QUEUE_SUBMIT2) rb_u32(&req, 1u);
     }
-    g_r16_submit_calls = 0u;
-    fail_second_submit = true;
     uint32_t flags = 0u;
     pthread_mutex_lock(&s.lock);
+    /* A worker observes completion and records new draws before the submitting
+     * RPC returns. Both the generation and the aggregate must be the old ones. */
+    hd->trace_sync = true;
+    HostCmdStats original = { .cb_id = cb, .ops = 3u };
+    host_cmd_stats_store(hd, &original);
+    uint32_t recording = hd->res_gen_seq;
+    rerecorded = (HostCmdStats){ .cb_id = cb, .ops = 7u };
+    completed_device = hd;
+    CHECK(handle_rpc(&s, opcode, 0u, req.data, req.len, &resp, &flags) == VK_SUCCESS);
+    completed_device = NULL;
+    CHECK(hd->recent_submits[0].meta.cb_recordings[0] == recording);
+    CHECK(hd->recent_submits[0].cmd_stats.ops == 6u);
+    g_r16_submit_calls = 0u;
+    fail_second_submit = true;
     CHECK(handle_rpc(&s, opcode, 0u, req.data, req.len, &resp, &flags) == VK_ERROR_DEVICE_LOST);
     CHECK(g_r16_submit_calls == 2u && hd->quarantined && !s.devs && s.quarantined_devs == hd);
     CHECK(handle_rpc(&s, OP_DESTROY_DEVICE, 0u, req.data, req.len, &resp, &flags) == VK_ERROR_DEVICE_LOST);
@@ -2328,6 +2360,7 @@ static void test_host_r16_diag_switches_and_unforwarded_exts(void) {
     pthread_mutex_init(&hd->diag_lock, NULL);
     host_init_monotonic_cond(&hd->drain_cond);
     hd->fn.vkCreateImage = mock_r16_create_image;
+    hd->fn.vkGetDeviceImageMemoryRequirements = mock_image_requirements;
     hd->fn.vkCreateRenderPass = mock_r16_create_rp;
     hd->fn.vkCmdBeginRenderPass = mock_r16_begin_rp;
     hd->fn.vkCmdPipelineBarrier = mock_cmd_barrier_count;
@@ -2352,6 +2385,14 @@ static void test_host_r16_diag_switches_and_unforwarded_exts(void) {
     g_r16_allow_linear = true;
     pthread_mutex_lock(&s.lock);
     CHECK(handle_rpc(&s, OP_CREATE_IMAGE, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_r16_last_img_tiling == VK_IMAGE_TILING_LINEAR);
+    /* This packet has neither a format list nor a plane aspect. */
+    g_r16_last_img_tiling = VK_IMAGE_TILING_OPTIMAL;
+    resp.len = 0u;
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_GET_DEVICE_IMAGE_MEMORY_REQUIREMENTS, 0u,
+                     req.data, req.len, &resp, &rflags) == VK_SUCCESS);
     pthread_mutex_unlock(&s.lock);
     CHECK(g_r16_last_img_tiling == VK_IMAGE_TILING_LINEAR);
     g_r16_allow_linear = false;
