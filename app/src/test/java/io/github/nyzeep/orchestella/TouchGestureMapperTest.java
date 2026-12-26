@@ -441,6 +441,32 @@ public final class TouchGestureMapperTest {
         assertTrue("Must release BTN_LEFT on ACTION_UP", upIdx > downIdx);
     }
 
+    @Test public void scrollReturningToOriginDoesNotRightClickAndJitterDoesNotScroll() {
+        mapper.setTouchMode(TouchMode.TRACKPAD);
+        long t = 1_000_000_000L;
+        mapper.onDown(2, 400, 400, t);
+        mapper.onPointerDown(7, 460, 400, t + 1);
+        mapper.onTwoFingerMove(new int[]{2, 7}, new float[]{400, 460}, new float[]{401, 401}, t + 2);
+        assertTrue(channel.events.isEmpty());
+        mapper.onTwoFingerMove(new int[]{7, 2}, new float[]{460, 400}, new float[]{464, 464}, t + 3);
+        mapper.onTwoFingerMove(new int[]{2, 7}, new float[]{400, 460}, new float[]{400, 400}, t + 4);
+        mapper.onPointerUp(7, 460, 400, t + 5);
+        mapper.onUp(2, 400, 400, t + 6);
+        assertEquals(2, channel.events.size());
+        assertEquals(2.0, ((PointerEvent) channel.events.get(0)).deltaY(), 0.001);
+        assertEquals(-2.0, ((PointerEvent) channel.events.get(1)).deltaY(), 0.001);
+    }
+
+    @Test public void twoFingerTapWorksWhenPrimaryLiftsFirst() {
+        mapper.setTouchMode(TouchMode.TRACKPAD);
+        mapper.onDown(3, 400, 400, 100);
+        mapper.onPointerDown(5, 460, 400, 101);
+        mapper.onPointerUp(3, 400, 400, 102);
+        mapper.onUp(5, 460, 400, 103);
+        assertEquals(2, channel.events.size());
+        assertEquals(PointerEvent.BUTTON_RIGHT, ((PointerEvent) channel.events.get(0)).button());
+    }
+
     @Test
     public void testTwoFingerScrollScalesToNotchesAndClampsWithinRfbBounds() {
         long t0 = 1_000_000_000L;

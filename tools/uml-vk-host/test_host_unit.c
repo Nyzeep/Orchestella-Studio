@@ -1663,6 +1663,12 @@ static void test_host_diag_push_desc_draw_cap_and_sha256(void) {
     CHECK(host_meta_lookup_fb(&hd, 40u, &fbm) && fbm.width == 512u && fbm.height == 384u);
     CHECK(host_meta_lookup_pipe(&hd, 20u, &pm) && pm.vs_hash == 0x1111ull && pm.blend_enable == 1u);
     HostSubmitMeta signal = {.sig_sem_id = 9u, .sig_sem_count = 1u};
+    HostSubmitMeta mixed = {.sig_sem_id = 8u, .sig_sem_count = 2u};
+    trace_signal_slot(&mixed, 8u, 0u);
+    trace_signal_slot(&mixed, 9u, 17u);
+    CHECK(mixed.valued_signals == 1 && mixed.valued_sem_id == 9u);
+    trace_signal_slot(&mixed, 10u, 3u);
+    CHECK(mixed.valued_signals == 2);
     (void)host_record_submit_ex(&hd, 1u, 0u, 16u, 1u, VK_SUCCESS, NULL, &signal);
     (void)host_record_submit_ex(&hd, 1u, 0u, 17u, 1u, VK_SUCCESS, &st, &signal);
     HostSubmitTrace candidate = hd.recent_submits[1];

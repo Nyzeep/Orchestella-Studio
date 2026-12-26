@@ -570,6 +570,10 @@ class NestedDesktopTest(unittest.TestCase):
             cfg = session.prepare_profile(Path(temp), env)
             self.assertEqual(cfg, Path(env["XDG_CONFIG_HOME"]) / "niri" / "config.kdl")
             self.assertEqual(cfg.read_text(encoding="utf-8"), session.CONFIG)
+            self.assertTrue((cfg.parent.parent / "dms" / ".firstlaunch").is_file())
+            self.assertTrue((cfg.parent.parent / "dms" / ".changelog-2.2").is_file())
+            self.assertIn("open-focused false", session.CONFIG)
+            self.assertIn("What's New", session.CONFIG)
             self.assertNotIn("NIRI_CONFIG", env)
             with self.assertRaises(FileExistsError):
                 session.prepare_profile(Path(temp), env)
@@ -963,7 +967,7 @@ class NestedDesktopTest(unittest.TestCase):
 
     def test_qa_exit_flags_never_inherited_and_failed_quit_is_nonzero(self):
         flags = dict(OE_CLOSE_FOOT_VIA_IPC="1", OE_NIRI_QUIT_ON_EXIT="1", OE_QA_FOOT_EOF="1",
-                     OE_PRESENT_GL_FINISH="1", OE_PRESENT_TRACE_REGIONS="1")
+                     OE_PRESENT_GL_FINISH="1", OE_PRESENT_TRACE_REGIONS="1", OE_PRESENT_NATIVE_CONFIG="1")
         self.assertFalse(set(flags) & session.configured(
             dict(flags, WAYLAND_DISPLAY="wayland-0"), None, False).keys())
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ, {"OE_NIRI_QUIT_ON_EXIT": "1"}), \
@@ -980,7 +984,7 @@ class NestedDesktopTest(unittest.TestCase):
             proc = Mock(pid=222, returncode=0)
             proc.poll.return_value = None
             proc.wait.return_value = 0
-            with patch.dict(os.environ, env), patch.object(session.sp, "run") as run, \
+            with patch.dict(os.environ, env), patch.object(session, "_quit_peer") as run, \
                     patch.object(session.os, "getpgid", return_value=222, create=True) as group, \
                     patch.object(Path, "is_socket", return_value=True), \
                     patch.object(session, "_group_gone", return_value=True), \
@@ -988,16 +992,29 @@ class NestedDesktopTest(unittest.TestCase):
                 self.assertEqual(session._finish_clients(folder, "full", 0), 0)
                 run.assert_not_called()
                 self.assertEqual(session._read_duration_done(folder / "duration-done"), 0)
-                def quit_now(*args, **kwargs):
-                    self.assertEqual(kwargs["env"]["NIRI_SOCKET"], env["NIRI_SOCKET"])
+                def quit_now(sock, owner, group):
+                    self.assertEqual((str(sock), owner, group), (env["NIRI_SOCKET"], 555, 222))
                     self.assertEqual(session._read_duration_done(folder / "duration-done"), 0)
                     proc.poll.return_value = 0
+                    return True
                 run.side_effect = quit_now
                 result = session.wait_for_software_desktop_detail(proc, folder, 1, quit_env=env)
                 self.assertTrue(result["cleanup_ok"])
                 self.assertEqual((result["client_rc"], result["proc_rc"]), (0, 0))
                 group.assert_called_with(555)
                 run.assert_called_once()
+                for message, expected in ((b"", 2), (b"stale INFO niri::input: quitting as requested\n", 2),
+                                          (b"2026-01-01T00:00:00Z  \x1b[32mINFO\x1b[0m niri::input: quitting as requested\n", 0)):
+                    quit_log = threading.Event()
+                    quit_log.set()  # a stale message must be cleared before sending
+                    def eof(*args):
+                        proc.poll.return_value = 0
+                        session.monitor(io.BytesIO(message), [], quit_log=quit_log)
+                        return None
+                    proc.poll.return_value = None
+                    run.side_effect = eof
+                    result = session.wait_for_software_desktop_detail(proc, folder, 1, quit_env=env, quit_log=quit_log)
+                    self.assertEqual(result["rc"], expected)
                 run.reset_mock()
                 for failure in ("exited", "group", "ipc", "timeout", "client"):
                     proc.poll.return_value = 0 if failure == "exited" else None
@@ -1014,7 +1031,44 @@ class NestedDesktopTest(unittest.TestCase):
                     self.assertEqual(run.call_count, int(failure in ("ipc", "timeout")))
                     run.reset_mock()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux peer credentials")
+    def test_private_quit_peer_reads_the_real_reply_and_verifies_owner(self):
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as server:
+            target = Path(tmp) / "niri.sock"
+            server.bind(str(target))
+            server.listen(1)
+            server.settimeout(3)
+            requests = []
+            def answer():
+                for reply in (None, b'{"Err":"denied"}\n', b'{"Ok":"Handled"}\n'):
+                    with server.accept()[0] as conn:
+                        conn.settimeout(3)
+                        with conn.makefile("rb") as stream:
+                            requests.append(stream.readline())
+                        if reply:
+                            conn.sendall(reply)
+            responder = threading.Thread(target=answer)
+            responder.start()
+            try:
+                self.assertFalse(session._quit_peer(target, os.getpid() + 1, os.getpgrp()))
+                self.assertFalse(session._quit_peer(target, os.getpid(), os.getpgrp()))
+                self.assertTrue(session._quit_peer(target, os.getpid(), os.getpgrp()))
+            finally:
+                responder.join(4)
+            self.assertFalse(responder.is_alive())
+            self.assertEqual(requests[0], b"")
+            self.assertEqual(json.loads(requests[2]), {"Action": {"Quit": {"skip_confirmation": True}}})
+
     def test_presenter_diagnostics_survive_monitor_without_arbitrary_text(self):
+        messages = [
+            "[uml-vk] render_submit seq=3 sem=91 sig=10 cmds=2 dev=3@g2 vr=0",
+            "[uml-vk] qdetail seq=3 kind=legacy tl=1 wait=1 sig=10 same=1 cmds=2 dev=3@g2 vr=0",
+            "[uml-vk] timeline target=10 current=9 sem=91 dev=3@g2 count=1",
+            "[uml-vk] presenter_config rgba=8,8,8,8",
+        ]
+        with patch("sys.stdout", new_callable=io.StringIO) as captured:
+            session.monitor(io.BytesIO("\n".join(messages).encode()), ["full"] * 48)
+        self.assertEqual(captured.getvalue().splitlines(), ["Niri " + line for line in messages])
         msg = ("[uml-vk] presenter_diag seq=3 w=1280 h=800 hash=1234567890abcdef "
                "c_2626ff=1 c_132613=0 c_a626a6=0 c_dc5cdc=0 c_dcefdc=0 c_bf40bf=0 "
                "c_36267e=0 c_f5e53e=0 chroma=1 first_xy=320,600")

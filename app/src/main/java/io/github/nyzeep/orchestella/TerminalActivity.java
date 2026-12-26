@@ -504,9 +504,8 @@ public class TerminalActivity extends ComponentActivity {
             }
         });
 
-        int drawerWidth = Math.min(dpToPx(300), (int) (getResources().getDisplayMetrics().widthPixels * 0.82f));
         DrawerLayout.LayoutParams drawerLp = new DrawerLayout.LayoutParams(
-                drawerWidth,
+                DrawerLayout.LayoutParams.WRAP_CONTENT,
                 DrawerLayout.LayoutParams.MATCH_PARENT,
                 GravityCompat.END);
         drawerPanel.wrapControlsForShortWindows();
@@ -1072,6 +1071,17 @@ public class TerminalActivity extends ComponentActivity {
         private boolean passThrough;
         WorkspaceDrawer(android.content.Context context) { super(context); }
 
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            // This activity survives rotations. Size against the current window
+            // before DrawerLayout calculates the END edge, including split view.
+            if (getChildCount() == 2 && MeasureSpec.getMode(widthSpec) == MeasureSpec.EXACTLY) {
+                int width = MeasureSpec.getSize(widthSpec);
+                int cap = Math.round(300 * getResources().getDisplayMetrics().density);
+                getChildAt(1).getLayoutParams().width = Math.min(cap, (int) (width * 0.82f));
+            }
+            super.onMeasure(widthSpec, heightSpec);
+        }
+
         @Override public boolean dispatchTouchEvent(android.view.MotionEvent event) {
             int action = event.getActionMasked();
             if (action == android.view.MotionEvent.ACTION_DOWN) {
@@ -1216,9 +1226,7 @@ public class TerminalActivity extends ComponentActivity {
                 imm.hideSoftInputFromWindow(terminalView.getWindowToken(), 0);
             }
         }
-        if (rootLayout != null) {
-            ViewCompat.requestApplyInsets(rootLayout);
-        }
+        if (drawerLayout != null) ViewCompat.requestApplyInsets(drawerLayout);
         scheduleTerminalResize();
     }
 

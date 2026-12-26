@@ -100,6 +100,7 @@ public final class TouchGestureMapper {
     private float secondLastX;
     private float secondLastY;
     private boolean isTwoFingerGesture;
+    private boolean scrolling;
     private boolean twoFingerTapTriggered;
     private float initialTwoFingerDistance;
     private boolean isPinchGesture;
@@ -332,6 +333,7 @@ public final class TouchGestureMapper {
             directTouchMouseFallbackActive = false;
         }
         secondaryPointerId = pointerId;
+        scrolling = false;
         secondDownX = vx;
         secondDownY = vy;
         secondLastX = vx;
@@ -441,9 +443,13 @@ public final class TouchGestureMapper {
      * Handles simultaneous two-finger movement for smooth scrolling or pinch-to-zoom.
      */
     public synchronized void onTwoFingerMove(int[] pointerIds, float[] xs, float[] ys, long timestampNs) {
-        if (!isDownAccepted || mapping == null || xs.length < 2 || ys.length < 2) {
+        if (!isDownAccepted || mapping == null || !isTwoFingerGesture || pointerIds.length != 2
+                || xs.length < 2 || ys.length < 2) {
             return;
         }
+        int first = pointerIds[0] == primaryPointerId ? 0 : 1;
+        int second = 1 - first;
+        if (pointerIds[first] != primaryPointerId || pointerIds[second] != secondaryPointerId) return;
         cancelPendingLongPress();
         suppressCursorUntilAllUp = true;
 
@@ -451,7 +457,7 @@ public final class TouchGestureMapper {
         float distDelta = Math.abs(curDist - initialTwoFingerDistance);
         float distRatio = initialTwoFingerDistance > 0f ? distDelta / initialTwoFingerDistance : 0f;
 
-        if (distRatio > 0.15f || isPinchGesture) {
+        if ((distRatio > 0.15f && distDelta >= tapSlopPx) || isPinchGesture) {
             isPinchGesture = true;
             double scaleFactor = initialTwoFingerDistance > 0f ? (double) curDist / initialTwoFingerDistance : 1.0;
             double focusX = (xs[0] + xs[1]) / 2.0;
@@ -461,14 +467,18 @@ public final class TouchGestureMapper {
                 pinchListener.onPinch(scaleFactor, focusX, focusY);
             }
         } else {
-            isDragging = true;
-            float deltaX0 = xs[0] - lastX;
-            float deltaY0 = ys[0] - lastY;
-            float deltaX1 = xs[1] - secondLastX;
-            float deltaY1 = ys[1] - secondLastY;
+            float deltaX0 = xs[first] - lastX;
+            float deltaY0 = ys[first] - lastY;
+            float deltaX1 = xs[second] - secondLastX;
+            float deltaY1 = ys[second] - secondLastY;
 
             float avgDeltaVx = (deltaX0 + deltaX1) / 2.0f;
             float avgDeltaVy = (deltaY0 + deltaY1) / 2.0f;
+            // Keep the original anchor while within slop. A deliberate slow
+            // scroll still gets its full displacement on the first event.
+            if (!scrolling && Math.hypot(avgDeltaVx, avgDeltaVy) < tapSlopPx) return;
+            scrolling = true;
+            isDragging = true;
 
             double rawScrollX = (avgDeltaVx / mapping.scaleX()) / SCROLL_PIXELS_PER_NOTCH;
             double rawScrollY = (avgDeltaVy / mapping.scaleY()) / SCROLL_PIXELS_PER_NOTCH;
@@ -480,10 +490,10 @@ public final class TouchGestureMapper {
             }
         }
 
-        lastX = xs[0];
-        lastY = ys[0];
-        secondLastX = xs[1];
-        secondLastY = ys[1];
+        lastX = xs[first];
+        lastY = ys[first];
+        secondLastX = xs[second];
+        secondLastY = ys[second];
         lastTimeNs = timestampNs;
     }
 
@@ -494,10 +504,13 @@ public final class TouchGestureMapper {
         if (isTwoFingerGesture) {
             suppressCursorUntilAllUp = true;
         }
-        if (pointerId == secondaryPointerId && isTwoFingerGesture) {
+        if (isTwoFingerGesture && !twoFingerTapTriggered && !isDragging && !isLongPressTriggered
+                && (pointerId == secondaryPointerId || pointerId == primaryPointerId)) {
             long durationMs = (timestampNs - downTimeNs) / 1_000_000L;
-            float dist0 = (float) Math.hypot(lastX - downX, lastY - downY);
-            float dist1 = (float) Math.hypot(vx - secondDownX, vy - secondDownY);
+            boolean primary = pointerId == primaryPointerId;
+            double dist0 = Math.hypot((primary ? vx : lastX) - downX, (primary ? vy : lastY) - downY);
+            double dist1 = Math.hypot((primary ? secondLastX : vx) - secondDownX,
+                                      (primary ? secondLastY : vy) - secondDownY);
 
             if (!isPinchGesture && durationMs < twoFingerTapTimeoutMs
                     && dist0 < (tapSlopPx * 2.5f) && dist1 < (tapSlopPx * 2.5f)) {

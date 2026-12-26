@@ -30,6 +30,8 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess as sp
 import sys
 import tempfile
@@ -48,18 +50,19 @@ PRESENTER_DIAG = re.compile(
               ("2626ff", "132613", "a626a6", "dc5cdc", "dcefdc", "bf40bf", "36267e", "f5e53e"))
     + r" chroma=[0-9]{1,8} first_xy=-?[0-9]{1,4},-?[0-9]{1,4}")
 RENDER_SUBMIT = re.compile(r"\[uml-vk\] render_submit seq=[1-9][0-9]{0,2} sem=[1-9][0-9]{0,19} "
-                           r"sig=[1-9][0-9]{0,19} cmds=[0-9]{1,10} vr=-?[0-9]{1,11}")
+                           r"sig=[1-9][0-9]{0,19} cmds=[0-9]{1,10} (?:dev=\d{1,20}@g\d{1,10} )?vr=-?[0-9]{1,11}")
 QUEUE_RECEIPT = re.compile(r"\[uml-vk\] queue seq=[0-9]{1,10} wait=[0-9]{1,20} signal=[0-9]{1,20} "
                            r"same=[01] commands=[0-9]{1,10} result=-?[0-9]{1,11}")
 RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
                      r"presenter=(?:window|reading|swapping|readback|flat|mixed|failed)|"
                      r"swapchain=(?:wayland|overlay|headless)|waiting=(?:fence|semaphore)|"
                      r"submit=(?:legacy|sync2) timeline=[01] result=-?[0-9]{1,11}|"
-                     r"timeline target=[0-9]{1,20} current=[0-9]{1,20} count=[0-9]{1,10}|"
+                     r"timeline target=[0-9]{1,20} current=[0-9]{1,20} "
+                     r"(?:sem=\d{1,20} dev=\d{1,20}@g\d{1,10} )?count=[0-9]{1,10}|"
                      r"last_ok seq=[0-9]{1,10} kind=(?:legacy|sync2|wsi_rb|wsi_acq) sig=[0-9]{1,20} cmds=[0-9]{1,10}|"
                      r"first_fail op=[a-z0-9_]{1,23} stage=[a-z0-9_]{1,23} seq=[0-9]{1,10} vr=-?[0-9]{1,11}|"
                      r"qdetail seq=[0-9]{1,10} kind=(?:legacy|sync2|wsi_rb|wsi_acq) tl=[01] wait=[0-9]{1,20} "
-                     r"sig=[0-9]{1,20} same=[01] cmds=[0-9]{1,10} vr=-?[0-9]{1,11}|"
+                     r"sig=[0-9]{1,20} same=[01] cmds=[0-9]{1,10} (?:dev=\d{1,20}@g\d{1,10} )?vr=-?[0-9]{1,11}|"
                      r"sync seq=[0-9]{1,10} ok=[0-9]{1,10} fail_vr=-?[0-9]{1,11} op=[a-z0-9_]{1,23}|"
                      r"wsi img=[0-9]{1,3} w=[0-9]{1,5} h=[0-9]{1,5} acq=[01] wl_busy=[01] gpu_busy=[01] "
                      r"direct=[0-9]{1,10} readback=[0-9]{1,10} vr=-?[0-9]{1,11}|"
@@ -92,6 +95,14 @@ layout {
     focus-ring { width 2; active-color "#b4a4fc"; }
 }
 animations { off; }
+window-rule {
+    match app-id="^orchestella-nested$"
+    open-focused true
+}
+window-rule {
+    match app-id="^dev[.]duxlabs[.]shell$" title="^(Welcome|What's New)$"
+    open-focused false
+}
 binds {
     Mod+Return { spawn "foot"; }
     Mod+Left { focus-column-left; }
@@ -247,7 +258,7 @@ def _stop_session_if_real(proc, grace=3):
         return stop_session(proc, grace=grace)
 
 
-def wait_for_software_desktop_detail(proc, folder, duration_s=0, grace=3, *, quit_env=None):
+def wait_for_software_desktop_detail(proc, folder, duration_s=0, grace=3, *, quit_env=None, quit_log=None):
     """Wait for software desktop exit, or terminate cleanly once --duration completes."""
     marker = folder / "duration-done" if duration_s > 0 else None
     quit_confirmed = False
@@ -260,7 +271,10 @@ def wait_for_software_desktop_detail(proc, folder, duration_s=0, grace=3, *, qui
                 if quit_env is not None and _read_duration_done(marker) == 0:
                     # The nested helper belongs to the compositor group. Requesting
                     # quit from it can kill it before it publishes the exit receipt.
-                    requested = _request_desktop_quit(proc, folder, quit_env)
+                    if quit_log is not None:
+                        quit_log.clear()
+                    response = _request_desktop_quit(proc, folder, quit_env)
+                    requested = response is not False
                     print(f"[session-client] mode={quit_env.get('OE_NIRI_MODE', 'full')} "
                           f"niri_quit_requested={int(requested)}", flush=True)
                     if requested:
@@ -268,6 +282,12 @@ def wait_for_software_desktop_detail(proc, folder, duration_s=0, grace=3, *, qui
                             proc.wait(timeout=grace)
                         except sp.TimeoutExpired:
                             requested = False
+                    # Niri 26.04 may close the socket before sending Handled.
+                    # EOF by itself is never a receipt: require Niri's own quit
+                    # message and a clean exit without supervisor intervention.
+                    if requested and response is None:
+                        requested = proc.poll() == 0 and quit_log is not None and quit_log.wait(0.5)
+                        print(f"[session-ipc] request=quit log_confirmed={int(requested)}", flush=True)
                     if requested and proc.poll() is not None:
                         quit_confirmed = True
                         break
@@ -418,13 +438,19 @@ def emit_dms_diag_report(folder, exit_rc):
     return crashed
 
 
-def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
+def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None, quit_log=None):
     """Drain stderr throughout the session. Only keep bounded startup cues in memory."""
     queued = 0
     with stream:
         for raw in iter(lambda: stream.readline(8192), b""):
             line = raw.decode(errors="replace").strip()
-            if PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line) or PRESENTER_DIAG.fullmatch(line):
+            if quit_log is not None and line.endswith("quitting as requested") and re.fullmatch(
+                    r"(?:[0-9T:.Z+-]+ +)?INFO +niri::input: quitting as requested",
+                    re.sub(r"\x1b\[[0-9;]*m", "", line)):
+                quit_log.set()
+                continue
+            if (PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line) or PRESENTER_DIAG.fullmatch(line)
+                    or re.fullmatch(r"\[uml-vk\] presenter_config rgba=\d{1,2}(?:,\d{1,2}){3}", line)):
                 print(f"Niri {line}", flush=True)
                 continue
             # The bounded startup buffer may already be full. Keep the first
@@ -457,12 +483,16 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
                 if len(evidence) < 48 and line not in evidence:
                     evidence.append(line)
                 continue
-            if delayed is not None and RECEIPT.fullmatch(line) and line.startswith("[uml-vk] timeline "):
+            if RECEIPT.fullmatch(line) and line.startswith("[uml-vk] timeline "):
                 if line.endswith(" count=1"):
                     target, current = (int(field.split("=")[1]) for field in line.split()[2:4])
-                    if current < target <= queued:
+                    if delayed is not None and current < target <= queued:
                         delayed.set()
                 queued = 0
+                print(f"Niri {line}", flush=True)
+                if len(evidence) < 48 and line not in evidence:
+                    evidence.append(line)
+                continue
             if diag_tail is not None and len(diag_tail) < 12:
                 if (any(marker in line for marker in ("MESA: warning:", "MESA: error:", "ERROR", "WARN"))
                         and "hostfs=" not in line and "dir=" not in line and "token=" not in line):
@@ -819,20 +849,44 @@ def _request_close_foot_window(child, require_focus=True):
         return (False, "ipc_close_failed")
 
 
+def _quit_peer(sock, pid, group):
+    # Verify the connected endpoint itself, not just the pid in its filename.
+    # Keep the same socket for the request and its niri-ipc Reply.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(3)
+        peer.connect(str(sock))
+        identity = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        owner, uid, _ = struct.unpack("3i", identity)
+        if owner != pid or uid != os.getuid() or os.getpgid(owner) != group:
+            return False
+        peer.sendall(b'{"Action":{"Quit":{"skip_confirmation":true}}}\n')
+        with peer.makefile("rb") as reader:
+            reply = reader.readline(1025)
+        if not reply:
+            return None
+        return len(reply) <= 1024 and reply.endswith(b"\n") and json.loads(reply) == {"Ok": "Handled"}
+
+
 def _request_desktop_quit(proc, folder, env):
     """Only the outer supervisor may quit the private Niri it started."""
     try:
         name = (folder / "quit-target").read_text(encoding="ascii")
         match = re.fullmatch(r"niri\.(wayland-\d+)\.([1-9]\d{0,9})\.sock", name)
         sock = folder.parent / name
-        if (not match or match[1] == env["OE_PARENT"] or not sock.is_socket()
-                or sock.is_symlink() or os.getpgid(int(match[2])) != proc.pid or proc.poll() is not None):
+        if (not match or not env.get("OE_PARENT") or match[1] == env["OE_PARENT"]
+                or not sock.is_socket() or sock.is_symlink() or proc.poll() is not None):
+            print("[session-ipc] request=quit result=invalid_target", flush=True)
             return False
-        sp.run(["niri", "msg", "action", "quit", "--skip-confirmation"],
-               env=dict(env, NIRI_SOCKET=str(sock), WAYLAND_DISPLAY=match[1]),
-               check=True, timeout=3, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
-        return True
-    except (sp.SubprocessError, ValueError, OSError, KeyError, OverflowError):
+        pid = int(match[2])
+        if os.getpgid(pid) != proc.pid:
+            print("[session-ipc] request=quit result=foreign_group", flush=True)
+            return False
+        confirmed = _quit_peer(sock, pid, proc.pid)
+        reply = "eof" if confirmed is None else "handled" if confirmed else "rejected"
+        print(f"[session-ipc] request=quit result={reply}", flush=True)
+        return confirmed
+    except (ValueError, OSError, KeyError, OverflowError) as exc:
+        print(f"[session-ipc] request=quit error={type(exc).__name__}", flush=True)
         return False
 
 
@@ -1038,7 +1092,7 @@ def configured(env, prefix, native, qt_gl=False, zink_descriptors=None):
     for key in ("DISPLAY", "XAUTHORITY", "WAYLAND_SOCKET", "NIRI_SOCKET", "WAYLAND_DEBUG",
                 "PS1", "PROMPT_COMMAND", "BASH_ENV", "ENV", "PROMPT_DIRTRIM",
                 "OE_CLOSE_FOOT_VIA_IPC", "OE_NIRI_QUIT_ON_EXIT", "OE_QA_FOOT_EOF",
-                "OE_PRESENT_GL_FINISH", "OE_PRESENT_TRACE_REGIONS",
+                "OE_PRESENT_GL_FINISH", "OE_PRESENT_TRACE_REGIONS", "OE_PRESENT_NATIVE_CONFIG",
                 "MESA_GL_VERSION_OVERRIDE", "MESA_GLES_VERSION_OVERRIDE", "MESA_LOADER_DRIVER_OVERRIDE",
                 "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "MESA_VK_DEVICE_SELECT",
                 "ZINK_DESCRIPTORS", "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN",
@@ -1090,6 +1144,12 @@ def prepare_profile(folder, env, icd=None):
     cfg.parent.mkdir(parents=True, mode=0o700)
     with cfg.open("x", encoding="utf-8") as output:
         output.write(CONFIG)
+    # Each scratch profile would otherwise trigger both DMS 2.2 onboarding
+    # windows. Do not write the user's config or close unrelated DMS windows.
+    dms = config / "dms"
+    dms.mkdir(mode=0o700)
+    for marker in (".firstlaunch", ".changelog-2.2"):
+        (dms / marker).touch(mode=0o600, exist_ok=False)
     env.update(OE_SESSION=str(folder), XDG_CONFIG_HOME=str(config),
                XDG_CACHE_HOME=str(folder / "cache"), XDG_STATE_HOME=str(folder / "state"))
     env.pop("NIRI_CONFIG", None)
@@ -1167,6 +1227,8 @@ def main():
     parser.add_argument("--qa-quit", action="store_true", help="request quit on the nested QA desktop")
     parser.add_argument("--trace-regions", action="store_true", help="trace isolated readback colors")
     parser.add_argument("--gl-finish", action="store_true", help="finish draws before isolated readback")
+    parser.add_argument("--native-config", action="store_true",
+                        help="compare the original EGL format selection in a timed readback run")
     parser.add_argument("--zink-descriptors", choices=ZINK_DESC_MODES, default=None,
                         help="explicit A/B override for ZINK_DESCRIPTORS with --driver only")
     args = parser.parse_args()
@@ -1180,7 +1242,7 @@ def main():
         parser.error("--duration must be between 0 and 600 seconds")
     if args.qa_foot_eof and args.qa_close_foot:
         parser.error("choose a single QA terminal exit method")
-    if (args.trace_regions or args.gl_finish) and (
+    if (args.trace_regions or args.gl_finish or args.native_config) and (
             not args.readback or not args.run_id or not args.duration or args.check or args.probe):
         parser.error("presenter diagnostics require a timed, named --driver --readback session")
     if (args.qa_foot_eof or args.qa_close_foot or args.qa_quit) and (
@@ -1269,6 +1331,8 @@ def run_session(parser, args, runtime):
             env["OE_PRESENT_TRACE_REGIONS"] = "1"
         if getattr(args, "gl_finish", False):
             env["OE_PRESENT_GL_FINISH"] = "1"
+        if getattr(args, "native_config", False):
+            env["OE_PRESENT_NATIVE_CONFIG"] = "1"
     if getattr(args, "qa_foot_eof", False):
         if not shutil.which("wtype", path=env["PATH"]):
             parser.error("Missing wtype for the optional terminal logout")
@@ -1338,7 +1402,9 @@ def run_session(parser, args, runtime):
                          "nested", sys.executable, "-I", str(Path(__file__).resolve())],
                         stderr=sp.PIPE, env=env, cwd=cwd, start_new_session=True)
         try:
-            reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed, fault, diag_tail), daemon=True)
+            quit_log = threading.Event()
+            reader = threading.Thread(target=monitor, args=(proc.stderr, evidence, delayed, fault, diag_tail, quit_log),
+                                      daemon=True)
             reader.start()
             for tick in range(150):
                 if proc.poll() is not None:
@@ -1387,7 +1453,7 @@ def run_session(parser, args, runtime):
                     if not args.driver:
                         detail = wait_for_software_desktop_detail(
                             proc, folder, duration_s=effective_dur,
-                            quit_env=env if getattr(args, "qa_quit", False) else None)
+                            quit_env=env if getattr(args, "qa_quit", False) else None, quit_log=quit_log)
                         reader.join(timeout=1)
                         check_fault(fault)
                         rc = detail["rc"]
