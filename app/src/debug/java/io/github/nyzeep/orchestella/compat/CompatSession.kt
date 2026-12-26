@@ -116,6 +116,17 @@ class CompatSession(context: Context) : Closeable {
         val bytes = CompatProtocol.encode(command)
             ?: return CompatResult(2, "Expected one command of 1–4096 UTF-8 bytes", 0L, cwd)
         val line = command.trim()
+        val streamParse = CompatStreamRequest.parse(line, cwd)
+        if (streamParse !is CompatStreamRequest.ParseResult.NotStream) {
+            if (closed.get() || !child.isAlive) throw IOException("No active session")
+            return when (streamParse) {
+                is CompatStreamRequest.ParseResult.Invalid ->
+                    CompatResult(2, streamParse.message, (System.nanoTime() - startNs) / 1000, cwd)
+                is CompatStreamRequest.ParseResult.Valid ->
+                    executeChunkedStream(child, streamParse.request, startNs)
+                CompatStreamRequest.ParseResult.NotStream -> error("unreachable")
+            }
+        }
         val request = LinuxRequest.parse(if (line == "apps --license") "sql --license" else line, cwd)
         val cliRequest = if (request == null) UpstreamCliRequest.parse(line, cwd) else null
         if (LinuxRequest.command(line) == "apps" || request != null || cliRequest != null) {
@@ -382,7 +393,17 @@ class CompatSession(context: Context) : Closeable {
         }
         var data = if (request.input != null) {
             val read = file(request.input)
-            if (read.exitCode != 0) return result(read.exitCode, "读取失败 · ${read.text().output}")
+            if (read.exitCode != 0) {
+                val readText = read.text().output
+                val singleCli = request.stages.singleOrNull() as? RequestStage.Cli
+                val hint = if (singleCli != null &&
+                    (read.exitCode == CompatFiles.TOO_LARGE || readText.contains("too large"))
+                ) {
+                    CompatStreamRequest.streamHint(singleCli.app, singleCli.args, request.input, request.output)
+                        ?.let { "\n$it" }.orEmpty()
+                } else ""
+                return result(read.exitCode, "读取失败 · $readText$hint")
+            }
             read.data
         } else ByteArray(0)
         for ((index, stage) in request.stages.withIndex()) {
@@ -396,7 +417,15 @@ class CompatSession(context: Context) : Closeable {
                     runTool(installs[index].loader, stage.app, data)
                 }
             }
-            if (reply.exitCode != 0) return result(reply.exitCode, reply.text().output)
+            if (reply.exitCode != 0) {
+                val base = reply.text().output
+                val singleCli = request.stages.singleOrNull() as? RequestStage.Cli
+                val stageHint = if (singleCli != null && base.contains("超过 64 KiB")) {
+                    CompatStreamRequest.streamHint(singleCli.app, singleCli.args, request.input, request.output)
+                        ?.let { "\n$it" }.orEmpty()
+                } else ""
+                return result(reply.exitCode, base + stageHint)
+            }
             data = reply.data
         }
         if (request.output != null) {
@@ -407,6 +436,41 @@ class CompatSession(context: Context) : Closeable {
         }
         if (!textData(data)) return result(1, "结果包含二进制数据。请用 > 新文件名 保存。")
         return result(0, data.toString(Charsets.UTF_8).removeSuffix("\n"))
+    }
+
+    private fun executeChunkedStream(
+        broker: Process,
+        streamRequest: CompatStreamRequest,
+        started: Long,
+    ): CompatResult {
+        fun result(code: Int, text: String) = CompatResult(code, text, (System.nanoTime() - started) / 1000, cwd)
+        val directory = CompatLaunchPolicy.shell(app)?.parentFile
+            ?: return result(122, "无法确认随包应用的安装目录。")
+        val install = try {
+            CompatLinuxImages.inspect(directory, streamRequest.app)
+        } catch (error: IOException) {
+            return result(122, "${error.message}。输入 apps --check 检查随包应用。")
+        }
+        return withWatchdog(15) {
+            CompatChunkedStream.execute(
+                brokerIn = DataInputStream(broker.inputStream),
+                brokerOut = DataOutputStream(broker.outputStream.buffered()),
+                request = streamRequest,
+                spoolDir = app.cacheDir,
+                cancelled = { closed.get() || Thread.currentThread().isInterrupted },
+                startChild = { cli, args ->
+                    val cmd = listOf(install.loader.absolutePath, "--elf-run", cli.manifestId, "--") + args
+                    ProcessBuilder(cmd)
+                        .directory(install.loader.parentFile)
+                        .apply { environment().clear() }
+                        .start()
+                        .also { toolProcess.set(it) }
+                },
+                onCwd = { cwd = it },
+            ).also {
+                toolProcess.set(null)
+            }
+        }
     }
 
     private fun runLoaderCheck(loader: File, manifestId: String): CompatProtocol.Reply {
@@ -489,45 +553,36 @@ class CompatSession(context: Context) : Closeable {
                 ByteArray(0) // The process may have been closed by the watchdog.
             }
         }.apply { isDaemon = true; start() }
-        var exitCode = 1
-        var payload = ByteArray(0)
+        var stdinWriteError: String? = null
+        var stdoutBytes = ByteArray(0)
+        var stdoutOverflow = false
+        var childExitCode: Int? = null
+        var interrupted = false
         try {
-            if (closed.get()) throw IOException("Session closed")
-            child.outputStream.use { if (inputData.isNotEmpty()) it.write(inputData) }
-            val out = readBounded(child.inputStream, CompatScript.MAX_BYTES)
-            if (out == null) {
-                exitCode = 1
-                payload = "$manifestId · 输出超过 64 KiB。".toByteArray()
-            } else {
-                val code = child.waitFor()
-                stderrReader.join(500)
-                when {
-                    code == 122 -> {
-                        exitCode = 122
-                        payload = "$manifestId · 加载失败、ELF/环境校验拒绝或无法确认运行限制。".toByteArray()
-                    }
-                    code == 124 || code == 137 || code == 142 || code == 152 -> {
-                        exitCode = 124
-                        payload = "$manifestId · 执行超出时间或资源限制。".toByteArray()
-                    }
-                    code != 0 -> {
-                        val merged = if (stderrBytes.isNotEmpty()) stderrBytes else out
-                        exitCode = code
-                        payload = if (merged.isEmpty()) "$manifestId · 执行失败（退出码 $code）。".toByteArray() else merged
-                    }
-                    else -> {
-                        exitCode = 0
-                        payload = out
-                    }
-                }
+            if (closed.get()) return error(1, "会话已关闭。")
+            // Do not let an early child exit (e.g. md2html --nope printing to stderr
+            // and exiting 1 before reading stdin) throw EPIPE and overwrite the real error.
+            try {
+                child.outputStream.use { if (inputData.isNotEmpty()) it.write(inputData) }
+            } catch (e: IOException) {
+                stdinWriteError = e.message ?: "broken pipe"
             }
-        } catch (_: IOException) {
-            exitCode = 1
-            payload = "$manifestId · 执行中断。".toByteArray()
+            val out = try {
+                readBounded(child.inputStream, CompatScript.MAX_BYTES)
+            } catch (_: IOException) {
+                ByteArray(0)
+            }
+            if (out == null) {
+                stdoutOverflow = true
+                child.destroyForcibly()
+            } else {
+                stdoutBytes = out
+            }
+            childExitCode = child.waitFor()
+            stderrReader.join(500)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-            exitCode = 124
-            payload = "$manifestId · 执行中断。".toByteArray()
+            interrupted = true
         } finally {
             timeout.cancel(false)
             toolProcess.compareAndSet(child, null)
@@ -539,7 +594,18 @@ class CompatSession(context: Context) : Closeable {
                 try { pipe.close() } catch (_: IOException) { /* Already disconnected. */ }
             }
         }
-        return result(exitCode, payload, reaped = !child.isAlive)
+        val resolved = CliRunDiagnostic(
+            manifestId = manifestId,
+            stdinWriteError = stdinWriteError,
+            stdoutOverflow = stdoutOverflow,
+            outputLimitBytes = CompatScript.MAX_BYTES,
+            exitCode = childExitCode,
+            stderrBytes = stderrBytes,
+            stdoutBytes = stdoutBytes,
+            interrupted = interrupted,
+            reaped = !child.isAlive,
+        ).resolve()
+        return result(resolved.exitCode, resolved.payload, reaped = resolved.reaped)
     }
 
     private fun readBounded(stream: java.io.InputStream, limit: Int): ByteArray? {
@@ -585,7 +651,12 @@ class CompatSession(context: Context) : Closeable {
             input.readFully(header)
             if (marker.contentEquals(header)) {
                 restricted = true
-                child.outputStream.use { it.write(data) }
+                // Guard against EPIPE when a framed tool exits early with an error message.
+                try {
+                    child.outputStream.use { it.write(data) }
+                } catch (_: IOException) {
+                    // Proceed to read the tool's real stdout error message and exit code.
+                }
                 val bytes = ByteArray(CompatScript.MAX_BYTES + 1)
                 var size = 0
                 while (size < bytes.size) {

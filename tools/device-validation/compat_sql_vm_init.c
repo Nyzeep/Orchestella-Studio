@@ -520,6 +520,327 @@ static int check_files(void) {
     return waitpid(child, &status, 0) == child && status == 0;
 }
 
+// Mirror CompatProjectNativeTest.kotlinAndLinuxExchangeLargeProjectsAlongsideOrdinaryCommands
+// inside the real ARM64 Linux kernel with seccomp enabled (no qemu-user).
+static int start_broker_pipe(const char *workdir, int *pid_out, FILE **in_out, FILE **out_out) {
+    const char *broker = "/lib/liborchestella_compat.so";
+    int input[2], output[2];
+    if (chmod(broker, 0755) || chmod("/lib/liborchestella_wc.so", 0755) ||
+        chmod("/lib/liborchestella_lua.so", 0755)) return 0;
+    if ((mkdir(workdir, 0700) && errno != EEXIST) || chown(workdir, 1001, 1001)) return 0;
+    if (pipe(input) || pipe(output)) return 0;
+    pid_t child = fork();
+    if (child < 0) return 0;
+    if (!child) {
+        if (setgid(1001) || setuid(1001) || chdir(workdir) ||
+            dup2(input[0], 0) < 0 || dup2(output[1], 1) < 0) _exit(93);
+        close(input[0]); close(input[1]); close(output[0]); close(output[1]);
+        execle(broker, broker, NULL, (char *[]){NULL});
+        _exit(94);
+    }
+    close(input[0]); close(output[1]);
+    FILE *in = fdopen(input[1], "w"), *out = fdopen(output[0], "r");
+    if (!in || !out) return 0;
+    uint32_t hdr[4];
+    char buf[1024];
+    if (!fread(hdr, sizeof hdr, 1, out) || ntohl(hdr[0]) != 0x4f435331 || ntohl(hdr[1]) != 0 ||
+        ntohl(hdr[2]) != 5 || !fread(buf, 5, 1, out) || memcmp(buf, "/home", 5)) return 0;
+    unsigned n = ntohl(hdr[3]);
+    if (n > sizeof buf || (n && !fread(buf, n, 1, out))) return 0;
+    *pid_out = child;
+    *in_out = in;
+    *out_out = out;
+    return 1;
+}
+
+static int read_ocs1_header(FILE *out, unsigned *status, char *cwd_out, unsigned cwd_cap, unsigned *size_out) {
+    uint32_t hdr[4];
+    if (!fread(hdr, sizeof hdr, 1, out) || ntohl(hdr[0]) != 0x4f435331) return 0;
+    *status = ntohl(hdr[1]);
+    unsigned cwd_len = ntohl(hdr[2]);
+    *size_out = ntohl(hdr[3]);
+    if (!cwd_len || cwd_len >= cwd_cap || fread(cwd_out, 1, cwd_len, out) != cwd_len) return 0;
+    cwd_out[cwd_len] = 0;
+    return 1;
+}
+
+static int send_cmd_expect(FILE *in, FILE *out, const char *cmd, unsigned want_rc,
+                           const char *want_cwd, const char *want_body) {
+    uint32_t len_be = htonl((uint32_t)strlen(cmd));
+    if (!fwrite(&len_be, 4, 1, in) || fputs(cmd, in) < 0 || fflush(in)) return 0;
+    unsigned rc = 0, size = 0;
+    char cwd_buf[128], body[1024];
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size)) return 0;
+    if (size >= sizeof body || (size && fread(body, 1, size, out) != size)) return 0;
+    body[size] = 0;
+    if (rc != want_rc) return 0;
+    if (want_cwd && strcmp(cwd_buf, want_cwd)) return 0;
+    if (want_body && strcmp(body, want_body)) return 0;
+    return 1;
+}
+
+static int check_large_project_exchange(void) {
+#define LFAIL(m) do { puts("LPROJ FAIL: " m); return 0; } while (0)
+    int pid = 0, status = 0;
+    FILE *in = NULL, *out = NULL;
+    if (!start_broker_pipe("/work-proj", &pid, &in, &out)) LFAIL("start");
+    static unsigned char binary[2 * 1024 * 1024 + 7];
+    for (size_t i = 0; i < sizeof binary; ++i) binary[i] = (unsigned char)i;
+    // OCP1 publish Demo with { "dir": null, "dir/file": binary }
+    const unsigned body_len = 1 + (6 + 3) + (6 + 4 + sizeof binary);
+    uint32_t req[3] = {htonl(0x4f435031), htonl(4), htonl(body_len)};
+    unsigned char rec0[1 + 6 + 3] = {2, 0, 3, 0xff, 0xff, 0xff, 0xff, 'd', 'i', 'r'};
+    uint32_t fsz_be = htonl((uint32_t)sizeof binary);
+    unsigned char rec1[6 + 4] = {1, 4, 0, 0, 0, 0, 'f', 'i', 'l', 'e'};
+    memcpy(rec1 + 2, &fsz_be, 4);
+    if (!fwrite(req, sizeof req, 1, in) || fputs("Demo", in) < 0 ||
+        fwrite(rec0, sizeof rec0, 1, in) != 1 ||
+        fwrite(rec1, sizeof rec1, 1, in) != 1 ||
+        fwrite(binary, 1, sizeof binary, in) != sizeof binary || fflush(in)) LFAIL("write_pub");
+    unsigned rc = 0, size = 0;
+    char cwd_buf[128];
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 0 || size != 0) {
+        printf("LPROJ pub rc=%u size=%u cwd=%s\n", rc, size, cwd_buf);
+        LFAIL("reply_pub");
+    }
+
+    if (!send_cmd_expect(in, out, "cd Demo", 0, "/home/Demo", "")) LFAIL("cd");
+    if (!send_cmd_expect(in, out, "wc -c dir/file", 0, "/home/Demo", "2097159\n")) LFAIL("wc");
+    if (!send_cmd_expect(in, out, "cp dir/file out", 0, "/home/Demo", "")) LFAIL("cp");
+
+    // OCP1 snapshot Demo and verify both dir/file and out byte-identically.
+    uint32_t snap[3] = {htonl(0x4f435031), htonl(4), htonl(0xffffffffu)};
+    if (!fwrite(snap, sizeof snap, 1, in) || fputs("Demo", in) < 0 || fflush(in)) LFAIL("write_snap");
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 0 || size < 1) {
+        printf("LPROJ snap rc=%u size=%u\n", rc, size);
+        LFAIL("reply_snap");
+    }
+    static unsigned char snap_buf[2 * (2 * 1024 * 1024 + 7) + 256];
+    if (size > sizeof snap_buf || fread(snap_buf, 1, size, out) != size) LFAIL("read_snap");
+    if (snap_buf[0] != 3) LFAIL("snap_count");
+    unsigned pos = 1, dir_idx = 0;
+    int seen_file = 0, seen_out = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (size - pos < 6) LFAIL("snap_hdr");
+        unsigned parent = snap_buf[pos++], n = snap_buf[pos++];
+        unsigned fsz = ((unsigned)snap_buf[pos] << 24) | ((unsigned)snap_buf[pos + 1] << 16) |
+                       ((unsigned)snap_buf[pos + 2] << 8) | snap_buf[pos + 3];
+        pos += 4;
+        if (n > size - pos) LFAIL("snap_leaf");
+        const unsigned char *leaf = snap_buf + pos;
+        pos += n;
+        if (fsz == 0xffffffffu) {
+            if (parent == 0 && n == 3 && !memcmp(leaf, "dir", 3)) dir_idx = (unsigned)(i + 1);
+            continue;
+        }
+        if (fsz != sizeof binary || fsz > size - pos) LFAIL("snap_fsz");
+        if (memcmp(snap_buf + pos, binary, sizeof binary) != 0) LFAIL("snap_data");
+        if (dir_idx && parent == dir_idx && n == 4 && !memcmp(leaf, "file", 4)) seen_file = 1;
+        if (parent == 0 && n == 3 && !memcmp(leaf, "out", 3)) seen_out = 1;
+        pos += fsz;
+    }
+    if (pos != size || !seen_file || !seen_out) LFAIL("snap_done");
+
+    // OCX1 small write/read alongside ordinary pwd.
+    const unsigned char small[3] = {0, 255, 10};
+    uint32_t ocx_w[3] = {htonl(0x4f435831), htonl(5), htonl(3)};
+    uint32_t ocx_r[3] = {htonl(0x4f435831), htonl(5), htonl(0xffffffffu)};
+    if (!fwrite(ocx_w, sizeof ocx_w, 1, in) || fputs("small", in) < 0 ||
+        fwrite(small, 1, 3, in) != 3 || fflush(in)) LFAIL("ocx_w");
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 0 || size != 0) LFAIL("ocx_w_reply");
+    if (!fwrite(ocx_r, sizeof ocx_r, 1, in) || fputs("small", in) < 0 || fflush(in)) LFAIL("ocx_r");
+    unsigned char back[3];
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 0 || size != 3 ||
+        fread(back, 1, 3, out) != 3 || memcmp(back, small, 3) != 0) LFAIL("ocx_r_reply");
+    if (!send_cmd_expect(in, out, "pwd", 0, "/home/Demo", "/home/Demo")) LFAIL("pwd");
+
+    fclose(in); fclose(out);
+    if (waitpid(pid, &status, 0) != pid || status != 0) LFAIL("wait");
+    puts("PROJECT_NATIVE_PARITY_OK bytes=2097159");
+    return 1;
+#undef LFAIL
+}
+
+static int ocw1_write_buf(FILE *in, FILE *out, const char *path, const unsigned char *data, unsigned total,
+                          unsigned cancel_after, unsigned *want_rc) {
+    uint32_t req[3] = {htonl(0x4f435731), htonl((uint32_t)strlen(path)), htonl(total)};
+    if (!fwrite(req, sizeof req, 1, in) || fputs(path, in) < 0 || fflush(in)) return 0;
+    unsigned rc = 0, size = 0;
+    char cwd_buf[128], msg[256];
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size)) return 0;
+    if (size >= sizeof msg || (size && fread(msg, 1, size, out) != size)) return 0;
+    if (rc != 0) {
+        if (want_rc && rc == *want_rc) return 1;
+        return 0;
+    }
+    unsigned off = 0;
+    while (off < total) {
+        if (cancel_after && off >= cancel_after) {
+            uint32_t zero = 0;
+            if (!fwrite(&zero, 4, 1, in) || fflush(in)) return 0;
+            break;
+        }
+        unsigned chunk = total - off;
+        if (chunk > 65536u) chunk = 65536u;
+        uint32_t clen = htonl(chunk);
+        if (!fwrite(&clen, 4, 1, in) || fwrite(data + off, 1, chunk, in) != chunk) return 0;
+        off += chunk;
+    }
+    if (fflush(in)) return 0;
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size)) return 0;
+    if (size >= sizeof msg || (size && fread(msg, 1, size, out) != size)) return 0;
+    return want_rc ? (rc == *want_rc) : (rc == 0);
+}
+
+static int ocr1_read_verify(FILE *in, FILE *out, const char *path, const unsigned char *expected, unsigned want_len) {
+    uint32_t req[2] = {htonl(0x4f435231), htonl((uint32_t)strlen(path))};
+    if (!fwrite(req, sizeof req, 1, in) || fputs(path, in) < 0 || fflush(in)) return 0;
+    unsigned rc = 0, size = 0;
+    char cwd_buf[128];
+    if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 0 || size != 4) return 0;
+    uint32_t total_be = 0;
+    if (fread(&total_be, 4, 1, out) != 1 || ntohl(total_be) != want_len) return 0;
+    unsigned got = 0;
+    static unsigned char chunk[65536];
+    for (;;) {
+        if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 0 || size > sizeof chunk) return 0;
+        if (size == 0) break;
+        if (got + size > want_len || fread(chunk, 1, size, out) != size) return 0;
+        if (expected && memcmp(chunk, expected + got, size) != 0) return 0;
+        got += size;
+    }
+    return got == want_len;
+}
+
+static int run_elf_cli_large(const char *manifest_id, char *const extra[],
+                             const unsigned char *in_buf, unsigned in_len,
+                             unsigned char *out_buf, unsigned out_cap, unsigned *out_len) {
+    int in_p[2], out_p[2], err_p[2], status = 0;
+    if (pipe(in_p) || pipe(out_p) || pipe(err_p)) return 0;
+    pid_t child = fork();
+    if (child < 0) return 0;
+    if (!child) {
+        if (dup2(in_p[0], 0) < 0 || dup2(out_p[1], 1) < 0 || dup2(err_p[1], 2) < 0) _exit(93);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        close(err_p[0]); close(err_p[1]);
+        if (setgid(1001) || setuid(1001) || access("/lib", W_OK) == 0) _exit(90);
+        char *argv[12] = {"ignored", "--elf-run", (char *)manifest_id, "--", NULL};
+        int pos = 4;
+        for (int i = 0; extra && extra[i] && pos < 11; ++i) argv[pos++] = extra[i];
+        argv[pos] = NULL;
+        execve(LOADER, argv, (char *[]){NULL});
+        _exit(92);
+    }
+    close(in_p[0]); close(out_p[1]); close(err_p[1]);
+    // Write stdin in a forked helper so stdout cannot deadlock on large 1 MiB payloads.
+    pid_t feeder = fork();
+    if (feeder < 0) return 0;
+    if (!feeder) {
+        close(out_p[0]); close(err_p[0]);
+        unsigned off = 0;
+        while (off < in_len) {
+            unsigned want = in_len - off;
+            if (want > 65536u) want = 65536u;
+            ssize_t w = write(in_p[1], in_buf + off, want);
+            if (w <= 0) break;
+            off += (unsigned)w;
+        }
+        close(in_p[1]);
+        _exit(off == in_len ? 0 : 1);
+    }
+    close(in_p[1]);
+    unsigned total = 0;
+    ssize_t n;
+    while (total < out_cap && (n = read(out_p[0], out_buf + total, out_cap - total)) > 0)
+        total += (unsigned)n;
+    char extra_byte;
+    if (total == out_cap && read(out_p[0], &extra_byte, 1) > 0) {
+        close(out_p[0]); close(err_p[0]);
+        waitpid(feeder, NULL, 0); waitpid(child, NULL, 0);
+        return 0;
+    }
+    close(out_p[0]); close(err_p[0]);
+    int fstat_v = 0;
+    if (waitpid(feeder, &fstat_v, 0) != feeder || waitpid(child, &status, 0) != child) return 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 0;
+    *out_len = total;
+    return 1;
+}
+
+static int check_chunked_streams(void) {
+    int pid = 0, status = 0;
+    FILE *in = NULL, *out = NULL;
+    if (!start_broker_pipe("/work-stream", &pid, &in, &out)) return 0;
+    static unsigned char src[1024 * 1024];
+    static unsigned char gz[1024 * 1024 + 65536];
+    static unsigned char dec[1024 * 1024 + 64];
+    for (unsigned i = 0; i < sizeof src; ++i) src[i] = (unsigned char)('A' + (i % 26));
+    src[sizeof src - 1] = '\n';
+
+    // Boundary tests on OCR1/OCW1: 0, 65535, 65536, 65537, 256 KiB, 1 MiB.
+    const unsigned sizes[] = {0, 65535, 65536, 65537, 256 * 1024, 1024 * 1024};
+    for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
+        char path[64];
+        snprintf(path, sizeof path, "/home/s%u", sizes[i]);
+        if (!ocw1_write_buf(in, out, path, src, sizes[i], 0, NULL)) return 0;
+        if (!ocr1_read_verify(in, out, path, src, sizes[i])) return 0;
+    }
+    // Duplicate destination refused with code 4 (File exists).
+    unsigned want_exists = 4;
+    if (!ocw1_write_buf(in, out, "/home/s65536", src, 65536, 0, &want_exists)) return 0;
+    // Cancel mid-stream via chunkLen == 0 leaves no target file and keeps session alive.
+    unsigned want_cancel = 1;
+    if (!ocw1_write_buf(in, out, "/home/cancelled", src, 256 * 1024, 65536, &want_cancel)) return 0;
+    if (!send_cmd_expect(in, out, "cat /home/cancelled", 1, "/home", "No such file or directory")) return 0;
+    if (!send_cmd_expect(in, out, "pwd", 0, "/home", "/home")) return 0;
+
+    // Real ARM64 minigzip compress + decompress round-trip for 256 KiB and 1 MiB!
+    const unsigned stream_sizes[] = {256 * 1024, 1024 * 1024};
+    for (unsigned i = 0; i < sizeof stream_sizes / sizeof stream_sizes[0]; ++i) {
+        unsigned sz = stream_sizes[i];
+        unsigned gz_len = 0, dec_len = 0;
+        if (!run_elf_cli_large("minigzip", NULL, src, sz, gz, sizeof gz, &gz_len)) return 0;
+        if (gz_len < 18 || gz[0] != 0x1f || gz[1] != 0x8b) return 0;
+        char *d_args[] = {"-d", NULL};
+        if (!run_elf_cli_large("minigzip", d_args, gz, gz_len, dec, sizeof dec, &dec_len)) return 0;
+        if (dec_len != sz || memcmp(dec, src, sz) != 0) return 0;
+        char gz_path[64], dec_path[64];
+        snprintf(gz_path, sizeof gz_path, "/home/mgz_%u.gz", sz);
+        snprintf(dec_path, sizeof dec_path, "/home/mgz_%u.out", sz);
+        if (!ocw1_write_buf(in, out, gz_path, gz, gz_len, 0, NULL)) return 0;
+        if (!ocw1_write_buf(in, out, dec_path, dec, dec_len, 0, NULL)) return 0;
+        if (!ocr1_read_verify(in, out, dec_path, src, sz)) return 0;
+    }
+
+    // Real ARM64 md2html --github on 256 KiB Markdown!
+    static unsigned char md_in[256 * 1024];
+    const char line[] = "# Heading\n\nParagraph text for chunked streaming verification.\n\n";
+    unsigned line_len = (unsigned)strlen(line), mpos = 0;
+    while (mpos + line_len <= sizeof md_in) { memcpy(md_in + mpos, line, line_len); mpos += line_len; }
+    unsigned html_len = 0;
+    char *md_args[] = {"--github", NULL};
+    if (!run_elf_cli_large("md2html", md_args, md_in, mpos, gz, sizeof gz, &html_len)) return 0;
+    if (html_len <= 65536u || memcmp(gz, "<h1>Heading</h1>\n", 17) != 0) return 0;
+    if (!ocw1_write_buf(in, out, "/home/big.html", gz, html_len, 0, NULL)) return 0;
+    if (!ocr1_read_verify(in, out, "/home/big.html", gz, html_len)) return 0;
+
+    // 4 MiB exact write+read passes, and 4 MiB + 1 byte ends session cleanly (fatal 2) with zero file!
+    static unsigned char four_mb[4u * 1024u * 1024u];
+    four_mb[0] = 0x5a;
+    four_mb[sizeof four_mb - 1] = 0xa5;
+    if (!ocw1_write_buf(in, out, "/home/four_m", four_mb, sizeof four_mb, 0, NULL)) return 0;
+    if (!ocr1_read_verify(in, out, "/home/four_m", four_mb, sizeof four_mb)) return 0;
+
+    // Verify 4 MiB + 1 on OCW1 header returns fatal rc=2 and creates no file.
+    uint32_t over[3] = {htonl(0x4f435731), htonl(11), htonl(4u * 1024u * 1024u + 1u)};
+    if (!fwrite(over, sizeof over, 1, in) || fputs("/home/overm", in) < 0 || fflush(in)) return 0;
+    fclose(in); fclose(out);
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 2) return 0;
+    if (access("/work-stream/compat-lab-v1/home/overm", F_OK) == 0) return 0;
+    printf("CHUNKED_STREAM_VM_OK md_html_bytes=%u four_mb=pass\n", html_len);
+    return 1;
+}
+
 static int check(void) {
     // Some host filesystems do not preserve Unix modes in the archive.
     if ((mkdir("/proc", 0755) && errno != EEXIST) || mount("proc", "/proc", "proc", 0, NULL) ||
@@ -531,6 +852,8 @@ static int check(void) {
         return 0;
     }
     if (!check_files()) { puts("broker file exchange failed"); return 0; }
+    if (!check_large_project_exchange()) { puts("large project exchange failed"); return 0; }
+    if (!check_chunked_streams()) { puts("chunked stream exchange failed"); return 0; }
     if (!check_functions()) { puts("SQLite functions failed"); return 0; }
     if (!check_csv()) { puts("CSV queries failed"); return 0; }
     if (!check_limits()) { puts("stream limits failed"); return 0; }
