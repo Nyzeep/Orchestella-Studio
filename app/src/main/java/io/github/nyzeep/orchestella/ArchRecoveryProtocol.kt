@@ -2,6 +2,10 @@ package io.github.nyzeep.orchestella
 
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.security.MessageDigest
 
 /**
  * Isolated-QA protocol for inspecting and driving the real Arch Linux ARM upgrade
@@ -26,6 +30,7 @@ internal object ArchRecoveryProtocol {
     enum class Category {
         DOWNLOAD_RESUMABLE,
         INSTALL_STATE_UNKNOWN,
+        METADATA_ONLY,
         BACKUP_RESTORABLE,
         COMPLETED,
         UNSUPPORTED,
@@ -106,14 +111,14 @@ internal object ArchRecoveryProtocol {
 
     private const val PREPARE = "exec /bin/sh -c 'stty -echo || exit; " +
         "printf \"\\n%s%s\\n\" OE_ARCH_REC: READY; " +
-        "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/sh -s 2>/dev/null'\r"
+        "exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root LC_ALL=C /bin/sh -s 2>/dev/null'\r"
 
     fun validate(action: String, expectedOpId: String?) {
         require(action in validActions) { "unsupported arch recovery action: $action" }
         if (action == "inspect") {
             require(expectedOpId == null) { "inspect must not carry expectedOperationId" }
-        } else if (expectedOpId != null) {
-            require(hex32.matches(expectedOpId)) { "invalid expectedOperationId" }
+        } else {
+            require(expectedOpId != null && hex32.matches(expectedOpId)) { "invalid expectedOperationId" }
         }
     }
 
@@ -163,7 +168,8 @@ internal object ArchRecoveryProtocol {
         S='$SCRIPT_PATH'
         E='$STATE_FILE'
         echo OE_ARCH_REC:BEGIN
-        if [ ! -f "${'$'}S" ] || [ -L "${'$'}S" ]; then
+        if [ "$(id -u)" != 0 ] || [ -L "${'$'}P" ] || [ "$(stat -c %u:%a "${'$'}P")" != 0:700 ] ||
+           [ ! -f "${'$'}S" ] || [ -L "${'$'}S" ] || [ "$(stat -c %u:%a "${'$'}S")" != 0:700 ]; then
             echo 'OE_ARCH_REC:KV SCRIPT_PRESENT=0'
             echo 'OE_ARCH_REC:END 0'
             exit 0
@@ -187,7 +193,7 @@ internal object ArchRecoveryProtocol {
         echo "OE_ARCH_REC:KV META_RUN_TOKEN=${'$'}tok"
         echo "OE_ARCH_REC:KV META_MODE=${'$'}md"
         echo "OE_ARCH_REC:KV META_CACHE_DIGEST=${'$'}cdig"
-        out=${'$'}(sh "${'$'}S" "${'$'}tok" "${'$'}md" "${'$'}cdig" recover plan 2>&1); rc=${'$'}?
+        out=${'$'}(sh "${'$'}S" "${'$'}tok" "${'$'}md" "${'$'}cdig" recover plan </dev/null 2>&1); rc=${'$'}?
         printf '%s\n' "${'$'}out" | while IFS= read -r l; do
             case "${'$'}l" in [A-Z0-9_]*=*) printf 'OE_ARCH_REC:KV %s\n' "${'$'}l" ;; esac
         done
@@ -199,7 +205,9 @@ internal object ArchRecoveryProtocol {
         runToken: String,
         mode: String,
         cacheDigest: String,
+        expectedOpId: String,
     ): String {
+        validate(action, expectedOpId)
         require(hex32.matches(runToken)) { "invalid runToken" }
         require(mode in validModes) { "invalid mode" }
         require(cacheDigest == "none" || hex64.matches(cacheDigest)) { "invalid cacheDigest" }
@@ -213,7 +221,7 @@ internal object ArchRecoveryProtocol {
             set -u
             S='$SCRIPT_PATH'
             echo OE_ARCH_REC:ACT_BEGIN
-            out=${'$'}(sh "${'$'}S" '$runToken' '$mode' '$cacheDigest' $subcmd </dev/null 2>&1); rc=${'$'}?
+            out=${'$'}(W0207_EXPECTED_OP_ID='$expectedOpId' sh "${'$'}S" '$runToken' '$mode' '$cacheDigest' $subcmd </dev/null 2>&1); rc=${'$'}?
             printf '%s\n' "${'$'}out" | while IFS= read -r l; do
                 case "${'$'}l" in [A-Z0-9_]*=*) printf 'OE_ARCH_REC:AKV %s\n' "${'$'}l" ;; esac
             done
@@ -272,7 +280,7 @@ internal object ArchRecoveryProtocol {
                     line.startsWith("OE_ARCH_REC:KV ") -> {
                         val body = line.removePrefix("OE_ARCH_REC:KV ")
                         val eq = body.indexOf('=')
-                        if (eq > 0) kv[body.substring(0, eq)] = body.substring(eq + 1)
+                        check(eq > 0 && kv.put(body.substring(0, eq), body.substring(eq + 1)) == null)
                     }
                 }
             }
@@ -298,7 +306,7 @@ internal object ArchRecoveryProtocol {
                     ?: "当前状态不允许执行该操作，已保持只读未改动。",
             )
         }
-        if (expectedOpId != null && preSnapshot.operationId != expectedOpId) {
+        if (expectedOpId == null || preSnapshot.operationId != expectedOpId) {
             return preSnapshot.copy(
                 lastAction = action,
                 lastActionSucceeded = false,
@@ -316,7 +324,7 @@ internal object ArchRecoveryProtocol {
             )
         }
 
-        send(buildActionCommand(action, runToken, mode, cacheDigest))
+        send(buildActionCommand(action, runToken, mode, cacheDigest, expectedOpId))
         while (readLine() != "OE_ARCH_REC:ACT_BEGIN") {
             // Wait for action header.
         }
@@ -337,8 +345,31 @@ internal object ArchRecoveryProtocol {
             }
         }
         val (postRc, postKv) = runInspect()
-        val summary = summarizeActionResult(action, actRc, actKv)
-        return classifySnapshot(instanceId, generation, postRc, postKv, action, actRc == 0, summary)
+        val post = classifySnapshot(instanceId, generation, postRc, postKv, null, null, null)
+        val validInspection = postRc == 0 ||
+            (action == "verify_backup" && action in post.allowedActions)
+        val sameTransaction = validInspection && post.stateValid && post.operationId == expectedOpId &&
+            postKv["META_RUN_TOKEN"] == runToken && postKv["META_MODE"] == mode &&
+            postKv["META_CACHE_DIGEST"] == cacheDigest && !post.dbLockPresent
+        val confirmed = actRc == 0 && sameTransaction && when (action) {
+            "resume" -> post.stage == "FINALIZED" && post.installCompleted &&
+                actKv["OPERATION_ID"] == expectedOpId && actKv["UPGRADE_FINAL_STAGE"] == "FINALIZED" &&
+                post.verifiedPackages > 0 && post.verifiedPackages == post.plannedPackages &&
+                actKv["VERIFIED_PACKAGES"]?.toIntOrNull() == post.verifiedPackages
+            "cleanup" -> actKv["RECOVERY_RESULT"] == "CLEANUP_ONLY_OK" &&
+                actKv["OPERATION_ID"] == expectedOpId && post.stage == preSnapshot.stage &&
+                postKv["PARTIAL_FILE_COUNT"] == "0" && actKv["REMAINING_PART_FILES"] == "0"
+            "verify_backup" -> actKv["METADATA_BACKUP_VERIFIED"] == "1" &&
+                actKv["READ_ONLY"] == "1" && post.stage == preSnapshot.stage && post.backupReady
+            else -> false
+        }
+        return post.copy(
+            lastAction = action,
+            lastActionSucceeded = confirmed,
+            lastActionSummary = if (confirmed || actRc != 0) summarizeActionResult(action, actRc, actKv)
+                else "操作回执与复查结果未能相互印证，请重新只读检查。",
+            allowedActions = if (confirmed) post.allowedActions else emptyList(),
+        )
     }
 
     internal fun summarizeActionResult(action: String, rc: Int, kv: Map<String, String>): String = when (action) {
@@ -359,7 +390,7 @@ internal object ArchRecoveryProtocol {
         }
         "verify_backup" -> {
             val status = kv["ROLLBACK_STATUS"] ?: "UNKNOWN"
-            if (rc == 0) "只读校验通过（$status），未改动任何状态文件。"
+            if (rc == 0 && kv["METADATA_BACKUP_VERIFIED"] == "1") "配置与元数据校验通过。整盘冷备需单独核验。"
             else "备份校验未通过（$status），请使用宿主侧完整冷备恢复。"
         }
         else -> "操作退出码 $rc"
@@ -433,7 +464,7 @@ internal object ArchRecoveryProtocol {
         val failure = kv["FAILURE_REASON"] ?: if (inspectRc == 0) "NONE" else "CORRUPT_STATE"
         val abruptVerified = kv["ABRUPT_EXIT_VERIFIED"] == "1"
         val inferred = kv["INFERRED_FAILURE_REASON"]?.takeIf { it.isNotBlank() && it != "NONE" }
-        val retrySafe = kv["RETRY_SAFE"] == "1"
+        val retrySafe = inspectRc == 0 && kv["RETRY_SAFE"] == "1"
         val installStarted = kv["INSTALL_STARTED"] == "1"
         val installEverStarted = kv["INSTALL_EVER_STARTED"] == "1"
         val installCompleted = kv["INSTALL_COMPLETED"] == "1"
@@ -441,11 +472,19 @@ internal object ArchRecoveryProtocol {
         val cachedPkgs = kv["CACHED_PACKAGE_COUNT"]?.toIntOrNull() ?: 0
         val plannedCachedPkgs = kv["PLANNED_CACHED_PACKAGES"]?.toIntOrNull() ?: 0
         val partialFiles = kv["PARTIAL_FILE_COUNT"]?.toIntOrNull() ?: 0
-        val backupReady = kv["BACKUP_READY"] == "1"
         val backupKind = kv["BACKUP_KIND"] ?: "none"
+        val backupReady = kv["BACKUP_READY"] == "1" && backupKind == "config_and_metadata"
         val recoveryAction = kv["RECOVERY_ACTION"] ?: "INSPECT_STATE"
         val remainingWork = kv["REMAINING_WORK"] ?: "none"
         val opId = kv["OPERATION_ID"]?.takeIf { hex32.matches(it) }
+        // recover plan deliberately exits 1 for an interrupted installation.
+        // Only the read-only metadata check may proceed on this exact receipt.
+        val diagnostic = inspectRc == 1 && stateValid && opId != null && backupReady &&
+            failure == "INTERRUPTED_TRANSACTION" && phaseClass == "transaction" &&
+            stage in setOf("INSTALL_UPGRADE", "INSTALL_PROBE", "FAILED") &&
+            installStarted && installEverStarted && kv["INSTALL_COMPLETED"] == "0" &&
+            kv["DB_LOCK_PRESENT"] == "0" && kv["RETRY_SAFE"] == "0" &&
+            recoveryAction == "RESTORE_BACKUP"
 
         val category: Category
         val refusal: String?
@@ -453,12 +492,13 @@ internal object ArchRecoveryProtocol {
         val actions = mutableListOf<String>()
 
         when {
-            !stateValid -> {
+            !stateValid || opId == null -> {
                 category = Category.INSTALL_STATE_UNKNOWN
                 refusal = "状态校验失败（$failure）：已只读中止，未修改任何文件。"
                 nextStep = "请先在终端只读检查状态文件，或通过宿主侧完整冷备恢复。"
             }
-            stage == "FINALIZED" || stage == "CONFIG_RESTORED" || stage == "ROLLED_BACK" -> {
+            inspectRc == 0 && !dbLock && (stage == "FINALIZED" && installCompleted && installEverStarted ||
+                stage == "CONFIG_RESTORED" || stage == "ROLLED_BACK") -> {
                 category = Category.COMPLETED
                 refusal = null
                 nextStep = if (stage == "FINALIZED") {
@@ -466,25 +506,25 @@ internal object ArchRecoveryProtocol {
                 } else {
                     "配置已恢复至终态（$stage），无需重复恢复。"
                 }
-                if (backupReady) actions += "verify_backup"
             }
             dbLock -> {
                 category = Category.INSTALL_STATE_UNKNOWN
                 refusal = "检测到 pacman 数据库锁（db.lck），禁止自动重试或强删 db.lck。"
                 nextStep = "先确认 pacman 进程已完全退出并核对系统状态，必要时通过宿主冷备还原。"
-                if (backupReady) actions += "verify_backup"
             }
             installStarted || installEverStarted || phaseClass == "transaction" -> {
-                category = if (backupReady) Category.BACKUP_RESTORABLE else Category.INSTALL_STATE_UNKNOWN
+                category = if (backupReady) Category.METADATA_ONLY else Category.INSTALL_STATE_UNKNOWN
                 refusal = "已进入安装阶段（$stage），禁止盲目重跑 pacman -Su。"
                 nextStep = if (backupReady) {
-                    "已检测到升级前备份记录（$backupKind）；请先只读校验备份，再按提示停机并从宿主外部冷备恢复。"
+                    "配置与元数据不能还原整盘。请停机并核对宿主外部冷备后再恢复。"
                 } else {
                     "安装阶段状态不明且缺少备份标记，请停机并通过宿主外部冷备恢复。"
                 }
                 if (backupReady) actions += "verify_backup"
             }
-            retrySafe && !installStarted && !installEverStarted && !installCompleted -> {
+            retrySafe && phaseClass == "download" && kv["INSTALL_STARTED"] == "0" &&
+                kv["INSTALL_EVER_STARTED"] == "0" && kv["INSTALL_COMPLETED"] == "0" &&
+                kv["DB_LOCK_PRESENT"] == "0" && (failure != "NONE" || abruptVerified) -> {
                 category = Category.DOWNLOAD_RESUMABLE
                 refusal = null
                 nextStep = if (abruptVerified) {
@@ -497,7 +537,7 @@ internal object ArchRecoveryProtocol {
                 if (backupReady) actions += "verify_backup"
             }
             backupReady -> {
-                category = Category.BACKUP_RESTORABLE
+                category = Category.METADATA_ONLY
                 refusal = "当前故障（$failure）不支持自动续跑下载。"
                 nextStep = "请先只读核验元数据备份，必要时停机并从宿主外部冷备恢复。"
                 actions += "verify_backup"
@@ -540,10 +580,44 @@ internal object ArchRecoveryProtocol {
             remainingWork = remainingWork,
             refusalReason = refusal,
             nextStep = nextStep,
-            allowedActions = actions,
+            allowedActions = when {
+                inspectRc == 0 -> actions
+                diagnostic -> listOf("verify_backup")
+                else -> emptyList()
+            },
             lastAction = lastAction,
             lastActionSucceeded = lastActionSucceeded,
             lastActionSummary = lastActionSummary,
+        )
+    }
+
+    // A QA operator stages a copy of the independently verified offline volume
+    // next to the disposable root. Guest metadata cannot attest a cold backup.
+    fun checkColdCopy(snapshot: Snapshot, root: Path): Snapshot {
+        val op = snapshot.operationId ?: return snapshot
+        if (!snapshot.stateValid || !snapshot.installEverStarted || snapshot.installCompleted ||
+            !hex32.matches(op)) return snapshot
+        val copy = root.resolveSibling("${root.fileName}.$op.cold")
+        val manifest = copy.resolveSibling("${copy.fileName}.sha256")
+        if (!Files.isRegularFile(copy, NOFOLLOW_LINKS) || !Files.isRegularFile(manifest, NOFOLLOW_LINKS) ||
+            Files.isSameFile(root, copy) || Files.size(copy) == 0L || Files.size(copy) != Files.size(root) ||
+            Files.size(manifest) !in 64L..66L) return snapshot
+        val expected = String(Files.readAllBytes(manifest), Charsets.US_ASCII).trim()
+        if (!hex64.matches(expected)) return snapshot
+        val digest = MessageDigest.getInstance("SHA-256")
+        Files.newInputStream(copy).use { input ->
+            val buffer = ByteArray(1024 * 1024)
+            while (true) {
+                val n = input.read(buffer)
+                if (n == -1) break
+                digest.update(buffer, 0, n)
+            }
+        }
+        if (digest.digest().joinToString("") { "%02x".format(it) } != expected) return snapshot
+        return snapshot.copy(
+            category = Category.BACKUP_RESTORABLE,
+            nextStep = "本事务的独立冷备副本与宿主清单一致。请正常停机，再由 QA 将外部冷备还原到新卷。",
+            allowedActions = snapshot.allowedActions.filter { it == "verify_backup" },
         )
     }
 }

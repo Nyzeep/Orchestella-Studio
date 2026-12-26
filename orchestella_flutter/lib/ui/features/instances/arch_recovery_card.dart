@@ -39,7 +39,8 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
   // submissions across re-entry, rotation, or background resume while a guest
   // command runs. Read-only `inspect` is guarded per-mount and on the Android
   // channel so an abandoned inspect can never wedge subsequent views.
-  static final Map<String, String> _globalInFlightActions = <String, String>{};
+  static final _globalInFlightActions =
+      <String, ({String action, Future<Map<Object?, Object?>?> result})>{};
 
   _ArchRecoverySnapshot? _snapshot;
   bool _channelUnavailable = false;
@@ -53,8 +54,10 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (_globalInFlightActions.containsKey(widget.instanceId)) {
+    final active = _globalInFlightActions[widget.instanceId];
+    if (active != null) {
       _hasResponded = true;
+      unawaited(_observeAction(widget.instanceId, _revision, active.result));
     } else {
       unawaited(_inspect(fromInit: true));
     }
@@ -70,9 +73,12 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       _error = null;
       _pendingAction = null;
       _channelUnavailable = false;
-      _hasResponded = _globalInFlightActions.containsKey(widget.instanceId);
-      if (!_hasResponded) {
+      final active = _globalInFlightActions[widget.instanceId];
+      _hasResponded = active != null;
+      if (active == null) {
         unawaited(_inspect());
+      } else {
+        unawaited(_observeAction(widget.instanceId, _revision, active.result));
       }
     }
   }
@@ -137,12 +143,14 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       if (!mounted || rev != _revision) return;
       setState(() {
         _hasResponded = true;
+        _snapshot = null;
         _error = e.message ?? '只读检查失败，未对系统执行任何改动。';
       });
     } catch (_) {
       if (!mounted || rev != _revision) return;
       setState(() {
         _hasResponded = true;
+        _snapshot = null;
         _error = '读取 Arch 恢复状态失败，未对系统执行任何改动。';
       });
     } finally {
@@ -156,6 +164,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     final id = widget.instanceId;
     final snap = _snapshot;
     if (snap == null ||
+        snap.operationId == null ||
         _pendingAction != null ||
         _confirming ||
         _globalInFlightActions.containsKey(id) ||
@@ -166,12 +175,12 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     final (title, message, confirmLabel) = switch (action) {
       'cleanup' => (
         '仅清理残片文件',
-        '将仅清理属于事务 ${snap.shortOpId} 的 ${snap.partialFiles} 个 .part 残片文件，保留已验证的完整缓存包，不执行系统升级。此操作可撤回（后续可继续下载或放弃）。',
+        '仅删除事务 ${snap.shortOpId} 的 ${snap.partialFiles} 个 .part 残片，保留完整包。确认后无法撤销删除，稍后仍可继续升级。',
         '确认清理',
       ),
       'resume' => (
         '按同一事务继续下载与升级',
-        '将复用事务 ${snap.shortOpId} 已验证的完整缓存包（计划内已缓存 ${snap.plannedCachedPackages}/${snap.plannedPackages}），清理残片并完成签名验证与升级。若发现仓库漂移或签名异常将自动中止并保留原系统。',
+        '事务 ${snap.shortOpId} 已缓存 ${snap.plannedCachedPackages}/${snap.plannedPackages} 包。将清理残片，重新验签并升级。请先确认已有完整冷备，安装中断后需从冷备恢复。',
         '确认继续',
       ),
       'verify_backup' => (
@@ -200,23 +209,35 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       return;
     }
 
-    _globalInFlightActions[id] = action;
+    final result = archRecoveryChannel.invokeMapMethod<Object?, Object?>(
+      action,
+      {
+        'instanceId': id,
+        'sessionGeneration': snap.sessionGeneration,
+        'expectedOperationId': snap.operationId,
+      },
+    );
+    _globalInFlightActions[id] = (action: action, result: result);
     setState(() {
       _pendingAction = action;
       _error = null;
     });
+    await _observeAction(id, rev, result);
+  }
+
+  // An instance detail route can be replaced while the native request runs.
+  // Every mount observes the original completion without posting a new action.
+  Future<void> _observeAction(
+    String id,
+    int rev,
+    Future<Map<Object?, Object?>?> result,
+  ) async {
     try {
-      final raw = await archRecoveryChannel.invokeMapMethod<Object?, Object?>(
-        action,
-        {
-          'instanceId': id,
-          'sessionGeneration': snap.sessionGeneration,
-          if (snap.operationId != null) 'expectedOperationId': snap.operationId,
-        },
-      );
+      final raw = await result;
       if (!mounted || rev != _revision || id != widget.instanceId) return;
       if (raw == null || raw['instanceId'] != id) {
         setState(() {
+          _snapshot = null;
           _error = '操作回执异常，请先执行只读检查确认最新状态，切勿重复提交。';
         });
         return;
@@ -227,15 +248,19 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     } on PlatformException catch (e) {
       if (!mounted || rev != _revision) return;
       setState(() {
+        _snapshot = null;
         _error = e.message ?? '恢复操作未确认，请先刷新只读检查。';
       });
     } catch (_) {
       if (!mounted || rev != _revision) return;
       setState(() {
+        _snapshot = null;
         _error = '恢复操作未确认，请先刷新只读检查。';
       });
     } finally {
-      _globalInFlightActions.remove(id);
+      if (identical(_globalInFlightActions[id]?.result, result)) {
+        _globalInFlightActions.remove(id);
+      }
       if (mounted && rev == _revision) {
         setState(() => _pendingAction = null);
       }
@@ -245,9 +270,8 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
   @override
   Widget build(BuildContext context) {
     final activeAction =
-        _pendingAction ?? _globalInFlightActions[widget.instanceId];
-    if (_channelUnavailable ||
-        (!_hasResponded && _snapshot == null && activeAction == null)) {
+        _pendingAction ?? _globalInFlightActions[widget.instanceId]?.action;
+    if (_channelUnavailable || !_hasResponded) {
       return const SizedBox.shrink();
     }
 
@@ -260,7 +284,9 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
     final statusColor = switch (snap?.category) {
       'DOWNLOAD_RESUMABLE' => theme.signal,
       'COMPLETED' => theme.statusRunning,
-      'BACKUP_RESTORABLE' || 'INSTALL_STATE_UNKNOWN' => theme.statusError,
+      'BACKUP_RESTORABLE' ||
+      'METADATA_ONLY' ||
+      'INSTALL_STATE_UNKNOWN' => theme.statusError,
       _ => theme.textDim,
     };
 
@@ -270,13 +296,14 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            runSpacing: 4,
             children: [
-              const Expanded(
-                child: OpticalSectionHeading(
-                  icon: Icons.healing_outlined,
-                  title: 'Arch 升级恢复（隔离 QA）',
-                ),
+              const OpticalSectionHeading(
+                icon: Icons.healing_outlined,
+                title: 'Arch 升级恢复',
               ),
               Container(
                 key: const ValueKey('arch_recovery_qa_badge'),
@@ -297,7 +324,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
           ),
           const SizedBox(height: 8),
           Text(
-            '直连来宾真实恢复状态机（不改动标准发布版能力）。所有操作前先执行只读检查。',
+            '先读取实例中的升级记录。继续升级前，请确认已在实例外保存完整冷备。',
             style: Theme.of(context).textTheme.bodySmall?.copyWith(color: dimInk),
           ),
           const SizedBox(height: 10),
@@ -429,7 +456,7 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
                     onPressed: busy
                         ? null
                         : () => _confirmAndRun('verify_backup'),
-                    child: const Text('校验备份'),
+                    child: const Text('校验配置与元数据'),
                   ),
                 ),
             ],
@@ -536,8 +563,9 @@ class _ArchRecoverySnapshot {
   String get categoryTitle => switch (category) {
     'DOWNLOAD_RESUMABLE' => '下载可继续（同事务安全续跑）',
     'INSTALL_STATE_UNKNOWN' => '安装状态不明（已阻止自动重试）',
-    'BACKUP_RESTORABLE' => '备份可恢复（需按冷备流程还原）',
-    'COMPLETED' => '升级已完成（幂等终态）',
+    'BACKUP_RESTORABLE' => '整盘冷备已核验，可停机恢复',
+    'METADATA_ONLY' => '仅有配置与元数据记录，整盘冷备未核实',
+    'COMPLETED' => stage == 'FINALIZED' ? '升级已完成' : '配置已恢复',
     'UNINITIALIZED' => '暂无进行中的升级事务',
     _ => '当前不支持受控恢复',
   };

@@ -100,7 +100,8 @@ class ArchRecoveryProtocolTest {
         )
         val wire = ByteArrayOutputStream()
         val fullReply = ready + inspectBlock(preLines) + actionBlock(
-            listOf("CLEANED_PART_FILES=4", "PRESERVED_CACHE_PACKAGES=11"),
+            listOf("CLEANED_PART_FILES=4", "PRESERVED_CACHE_PACKAGES=11", "OPERATION_ID=$opId",
+                "RECOVERY_RESULT=CLEANUP_ONLY_OK", "REMAINING_PART_FILES=0"),
             rc = 0,
         ) + inspectBlock(postLines)
         val snap = ArchRecoveryProtocol.exchange(
@@ -118,7 +119,7 @@ class ArchRecoveryProtocolTest {
     }
 
     @Test fun classifiesInstallStartedDbLockCompletedAndUnsupported() {
-        // 1. Install started with backup -> BACKUP_RESTORABLE, NEVER allows resume/cleanup
+        // The guest only has metadata. A host-side, independent copy must match as well.
         val installWithBackup = ArchRecoveryProtocol.classifySnapshot(
             instId, gen, 0,
             mapOf(
@@ -139,7 +140,23 @@ class ArchRecoveryProtocolTest {
             ),
             null, null, null,
         )
-        assertEquals(ArchRecoveryProtocol.Category.BACKUP_RESTORABLE, installWithBackup.category)
+        assertEquals(ArchRecoveryProtocol.Category.METADATA_ONLY, installWithBackup.category)
+        val dir = java.nio.file.Files.createTempDirectory("arch-cold").toFile()
+        try {
+            val root = dir.resolve("test.raw").apply { writeText("bad") }.toPath()
+            val cold = dir.resolve("test.raw.$opId.cold")
+            val hash = dir.resolve("${cold.name}.sha256")
+            fun checked() = ArchRecoveryProtocol.checkColdCopy(installWithBackup, root)
+            assertEquals(installWithBackup, checked())
+            cold.writeText("abc")
+            hash.writeText("0".repeat(64))
+            assertEquals(installWithBackup, checked())
+            hash.writeText("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            assertEquals(ArchRecoveryProtocol.Category.BACKUP_RESTORABLE, checked().category)
+            assertEquals(listOf("verify_backup"), checked().allowedActions)
+        } finally {
+            dir.deleteRecursively()
+        }
         assertEquals(listOf("verify_backup"), installWithBackup.allowedActions)
         assertNotNull(installWithBackup.refusalReason)
 
@@ -188,7 +205,7 @@ class ArchRecoveryProtocolTest {
             null, null, null,
         )
         assertEquals(ArchRecoveryProtocol.Category.COMPLETED, done.category)
-        assertEquals(listOf("verify_backup"), done.allowedActions)
+        assertTrue(done.allowedActions.isEmpty())
 
         // 4. Script missing -> UNSUPPORTED
         val missing = ArchRecoveryProtocol.classifySnapshot(
@@ -228,6 +245,8 @@ class ArchRecoveryProtocolTest {
         val okWire = ByteArrayOutputStream()
         val fullReply = ready + inspectBlock(preLines) + actionBlock(
             listOf(
+                "OPERATION_ID=$opId",
+                "UPGRADE_FINAL_STAGE=FINALIZED",
                 "DOWNLOAD_REUSED_CACHED_PACKAGES=15",
                 "DOWNLOAD_ADDED_PACKAGES=85",
                 "VERIFIED_PACKAGES=100",
@@ -238,14 +257,62 @@ class ArchRecoveryProtocolTest {
             fullReply.byteInputStream(), okWire, instId, gen, "resume", opId,
         ) { true }
         assertTrue(okWire.toString().contains("recover execute"))
+        assertTrue(okWire.toString().contains("W0207_EXPECTED_OP_ID='$opId'"))
         assertEquals(true, okSnap.lastActionSucceeded)
         assertEquals(ArchRecoveryProtocol.Category.COMPLETED, okSnap.category)
         assertTrue(okSnap.lastActionSummary!!.contains("复用完整包 15 个"))
         assertTrue(okSnap.lastActionSummary!!.contains("新下载 85 个"))
+        for (bad in listOf(
+            fullReply.replaceFirst("OE_ARCH_REC:END 0", "OE_ARCH_REC:END 1"),
+            fullReply.dropLast(3) + "1\r\n",
+            fullReply.replace("UPGRADE_STATE_STAGE=FINALIZED", "UPGRADE_STATE_STAGE=DOWNLOAD"),
+            fullReply.replace("UPGRADE_FINAL_STAGE=FINALIZED", "UPGRADE_FINAL_STAGE=FAILED"),
+            fullReply.replace("DB_LOCK_PRESENT=0", "DB_LOCK_PRESENT=1"),
+            fullReply.substringBeforeLast("OPERATION_ID=") + "OPERATION_ID=" + "3".repeat(32) +
+                fullReply.substringAfterLast("OPERATION_ID=$opId"),
+        )) {
+            val captured = ByteArrayOutputStream()
+            val snap = ArchRecoveryProtocol.exchange(
+                bad.byteInputStream(), captured, instId, gen, "resume", opId,
+            ) { true }
+            assertEquals(false, snap.lastActionSucceeded)
+            assertTrue(snap.allowedActions.isEmpty())
+            if (bad.startsWith(ready + inspectBlock(preLines, 1))) {
+                assertFalse(captured.toString().contains("recover execute"))
+            }
+        }
+    }
+
+    @Test fun metadataNeedsExplicitProofAndLockOverridesFinalized() {
+        val pre = listOf("STATE_VALID=1", "OPERATION_ID=$opId", "UPGRADE_STATE_STAGE=FAILED",
+            "UPGRADE_PHASE_CLASS=transaction", "INSTALL_EVER_STARTED=1", "INSTALL_STARTED=1",
+            "INSTALL_COMPLETED=0", "FAILURE_REASON=INTERRUPTED_TRANSACTION", "RETRY_SAFE=0",
+            "RECOVERY_ACTION=RESTORE_BACKUP",
+            "BACKUP_READY=1", "BACKUP_KIND=config_and_metadata", "DB_LOCK_PRESENT=0",
+            "META_RUN_TOKEN=$token", "META_MODE=https", "META_CACHE_DIGEST=none")
+        for (verified in listOf(false, true)) {
+            val fields = mutableListOf("READ_ONLY=1")
+            if (verified) fields += "METADATA_BACKUP_VERIFIED=1"
+            val wire = ready + inspectBlock(pre, 1) + actionBlock(fields) + inspectBlock(pre, 1)
+            val result = ArchRecoveryProtocol.exchange(wire.byteInputStream(), ByteArrayOutputStream(),
+                instId, gen, "verify_backup", opId) { true }
+            assertEquals(verified, result.lastActionSucceeded)
+        }
+        val locked = pre.map { it.replace("FAILED", "FINALIZED").replace("DB_LOCK_PRESENT=0", "DB_LOCK_PRESENT=1")
+            .replace("INSTALL_COMPLETED=0", "INSTALL_COMPLETED=1") }
+        val result = ArchRecoveryProtocol.exchange((ready + inspectBlock(locked)).byteInputStream(),
+            ByteArrayOutputStream(), instId, gen, "inspect", null) { true }
+        assertEquals(ArchRecoveryProtocol.Category.INSTALL_STATE_UNKNOWN, result.category)
+        assertTrue(result.allowedActions.isEmpty())
     }
 
     @Test fun invalidActionOrOpIdIsRejectedBeforeWritingToPty() {
         val wire = ByteArrayOutputStream()
+        for (action in listOf("resume", "cleanup", "verify_backup")) {
+            assertThrows(IllegalArgumentException::class.java) {
+                ArchRecoveryProtocol.exchange("".byteInputStream(), wire, instId, gen, action, null) { true }
+            }
+        }
         assertThrows(IllegalArgumentException::class.java) {
             ArchRecoveryProtocol.exchange("".byteInputStream(), wire, instId, gen, "rm_lock", null) { true }
         }
