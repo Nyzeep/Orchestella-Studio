@@ -494,6 +494,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           isShortLandscape ||
           (rail ? textScale > 1.6 : availableWidth - 32 < 5 * 34 * textScale);
       final isWide = availableWidth - railInset >= 600 * textScale;
+      // A stationary dock has no moving lens. Keep controls and accessibility
+      // focus inside the visible scroll viewport, above its tinted backdrop.
+      final stationaryInset = !rail && (still || compactDock)
+          ? safePadding.bottom + (isShortLandscape ? 62.0 : 84.0)
+          : 0.0;
       final dockHeightReserve =
           safePadding.bottom +
           (rail
@@ -534,32 +539,35 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           dockHeightReserve: dockHeightReserve,
           compact: isShortLandscape,
         ),
-        _ => CustomScrollView(
-          key: const ValueKey('workstation_scroll_view'),
-          controller: _scrollController,
-          slivers: [
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(
-                16,
-                isShortLandscape ? 0 : 8,
-                16,
-                dockHeightReserve + 16,
-              ),
-              sliver: SliverToBoxAdapter(
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 960),
-                    child: _buildDashboard(
-                      context,
-                      vm,
-                      isWide: isWide,
-                      compact: isShortLandscape,
+        _ => Padding(
+          padding: EdgeInsets.only(bottom: stationaryInset),
+          child: CustomScrollView(
+            key: const ValueKey('workstation_scroll_view'),
+            controller: _scrollController,
+            slivers: [
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  16,
+                  isShortLandscape ? 0 : 8,
+                  16,
+                  dockHeightReserve - stationaryInset + 16,
+                ),
+                sliver: SliverToBoxAdapter(
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 960),
+                      child: _buildDashboard(
+                        context,
+                        vm,
+                        isWide: isWide,
+                        compact: isShortLandscape,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       };
 
@@ -596,6 +604,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                             isWide,
                             isShortLandscape,
                             dockHeightReserve,
+                            stationaryInset,
                             vm.showConnections,
                             vm.dashboardLayout,
                           ),
