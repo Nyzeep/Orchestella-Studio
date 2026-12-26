@@ -55,6 +55,9 @@ class _CreateInstanceWizardScreenState
     if (entry.supportsUml && entry.id == 'alpine') {
       return 'Alpine 使用 UML 快速档，适合命令行服务。确认安装后才会创建实例。';
     }
+    if (entry.supportsUml && !entry.supportsQemu) {
+      return '${entry.localAssetSummary}\n${entry.rootfsFileName} · SHA-256 前缀 ${entry.sha256Prefix}';
+    }
     return '下一步将核对设备和镜像。确认安装后才会创建实例。';
   }
 

@@ -26,6 +26,22 @@ public final class StandaloneUmlPreflightProbeTest {
     public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void fullProfileVersionsNeedAssemblyToolsAndSystemdBootstrapBeforeCreation() {
+        for (var entry : UmlDistroCapabilityCatalog.VersionedInstall.values()) {
+            assertTrue(StandaloneUmlPreflightProbe.creationBlocker(entry, name -> false).contains("装配"));
+            assertEquals(entry == UmlDistroCapabilityCatalog.VersionedInstall.VOID_MUSL,
+                    StandaloneUmlPreflightProbe.creationBlocker(entry, "initramfs.cpio.gz"::equals) == null);
+            assertEquals(null, StandaloneUmlPreflightProbe.creationBlocker(entry, name -> true));
+            assertFalse(entry.availableInBuild(false, false, true));
+            assertFalse(entry.availableInBuild(true, true, false));
+            assertEquals(entry != UmlDistroCapabilityCatalog.VersionedInstall.VOID_MUSL,
+                    entry.availableInBuild(true, false, false));
+            assertEquals(entry.seed().version(),
+                    UmlInstanceLauncher.resolveDistroVersionOrNull(entry.seed().rootfsFileName()));
+        }
+    }
+
+    @Test
     public void voidRequiresAnIsolatedChannelAndThePinnedRunitAgent() throws Exception {
         String app = "io.github.nyzeep.orchestella.qa.w0211";
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, app, "void", "20250202-musl"));
@@ -37,6 +53,12 @@ public final class StandaloneUmlPreflightProbeTest {
         Files.write(Files.createDirectory(root.resolve("distro-inputs")).resolve("void-runit-agent"),
                 new byte[663560]);
         assertFalse(StandaloneUmlPreflightProbe.hasVoidAgent(root));
+        var seed = UmlDistroCapabilityCatalog.VersionedInstall.VOID_MUSL.verdict();
+        Files.write(Files.createDirectory(root.resolve("uml-rootfs")).resolve(seed.expectedFileName()), new byte[1]);
+        assertEquals(UmlKernelAssets.StagedSeedStatus.NOT_STAGED,
+                UmlKernelAssets.probeStagedDistroSeed(root, seed).status());
+        var imported = Files.write(root.resolve("distro-inputs").resolve(seed.expectedFileName()), new byte[2]);
+        assertEquals(imported, UmlKernelAssets.probeStagedDistroSeed(root, seed).file());
         assertEquals("", FirstBootProvisionPipeline.generateScriptForDistro("void"));
         assertEquals("void", UmlInstanceLauncher.resolveDistroIdOrNull("void-aarch64-musl-ROOTFS-20250202.tar.xz"));
     }
@@ -448,7 +470,23 @@ public final class StandaloneUmlPreflightProbeTest {
                 public4kArch.status());
         assertTrue(public4kArch.detail().contains("QA"));
 
-        // 4. Ubuntu 26.04.1 QA selector stays isolated to w0211/w03/w04 QA builds only.
+        for (String selector : java.util.List.of("ubuntu-26.04", "fedora-45")) {
+            var full = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64;
+            for (int page : new int[] {-1, 0, 4096, 8192, 16384}) {
+                var check = StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                        full, selector, page, libDir, pins, pins, true, true, false);
+                assertEquals(page == 4096, check.status() ==
+                        ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY);
+            }
+            assertEquals(ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
+                    StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                            full, selector, 4096, libDir, pins, pins, false, true, false).status());
+            assertEquals(ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY,
+                    StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
+                            full, selector, 4096, libDir, pins, pins, false, false, false).status());
+        }
+
+        // The QA override remains specific to the designated validation packages.
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(
                 true, "io.github.nyzeep.orchestella.qa.w0211", "ubuntu-26.04"));
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(

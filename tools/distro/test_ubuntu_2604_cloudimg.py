@@ -180,8 +180,9 @@ class Ubuntu2604CloudimgTest(unittest.TestCase):
         self.assertEqual("resolute", lock26["codename"])
         self.assertEqual("aarch64", lock26["architecture"])
         self.assertEqual("full-smp-arm64", lock26["kernel_profile"])
-        self.assertEqual("QA_CANDIDATE", lock26["public_admission"])
-        self.assertEqual("qa-pinned-https-or-local", lock26["delivery_mode"])
+        self.assertEqual("FULL_PROFILE_4K_OPT_IN", lock26["public_admission"])
+        self.assertEqual("pinned-https-or-local", lock26["delivery_mode"])
+        self.assertEqual(4096, lock26["required_host_page_size_bytes"])
         self.assertEqual("https://archive.ubuntu.com/ubuntu/", lock26["apt_policy"]["primary_uri"])
         self.assertEqual("https://security.ubuntu.com/ubuntu/", lock26["apt_policy"]["security_uri"])
         self.assertIsNone(lock26["redistributable_release_asset"])
@@ -208,6 +209,19 @@ class Ubuntu2604CloudimgTest(unittest.TestCase):
         self.assertNotIn("noble", apt["suites"])
 
         verifier.check_coexistence(lock24, lock26)
+
+    def test_opt_in_rejects_other_profiles_unknown_page_sizes_and_changed_publishers(self) -> None:
+        old = json.loads(LOCK_2404.read_text(encoding="utf-8"))
+        current = json.loads(LOCK_2604.read_text(encoding="utf-8"))
+        for key, value in (("kernel_profile", "fast-up-arm64"), ("required_host_page_size_bytes", None),
+                           ("required_host_page_size_bytes", 16384), ("public_admission", "DEFAULT")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                verifier.check_coexistence(old, {**current, key: value})
+        for key, value in (("trust_fingerprint", ""), ("url", "https://example.invalid/root.tar.xz"),
+                           ("local_sha256sums_lists_exact_digest", False)):
+            seed = {**current["upstream_cloudimg"], key: value}
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verifier.check_coexistence(old, {**current, "upstream_cloudimg": seed})
 
     def test_inspect_accepts_valid_resolute_tar_xz_and_rejects_bad_identity_or_apt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

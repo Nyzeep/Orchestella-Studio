@@ -28,7 +28,7 @@ internal class InstallWizardChannel(
     private val activity: Activity,
     messenger: BinaryMessenger,
     private val session: NativeInstallActivity.Session,
-    private val pickArchive: () -> Unit,
+    private val pickArchive: (String) -> Unit,
     private val leave: (Boolean) -> Unit,
 ) {
     private val controller = session.controller
@@ -166,6 +166,7 @@ internal class InstallWizardChannel(
         val startup = state.startup
         when (call.method) {
             "exit" -> leave(false)
+            "voidAgent" -> if (step == 0 && state.voidAgentRequired) pickArchive("voidAgent")
             "back" -> if (state.canGoBack) controller.goBack()
             "return" -> if (value is Int && value in 0 until step) controller.goBackTo(WizardDecisionFlow.steps[value])
             "next" -> if (step < WizardDecisionFlow.steps.lastIndex) controller.goNext()
@@ -213,7 +214,7 @@ internal class InstallWizardChannel(
                 when {
                     hw.badge is HardwareBadge.Error -> controller.jumpToHardwareStep()
                     !state.canProceed -> Unit
-                    call.method == "archive" -> pickArchive()
+                    call.method == "archive" -> pickArchive("archive")
                     else -> controller.startCreation()
                 }
             }

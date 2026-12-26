@@ -109,7 +109,7 @@ public final class UmlBootPlanResolverTest {
         assertEquals(UmlBootPlan.BootMode.ASSEMBLED_REBOOT, verifiedDebian.bootMode());
         assertEquals("full-smp-arm64", verifiedDebian.runtimeProfile().profileDescriptor().profileId());
 
-        for (String candidate : java.util.List.of("arch", "fedora", "almalinux", "rocky", "opensuse")) {
+        for (String candidate : java.util.List.of("arch", "almalinux", "rocky", "opensuse")) {
             UmlBootPlan plan = UmlBootPlanResolver.resolve(
                     new UmlBootPlanResolver.RequestInputs(candidate, "full-smp-arm64", VOL_A),
                     UmlBootPlanResolver.PersistedMetadata.absent(),
@@ -377,15 +377,15 @@ public final class UmlBootPlanResolverTest {
         assertEquals(UmlBootPlan.Status.REFUSED, mismatch.status());
         assertEquals(UmlBootPlan.RefusalCode.CONFIG_MISMATCH, mismatch.refusalCode());
 
-        // Isolated QA boundary: 26.04.1 stays refused outside isolated QA channel.
+        // The exact 26.04.1 volume also reboots outside QA, without a staged input.
         UmlBootPlan outsideQa = UmlBootPlanResolver.resolve(
                 new UmlBootPlanResolver.RequestInputs("ubuntu", "26.04.1", "full-smp-arm64", VOL_A),
                 persisted2604,
                 ext4Ready,
                 false,
                 true);
-        assertEquals(UmlBootPlan.Status.REFUSED, outsideQa.status());
-        assertEquals(UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED, outsideQa.refusalCode());
+        assertTrue(outsideQa.isAllowed());
+        assertFalse(outsideQa.requireRootfsSeed());
     }
 
     private static UmlBootPlanResolver.PersistedMetadata persistedDebianFull(

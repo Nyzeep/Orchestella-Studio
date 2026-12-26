@@ -2059,11 +2059,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             "完整档内核仅允许在隔离 QA 通道运行，已保留实例元数据与原盘。"));
         }
         if (preflightEvaluator != null) {
-            String preflightDistroSelector =
-                    io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604(
-                                    runtimeProfile.distroId(), runtimeProfile.version())
-                            ? io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS
-                            : runtimeProfile.distroId();
+            var versioned = UmlDistroCapabilityCatalog.VersionedInstall.resolve(
+                    runtimeProfile.distroId(), runtimeProfile.version());
+            String preflightDistroSelector = versioned == null ? runtimeProfile.distroId() : versioned.selector();
             ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight profileCheck =
                     preflightEvaluator.evaluate(
                             kernelProfile, preflightDistroSelector, requireRootfsSeed);
@@ -2450,6 +2448,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             return null;
         }
         String trimmed = rootfsFileName.trim();
+        if (UmlDistroCapabilityCatalog.VersionedInstall.FEDORA_45.seed().rootfsFileName().equals(trimmed)) {
+            return UmlDistroCapabilityCatalog.VersionedInstall.FEDORA_45.seed().version();
+        }
         var musl = io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.musl();
         if (musl.rootfsFileName().equals(trimmed)) return musl.version();
         if (io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME

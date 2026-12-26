@@ -6,7 +6,7 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 
 /**
- * Pinned official catalog entries for Ubuntu 24.04 LTS (Noble Numbat) and the isolated QA
+ * Pinned official catalog entries for Ubuntu 24.04 LTS (Noble Numbat) and the opt-in UML
  * Ubuntu 26.04.1 LTS (Resolute Raccoon) cloudimg rootfs.
  *
  * <p>Legacy {@link #ubuntu()} and {@link #ubuntuUmlFull()} stay pinned to 24.04 ({@code noble}).
@@ -96,7 +96,7 @@ public final class OfficialUbuntuCatalog {
 
     /**
      * Pinned upstream Canonical Ubuntu 26.04.1 LTS (Resolute Raccoon) ARM64 cloudimg rootfs
-     * tarball for isolated full-profile UML QA validation only.
+     * tarball for full-profile UML only.
      */
     public static DistroManifest ubuntu2604CloudImg() {
         return new DistroManifest(

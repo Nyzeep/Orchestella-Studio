@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.runtime.engineuml;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -402,7 +403,16 @@ public final class UmlDistroCapabilityCatalogTest {
     }
 
     @Test
-    public void fedoraAdmitsOnlyTheIsolatedFourKilobyteFullProfileRunWithDnf5() {
+    public void fedoraAdmitsOnlyThePinnedFourKilobyteConversionWithDnf5() {
+        var profile45 = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64;
+        for (String id : List.of("fedora", "fedora-45")) {
+            for (String version : List.of("43", "44", "46", "latest", "")) {
+                assertFalse(UmlDistroCapabilityCatalog.evaluate(id, version, profile45).canRunInQa(true));
+                assertNull(UmlDistroCapabilityCatalog.versionedSeed(id, version));
+            }
+        }
+        assertEquals("45", UmlDistroCapabilityCatalog.versionedSeed("fedora-45", null).version());
+        assertNull(UmlDistroCapabilityCatalog.versionedSeed("fedora", null));
         UmlDistroCapabilityCatalog.DistroGateVerdict fast =
                 UmlDistroCapabilityCatalog.evaluate(
                         "fedora", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
@@ -421,7 +431,7 @@ public final class UmlDistroCapabilityCatalogTest {
         UmlDistroCapabilityCatalog.DistroGateVerdict full =
                 UmlDistroCapabilityCatalog.evaluate(
                         "fedora", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
-        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, full.status());
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE, full.status());
         assertEquals("45", full.version());
         assertEquals("Fedora-45-1.4-aarch64-uml-rootfs.tar.gz", full.expectedFileName());
         assertEquals(
@@ -429,14 +439,13 @@ public final class UmlDistroCapabilityCatalogTest {
                 full.expectedSha256());
         assertEquals(156_969_489L, full.expectedSizeBytes());
         assertEquals(null, full.signedSnapshot());
-        assertFalse(full.isCreatable());
-        assertFalse(full.canRunInQa(false));
+        assertTrue(full.isCreatable());
+        assertTrue(full.canRunInQa(false));
         assertTrue(full.canRunInQa(true));
         assertTrue(full.allowsHostPageSize(4096));
         assertFalse(full.allowsHostPageSize(16384));
         assertEquals(
                 List.of(
-                        UmlDistroCapabilityCatalog.KernelRequirementGap.UNVERIFIED_ON_PROFILE,
                         UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX),
                 full.missingRequirements());
         assertTrue(full.summary().contains("dnf5"));
@@ -453,7 +462,7 @@ public final class UmlDistroCapabilityCatalogTest {
         assertEquals(
                 UmlInstanceRootfsProvisioner.DEFAULT_FEDORA_PROVISION_TIMEOUT_MS,
                 profile.provisionTimeoutMs());
-        assertTrue(profile.requiresIsolatedQaChannel());
+        assertFalse(profile.requiresIsolatedQaChannel());
 
         UmlDistroCapabilityCatalog.PackageManagerSpec pm = profile.packageManagerSpec();
         assertEquals("fedora-dnf5", pm.id());
@@ -572,7 +581,7 @@ public final class UmlDistroCapabilityCatalogTest {
     }
 
     @Test
-    public void ubuntu2604IsIsolatedQaCandidateWithResoluteIdentityAndNeverPublicCreatable() {
+    public void ubuntu2604IsExplicitFullProfileOptInWithResoluteIdentity() {
         UmlDistroCapabilityCatalog.DistroGateVerdict fast =
                 UmlDistroCapabilityCatalog.evaluate(
                         "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64);
@@ -590,7 +599,7 @@ public final class UmlDistroCapabilityCatalogTest {
         UmlDistroCapabilityCatalog.DistroGateVerdict full =
                 UmlDistroCapabilityCatalog.evaluate(
                         "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
-        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, full.status());
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE, full.status());
         assertEquals("ubuntu", full.distroId());
         assertEquals("26.04.1", full.version());
         assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", full.expectedFileName());
@@ -598,21 +607,14 @@ public final class UmlDistroCapabilityCatalogTest {
                 "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",
                 full.expectedSha256());
         assertEquals(241_502_076L, full.expectedSizeBytes());
-        assertFalse(full.isCreatable());
-        assertFalse(full.canRunInQa(false));
+        assertTrue(full.isCreatable());
+        assertTrue(full.canRunInQa(false));
         assertTrue(full.canRunInQa(true));
         assertTrue(full.allowsHostPageSize(4096));
         assertFalse(full.allowsHostPageSize(16384));
-        assertThrows(
-                UmlDistroCapabilityCatalog.DistroNotCreatableException.class,
-                () -> UmlDistroCapabilityCatalog.requireCreatable(
-                        "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
-        assertThrows(
-                UmlDistroCapabilityCatalog.DistroNotCreatableException.class,
-                () -> UmlDistroCapabilityCatalog.requireProvisionable(
-                        "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, false));
+        assertFalse(full.allowsHostPageSize(-1));
 
-        // Alias and short version resolve to the same isolated QA verdict.
+        // Alias and short version resolve to the same exact digest.
         assertEquals(full, UmlDistroCapabilityCatalog.evaluate(
                 "ubuntu", "26.04", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64));
         assertEquals(full, UmlDistroCapabilityCatalog.evaluate(
@@ -653,7 +655,7 @@ public final class UmlDistroCapabilityCatalogTest {
         assertEquals(
                 UmlInstanceRootfsProvisioner.DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS,
                 runtime.provisionTimeoutMs());
-        assertTrue(runtime.requiresIsolatedQaChannel());
+        assertFalse(runtime.requiresIsolatedQaChannel());
 
         UmlDistroCapabilityCatalog.PackageManagerSpec pm =
                 UmlDistroCapabilityCatalog.packageManagerSpecFor("ubuntu", "26.04.1");
@@ -672,7 +674,7 @@ public final class UmlDistroCapabilityCatalogTest {
         List<UmlDistroCapabilityCatalog.DistroGateVerdict> qaVersions =
                 UmlDistroCapabilityCatalog.listQaVersionCandidatesForProfile(
                         UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
-        assertTrue(qaVersions.contains(full));
+        assertFalse(qaVersions.contains(full));
         assertTrue(UmlDistroCapabilityCatalog.listQaVersionCandidatesForProfile(
                 UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64).isEmpty());
     }
@@ -711,9 +713,9 @@ public final class UmlDistroCapabilityCatalogTest {
         assertTrue(expectedIds.add("alpine"));
         assertEquals(8, expectedIds.size());
 
-        Set<String> expectedFullCreatable = Set.of("alpine", "debian", "ubuntu");
+        Set<String> expectedFullCreatable = Set.of("alpine", "debian", "ubuntu", "fedora");
         Set<String> expectedFullQaCandidates =
-                Set.of("arch", "almalinux", "rocky", "fedora", "opensuse");
+                Set.of("arch", "almalinux", "rocky", "opensuse");
 
         for (UmlDistroCapabilityCatalog.KernelProfile profile :
                 UmlDistroCapabilityCatalog.KernelProfile.values()) {

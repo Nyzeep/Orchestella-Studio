@@ -3,7 +3,6 @@ package io.github.nyzeep.orchestella
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
-import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFactProvider
@@ -279,6 +278,10 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
         val defaultUser: String,
     )
 
+    private fun requiresUml(instance: InstanceLifecycle.Instance): Boolean =
+        instance.distro().id() == "void" ||
+            UmlDistroCapabilityCatalog.versionedSeed(instance.distro().id(), instance.distro().version()) != null
+
     fun launch(instance: InstanceLifecycle.Instance): LaunchOutcome {
         // A live session means the VM is already running: launching again would fork a
         // second QEMU that fails to bind the instance's sockets AND unregister the live
@@ -301,8 +304,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
                 FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION,
             ).apply {
-                if (instance.distro().id() == "void" ||
-                    OfficialUbuntuCatalog.isUbuntu2604(instance.distro().id(), instance.distro().version())) {
+                if (requiresUml(instance)) {
                     clear()
                 }
                 if (explicitUmlLaunchAllowed.asBoolean && standaloneUmlLaunch != null) {
@@ -370,9 +372,9 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 }
                 resolvedUmlRuntimeProfile = runtimeProfile
             }
-            val isolated = UmlDistroCapabilityCatalog.isolatedSeed(instance.distro().id(), instance.distro().version())
-            if (isolated != null) {
-                DistroResourceRequirements.requireBootRam(isolated.sizeBytes(), instance.hardwareConfig().ramMegabytes())
+            val seed = UmlDistroCapabilityCatalog.versionedSeed(instance.distro().id(), instance.distro().version())
+            if (seed != null) {
+                DistroResourceRequirements.requireBootRam(seed.sizeBytes(), instance.hardwareConfig().ramMegabytes())
             } else if (preflight.resolvedStrategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 && DistroCatalogRegistry.getInstance().get(instance.distro().id()) == null
             ) {
@@ -761,9 +763,8 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                     val volumeFormatCompatible = UmlDiskWriteProbe.isVolumeFormatCompatibleForQemuFallback(
                         instance.rootVolume(),
                         instance.executionIdentity().volumeFormat(),
-                        instance.distro().id() != "void" && !OfficialUbuntuCatalog.isUbuntu2604(
-                            instance.distro().id(), instance.distro().version(),
-                        ) && qemuFallbackDistroSupport.supportsDistro(instance.distro().id()),
+                        !requiresUml(instance) &&
+                            qemuFallbackDistroSupport.supportsDistro(instance.distro().id()),
                     )
                     val failureDetail = umlFailure.message?.takeIf { it.isNotBlank() }
                         ?: umlFailure.javaClass.simpleName

@@ -2053,9 +2053,9 @@ public final class UmlInstanceRootfsProvisionerTest {
                 path -> 16L * 1024L * 1024L * 1024L,
                 FIXED_CLOCK);
 
-        // Unauthorized (public) channel MUST be refused for QA_CANDIDATE Ubuntu 26.04.1.
+        // A caller's self-consistent synthetic hash is not the signed release pin.
         assertReason(
-                UmlInstanceRootfsProvisioner.REASON_DISTRO_REFUSED,
+                UmlInstanceRootfsProvisioner.REASON_SEED_UNVERIFIED,
                 () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
                         "inst-ubu26-pub",
                         "gen-ubu26-pub",
@@ -2127,6 +2127,20 @@ public final class UmlInstanceRootfsProvisionerTest {
         assertTrue(pinned.contains("multipathd /sys/class/misc/device-mapper"));
         assertTrue(pinned.contains("setvtrgb /sys/class/tty/tty0/active"));
         assertTrue(pinned.contains("fail_prov unsafe_fstab"));
+        for (var entry : List.of(UmlDistroCapabilityCatalog.VersionedInstall.RESOLUTE,
+                UmlDistroCapabilityCatalog.VersionedInstall.FEDORA_45)) {
+            var seed = entry.seed();
+            var target = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                    seed.id(), seed.version(), UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+            String commands = UmlInstanceRootfsProvisioner.buildProvisionGuestScript(
+                    "new-user", target, seed.sha256(), "volume", workDir, seed.rootfsFileName(),
+                    new UmlInstanceRootfsProvisioner.GuestProvisionSpec(null, "daemon", "fixture", true, null, null));
+            int conflict = commands.indexOf("fail_prov account_conflict");
+            assertTrue(conflict > 0 && conflict < commands.indexOf("fail_prov sudo_write"));
+            assertTrue(conflict < commands.indexOf("fail_prov chpasswd"));
+            assertTrue(commands.contains("00-00-orchestella-user.sh"));
+            assertTrue(commands.contains("fail_prov login_tools"));
+        }
         assertTrue(script.contains("rm -rf /mnt/target/var/lib/apt/lists/*"));
         assertTrue(script.contains("cp /guest-assets/etc/apt/ubuntu.sources /mnt/target/etc/apt/sources.list.d/ubuntu.sources"));
         assertTrue(script.contains("verify_init"));

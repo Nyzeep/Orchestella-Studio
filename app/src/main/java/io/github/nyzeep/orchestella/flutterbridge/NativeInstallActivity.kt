@@ -25,9 +25,13 @@ class NativeInstallActivity : FlutterFragmentActivity() {
     private var engine: FlutterEngine? = null
     private var bridge: InstallWizardChannel? = null
     private val archive = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (::session.isInitialized && session.picker == "archive") {
+        if (::session.isInitialized) {
+            val kind = session.picker
             session.picker = null
-            session.controller.onLocalRootfsPicked(uri)
+            when (kind) {
+                "archive" -> session.controller.onLocalRootfsPicked(uri)
+                "voidAgent" -> session.controller.onVoidAgentPicked(uri)
+            }
             bridge?.refresh()
         }
     }
@@ -70,8 +74,8 @@ class NativeInstallActivity : FlutterFragmentActivity() {
     private fun attachBridge() {
         val messenger = engine?.dartExecutor?.binaryMessenger ?: return
         if (!::session.isInitialized || bridge != null || isFinishing) return
-        bridge = InstallWizardChannel(this, messenger, session, pickArchive = {
-            session.picker = "archive"
+        bridge = InstallWizardChannel(this, messenger, session, pickArchive = { kind ->
+            session.picker = kind
             try {
                 archive.launch(arrayOf("*/*"))
             } catch (failure: RuntimeException) {
@@ -127,7 +131,7 @@ class NativeInstallActivity : FlutterFragmentActivity() {
 
         fun open(distro: String, saved: Bundle?) {
             if (::controller.isInitialized) return
-            picker = saved?.getString("picker")?.takeIf { it == "archive" }
+            picker = saved?.getString("picker")?.takeIf { it == "archive" || it == "voidAgent" }
             editor = saved?.getString("editor")
             val draft = saved?.getBundle(DRAFT)?.let { b ->
                 b.keySet().mapNotNull { k -> b.getString(k)?.let { k to it } }.toMap()

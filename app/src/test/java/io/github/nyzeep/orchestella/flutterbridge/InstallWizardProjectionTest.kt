@@ -6,6 +6,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.InstanceCreationWizardModel.CreationStep
 import io.github.nyzeep.orchestella.R
 import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
+import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.AuthDialog
@@ -128,6 +129,72 @@ class InstallWizardProjectionTest {
         }
     }
 
+    @Test fun explicitPublicVersionsRequireReadyFull4kAndNeverOfferOtherEngines() {
+        val public = WizardQualifiedQaFixture.facts.copy(
+            publicFullProfileEnabled = true, isolatedQaFullProfileEnabled = false,
+        )
+        for ((id, version, alias) in listOf(
+            Triple("ubuntu", "26.04.1", "ubuntu-26.04"), Triple("fedora", "45", "fedora-45"),
+        )) {
+            val model = io.github.nyzeep.orchestella.InstanceCreationWizardModel(
+                id, version, WizardQualifiedQaFixture.model().hardwareProfile, CreationStep.STEP_STARTUP_TASKS,
+            )
+            model.updateGuestIdentityDraft("orchdev", "work", true)
+            model.selectExecutionStrategy(ExecutionStrategy.SOFTWARE_VIRTUALIZATION)
+            val state = WizardUiState.of(model, public)
+            val snapshot = state.snapshot()
+            assertTrue(state.deviceFloorRefusal, state.canProceed)
+            assertEquals(alias, snapshot["distro"])
+            assertEquals(alias, state.storage.selectedDistro?.id)
+            assertEquals(listOf("USER_MODE_KERNEL"), snapshot["strategies"])
+            assertEquals("orchdev", snapshot["terminalUser"])
+            assertEquals(version, snapshot["umlCandidateVersion"])
+            assertFalse(state.startup.podmanEnabled || state.startup.editorEnabled || state.startup.desktopAfterBoot)
+            assertNull(state.hardware.umlGpu)
+            if (id == "fedora") {
+                assertEquals("Fedora-45-1.4-aarch64-uml-rootfs.tar.gz", snapshot["umlCandidateArchiveName"])
+                assertEquals("21506706d0e7", snapshot["umlCandidateShaPrefix"])
+                assertEquals("tar.gz", snapshot["umlCandidateArchiveFormat"])
+                assertFalse(state.startup.sudoSupported)
+                assertTrue(snapshot["sudoLabel"].toString().contains("不为普通用户配置"))
+            } else {
+                assertTrue(snapshot["sudoLabel"].toString().contains("免密"))
+                assertEquals("Ubuntu 26.04.1 APT (Deb822)", snapshot["manager"])
+                assertTrue(snapshot["firstBootHint"].toString().contains("6–7"))
+            }
+            for (denied in listOf(
+                public.copy(publicFullProfileEnabled = false), public.copy(deviceFloor = null),
+                public.copy(umlPreflight = null), public.copy(promotionEvidence = null),
+                public.copy(umlPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING, 4096, 1L, "载荷缺失")),
+            ) + listOf(-1, 0, 8192, 16384).map {
+                public.copy(umlPreflight = ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY, it, 1L, ""))
+            }) {
+                val refused = WizardUiState.of(model, denied)
+                assertFalse(refused.canProceed)
+                assertNull(refused.snapshot()["strategy"])
+                assertFalse(refused.deviceFloorRefusal.isNullOrBlank())
+            }
+        }
+    }
+
+    @Test fun buildChannelSelectorsRetainExistingFamiliesAndRestrictVoidToDedicatedQa() {
+        val isolated = io.github.nyzeep.orchestella.BuildConfig.IS_ISOLATED_QA_BUILD
+        val full = io.github.nyzeep.orchestella.BuildConfig.UML_BUNDLED_FULL_PROFILE
+        val app = io.github.nyzeep.orchestella.BuildConfig.APPLICATION_ID
+        val qaMatrix = isolated && app.substringAfterLast('.') in setOf("w0211", "w03", "w04")
+        fun offered(id: String) =
+            io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.isKnownWizardDistro(id)
+        assertTrue(offered("ubuntu"))
+        assertTrue(offered("fedora"))
+        assertEquals(full && (!isolated || qaMatrix), offered("ubuntu-26.04"))
+        assertEquals(full && (!isolated || qaMatrix || app.endsWith(".qa.w0209")), offered("fedora-45"))
+        assertEquals(full && qaMatrix, offered("void"))
+        assertFalse(offered("fedora-46"))
+        assertFalse(offered("ubuntu-26.04.2"))
+    }
+
     @Test fun ubuntu2604WizardStateProjectsOptInQaCandidateAndFourGibMinimum() {
         val model26 = io.github.nyzeep.orchestella.InstanceCreationWizardModel(
             distroId = "ubuntu",
@@ -158,7 +225,7 @@ class InstallWizardProjectionTest {
         assertEquals(ExecutionStrategy.USER_MODE_KERNEL, strategy.creationExecutionIdentity.strategy().strategy())
         for (unqualified in listOf(
             qaFacts.copy(umlPreflight = null),
-            qaFacts.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = true),
+            qaFacts.copy(isolatedQaFullProfileEnabled = false, publicFullProfileEnabled = false),
             qaFacts.copy(distroCandidateValidationEnabled = false),
         )) {
             val refused = WizardUiState.of(model26, unqualified)

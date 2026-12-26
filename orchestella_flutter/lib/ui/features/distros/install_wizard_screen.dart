@@ -249,7 +249,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
         _yes('umlCandidateLocalImportOnly')
             ? '${_summary()}\n\n将重新校验本版本的本地镜像。校验失败时请重新导入。'
             : _text('umlCandidateArchiveName').isNotEmpty
-            ? '${_summary()}\n\n${_yes('umlCandidateCacheReady') ? '重新校验本版本缓存' : '从官方 HTTPS 源下载'}'
+            ? '${_summary()}\n\n${_yes('umlCandidateCacheReady') ? '重新校验本版本缓存' : '从$_publisher HTTPS 源下载'}'
                   ' ${_text('umlCandidateArchiveName')}。将核对大小和完整 SHA-256'
                   '（前缀 ${_text('umlCandidateShaPrefix')}）。'
             : '${_summary()}\n\n优先使用通过校验的本地镜像。缺少镜像时会联网下载。',
@@ -467,7 +467,8 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
 
   Widget _footer() {
     final checking = _yes('pending') || _step == 2 && _yes('checkingDisk');
-    final blocked = checking || _step == 3 && _data['refusal'] != null;
+    final blocked = checking ||
+        (_step == 3 || _data['umlPublisher'] != null) && _data['refusal'] != null;
     final problem = switch (_step) {
       1 => _data['hardwareError'],
       2 => _data['diskError'],
@@ -642,9 +643,17 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
     if (_data['bootRam'] != null) _note('最低启动内存 ${_int('bootRam')} MiB'),
   ]);
 
+  String get _publisher =>
+      _text('umlPublisher').isEmpty ? '官方' : _text('umlPublisher');
+
   List<Widget> _distributions() => [
     _section(Icons.layers_outlined, distroTitle(_text('name'), _text('version')), [
       _note(_text('description')),
+      if (_yes('voidAgentRequired')) ...[
+        _note('选择自编的 void-runit-agent（663560 字节，SHA-256 前缀 35d664322466）。'
+            '仅限隔离 QA，文件不随应用分发。'),
+        _button('voidAgent', '导入 Void 关机代理'),
+      ],
       Wrap(
         spacing: 6,
         runSpacing: 4,
@@ -700,10 +709,11 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
                     '${_text('umlCandidateArchiveFormat').isEmpty ? '' : '（${_text('umlCandidateArchiveFormat')}）'}，'
                     '无公开下载资源。'
               : _text('umlCandidateArchiveName').isNotEmpty
-              ? '仅限 UML 完整档。可下载官方镜像，也可导入同一份 ${_text('umlCandidateArchiveFormat')} 归档。'
+              ? '可从$_publisher 下载，也可导入同一份 ${_text('umlCandidateArchiveFormat')} 归档。'
               : 'UML 测试镜像 $candidate 仅供隔离验证。切换引擎会改变所用镜像。',
         ),
       if (_text('strategyNotice').isNotEmpty) _note(_text('strategyNotice')),
+      if (_data['firstBootHint'] != null) _note(_text('firstBootHint')),
       if (_data['unsupported'] != null)
         _note("当前策略未声明的能力包括 ${_text('unsupported')}。"),
     ]);
@@ -891,7 +901,7 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
               onSelected: (_) => _send('mirror', i),
             ),
         if (!manual && mirrors.isNotEmpty) Text(mirrors.first),
-        _button('speed', '镜像测速', enabled: !testing),
+        if (mirrors.length > 1) _button('speed', '镜像测速', enabled: !testing),
         if (_data['speed'] != null) _note(_text('speed')),
         if (_data['manager'] != null)
           _note("${_text('manager')} · ${_text('managerPath')}"),
@@ -916,9 +926,13 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
       if (_int('mirror') < mirrors.length && _int('mirror') >= 0)
         "软件源  ${mirrors[_int('mirror')]}",
       "用户  ${_text('user')} · ${_yes('sudo') ? '允许 sudo' : '关闭 sudo'}",
+      if (_data['terminalUser'] != null) "终端登录用户  ${_text('terminalUser')}",
       "主机  ${_text('host')}",
       features.isEmpty ? '仅终端' : features.join(' · '),
-      '首次启动将安装并验证基础环境，${_yes('upgrade') ? '执行额外升级' : '不额外升级'}。',
+      if (_data['firstBootHint'] != null)
+        _text('firstBootHint')
+      else
+        '首次启动将安装并验证基础环境，${_yes('upgrade') ? '执行额外升级' : '不额外升级'}。',
     ].join('\n');
   }
 
@@ -970,7 +984,8 @@ class _InstallWizardScreenState extends State<InstallWizardScreen> {
           _switch('sudo', _text('sudoLabel'), enabled: _yes('sudoEnabled')),
           _note('密码为此实例随机生成，可在实例详情中查看。桌面与开发服务需要普通用户。'),
         ], hero: !failed),
-        _section(Icons.apps_rounded, '图形与开发环境', [
+        if (_data['umlPublisher'] == null)
+          _section(Icons.apps_rounded, '图形与开发环境', [
           _note('可选服务需在基础环境启动后联网安装。实验功能仍需在本机验证。'),
           if (_yes('afterBoot'))
             _note('首次开机后，可从实例详情安装 labwc 桌面。请先设置普通 Linux 用户。')

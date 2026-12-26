@@ -54,10 +54,10 @@ object DistroMirrorCatalog {
 
     fun mirrorsFor(manifest: DistroManifest): List<String> {
         val source = manifest.source().toString()
-        val isolated = UmlDistroCapabilityCatalog.isolatedSeed(manifest.id(), manifest.version())
-        if (isolated != null) {
-            require(manifest.source() == isolated.source() && manifest.sha256() == isolated.sha256() &&
-                manifest.rootfsFileName() == isolated.rootfsFileName() && manifest.sizeBytes() == isolated.sizeBytes())
+        val pinned = UmlDistroCapabilityCatalog.versionedSeed(manifest.id(), manifest.version())
+        if (pinned != null) {
+            require(manifest.source() == pinned.source() && manifest.sha256() == pinned.sha256() &&
+                manifest.rootfsFileName() == pinned.rootfsFileName() && manifest.sizeBytes() == pinned.sizeBytes())
             return listOf(source)
         }
         val candidates = when (manifest.id()) {

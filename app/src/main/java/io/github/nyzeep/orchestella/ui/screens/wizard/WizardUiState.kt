@@ -22,6 +22,7 @@ import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
 import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineavf.AvfLaunchAdmission
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.VersionedInstall
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlLaunchSpec
@@ -58,6 +59,8 @@ data class WizardUiState(
     val deviceFloorRefusal: String? = null,
     val distroVersion: String = "",
     val localArchiveVerified: Boolean = false,
+    val userConsole: Boolean = false,
+    val voidAgentRequired: Boolean = false,
     val availability: DecisionAvailability = DecisionAvailability.unknown(),
     val submissionNotice: String? = null,
 ) {
@@ -99,8 +102,13 @@ data class WizardUiState(
                 stepIndex = model.stepIndex,
                 totalSteps = model.totalSteps,
                 distroVersion = manifestOrNull(model, strategyProjection.strategyUi)?.version() ?: model.distroVersion,
-                localArchiveVerified = UmlDistroCapabilityCatalog.isolatedSeed(model.distroId, model.distroVersion)
+                localArchiveVerified = UmlDistroCapabilityCatalog.versionedSeed(model.distroId, model.distroVersion)
                     ?.let { facts.inputs[it.rootfsFileName()] == VerificationState.VERIFIED_READY } == true,
+                userConsole = facts.publicFullProfileEnabled && !facts.isolatedQaFullProfileEnabled,
+                voidAgentRequired = model.distroId == "void" && facts.distroCandidateValidationEnabled &&
+                    facts.isolatedQaFullProfileEnabled && facts.umlPreflight?.hostPageSizeBytes() == 4096 &&
+                    facts.inputs[io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.AGENT] ==
+                        VerificationState.NOT_STAGED,
                 availability = availability(model, facts, strategyProjection, storageUi, hardwareUi),
                 submissionNotice = facts.submissionNotice,
                 storage = storageUi,
@@ -155,28 +163,25 @@ data class WizardUiState(
             // Pass only the excess reserve, never count both in full.
             val extraBytes = ((image?.sizeBytes() ?: 0L) + (128L shl 20) - InstanceCreationWizardModel.RESERVED_HOST_BYTES).coerceAtLeast(0L)
             val gate = storageGate(model, facts, extraBytes)
-            val isUbuntu2604 = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
-                .isUbuntu2604(model.distroId, model.distroVersion)
-            val qaDevice = facts.isolatedQaFullProfileEnabled &&
-                facts.deviceFloor?.canCreateFullLinuxInstance() == true &&
+            val selectedInstall = VersionedInstall.resolve(model.distroId, model.distroVersion)
+            val fullDevice = facts.deviceFloor?.canCreateFullLinuxInstance() == true &&
                 facts.deviceFloor.emulatorNotice() == null &&
                 facts.umlPreflight?.hostPageSizeBytes() == QA_HOST_PAGE_SIZE_BYTES
-            val includeUbuntu2604Qa = qaDevice &&
-                ((isUbuntu2604 && facts.distroCandidateValidationEnabled) ||
-                    io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe.isDistroValidationBuild(
-                        OfficialUbuntuCatalog.UBUNTU_2604_ALIAS,
-                    ))
+            fun include(entry: VersionedInstall) = fullDevice && entry.availableInBuild(
+                facts.publicFullProfileEnabled || facts.isolatedQaFullProfileEnabled,
+                facts.isolatedQaFullProfileEnabled,
+                if (entry == selectedInstall) facts.distroCandidateValidationEnabled
+                else io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe.isDistroValidationBuild(
+                    entry.seed().id(), entry.seed().version(),
+                ),
+            )
             val options = WizardDistroCatalog.optionsFor(
                 includeAlpine = facts.umlFastProfileEnabled || model.distroId == "alpine",
-                includeUbuntu2604Qa = includeUbuntu2604Qa,
-                includeVoidQa = qaDevice && ((model.distroId == "void" && facts.distroCandidateValidationEnabled) ||
-                    io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe.isDistroValidationBuild("void")),
+                includeUbuntu2604 = include(VersionedInstall.RESOLUTE),
+                includeFedora45 = include(VersionedInstall.FEDORA_45),
+                includeVoidQa = include(VersionedInstall.VOID_MUSL),
             )
-            val selectedKey = if (isUbuntu2604) {
-                io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS
-            } else {
-                model.distroId
-            }
+            val selectedKey = selectedInstall?.selector() ?: model.distroId
             return StorageUi(
                 distroOptions = options,
                 selectedDistroId = model.distroId,
@@ -244,17 +249,12 @@ data class WizardUiState(
             facts: WizardFacts,
         ): NetworkUi {
             val path = DistroMirrorProvisioner.getTargetConfigPath(model.distroId, model.distroVersion)
-            val packageSpec = if (facts.distroCandidateValidationEnabled &&
-                (model.distroId == "void" || UmlDistroCapabilityCatalog.rpmFullProfileManifest(model.distroId) != null ||
-                    io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604(
-                        model.distroId, model.distroVersion,
-                    ))
-            ) {
+            val install = VersionedInstall.resolve(model.distroId, model.distroVersion)
+            val fixedSources = install != null
+            val packageSpec = if (fixedSources || (facts.distroCandidateValidationEnabled &&
+                    UmlDistroCapabilityCatalog.rpmFullProfileManifest(model.distroId) != null)) {
                 UmlDistroCapabilityCatalog.packageManagerSpecFor(model.distroId, model.distroVersion)
-            } else {
-                null
-            }
-            val fixedSources = UmlDistroCapabilityCatalog.isolatedSeed(model.distroId, model.distroVersion) != null
+            } else null
             return NetworkUi(
                 modeLine = facts.network.modeLine,
                 ipLine = facts.network.ipLine,
@@ -264,11 +264,14 @@ data class WizardUiState(
                 speedTestSummary = facts.network.speedTestSummary,
                 mirrorOptions = when {
                     model.distroId == "void" -> listOf("Void 官方源（XBPS）")
+                    install == VersionedInstall.FEDORA_45 -> listOf("Fedora 原生源（DNF5）")
                     fixedSources -> listOf("Ubuntu 官方源（resolute）")
                     else -> DistroMirrorProvisioner.MirrorSource.values().map { it.displayName() }
                 },
                 selectedMirrorOrdinal = if (fixedSources) 0 else model.selectedMirror.ordinal,
-                mirrorPreview = WizardCopy.mirrorPreview(
+                mirrorPreview = if (install == VersionedInstall.FEDORA_45) {
+                    "保留 /usr/share/dnf5/repos.d 的原生配置，校验 RPM 包签名。"
+                } else WizardCopy.mirrorPreview(
                     path = path,
                     urls = model.resolveMirrorUrls(),
                 ),
@@ -384,6 +387,7 @@ data class WizardUiState(
             if (executionStrategy?.selectedStrategy != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
                 return null
             }
+            if (VersionedInstall.resolve(model.distroId, model.distroVersion) != null) return null
             val isFullProfile = executionStrategy.resolvedUmlKernelProfile ==
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
             val assessment = facts.umlGpuCapability
@@ -448,8 +452,9 @@ data class WizardUiState(
             facts: WizardFacts,
             avfUi: AvfCardUi,
         ): StrategyProjection {
-            val isolatedUmlOnly = model.distroId == "void" || OfficialUbuntuCatalog.isUbuntu2604(model.distroId, model.distroVersion)
-            if (!isolatedUmlOnly && facts.deviceFloor == null && facts.promotionEvidence == null && facts.umlPreflight == null) {
+            val install = VersionedInstall.resolve(model.distroId, model.distroVersion)
+            val versionedOnly = model.distroId == "void" || install != null
+            if (!versionedOnly && facts.deviceFloor == null && facts.promotionEvidence == null && facts.umlPreflight == null) {
                 return StrategyProjection(deviceFloorRefusal = null, strategyUi = null, recommendation = null)
             }
             val floor = facts.deviceFloor ?: DeviceCapabilityEvaluator.evaluate(
@@ -515,13 +520,13 @@ data class WizardUiState(
             val status = preflight?.status()
             val pageSize = preflight?.hostPageSizeBytes() ?: -1
             val fullProfilePreflightPending = fullProfileVerdict?.isCreatable() == true &&
-                facts.isolatedQaFullProfileEnabled &&
+                (facts.isolatedQaFullProfileEnabled || (versionedOnly && facts.publicFullProfileEnabled)) &&
                 fullProfileWorkloadBlocker == null && preflight == null
             val fullProfileSelectable = fullProfileVerdict != null && fullProfileWorkloadBlocker == null &&
                 status == StandalonePreflightStatus.READY && pageSize == QA_HOST_PAGE_SIZE_BYTES &&
                 fullProfileVerdict.allowsHostPageSize(pageSize)
             val qaFullProfileEligible = fullProfileSelectable &&
-                facts.isolatedQaFullProfileEnabled && fullProfileVerdict?.isCreatable() == true
+                !versionedOnly && facts.isolatedQaFullProfileEnabled && fullProfileVerdict?.isCreatable() == true
             val publicFullProfileOptIn = fullProfileSelectable &&
                 !facts.isolatedQaFullProfileEnabled &&
                 facts.publicFullProfileEnabled &&
@@ -531,10 +536,10 @@ data class WizardUiState(
             val umlOnlyAlpineFast = alpineOnly && facts.deviceFloor != null &&
                 verdict.umlSelectable() && pageSize == QA_HOST_PAGE_SIZE_BYTES
             val alpineBlocked = alpineOnly && !umlOnlyAlpineFast
-            val isolatedBlocked = isolatedUmlOnly && !fullProfileSelectable
-            val selectable = if (alpineBlocked || isolatedBlocked) {
+            val versionedBlocked = versionedOnly && !fullProfileSelectable
+            val selectable = if (alpineBlocked || versionedBlocked) {
                 emptyList()
-            } else if (umlOnlyAlpineFast || isolatedUmlOnly) {
+            } else if (umlOnlyAlpineFast || versionedOnly) {
                 listOf(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
             } else {
                 buildList {
@@ -553,7 +558,7 @@ data class WizardUiState(
                 else -> verdict.offerMode()
             }
             val defaultStrategy = when {
-                umlOnlyAlpineFast || isolatedUmlOnly -> FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+                umlOnlyAlpineFast || versionedOnly -> FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 qaFullProfileEligible -> FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 fullProfileVerdict != null -> FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
                 else -> verdict.defaultStrategy()
@@ -586,8 +591,10 @@ data class WizardUiState(
             }
             val defaultNotice = when {
                 !verdict.canCreateInstance() -> verdict.userVisibleNotice()
-                isolatedBlocked -> fullProfileWorkloadBlocker ?: fullProfilePreflightBlocker(status)
-                isolatedUmlOnly -> "$candidateLabel 仅供隔离 QA 验证，须在 4 KB 真机上使用 UML 完整档。"
+                versionedBlocked && fullProfilePreflightPending -> "正在检查完整档载荷和本机条件。"
+                versionedBlocked -> fullProfileWorkloadBlocker ?: fullProfilePreflightBlocker(status)
+                versionedOnly -> "$candidateLabel 仅支持 4 KB 真机的 UML 完整档。$policyNotice" +
+                    if (facts.isolatedQaFullProfileEnabled) " 当前为隔离测试通道。" else ""
                 alpineBlocked && preflight == null -> "正在检查 Alpine UML 快速档，请稍候。"
                 alpineBlocked && preflight?.status() == StandalonePreflightStatus.UNAVAILABLE ->
                     preflight.detail().ifBlank { "当前设备不支持 Alpine UML 快速档。" }
@@ -622,7 +629,7 @@ data class WizardUiState(
                     (fullProfilePreflightPending || qaFullProfileEligible) ->
                     "已选择兼容模式。新建实例将使用软件模拟。"
                 explicitSelection == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL &&
-                    publicFullProfileOptIn -> {
+                    publicFullProfileOptIn && !versionedOnly -> {
                     val distroName = WizardDistroCatalog.all.firstOrNull { it.id == model.distroId }?.name
                         ?: model.distroId
                     "已选择 UML 完整档（4 KB 物理设备）。$distroName ${fullProfileVerdict?.version().orEmpty()} 将使用用户态完整内核与原生 systemd（不含桌面与 9p 共享目录）。"
@@ -652,11 +659,11 @@ data class WizardUiState(
                 unsupportedUmlCapabilities = ExecutionStrategyPresentation.unverifiedCapabilities(
                     verdict.umlCapabilityMatrix(),
                 ),
-                shouldShowCard = verdict.canCreateInstance() && !alpineBlocked && !isolatedBlocked,
+                shouldShowCard = verdict.canCreateInstance() && !alpineBlocked && !versionedBlocked,
                 resolvedUmlKernelProfile = resolvedUmlProfile,
                 hasExplicitSelection = explicitSelection != null,
                 awaitingDefaultPreflight = fullProfilePreflightPending && explicitSelection == null,
-                persistQemuDefault = fullProfileVerdict != null && !isolatedUmlOnly,
+                persistQemuDefault = fullProfileVerdict != null && !versionedOnly,
             )
             return StrategyProjection(
                 deviceFloorRefusal = if (strategyUi.shouldShowCard) null else defaultNotice,
@@ -685,10 +692,14 @@ data class WizardUiState(
                 !facts.isolatedQaFullProfileEnabled && !facts.publicFullProfileEnabled ->
                     "当前安装包未内置 UML 完整档内核，UML 完整档暂未开放。"
                 facts.recommendationRevoked -> "UML 完整档的新建推荐已撤回。"
+                facts.isolatedQaFullProfileEnabled && !candidateAllowed &&
+                    VersionedInstall.resolve(model.distroId, model.distroVersion) != null ->
+                    "此测试通道未开放该版本。"
                 !distro.canRunInQa(candidateAllowed) -> "该发行版的 UML 完整档尚未通过验收。"
                 facts.deviceFloor == null -> "尚未确认宿主是否为 4 KB 物理设备。"
                 floor.emulatorNotice() != null -> "当前宿主为模拟器，UML 完整档仅在 4 KB 物理设备验证。"
-                preflight?.status() == StandalonePreflightStatus.UNAVAILABLE && preflight.detail().isNotBlank() ->
+                preflight != null && preflight.status() in setOf(StandalonePreflightStatus.UNAVAILABLE,
+                    StandalonePreflightStatus.ASSETS_MISSING) && preflight.detail().isNotBlank() ->
                     preflight.detail()
                 pageSize == 16384 -> "当前宿主使用 16 KB 页，UML 完整档目前仅在 4 KB 物理设备验证。"
                 model.hardwareProfile.totalCores() < UmlLaunchSpec.MIN_SMP_VCPUS ->
@@ -704,7 +715,7 @@ data class WizardUiState(
 
         private fun fullProfilePreflightBlocker(status: StandalonePreflightStatus?): String = when (status) {
             StandalonePreflightStatus.READY, StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE ->
-                "当前宿主页尺寸未通过 4 KB 隔离 QA 验证。"
+                "仅支持已确认使用 4 KB 页的真机。"
             StandalonePreflightStatus.TIMED_OUT -> "UML 完整档预检超时。"
             StandalonePreflightStatus.ASSETS_MISSING -> "UML 完整档所需的启动资源缺失。"
             StandalonePreflightStatus.UNAVAILABLE -> "当前设备的 UML 完整档预检未通过。"
@@ -755,10 +766,11 @@ data class WizardUiState(
             isolatedQaFullProfileEnabled: Boolean,
         ): StartupUi {
             val debianOnly = model.distroId == "debian"
-            val aptFamily = model.distroId in setOf("debian", "ubuntu")
+            val versioned = VersionedInstall.resolve(model.distroId, model.distroVersion) != null
+            val aptFamily = !versioned && model.distroId in setOf("debian", "ubuntu")
             val umlSelected = strategyUi?.selectedStrategy ==
                 FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
-            val desktopAfterBoot = umlSelected && "desktop-labwc" in GuestFeatureSessionPolicy.supportedProfilesFor(
+            val desktopAfterBoot = !versioned && umlSelected && "desktop-labwc" in GuestFeatureSessionPolicy.supportedProfilesFor(
                 strategyUi?.selectedStrategy,
                 model.distroId,
                 strategyUi?.let { it.kernelProfileFor(it.selectedStrategy) },
@@ -1209,7 +1221,7 @@ private fun candidateDistroName(
     "ubuntu" -> if (io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
             .isUbuntu2604(verdict.distroId(), verdict.version())
     ) {
-        "Ubuntu ${verdict.version()} LTS (${io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CODENAME})"
+        "Ubuntu ${verdict.version()} LTS (${OfficialUbuntuCatalog.UBUNTU_2604_CODENAME})"
     } else null
     "almalinux" -> "AlmaLinux ${verdict.version()}"
     "rocky" -> "Rocky Linux ${verdict.version()}"
@@ -1320,9 +1332,9 @@ object WizardDistroCatalog {
         iconRes = io.github.nyzeep.orchestella.R.drawable.oe3_distro_alpinelinux,
     )
 
-    val ubuntu2604Qa: DistroOptionUi = DistroOptionUi(
-        id = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS,
-        name = "Ubuntu 26.04.1 LTS (QA)",
+    val ubuntu2604: DistroOptionUi = DistroOptionUi(
+        id = OfficialUbuntuCatalog.UBUNTU_2604_ALIAS,
+        name = "Ubuntu 26.04.1 LTS",
         tag = "resolute · UML 完整档 · 官方下载或导入",
         desc = "Canonical cloudimg tar.xz，独立校验与缓存，保留 24.04。",
         iconRes = io.github.nyzeep.orchestella.R.drawable.ic_distro_ubuntu,
@@ -1333,12 +1345,20 @@ object WizardDistroCatalog {
     @JvmOverloads
     fun optionsFor(
         includeAlpine: Boolean,
-        includeUbuntu2604Qa: Boolean = false,
+        includeUbuntu2604: Boolean = false,
         includeVoidQa: Boolean = false,
+        includeFedora45: Boolean = false,
     ): List<DistroOptionUi> = buildList {
         addAll(official)
         if (includeAlpine) add(umlFastAlpine)
-        if (includeUbuntu2604Qa) add(ubuntu2604Qa)
+        if (includeUbuntu2604) add(ubuntu2604)
+        if (includeFedora45) add(DistroOptionUi(
+            id = VersionedInstall.FEDORA_45.selector(),
+            name = "Fedora 45",
+            tag = "DNF5 · UML 完整档 · 项目镜像",
+            desc = "基于 Fedora WSL Base 的独立归档。保留 Fedora 43，未启用 SELinux。",
+            iconRes = io.github.nyzeep.orchestella.R.drawable.ic_distro_fedora,
+        ))
         if (includeVoidQa) add(DistroOptionUi(
             id = "void",
             name = "Void Linux (QA)",

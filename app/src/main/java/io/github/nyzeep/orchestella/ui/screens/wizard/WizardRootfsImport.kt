@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella.ui.screens.wizard
 
 import io.github.nyzeep.orchestella.runtime.distro.DistroManifest
+import io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.AtomicMoveNotSupportedException
@@ -14,13 +15,25 @@ internal object WizardRootfsImport {
     class IncompatibleArchive : IOException("Local rootfs size or SHA-256 differs from the catalog")
 
     fun stage(manifest: DistroManifest, destination: Path, checkpoint: () -> Unit, open: () -> InputStream) {
-        if (destination.fileName.toString() != manifest.rootfsFileName()) throw IncompatibleArchive()
+        stagePinned(destination, manifest.rootfsFileName(), manifest.sizeBytes(), manifest.sha256(), checkpoint, open)
+    }
+
+    fun stageVoidAgent(destination: Path, checkpoint: () -> Unit, open: () -> InputStream) {
+        stagePinned(destination, OfficialVoidCatalog.AGENT, OfficialVoidCatalog.AGENT_SIZE,
+            OfficialVoidCatalog.AGENT_SHA256, checkpoint, open)
+    }
+
+    private fun stagePinned(
+        destination: Path, name: String, size: Long, sha256: String,
+        checkpoint: () -> Unit, open: () -> InputStream,
+    ) {
+        if (destination.fileName.toString() != name) throw IncompatibleArchive()
         val parent = destination.parent
         Files.createDirectories(parent)
         val temporary = Files.createTempFile(parent, ".rootfs-import-", ".part")
         try {
             val digest = MessageDigest.getInstance("SHA-256")
-            var remaining = manifest.sizeBytes()
+            var remaining = size
             open().use { input ->
                 Files.newOutputStream(temporary).use { output ->
                     val buffer = ByteArray(64 * 1024)
@@ -36,7 +49,7 @@ internal object WizardRootfsImport {
                 }
             }
             val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-            if (remaining != 0L || !actual.equals(manifest.sha256(), ignoreCase = true)) {
+            if (remaining != 0L || !actual.equals(sha256, ignoreCase = true)) {
                 throw IncompatibleArchive()
             }
             checkpoint()

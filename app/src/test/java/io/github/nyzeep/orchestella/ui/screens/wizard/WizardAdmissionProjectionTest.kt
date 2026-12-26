@@ -680,8 +680,7 @@ class WizardAdmissionProjectionTest {
     }
 
     @Test
-    fun fedoraCandidateIsDisclosedByTheVerdictWhileThePickerKeepsFedora43() {
-        // 目录默认仍是 43：UML 45 候选只由判定文案披露，不重贴公开选项。
+    fun fedora45RequiresSeparateSelectionWhileTheDefaultRemains43() {
         assertEquals(
             "前沿技术 · RPM 生态 · Fedora 43",
             WizardDistroCatalog.official.first { it.id == "fedora" }.tag,
@@ -692,7 +691,7 @@ class WizardAdmissionProjectionTest {
                 .getInstance().require("fedora").version(),
         )
 
-        val model = InstanceCreationWizardModel("fedora", "43", profile)
+        val model = InstanceCreationWizardModel("fedora", "45", profile)
         val candidateQa = WizardFacts(
             deviceFloor = compliantFloor,
             umlPreflight = readyPreflight,
@@ -701,7 +700,11 @@ class WizardAdmissionProjectionTest {
         )
         val state = WizardUiState.of(model, candidateQa)
         assertTrue(state.hardware.executionStrategy!!.umlSelectable)
-        assertTrue(state.hardware.executionStrategy!!.notice.contains("Fedora 45 候选"))
+        assertTrue(state.hardware.executionStrategy!!.notice.contains("Fedora 45"))
+        assertTrue(state.hardware.executionStrategy!!.notice.contains("SELinux"))
+        val legacy = WizardUiState.of(InstanceCreationWizardModel("fedora", "43", profile), candidateQa)
+        assertFalse(legacy.hardware.executionStrategy!!.umlSelectable)
+        assertEquals("fedora", legacy.storage.selectedDistro?.id)
         assertEquals("Fedora DNF5", state.network.packageManagerLabel)
         assertEquals("/etc/dnf/dnf.conf", state.network.packageManagerConfigPath)
         assertEquals(

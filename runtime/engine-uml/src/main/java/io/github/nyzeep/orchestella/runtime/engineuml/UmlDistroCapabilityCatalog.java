@@ -417,12 +417,10 @@ public final class UmlDistroCapabilityCatalog {
             "fedora",
             manifestVerdict(rpmFullProfileManifest("fedora"),
                     KernelProfile.FULL_SMP_ARM64,
-                    DistroProfileStatus.QA_CANDIDATE,
+                    DistroProfileStatus.CREATABLE,
                     4096,
-                    List.of(
-                            KernelRequirementGap.UNVERIFIED_ON_PROFILE,
-                            KernelRequirementGap.MISSING_SECURITY_SELINUX),
-                    "Fedora 45 from the signed Fedora-WSL-Base release tarball is a 4 KB full-profile QA candidate: native systemd (/sbin/init -> /usr/lib/systemd/systemd) and dnf5 over signed RPMs. The seed archive retains 20,612 security.selinux labels but ships no /etc/selinux/config and no policy store, and the full-profile kernel exposes no SELinux LSM."),
+                    List.of(KernelRequirementGap.MISSING_SECURITY_SELINUX),
+                    "Fedora 45: project conversion of the signed Fedora-WSL-Base release. 4 KiB full profile, systemd and dnf5 with signed RPMs. No SELinux enforcement."),
             "opensuse",
             manifestVerdict(rpmFullProfileManifest("opensuse"),
                     KernelProfile.FULL_SMP_ARM64,
@@ -473,10 +471,10 @@ public final class UmlDistroCapabilityCatalog {
     private static final DistroGateVerdict UBUNTU_2604_FULL_VERDICT = manifestVerdict(
             OfficialUbuntuCatalog.ubuntu2604CloudImg(),
             KernelProfile.FULL_SMP_ARM64,
-            DistroProfileStatus.QA_CANDIDATE,
+            DistroProfileStatus.CREATABLE,
             4096,
-            List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE),
-            "Ubuntu 26.04.1 LTS (resolute) upstream cloudimg .tar.xz with native systemd /sbin/init and Deb822 Signed-By APT is an isolated 4 KB full-profile QA candidate using the signed Canonical release-20261212 digest.");
+            List.of(),
+            "Ubuntu 26.04.1 LTS (resolute) cloudimg: 4 KiB full profile, native systemd and Deb822 Signed-By APT. Pinned to the signed Canonical release-20261212 digest.");
 
     private static final DistroRuntimeSpec UBUNTU_2604_RUNTIME_SPEC = new DistroRuntimeSpec(
             UmlDistroRuntimeProfile.ArchiveFormat.TAR_XZ,
@@ -493,15 +491,45 @@ public final class UmlDistroCapabilityCatalog {
 
     private UmlDistroCapabilityCatalog() {}
 
-    /** QA-only seeds have no interchangeable QEMU image. */
-    public static DistroManifest isolatedSeed(String id, String version) {
-        if (OfficialUbuntuCatalog.isUbuntu2604(id, version)) {
-            return OfficialUbuntuCatalog.ubuntu2604CloudImg();
+    /** Separate opt-in entries. Persist the family and exact version, never the UI selector. */
+    public enum VersionedInstall {
+        RESOLUTE(OfficialUbuntuCatalog.UBUNTU_2604_ALIAS, OfficialUbuntuCatalog.ubuntu2604CloudImg()),
+        FEDORA_45("fedora-45", OfficialFedoraCatalog.fedoraUmlFull()),
+        VOID_MUSL("void", OfficialVoidCatalog.musl());
+
+        private final String selector;
+        private final DistroManifest seed;
+
+        VersionedInstall(String selector, DistroManifest seed) {
+            this.selector = selector;
+            this.seed = seed;
         }
-        if ("void".equals(id) && (version == null || OfficialVoidCatalog.VERSION.equals(version))) {
-            return OfficialVoidCatalog.musl();
+
+        public String selector() { return selector; }
+        public DistroManifest seed() { return seed; }
+        public DistroGateVerdict verdict() {
+            return evaluate(seed.id(), seed.version(), KernelProfile.FULL_SMP_ARM64);
         }
-        return null;
+
+        public boolean availableInBuild(boolean fullBundled, boolean isolatedQa, boolean qaAllowed) {
+            return fullBundled && (isolatedQa ? qaAllowed : verdict().isCreatable());
+        }
+
+        public static VersionedInstall resolve(String id, String version) {
+            if (OfficialUbuntuCatalog.isUbuntu2604(id, version)) return RESOLUTE;
+            for (VersionedInstall entry : values()) {
+                if ((entry.selector.equals(id) && version == null)
+                        || ((entry.selector.equals(id) || entry.seed.id().equals(id))
+                                && entry.seed.version().equals(version))) return entry;
+            }
+            return null;
+        }
+    }
+
+    /** UML-specific archives have no interchangeable QEMU image. */
+    public static DistroManifest versionedSeed(String id, String version) {
+        VersionedInstall install = VersionedInstall.resolve(id, version);
+        return install == null ? null : install.seed();
     }
 
     public static DistroGateVerdict evaluate(String distroId, KernelProfile profile) {
@@ -515,6 +543,7 @@ public final class UmlDistroCapabilityCatalog {
         if ("void".equals(normalized) && profile == KernelProfile.FULL_SMP_ARM64) {
             return VOID_FULL;
         }
+        if (VersionedInstall.FEDORA_45.selector().equals(normalized)) normalized = "fedora";
         Map<String, DistroGateVerdict> verdicts =
                 profile == KernelProfile.FULL_SMP_ARM64 ? FULL_SMP_VERDICTS : FAST_UP_VERDICTS;
         DistroGateVerdict known = verdicts.get(normalized);
@@ -546,7 +575,13 @@ public final class UmlDistroCapabilityCatalog {
                     ? UBUNTU_2604_FULL_VERDICT
                     : UBUNTU_2604_FAST_VERDICT;
         }
-        if ("void".equals(normalized) && isolatedSeed(normalized, version) == null) {
+        if (("fedora".equals(normalized) || VersionedInstall.FEDORA_45.selector().equals(normalized))
+                && version != null && !OfficialFedoraCatalog.UML_FULL_VERSION.equals(version)) {
+            return new DistroGateVerdict("fedora", version.isBlank() ? "unknown" : version, profile,
+                    DistroProfileStatus.REFUSED, null, null, -1L,
+                    List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE), "Unverified Fedora UML release.");
+        }
+        if ("void".equals(normalized) && versionedSeed(normalized, version) == null) {
             return new DistroGateVerdict(normalized, version.isBlank() ? "unknown" : version, profile,
                     DistroProfileStatus.REFUSED, null, null, -1L,
                     List.of(KernelRequirementGap.UNVERIFIED_ON_PROFILE), "Unverified Void release or libc.");
@@ -620,7 +655,7 @@ public final class UmlDistroCapabilityCatalog {
     public static List<DistroGateVerdict> listQaVersionCandidatesForProfile(KernelProfile profile) {
         Objects.requireNonNull(profile, "profile");
         if (profile == KernelProfile.FULL_SMP_ARM64) {
-            return List.of(UBUNTU_2604_FULL_VERDICT, VOID_FULL);
+            return List.of(VOID_FULL);
         }
         return List.of();
     }
@@ -754,7 +789,7 @@ public final class UmlDistroCapabilityCatalog {
         String defaultHostname = isUbuntu2604
                 ? "qa-uml-ubuntu26"
                 : "qa-uml-" + ("unknown".equals(id) ? "linux" : id);
-        // Verified CREATABLE full-profile distros (Alpine, Debian 13, Ubuntu 24.04) are admitted
+        // Verified CREATABLE full-profile distros are admitted
         // on 4 KB public builds when full-smp-arm64 is bundled; QA_CANDIDATE and REFUSED distros
         // remain strictly restricted to isolated QA validation channels.
         boolean requiresIsolatedQa = profile == KernelProfile.FULL_SMP_ARM64 && !verdict.isCreatable();

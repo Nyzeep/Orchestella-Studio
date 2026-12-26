@@ -227,7 +227,7 @@ class DistroCreatabilityProjectionTest {
             umlRootfsDownloadEnabled = true,
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
         )
-        assertFalse(fedoraFull.creatable)
+        assertTrue(fedoraFull.creatable)
         assertEquals("45", fedoraFull.version)
         assertEquals(fedoraSeed.rootfsFileName(), fedoraFull.rootfsFileName)
         assertEquals(fedoraSeed.sha256(), fedoraFull.expectedSha256)
@@ -236,7 +236,10 @@ class DistroCreatabilityProjectionTest {
                 UmlDistroCapabilityCatalog.KernelRequirementGap.MISSING_SECURITY_SELINUX,
             ),
         )
-        assertTrue(fedoraFull.refusalReason?.contains("Fedora 45") == true)
+        assertEquals(
+            listOf("https://github.com/Nyzeep/Orchestella-Studio/releases/download/distro-catalog-v1/Fedora-45-1.4-aarch64-uml-rootfs.tar.gz"),
+            DistroMirrorCatalog.mirrorsFor(fedoraSeed),
+        )
 
         // 3. openSUSE now has a UML full-profile QA candidate (Leap 16.1), so USER_MODE_KERNEL
         //    must project the 16.1 seed and refuse the fast profile, while SOFTWARE_VIRTUALIZATION
@@ -593,7 +596,7 @@ class DistroCreatabilityProjectionTest {
     }
 
     @Test
-    fun ubuntu2604StaysIsolatedQaCandidateWithLocalImportAndDoesNotCollideWith2404() {
+    fun ubuntu2604FullProfileHasIndependentPublicAndQaCachesFrom2404() {
         val filesDir = tempFolder.newFolder("ubuntu-2604-proj").toPath()
         val qa26 = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
@@ -605,8 +608,8 @@ class DistroCreatabilityProjectionTest {
             kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
             hostPageSizeBytes = 4096,
         )
-        assertFalse(qa26.creatable)
-        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, qa26.status)
+        assertTrue(qa26.creatable)
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE, qa26.status)
         assertEquals("26.04.1", qa26.version)
         assertEquals("resolute", qa26.codename)
         assertFalse(qa26.requiresLocalQaImport)
@@ -618,7 +621,7 @@ class DistroCreatabilityProjectionTest {
         assertEquals(241_502_076L, qa26.expectedSizeBytes)
         assertEquals(DistroCreatabilityProjection.VerificationState.NOT_STAGED, qa26.verificationState)
 
-        // Alias selector resolves to the same isolated QA entry.
+        // Alias selector resolves to the same pinned entry.
         val qa26Alias = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             distroId = "ubuntu-26.04",
@@ -630,7 +633,7 @@ class DistroCreatabilityProjectionTest {
         )
         assertEquals(qa26, qa26Alias)
 
-        // Public build & 16 KB host stay DISABLED and non-creatable.
+        // 4 KiB hosts with a bundled full profile can opt in outside QA.
         val public26 = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
             distroId = "ubuntu",
@@ -642,8 +645,7 @@ class DistroCreatabilityProjectionTest {
             hostPageSizeBytes = 4096,
             publicUmlProfileAllowed = true,
         )
-        assertFalse(public26.creatable)
-        assertEquals(DistroCreatabilityProjection.VerificationState.DISABLED, public26.verificationState)
+        assertEquals(qa26, public26)
 
         val host16k26 = DistroCreatabilityProjection.evaluateForStrategy(
             strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
