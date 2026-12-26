@@ -385,9 +385,11 @@ internal object ArchRecoveryProtocol {
             (action == "verify_backup" && action in post.allowedActions)
         val sameTransaction = validInspection && post.stateValid && post.operationId == expectedOpId &&
             postKv["META_RUN_TOKEN"] == runToken && postKv["META_MODE"] == mode &&
-            postKv["META_CACHE_DIGEST"] == cacheDigest && !post.dbLockPresent
+            postKv["META_CACHE_DIGEST"] == cacheDigest && postKv["DB_LOCK_PRESENT"] == "0"
         val confirmed = actRc == 0 && sameTransaction && when (action) {
             "resume" -> post.stage == "FINALIZED" && post.installCompleted &&
+                post.category == Category.COMPLETED && post.installEverStarted &&
+                postKv["FAILURE_REASON"] == "NONE" && postKv["RETRY_SAFE"] == "0" &&
                 actKv["OPERATION_ID"] == expectedOpId && actKv["UPGRADE_FINAL_STAGE"] == "FINALIZED" &&
                 post.verifiedPackages > 0 && post.verifiedPackages == post.plannedPackages &&
                 actKv["VERIFIED_PACKAGES"]?.toIntOrNull() == post.verifiedPackages

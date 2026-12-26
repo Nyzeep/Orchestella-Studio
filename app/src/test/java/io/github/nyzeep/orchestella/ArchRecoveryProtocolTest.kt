@@ -267,6 +267,9 @@ class ArchRecoveryProtocolTest {
             fullReply.dropLast(3) + "1\r\n",
             fullReply.replace("UPGRADE_STATE_STAGE=FINALIZED", "UPGRADE_STATE_STAGE=DOWNLOAD"),
             fullReply.replace("UPGRADE_FINAL_STAGE=FINALIZED", "UPGRADE_FINAL_STAGE=FAILED"),
+            fullReply.replace("INSTALL_EVER_STARTED=1", "INSTALL_EVER_STARTED=0"),
+            fullReply.replace("FAILURE_REASON=NONE", "FAILURE_REASON=INTERRUPTED_TRANSACTION"),
+            fullReply.replace("OE_ARCH_REC:KV DB_LOCK_PRESENT=0", "OE_ARCH_REC:KV UNKNOWN_LOCK=0"),
             fullReply.replace("DB_LOCK_PRESENT=0", "DB_LOCK_PRESENT=1"),
             fullReply.substringBeforeLast("OPERATION_ID=") + "OPERATION_ID=" + "3".repeat(32) +
                 fullReply.substringAfterLast("OPERATION_ID=$opId"),
