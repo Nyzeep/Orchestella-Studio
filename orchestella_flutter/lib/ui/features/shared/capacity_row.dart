@@ -91,10 +91,12 @@ class CapacityRow extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 8,
                   runSpacing: 4,
-                  children: [caption, number],
+                  children: [caption, if (value.isNotEmpty) number],
                 ),
-                const SizedBox(height: 4),
-                annotation,
+                if (detail.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  annotation,
+                ],
               ] else
                 Row(
                   spacing: 8,
@@ -106,7 +108,7 @@ class CapacityRow extends StatelessWidget {
                         child: annotation,
                       ),
                     ),
-                    number,
+                    if (value.isNotEmpty) number,
                   ],
                 ),
               const SizedBox(height: 6),

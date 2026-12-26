@@ -146,7 +146,7 @@ class _OrchestellaFlutterAppState extends State<OrchestellaFlutterApp> {
         reduceTransparency: vm.reduceTransparency,
         lowRamDevice: vm.lowRamDevice,
         artworkVisible: vm.backdropMode == OpticalBackdropMode.wallpaper,
-        maxTextScale: 1.30,
+        maxTextScale: 2,
         child: workstation!,
       ),
     );

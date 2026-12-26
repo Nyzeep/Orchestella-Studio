@@ -105,7 +105,7 @@ void main() {
 
         final primaryFinder = find.byType(PrimaryInstanceDeck);
         final storageFinder = find.byKey(
-          const ValueKey('host_storage_distribution'),
+          const ValueKey('telemetry_storage_slot'),
         );
         final metricsFinder = find.byKey(
           const ValueKey('telemetry_meter_strip'),
@@ -114,7 +114,7 @@ void main() {
           const ValueKey('workstation_history_section'),
         );
 
-        // Default order: Primary -> Storage -> Metrics -> Recent.
+        // Default adjacent resource cards share a single strip.
         expect(primaryFinder, findsOneWidget);
         expect(storageFinder, findsOneWidget);
         expect(metricsFinder, findsOneWidget);
@@ -125,7 +125,7 @@ void main() {
         );
         expect(
           tester.getTopLeft(storageFinder).dy,
-          lessThan(tester.getTopLeft(metricsFinder).dy),
+          greaterThanOrEqualTo(tester.getTopLeft(metricsFinder).dy),
         );
         expect(
           tester.getTopLeft(metricsFinder).dy,
@@ -301,13 +301,19 @@ void main() {
 
         await _closeSettingsAndReturnHome(tester);
         expect(
-          tester.getTopLeft(find.byKey(const ValueKey('host_storage_distribution'))).dy,
-          lessThan(
-            tester.getTopLeft(find.byKey(const ValueKey('telemetry_meter_strip'))).dy,
+          tester
+              .getTopLeft(find.byKey(const ValueKey('telemetry_storage_slot')))
+              .dy,
+          greaterThanOrEqualTo(
+            tester
+                .getTopLeft(find.byKey(const ValueKey('telemetry_meter_strip')))
+                .dy,
           ),
         );
         expect(
-          tester.getTopLeft(find.byKey(const ValueKey('telemetry_meter_strip'))).dy,
+          tester
+              .getTopLeft(find.byKey(const ValueKey('telemetry_meter_strip')))
+              .dy,
           lessThan(tester.getTopLeft(find.byType(PrimaryInstanceDeck)).dy),
         );
         expect(tester.takeException(), isNull);
@@ -348,9 +354,7 @@ void main() {
 
         expect(
           tester
-              .getTopLeft(
-                find.byKey(const ValueKey('host_storage_distribution')),
-              )
+              .getTopLeft(find.byKey(const ValueKey('telemetry_storage_slot')))
               .dy,
           lessThan(tester.getTopLeft(find.byType(PrimaryInstanceDeck)).dy),
         );
@@ -396,7 +400,7 @@ void main() {
 
         expect(find.byType(PrimaryInstanceDeck), findsNothing);
         expect(
-          find.byKey(const ValueKey('host_storage_distribution')),
+          find.byKey(const ValueKey('telemetry_storage_slot')),
           findsNothing,
         );
         expect(
@@ -420,7 +424,7 @@ void main() {
 
         expect(find.byType(PrimaryInstanceDeck), findsOneWidget);
         expect(
-          find.byKey(const ValueKey('host_storage_distribution')),
+          find.byKey(const ValueKey('telemetry_storage_slot')),
           findsOneWidget,
         );
         expect(
@@ -454,7 +458,7 @@ void main() {
 
         // Storage is hidden; missing Metrics is appended; Recent comes before Primary.
         expect(
-          find.byKey(const ValueKey('host_storage_distribution')),
+          find.byKey(const ValueKey('telemetry_storage_slot')),
           findsNothing,
         );
         expect(
@@ -570,11 +574,11 @@ void main() {
         await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
         await tester.pumpAndSettle();
 
-        // Drill into RAM (which hides host_storage_distribution while drilled in).
+        // Drill into RAM (which hides telemetry_storage_slot while drilled in).
         await tester.tap(find.byKey(const ValueKey('telemetry_ram_slot')));
         await tester.pumpAndSettle();
         expect(
-          find.byKey(const ValueKey('host_storage_distribution')),
+          find.byKey(const ValueKey('telemetry_storage_slot')),
           findsNothing,
         );
 
@@ -588,7 +592,7 @@ void main() {
           findsNothing,
         );
         expect(
-          find.byKey(const ValueKey('host_storage_distribution')),
+          find.byKey(const ValueKey('telemetry_storage_slot')),
           findsOneWidget,
         );
 

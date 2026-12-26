@@ -60,7 +60,6 @@ class _ResourceActivityState extends State<ResourceActivity> {
     final name = memory ? '内存' : '存储';
     final current = resourceUsage(t, memory: memory);
     final total = memory ? t.ramTotalBytes : t.storageTotalBytes;
-    final used = memory ? t.ramUsedBytes : t.storageUsedBytes;
     final samples = widget.history
         .map((s) => resourceUsage(s, memory: memory))
         .toList();
@@ -70,12 +69,11 @@ class _ResourceActivityState extends State<ResourceActivity> {
     final low = read.isEmpty ? null : read.reduce(math.min);
     final ink = theme.canvasInk(theme.textDim);
     final accent = theme.utilization(current ?? 0);
-    final active = current == null ? '—' : capacityText(used);
-    final free = current == null ? '—' : capacityText(total - used);
+    final used = current == null ? null : (current * 100).round();
+    final active = used == null ? '—' : '$used%';
+    final free = used == null ? '—' : '${100 - used}%';
     String rate(double value) => '${(value * 100).toStringAsFixed(1)}%';
     final most = peak == null ? '—' : rate(peak);
-    final range = low != null && peak != null && peak - low >= .001;
-    final scale = range ? '${rate(low)} – $most' : '峰值 $most';
     final count = samples.whereType<double>().length;
     final tileText = _timeline
         ? '每格 3 秒 · $count 次采样'
@@ -157,16 +155,10 @@ class _ResourceActivityState extends State<ResourceActivity> {
           const SizedBox(height: 10),
           OpticalMeter(label: '$name已用比例', fraction: current, color: accent),
         ],
-        const SizedBox(height: 6),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            Text('近 72 秒 · 每 3 秒采样', style: label),
-            Text(detail ? '${read.length} 次采样' : scale, style: label),
-          ],
-        ),
+        if (detail) ...[
+          const SizedBox(height: 6),
+          Text('近 72 秒 · 每 3 秒采样 · ${read.length} 次采样', style: label),
+        ],
         const SizedBox(height: _sectionGap),
         _ChartHeader(
           title: '$name点阵',
@@ -197,16 +189,11 @@ class _ResourceActivityState extends State<ResourceActivity> {
             ),
           ),
         ),
-        const SizedBox(height: 6),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            Text(tileText, style: label),
-            Text(meaning, style: label),
-          ],
-        ),
+        if (detail) ...[
+          const SizedBox(height: 6),
+          Text(tileText, style: label),
+          Text(_timeline ? '$meaning，从左到右逐列向下，空格表示缺测' : meaning, style: label),
+        ],
       ],
     );
   }
@@ -236,7 +223,7 @@ class _ChartHeader extends StatelessWidget {
       children: [
         Semantics(header: true, child: Text(title, style: text.titleMedium)),
         SizedBox(
-          width: (MediaQuery.textScalerOf(context).scale(13) * 4 + 62).clamp(
+          width: (MediaQuery.textScalerOf(context).scale(15) * 4 + 62).clamp(
             114,
             190,
           ),
@@ -249,7 +236,6 @@ class _ChartHeader extends StatelessWidget {
             labels: options,
             selectedIndex: index,
             onSelected: select,
-            compact: true,
           ),
         ),
       ],

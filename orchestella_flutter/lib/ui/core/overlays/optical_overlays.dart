@@ -514,6 +514,7 @@ class OpticalActionMenu {
     final optical = OpticalTheme.of(context);
     return showModalBottomSheet<String>(
       context: context,
+      useSafeArea: true,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
       builder: (sheetCtx) => OpticalTheme(

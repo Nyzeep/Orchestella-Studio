@@ -72,6 +72,17 @@ class SectionMasthead extends StatelessWidget {
       child: LayoutBuilder(
         builder: (context, box) {
           final scale = MediaQuery.textScalerOf(context).scale(12) / 12;
+          // A short window has room beside the title, even at large type.
+          if (compact && box.maxWidth >= 152 + 170 * scale && note != null) {
+            return Row(
+              spacing: 12,
+              children: [
+                name,
+                Expanded(child: note),
+                ?action,
+              ],
+            );
+          }
           if (box.maxWidth < 152 + 122 * scale) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,

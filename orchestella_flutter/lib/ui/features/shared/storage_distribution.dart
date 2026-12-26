@@ -100,9 +100,7 @@ class StorageDistribution extends StatelessWidget {
                             start: Radius.circular(
                               i == visible.first.$1 ? 14 : 5,
                             ),
-                            end: Radius.circular(
-                              i == visible.last.$1 ? 14 : 5,
-                            ),
+                            end: Radius.circular(i == visible.last.$1 ? 14 : 5),
                           ).resolve(Directionality.of(context));
                           final color = colors[i];
                           final fill = Color.lerp(
@@ -114,7 +112,8 @@ class StorageDistribution extends StatelessWidget {
                             child: box.maxWidth < 35 * scale
                                 ? null
                                 : Text(
-                                    box.maxWidth > 96 * scale
+                                    box.maxWidth > 96 * scale &&
+                                            part.label.length <= 4
                                         ? '${part.label}  ${percent(i)}'
                                         : percent(i),
                                     maxLines: 1,

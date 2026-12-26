@@ -174,6 +174,25 @@ void main() {
     },
   );
 
+  testWidgets('Settings show action names and retain backup and power state', (
+    tester,
+  ) async {
+    await launch(
+      tester,
+      FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(reduceMotion: true),
+      ),
+    );
+    await tap(tester, 'dock_item_config');
+    for (final title in ['系统与镜像源', '诊断日志', '导出实例备份']) {
+      expect(find.text(title), findsOneWidget);
+    }
+    for (final repeated in ['终端、动效与电池策略', '控制台与应用日志', '选择 ZIP 归档']) {
+      expect(find.text(repeated), findsNothing);
+    }
+    expect(find.textContaining('请先关闭'), findsWidgets);
+  });
+
   testWidgets('Hardware distinguishes absent readings from measured zero', (
     tester,
   ) async {
@@ -193,7 +212,22 @@ void main() {
     }
     bridge.sampled = true;
     await tap(tester, 'hardware_refresh_btn');
-    expect(within('cpu_recommended', '6 / 8 核'), findsOneWidget);
+    expect(within('cpu_recommended', '6 / 8 核'), findsNothing);
+    for (var i = 0; i < 8; i++) {
+      expect(workspaceTarget('cpu_core_$i'), findsOneWidget);
+    }
+    expect(workspaceTarget('cpu_core_8'), findsNothing);
+    for (final id in ['cpu_recommended', ...capacities]) {
+      final key = 'hardware_$id';
+      expectAccessibleTarget(tester, key);
+      expect(find.textContaining('总容量'), findsNothing);
+      await tap(tester, key);
+      expect(
+        find.textContaining(id == 'cpu_recommended' ? '建议分配不超过 6 核' : '总容量'),
+        findsOneWidget,
+      );
+      await tap(tester, 'hardware_resource_close');
+    }
     for (final id in capacities) {
       expect(within(id, '未采样'), findsNothing);
       expect(within(id, '—'), findsNothing);
