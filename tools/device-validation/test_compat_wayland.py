@@ -435,6 +435,25 @@ int main(int argc, char **argv) {
                     os.close(fd)
         self.assertEqual(len(os.listdir("/proc/self/fd")), baseline_fds)
 
+    def test_cancelling_an_unpublished_retry_cannot_claim_an_older_clients_receipt(self):
+        pixels = (c.c_uint32 * (WIDTH * HEIGHT))()
+        token, pid = self._start_wlclient()
+        try:
+            first = self._wait_frame(token, pixels)
+            owner = self.native.host_active_generation()
+            retry = self.native.host_alloc_generation()
+            self.assertEqual(self.native.host_invalidate_generation(retry, None, None), 0)
+            self.assertEqual(self.native.host_active_generation(), owner)
+            self.assertTrue(self.native.host_key(token, 57, 1))
+            self.assertTrue(self.native.host_key(token, 57, 0))
+            self.assertNotEqual(first, self._wait_frame(token, pixels))
+        finally:
+            code = c.c_int(-99)
+            flags = self.native.host_close(token, c.byref(code), None)
+        self.assertEqual(flags, 1 | 2 | 4 | 8)
+        self.assertEqual(code.value, 0)
+        self._assert_pid_gone(pid)
+
     def test_non_zero_exit_forced_kill_and_post_first_frame_protocol_error(self):
         if self.fault_bin is None:
             self.skipTest("needs gcc")
@@ -455,8 +474,8 @@ int main(int argc, char **argv) {
             if rc == -1:
                 break
         self.assertEqual(rc, -1)
-        # Wait briefly so child has exited before host_close invokes WNOHANG.
-        time.sleep(0.05)
+        # Observe exit without consuming the host's wait status.
+        self.assertEqual(os.waitid(os.P_PID, pid1.value, os.WEXITED | os.WNOWAIT).si_status, 7)
         code1, frames1 = c.c_int(-99), c.c_int(-1)
         f1 = self.native.host_close(t1, c.byref(code1), c.byref(frames1))
         self.assertEqual(f1 & (FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED),
@@ -500,6 +519,7 @@ int main(int argc, char **argv) {
                          FLAG_HAD | FLAG_REAPED | FLAG_ZEROED | FLAG_DRAINED)
         self.assertEqual(frames3.value, 1)
         self._assert_pid_gone(pid3.value)
+        self.assertTrue(f3 & 64, "protocol error must survive a concurrent Back or mode switch")
 
     def test_host_input_and_close_do_not_block_on_step_poll(self):
         if self.wlclient_bin is None:
