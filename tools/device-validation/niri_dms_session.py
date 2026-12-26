@@ -119,6 +119,13 @@ binds {
 """
 
 
+def _dms_onboarding(windows):
+    # An unfocused floating dialog can still cover the terminal. Match the
+    # same two DMS prompts as the private profile. Never dismiss other apps.
+    return any(isinstance(w, dict) and w.get("app_id") == "dev.duxlabs.shell"
+               and w.get("title") in ("Welcome", "What's New") for w in windows)
+
+
 def ready(windows, layers, mode="full"):
     """Count only our own nested terminal and/or the shell's actual named surfaces."""
     has_term = any(w.get("app_id") == APP for w in windows)
@@ -129,7 +136,7 @@ def ready(windows, layers, mode="full"):
         return has_term
     if mode in ("dms-only", "dms-diag"):
         return has_bar
-    return has_term and has_bar
+    return has_term and has_bar and not _dms_onboarding(windows)
 
 
 def physical_gpu(summary):
@@ -902,14 +909,25 @@ def _finish_clients(folder, mode, rc, **children):
     # Never mask foot exit 230 or SIGKILL (-9/137) as success.
     close_ipc = os.environ.get("OE_CLOSE_FOOT_VIA_IPC") == "1"
     quit_ipc = os.environ.get("OE_NIRI_QUIT_ON_EXIT") == "1"
+    # A prompt can arrive well after the first bar. Check again before any
+    # timed full-session logout, without recording titles or sending input.
+    blocked = False
+    if mode == "full" and rc == 0 and "foot" in children and "dms" in children:
+        try:
+            windows = query("windows")
+            blocked = not isinstance(windows, list) or _dms_onboarding(windows)
+            status = "invalid" if not isinstance(windows, list) else "present" if blocked else "absent"
+        except (sp.SubprocessError, ValueError, OSError):
+            blocked, status = True, "unavailable"
+        print(f"[session-ipc] request=windows phase=end onboarding={status}", flush=True)
     for name, child in children.items():
         live = child.poll() is None
         logout = name == "foot" and os.environ.get("OE_QA_FOOT_EOF") == "1"
         closed = False
         close_reason = ""
-        if logout and live and rc == 0:
+        if logout and live and rc == 0 and not blocked:
             closed = _request_foot_eof(child)
-        elif name == "foot" and close_ipc and live and rc == 0:
+        elif name == "foot" and close_ipc and live and rc == 0 and not blocked:
             closed, close_reason = _request_close_foot_window(child, require_focus=True)
         stop(child)
         raw = child.returncode
@@ -926,6 +944,8 @@ def _finish_clients(folder, mode, rc, **children):
         elif not live or raw not in (0, -15, 143):
             # Explicitly preserve exit 230 (Debian foot on SIGTERM) and SIGKILL as failure.
             rc = rc or raw or 2
+    if blocked and rc == 0:
+        rc = 2
     if quit_ipc and rc == 0:
         sock = _nested_socket()
         if not sock or sock.parent != folder.parent:
