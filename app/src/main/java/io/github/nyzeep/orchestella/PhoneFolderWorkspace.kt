@@ -38,6 +38,7 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
     private val host get() = OeDialogHost.attach(activity)
     private val scope get() = activity.lifecycleScope
     private var pending: ProjectTarget? = null
+    private var lite: PhoneInput.Lease? = null
     private var session: Session? = null
     private var worker: Job? = null
     // Never persist this URI. Reopening requires an active tab and starts in read-only mode.
@@ -47,6 +48,10 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
 
     private inner class Session(val target: ProjectTarget, val uri: Uri, val canCreate: Boolean) {
         @Volatile var open = true
+        val mayRead = {
+            activity.checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
+                Intent.FLAG_GRANT_READ_URI_PERMISSION) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
         @Volatile var command: String? = null
         @Volatile var mount: String? = null
         @Volatile var writing = false
@@ -158,6 +163,8 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
         val previous = session
         previous?.open = false
         session = null
+        lite?.close()
+        lite = null
         worker?.cancel()
         worker = null
         // Close the dedicated channel even if a provider is stuck in a binder call.
@@ -203,6 +210,9 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
                 }
             }
             if (path.isNotEmpty()) items.add("上一级" to { browse(s, path.substringBeforeLast('/', ""), 0) })
+            if (path.isEmpty()) s.target.phoneInput?.let { input ->
+                items.add("在轻量终端按需读取" to { confirmLite(s, name, input) })
+            }
             if (offset > 0) items.add("上一页" to { browse(s, path, offset - PAGE) })
             for (row in rows.drop(offset).take(PAGE)) {
                 val child = if (path.isEmpty()) row.name else "$path/${row.name}"
@@ -217,6 +227,32 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
                 positive = OeDialogAction("刷新") { browse(s, path, offset) },
                 negative = OeDialogAction("关闭") { stop() }, modal = true))
         }
+    }
+
+    private fun confirmLite(s: Session, name: String, input: PhoneInput) {
+        if (session !== s || !s.target.current()) return
+        host.show(OeDialogSpec("允许当前轻量终端只读访问？",
+            "终端可按需读取「$name」及子目录中的非隐藏文件。不会挂载或复制整个目录。工具只在工作区新建结果，手机原件保持不变。" +
+                "离开终端、重连或 30 分钟后断开。",
+            positive = OeDialogAction("开始只读共享") {
+                if (session !== s || !s.target.current()) return@OeDialogAction
+                val end = android.os.SystemClock.elapsedRealtime() + 30 * 60_000L
+                val lease = input.connect({
+                    s.open && s.target.current() && android.os.SystemClock.elapsedRealtime() < end && s.mayRead()
+                }, s.folder::toolStream)
+                lite = lease
+                s.command = "phone"
+                worker = scope.launch {
+                    while (session === s && isActive) {
+                        val valid = kotlinx.coroutines.withContext(Dispatchers.IO) { lease.valid() }
+                        if (session !== s) return@launch
+                        if (!valid) return@launch fail("轻量共享已断开。需要时请重新选择目录。")
+                        delay(1000)
+                    }
+                }
+                connected(s)
+            },
+            negative = OeDialogAction("返回") { browse(s, "", 0) }, modal = true))
     }
 
     private fun choose(s: Session, path: String, offset: Int, child: String, row: PhoneFolder.Entry) {
@@ -308,6 +344,15 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
     }
 
     private fun connected(s: Session) {
+        if (s.target.phoneInput != null) {
+            host.show(OeDialogSpec("轻量终端 · 按需只读",
+                "列目录或查看文本（最多 64 KiB）\nphone ls\nphone cat README.md\n\n" +
+                    "直接处理手机文件（输入和输出各限 4 MiB）\nphone --stream md2html < README.md > page.html\n\n" +
+                    "每次从手机读取。仅在轻量工作区新建结果。同名时请换名重试。输入 phone 查看帮助。",
+                positive = OeDialogAction("返回终端"),
+                negative = OeDialogAction("断开") { if (session === s) stop() }, modal = true))
+            return
+        }
         val cmd = s.command ?: return
         val point = s.mount
         val setup = "alias phone='$cmd'" + if (point != null) " && export PHONE_DIR=$point" else ""

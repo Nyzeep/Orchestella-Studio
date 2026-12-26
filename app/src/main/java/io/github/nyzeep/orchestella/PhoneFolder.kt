@@ -83,11 +83,12 @@ internal class PhoneFolder(
         }
     }
 
-    private fun resolve(path: String): Entry {
+    private fun resolve(path: String, checkParents: Boolean = false): Entry {
         val parts = components(path)
         var current = Entry(title(), true, null, root)
         val visited = hashSetOf(root)
         for (part in parts) {
+            if (checkParents && current.uri != root && metadata(current.uri) != current) throw IOException()
             if (!current.directory) throw IOException()
             current = children(current.uri).singleOrNull { it.name == part } ?: throw FileNotFoundException()
             // A directory alias can also conceal a hidden subtree.
@@ -100,6 +101,34 @@ internal class PhoneFolder(
         val dir = resolve(path)
         if (!dir.directory) throw IOException()
         return children(dir.uri)
+    }
+
+    /** The tool only sees a stream. Do not publish its result if the provider changed
+     * the document identity, type or declared length during the read. */
+    fun toolStream(listing: Boolean, path: String): InputStream {
+        val entry = resolve(path, checkParents = true)
+        if (entry.directory != listing || entry.uri != root && metadata(entry.uri) != entry) throw IOException()
+        if (listing) return listingStream(children(entry.uri))
+        validate()
+        val input = resolver.openInputStream(entry.uri) ?: throw IOException()
+        return object : java.io.FilterInputStream(input) {
+            private var received = 0L
+            override fun read(bytes: ByteArray, off: Int, len: Int): Int {
+                val n = super.read(bytes, off, len)
+                if (n > 0) received += n
+                if (entry.bytes != null && (received > entry.bytes || n < 0 && received != entry.bytes)) {
+                    throw PhoneDocuments.Incomplete()
+                }
+                if (n < 0 && (resolve(path, checkParents = true) != entry || metadata(entry.uri) != entry)) {
+                    throw ProjectProblem("读取期间手机文件已变化，请重试。")
+                }
+                return n
+            }
+            override fun read(): Int {
+                val one = ByteArray(1)
+                return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 255
+            }
+        }
     }
 
     fun open(path: String, expected: Entry? = null): InputStream {
@@ -178,10 +207,11 @@ internal class PhoneFolder(
         checkWrite()
     }
 
-    fun stream(listing: Boolean, path: String): InputStream {
-        if (!listing) return open(path)
-        return list(path).joinToString("") { it.name + (if (it.directory) "/" else "") + "\n" }.byteInputStream()
-    }
+    private fun listingStream(entries: List<Entry>) =
+        entries.joinToString("") { it.name + (if (it.directory) "/" else "") + "\n" }.byteInputStream()
+
+    fun stream(listing: Boolean, path: String): InputStream =
+        if (listing) listingStream(list(path)) else open(path)
 
     /** Null offset requests metadata. Standard tools require a declared size and
      * random access; stream-only providers are still readable via phone cat. */

@@ -287,12 +287,16 @@ class CompatChunkedStreamTest {
     @Test fun spoolBoundedStopsAtLimitAndLeavesNoTempFileAfterExecuteFailure() {
         val tempDir = Files.createTempDirectory("compat-spool-test").toFile()
         try {
-            val okSpool = File(tempDir, "ok.tmp")
+            val okSpool = File.createTempFile("out", ".tmp", tempDir)
             assertEquals(1024L, CompatChunkedStream.spoolBounded(ByteArrayInputStream(ByteArray(1024)), okSpool, 1024))
-            val overSpool = File(tempDir, "over.tmp")
+            val overSpool = File.createTempFile("over", ".tmp", tempDir)
             assertNull(CompatChunkedStream.spoolBounded(ByteArrayInputStream(ByteArray(1025)), overSpool, 1024))
             assertTrue(okSpool.delete())
             assertTrue(overSpool.delete())
+            assertThrows(IOException::class.java) {
+                CompatChunkedStream.spoolBounded(byteArrayOf(1).inputStream(), okSpool)
+            }
+            assertFalse(okSpool.exists())
 
             // End-to-end execute failure (broker refuses missing file) leaves 0 temp files in spoolDir.
             val req = (CompatStreamRequest.parse("apps --stream md2html < missing.md > out.html", "/home")
