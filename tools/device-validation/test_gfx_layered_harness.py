@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gfx_layered_harness as harness
@@ -284,7 +286,34 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             "[session-exit] mode=niri-only rc=0 run_id=pos_l3 reason=duration_completed group_gone=1 exit_cleanup_ok=1",
         ])
         l3_rep = harness.parse_layer_log("L3", l3_solo, require_hw=True, run_id="pos_l3", exit_code=0)
-        self.assertEqual(l3_rep.status, "pass")
+        self.assertEqual(l3_rep.status, "unverified")
+        self.assertEqual(l3_rep.signals["visual_matches_expectation"], "unverified")
+        rgb = bytes([64] * 64 * 64 * 3)
+        overview = bytearray([38] * len(rgb))
+        for y in range(16, 64):
+            for x in range(16, 48):
+                offset = 3 * (64 * y + x)
+                overview[offset:offset + 3] = bytes([64 if y < 48 else min(38, y - 20)]) * 3
+        ids = dict(run_id="pos_l3", window_id="1001")
+        ie = dict(ids, screenshots=[dict(ids, verified=True, file=phase + ".png",
+                                        pixel_sha256=letter * 64)
+                                    for phase, letter in zip(("initial", "overview", "returned"), "aba")])
+        def score(pixels):
+            with tempfile.TemporaryDirectory() as folder:
+                archive = Path(folder) / "samples.zip"
+                with zipfile.ZipFile(archive, "w"):
+                    pass
+                with patch.object(harness, "_read_outer_frame", side_effect=[
+                        (64, 64, frame) for frame in (rgb, pixels, rgb)]):
+                    return harness.parse_layer_log("L3", l3_solo, interactive_evidence=ie,
+                                                   sample_archive=archive)
+        self.assertEqual(score(overview).status, "pass")
+        overview[-3:] = bytes((38, 38, 255))
+        bad = score(overview)
+        self.assertEqual(bad.status, "fail")
+        self.assertIn("r15_chroma_block", bad.failure_reasons)
+        self.assertEqual(bad.signals["visual_matches_expectation"], "fail")
+        self.assertIn("stale_content", score(rgb).failure_reasons)
         self.assertTrue(l3_rep.ipc_listening)
         self.assertTrue(l3_rep.ipc_response_ok)
         self.assertEqual(l3_rep.session_mode, "niri-only")
@@ -295,7 +324,15 @@ class GfxLayeredHarnessTest(unittest.TestCase):
                    "\n[uml-vk] presenter_done surface=32 seq=1"
                    "\n[uml-vk] presenter_commit surface=32 seq=2 width=64 height=64 hash=0000000000000002")
         mapped = harness.parse_layer_log("L3", copied)
-        self.assertEqual((mapped.status, mapped.window_mapped, mapped.frames_verified), ("pass", True, 2))
+        self.assertEqual((mapped.status, mapped.window_mapped, mapped.frames_verified), ("unverified", True, 2))
+        diag = ("\n[uml-vk] presenter_diag seq=2 w=64 h=64 hash=0000000000000002 "
+                "c_2626ff=3 c_132613=0 c_a626a6=0 c_dc5cdc=0 c_dcefdc=0 c_bf40bf=0 "
+                "c_36267e=0 c_f5e53e=0 chroma=3 first_xy=3,48")
+        result = harness.parse_layer_log("L3", copied + diag)
+        self.assertEqual(result.status, "fail")
+        self.assertIn("r15_chroma_block", result.failure_reasons)
+        self.assertIn("presenter_diag_mismatch",
+                      harness.parse_layer_log("L3", copied + diag.replace("w=64", "w=32")).failure_reasons)
         for broken in (copied.replace("presenter_done", "absent"), copied.replace("surface=32 seq=2", "surface=44 seq=2"),
                        copied.replace("hash=0000000000000002", "hash=0000000000000001")):
             self.assertNotEqual(harness.parse_layer_log("L3", broken).status, "pass")
@@ -312,7 +349,7 @@ class GfxLayeredHarnessTest(unittest.TestCase):
                 self.assertEqual(harness.parse_layer_log("L3", l3_solo + "\n" + extra).status, "fail")
         self.assertEqual(harness.parse_layer_log("L3", l3_solo, host_text="unbound").status, "unverified")
         self.assertEqual(harness.parse_layer_log("L3", l3_solo,
-                         host_text="[host-meta] run_id=pos_l3 window_id=1001").status, "pass")
+                         host_text="[host-meta] run_id=pos_l3 window_id=1001").status, "unverified")
         self.assertNotEqual(harness.parse_layer_log("L3", l3_solo.replace("session-meta", "missing")).status, "pass")
         for old, new in (("group_gone=1", "group_gone=1 client_rc=2"),
                          ("group_gone=1", "group_gone=1 proc_rc=-11"),
@@ -337,7 +374,7 @@ class GfxLayeredHarnessTest(unittest.TestCase):
         ])
         l4_log = (common_hw + '\n[session-ipc] request=windows app_id=orchestella-nested ok=1 count=1'
                   '\n[session-client] mode=foot-only foot_alive=1\n[input-check] keyboard=ok output=ok')
-        self.assertEqual(harness.parse_layer_log("L4", l4_log, require_hw=True, run_id="pos").status, "pass")
+        self.assertEqual(harness.parse_layer_log("L4", l4_log, require_hw=True, run_id="pos").status, "unverified")
         for old, new in (("ok=1 count=1\n[session-client]", "ok=1 count=0\n[session-client]"),
                          ("foot_alive=1", "foot_alive=0"), ("foot_alive=1", "foot_rc=-11 requested_stop=1"),
                          ("mode=foot-only foot_alive=1", "mode=full exit_rc=0"),
@@ -894,6 +931,110 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             payload = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(payload["status"], "pass")
             self.assertIn("L1", out_md.read_text(encoding="utf-8"))
+
+    def test_visual_oracle_detects_r15_anomalies_and_accepts_smooth_shadow(self):
+        # Smooth gray shadow gradient (passes fixed pre-run thresholds)
+        w, h = 32, 8
+        good_rgb = [(28 + (x % 10), 28 + (x % 10), 28 + (x % 10)) for _ in range(h) for x in range(w)]
+        ok_res = harness.evaluate_visual_oracle(
+            w, h, good_rgb, shadow_regions=[(0, 0, w, h)],
+            reference_shadow_levels=8, prev_hash="aaa", current_hash="bbb",
+            require_pixel_change=True, expected_window_id="w1", observed_window_id="w1",
+            run_id="r16-ok-1", seen_run_ids=set(), log_truncated=False, cleanup_ok=True,
+        )
+        self.assertTrue(ok_res.passed, ok_res.failures)
+        self.assertEqual(ok_res.chroma_pixels, 0)
+        self.assertGreaterEqual(ok_res.distinct_shadow_levels, 4)
+
+        # R15 L3 flat gray shadow + signature chroma colors (#2626ff, #132613, #a626a6, #dc5cdc, #dcefdc, #bf40bf)
+        l3_rgb = [(0x26, 0x26, 0x26)] * (w * h)
+        for i, rgb in enumerate([
+            (0x26, 0x26, 0xFF), (0x13, 0x26, 0x13), (0xA6, 0x26, 0xA6),
+            (0xDC, 0x5C, 0xDC), (0xDC, 0xEF, 0xDC), (0xBF, 0x40, 0xBF),
+        ]):
+            l3_rgb[i] = rgb
+        l3_res = harness.evaluate_visual_oracle(w, h, l3_rgb, shadow_regions=[(0, 0, w, h)])
+        self.assertFalse(l3_res.passed)
+        self.assertIn("r15_chroma_block", l3_res.failures)
+        self.assertIn("unexpected_chroma", l3_res.failures)
+        self.assertIn("flat_shadow_missing_gradient", l3_res.failures)
+        self.assertEqual(l3_res.r15_color_hits["2626ff"], 1)
+        self.assertEqual(l3_res.r15_color_hits["dc5cdc"], 1)
+
+        # R15 L4 16-px periodic border corruption (#36267e / #f5e53e)
+        l4_rgb = [(0xB4, 0xA4, 0xFC)] * (64 * 4)
+        for y in range(2, 4):
+            for x in range(64):
+                l4_rgb[y * 64 + x] = (0x36, 0x26, 0x7E) if (x % 16 == 0) else (0xF5, 0xE5, 0x3E)
+        l4_res = harness.evaluate_visual_oracle(64, 4, l4_rgb)
+        self.assertFalse(l4_res.passed)
+        self.assertIn("r15_chroma_block", l4_res.failures)
+        self.assertIn("periodic_16px_stripe", l4_res.failures)
+        self.assertEqual(l4_res.periodic_16px_hits, 8)
+
+        # Black window + stale + wrong window + duplicate run ID + truncated + cleanup failure
+        blk_res = harness.evaluate_visual_oracle(
+            8, 8, [(0, 0, 0)] * 64,
+            prev_hash="same", current_hash="same", require_pixel_change=True,
+            expected_window_id="w1", observed_window_id="w2",
+            run_id="dup", seen_run_ids={"dup"}, log_truncated=True, cleanup_ok=False,
+        )
+        for expected in (
+            "black_window", "stale_content", "wrong_window",
+            "duplicate_run_id", "truncated_log", "cleanup_failure",
+        ):
+            self.assertIn(expected, blk_res.failures)
+
+    def test_r15_l1_exit_codes_l2_timings_and_b15sw1_exit_230_honesty(self):
+        # L1 preserves outer/client/compositor/host raw exit codes and 6 explicit signals
+        l1_fail = harness.parse_layer_log(
+            "L1",
+            "[uml-vk] device=integrated\nprobe renderer=bridge\nprobe clear=ok\n"
+            "probe texture=300\nprobe exit=ok\n"
+            "[session-exit] rc=0 client_rc=7 proc_rc=143 group_gone=1 exit_cleanup_ok=1 reason=duration_completed\n"
+            "L1_RC=0\n",
+            host_text="[uml-vk-host] exit_rc=2\n",
+            min_frames=300,
+            exit_code=5,
+        )
+        self.assertEqual(l1_fail.status, "fail")
+        self.assertEqual(l1_fail.outer_exit_code, 5)
+        self.assertEqual(l1_fail.client_exit_code, 7)
+        self.assertEqual(l1_fail.compositor_exit_code, 143)
+        self.assertEqual(l1_fail.host_exit_code, 2)
+        self.assertEqual(l1_fail.signals["exit_reaped"], "fail")
+
+        # L2 keeps submit / release / callback / outer / android timings distinct
+        l2 = harness.parse_layer_log(
+            "L2",
+            "[uml-vk] device=integrated\n"
+            "[gfx-scene] latency qp_n=300 qp_p50_us=1100 qp_p95_us=2200 qp_max_us=4000 "
+            "submit_p95_us=2100 rel_p95_us=3300 disp_cb_n=300 disp_cb_p50_us=4100 "
+            "disp_cb_p95_us=5500 disp_cb_max_us=8000 outer_p95_us=7700 android_p95_us=9900\n",
+            min_frames=300,
+        )
+        self.assertEqual(l2.perf.submit_latency_p95_us, 2100)
+        self.assertEqual(l2.perf.release_latency_p95_us, 3300)
+        self.assertEqual(l2.perf.callback_latency_p95_us, 5500)
+        self.assertEqual(l2.perf.outer_output_latency_p95_us, 7700)
+        self.assertEqual(l2.perf.android_screen_latency_p95_us, 9900)
+        missing = harness.parse_layer_log("L2", "[gfx-scene] latency qp_n=1 qp_p95_us=5500")
+        self.assertIsNone(missing.perf.submit_latency_p95_us)
+        self.assertIsNone(missing.perf.release_latency_p95_us)
+        self.assertIsNone(harness.parse_layer_log(
+            "L1", "[uml-vk-host] isolated_exit remaining=0 quarantine=1").host_exit_code)
+
+        # b15sw1 counterexample: foot exit 230 must ALWAYS fail honestly (never masked as success)
+        sw230 = harness.parse_layer_log(
+            "L4",
+            "[session-meta] run_id=b15sw1 mode=foot-only driver=0 qt_gl=0 zink_descriptors=auto\n"
+            "[session-client] mode=foot-only foot_rc=230 requested_stop=1\n"
+            "[session-exit] rc=0 group_gone=1 exit_cleanup_ok=1 reason=duration_completed\n",
+            require_hw=False,
+        )
+        self.assertEqual(sw230.status, "fail")
+        self.assertIn("foot_exit_230", sw230.failure_reasons)
+        self.assertEqual(sw230.signals["exit_reaped"], "fail")
 
 
 if __name__ == "__main__":

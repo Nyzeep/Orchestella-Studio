@@ -84,6 +84,7 @@ public class DesktopActivity extends ComponentActivity
     private DesktopActionRail railActions;
     private Button touchMode, clipboard, pointerCapture, dockVulkan;
     private boolean layoutAwaitingFrame;
+    private androidx.core.view.OneShotPreDrawListener wakeLayout;
     private long layoutResizeGeneration;
     private boolean collapsed;
     private Object activeHostDialog;
@@ -394,6 +395,10 @@ public class DesktopActivity extends ComponentActivity
             return insets;
         });
         ViewCompat.requestApplyInsets(root);
+        surface.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, oright, ob) -> {
+            if (r - l == oright - ol && b - t == ob - ot) return;
+            reconcileDesktopSurface(surface);
+        });
         root.addOnLayoutChangeListener((view, l, t, r, b, ol, ot, oright, ob) -> {
             if (oright > ol && ob > ot && (r - l != oright - ol || b - t != ob - ot)) {
                 layoutResizeGeneration = sessionCoordinator.latestResizeTelemetry().generation();
@@ -1163,6 +1168,16 @@ public class DesktopActivity extends ComponentActivity
         ServerLeaseRegistry.getInstance().enterInteractiveUi(interactiveUiToken);
     }
 
+    private void reconcileDesktopSurface(WaylandSurfaceView surface) {
+        if (!desktopForeground || isFinishing() || isDestroyed()) return;
+        int w = surface.getWidth(), h = surface.getHeight();
+        if (w <= 0 || h <= 0) return;
+        if (session instanceof UmlInstanceLauncher.Session) {
+            sessionCoordinator.reconcileForegroundViewport(w, h);
+        }
+        surface.getController().reconcileViewport(w, h);
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
@@ -1182,14 +1197,22 @@ public class DesktopActivity extends ComponentActivity
         }
         // Order preserved from the pre-split activity: guard re-arm first, then the
         // per-foreground-entry negotiation thread.
-        if (session instanceof UmlInstanceLauncher.Session) {
-            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
-            sessionCoordinator.onForeground(metrics.widthPixels, metrics.heightPixels);
-        } else {
-            sessionCoordinator.onForeground();
-        }
+        sessionCoordinator.onForeground();
         desktopForeground = true;
-        sessionCoordinator.runStartupNegotiation();
+        if (session instanceof UmlInstanceLauncher.Session) {
+            // Both DisplayMetrics and the previous layout may still describe the sleeping display.
+            WaylandSurfaceView surface = surfaceController.view();
+            wakeLayout = androidx.core.view.OneShotPreDrawListener.add(surface, () -> {
+                wakeLayout = null;
+                if (!desktopForeground || isFinishing() || isDestroyed()) return;
+                reconcileDesktopSurface(surface);
+                sessionCoordinator.runStartupNegotiation();
+            });
+            ViewCompat.requestApplyInsets(surface.getRootView());
+            surface.requestLayout();
+        } else {
+            sessionCoordinator.runStartupNegotiation();
+        }
         enableImmersiveMode();
         surfaceController.onResume();
         DisplayChannel activeChannel = session != null ? session.displayChannel() : null;
@@ -1219,6 +1242,10 @@ public class DesktopActivity extends ComponentActivity
             settleWindowKeys();
         }
         desktopForeground = false;
+        if (wakeLayout != null) {
+            wakeLayout.removeListener();
+            wakeLayout = null;
+        }
         if (waylandMenu != null) readRecoverySignals();
         if (sessionCoordinator != null) {
             sessionCoordinator.onBackground();

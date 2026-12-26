@@ -2169,6 +2169,277 @@ static void test_host_b2_diagnostics_aggregate_barriers_and_switches(void) {
     printf("PASS test_host_b2_diagnostics_aggregate_barriers_and_switches\n");
 }
 
+static VkImageTiling g_r16_last_img_tiling = VK_IMAGE_TILING_OPTIMAL;
+static bool g_r16_allow_linear = true;
+static VkAttachmentLoadOp g_r16_last_rp_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+static uint32_t g_r16_last_begin_rp_clear_cnt = 0u;
+static uint32_t g_r16_submit_calls = 0u;
+static bool fail_second_submit;
+static uint32_t g_r16_submit_nonnull_fences = 0u;
+static uint32_t g_r16_submit_last_cnt = 0u;
+static VkFence g_r16_submit_last_fence = VK_NULL_HANDLE;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_img_fmt_props(
+        VkPhysicalDevice pd, VkFormat fmt, VkImageType type, VkImageTiling til,
+        VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties *out) {
+    (void)pd; (void)fmt; (void)type; (void)usage; (void)flags;
+    if (til == VK_IMAGE_TILING_LINEAR && !g_r16_allow_linear) {
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    memset(out, 0, sizeof(*out));
+    out->maxExtent.width = 4096u;
+    out->maxExtent.height = 4096u;
+    out->maxExtent.depth = 1u;
+    out->maxMipLevels = 12u;
+    out->maxArrayLayers = 64u;
+    out->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_create_image(
+        VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
+    (void)d; (void)a;
+    g_r16_last_img_tiling = ci->tiling;
+    *out = (VkImage)(uintptr_t)0x5501u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_create_rp(
+        VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
+    (void)d; (void)a;
+    g_r16_last_rp_load_op = (ci->attachmentCount > 0u) ? ci->pAttachments[0].loadOp : VK_ATTACHMENT_LOAD_OP_LOAD;
+    *out = (VkRenderPass)(uintptr_t)0x5502u;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_r16_begin_rp(
+        VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents contents) {
+    (void)cb; (void)contents;
+    g_r16_last_begin_rp_clear_cnt = bi->clearValueCount;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_queue_submit(
+        VkQueue q, uint32_t cnt, const VkSubmitInfo *sis, VkFence fence) {
+    (void)q; (void)sis;
+    g_r16_submit_calls++;
+    g_r16_submit_last_cnt = cnt;
+    g_r16_submit_last_fence = fence;
+    if (fence != VK_NULL_HANDLE) g_r16_submit_nonnull_fences++;
+    if (fail_second_submit && g_r16_submit_calls == 2u) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_r16_queue_submit2(
+        VkQueue q, uint32_t cnt, const VkSubmitInfo2 *sis, VkFence fence) {
+    (void)sis;
+    return mock_r16_queue_submit(q, cnt, NULL, fence);
+}
+
+static void test_split_submit_partial_failure(uint32_t opcode) {
+    HostSession s = {0};
+    pthread_mutex_init(&s.lock, NULL);
+    CHECK(uml_vk_ht_init(&s.ht, 128u));
+    HostDevice *hd = calloc(1u, sizeof(*hd));
+    CHECK(hd != NULL);
+    hd->dev = (VkDevice)(uintptr_t)0x5500u;
+    hd->diag_split_submit_batches = true;
+    hd->fn.vkQueueSubmit = mock_r16_queue_submit;
+    hd->fn.vkQueueSubmit2KHR = mock_r16_queue_submit2;
+    pthread_mutex_init(&hd->diag_lock, NULL);
+    host_init_monotonic_cond(&hd->drain_cond);
+    hd->id = session_ht_insert(&s, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd->dev, hd);
+    s.devs = hd;
+    HostQueue hq = { .queue = (VkQueue)(uintptr_t)0x5504u };
+    pthread_mutex_init(&hq.queue_lock, NULL);
+    uint64_t qid = session_ht_insert(&s, UML_VK_HT_QUEUE, hd->id, 0x5504u, &hq);
+    uint64_t fid = session_ht_insert(&s, UML_VK_HT_FENCE, hd->id, 0x5505u, NULL);
+    uint64_t cb = session_ht_insert(&s, UML_VK_HT_COMMAND_BUFFER, hd->id, 0x5506u, NULL);
+    CHECK(hd->id && qid && fid && cb);
+    RemBuf req, resp;
+    rb_init(&req, 256u); rb_init(&resp, 64u);
+    rb_u64(&req, hd->id); rb_u64(&req, qid); rb_u32(&req, 2u); rb_u64(&req, fid);
+    for (unsigned i = 0; i < 2; i++) {
+        if (opcode == OP_QUEUE_SUBMIT2) rb_u32(&req, 0u);
+        rb_u32(&req, 0u); rb_u32(&req, 1u); rb_u32(&req, 0u);
+        if (opcode == OP_QUEUE_SUBMIT) rb_u32(&req, 0u);
+        rb_u64(&req, cb);
+        if (opcode == OP_QUEUE_SUBMIT2) rb_u32(&req, 1u);
+    }
+    g_r16_submit_calls = 0u;
+    fail_second_submit = true;
+    uint32_t flags = 0u;
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, opcode, 0u, req.data, req.len, &resp, &flags) == VK_ERROR_DEVICE_LOST);
+    CHECK(g_r16_submit_calls == 2u && hd->quarantined && !s.devs && s.quarantined_devs == hd);
+    CHECK(handle_rpc(&s, OP_DESTROY_DEVICE, 0u, req.data, req.len, &resp, &flags) == VK_ERROR_DEVICE_LOST);
+    CHECK(uml_vk_ht_lookup_owned(&s.ht, cb, UML_VK_HT_COMMAND_BUFFER, hd->id, NULL, NULL));
+    destroy_session_locked(&s);
+    pthread_mutex_unlock(&s.lock);
+    free_test_quarantined_devs(&s);
+    atomic_store(&g_quarantine_seen, false);
+    fail_second_submit = false;
+    pthread_mutex_destroy(&hq.queue_lock);
+    pthread_mutex_destroy(&s.lock);
+    rb_free(&req); rb_free(&resp);
+}
+
+static void test_host_r16_diag_switches_and_unforwarded_exts(void) {
+    /* 1. Unforwarded extensions excluded + CSV DISABLE_EXT exact match */
+    CHECK(!is_supported_host_device_ext("VK_EXT_inline_uniform_block"));
+    CHECK(!is_supported_host_device_ext("VK_EXT_blend_operation_advanced"));
+    CHECK(!is_supported_host_device_ext("VK_EXT_sample_locations"));
+    CHECK(is_supported_host_device_ext("VK_KHR_synchronization2"));
+    CHECK(host_diag_disable_ext_match("VK_KHR_imageless_framebuffer, VK_KHR_foo", "VK_KHR_imageless_framebuffer"));
+    CHECK(!host_diag_disable_ext_match("VK_KHR_foo2", "VK_KHR_foo"));
+    setenv("ORCHESTELLA_VK_DIAG_DISABLE_EXT", "VK_KHR_synchronization2", 1);
+    CHECK(is_supported_host_device_ext("VK_KHR_synchronization2"));
+    g_isolated_diagnostics = true;
+    CHECK(!is_supported_host_device_ext("VK_KHR_synchronization2"));
+    g_isolated_diagnostics = false;
+    unsetenv("ORCHESTELLA_VK_DIAG_DISABLE_EXT");
+
+    /* 2. Host diagnostic toggles: FORCE_LINEAR_IMAGES, FORCE_LOAD_CLEAR, SPLIT_SUBMIT_BATCHES, BARRIER2_TO_BARRIER1 */
+    UmlVkQuotaConfig cfg = {
+        .quota_bytes = 64u * 1024u * 1024u,
+        .max_single_alloc_bytes = 16u * 1024u * 1024u,
+        .max_alloc_count = 1024u,
+        .max_handles = 1024u,
+    };
+    CHECK(uml_vk_quota_init(&g_quota, &cfg));
+    test_split_submit_partial_failure(OP_QUEUE_SUBMIT);
+    test_split_submit_partial_failure(OP_QUEUE_SUBMIT2);
+    HostSession s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.lock, NULL);
+    CHECK(uml_vk_ht_init(&s.ht, 128u));
+    s.ifn.vkGetPhysicalDeviceImageFormatProperties = mock_r16_img_fmt_props;
+
+    HostDevice *hd = (HostDevice *)calloc(1u, sizeof(HostDevice));
+    CHECK(hd != NULL);
+    hd->dev = (VkDevice)(uintptr_t)0x5500u;
+    hd->phys = (VkPhysicalDevice)(uintptr_t)0x54FFu;
+    hd->trace_sync = true;
+    hd->diag_force_linear_images = true;
+    hd->diag_force_load_clear = true;
+    hd->diag_split_submit_batches = true;
+    hd->diag_barrier2_to_barrier1 = true;
+    hd->destroy_drain_timeout_ms = 200u;
+    hd->destroy_wait_idle_timeout_ms = 200u;
+    pthread_mutex_init(&hd->diag_lock, NULL);
+    host_init_monotonic_cond(&hd->drain_cond);
+    hd->fn.vkCreateImage = mock_r16_create_image;
+    hd->fn.vkCreateRenderPass = mock_r16_create_rp;
+    hd->fn.vkCmdBeginRenderPass = mock_r16_begin_rp;
+    hd->fn.vkCmdPipelineBarrier = mock_cmd_barrier_count;
+    hd->fn.vkCmdPipelineBarrier2KHR = mock_cmd_barrier2_count;
+    hd->fn.vkQueueSubmit = mock_r16_queue_submit;
+    hd->id = session_ht_insert(&s, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd->dev, hd);
+    hd->next = s.devs;
+    s.devs = hd;
+
+    /* 2a. FORCE_LINEAR_IMAGES overrides OPTIMAL when supported, leaves OPTIMAL when unsupported. */
+    RemBuf req, resp;
+    rb_init(&req, 256u); rb_init(&resp, 64u);
+    VkExtent3D ext = { 128u, 64u, 1u };
+    rb_u64(&req, hd->id); rb_u32(&req, 0u); rb_u32(&req, VK_IMAGE_TYPE_2D);
+    rb_u32(&req, VK_FORMAT_R8G8B8A8_UNORM); rb_write(&req, &ext, sizeof(ext));
+    rb_u32(&req, 1u); rb_u32(&req, 1u); rb_u32(&req, VK_SAMPLE_COUNT_1_BIT);
+    rb_u32(&req, VK_IMAGE_TILING_OPTIMAL);
+    rb_u32(&req, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    rb_u32(&req, VK_SHARING_MODE_EXCLUSIVE); rb_u32(&req, 0u);
+    rb_u32(&req, VK_IMAGE_LAYOUT_UNDEFINED); rb_u32(&req, 0u);
+    uint32_t rflags = 0u;
+    g_r16_allow_linear = true;
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_CREATE_IMAGE, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_r16_last_img_tiling == VK_IMAGE_TILING_LINEAR);
+    g_r16_allow_linear = false;
+    resp.len = 0u;
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_CREATE_IMAGE, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_r16_last_img_tiling == VK_IMAGE_TILING_OPTIMAL);
+
+    /* 2b. FORCE_LOAD_CLEAR converts DONT_CARE -> CLEAR and supplies zeroed clearValue. */
+    req.len = 0u; resp.len = 0u;
+    VkAttachmentDescription att = {
+        .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    };
+    rb_u64(&req, hd->id); rb_u32(&req, 0u); rb_u32(&req, 1u); rb_u32(&req, 0u); rb_u32(&req, 0u);
+    rb_write(&req, &att, sizeof(att));
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_CREATE_RENDER_PASS, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_r16_last_rp_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+    uint64_t rp_id = 0u;
+    memcpy(&rp_id, resp.data, sizeof(rp_id));
+    for (unsigned i = 0u; i < HOST_META_RING; i++) {
+        resp.len = 0u;
+        pthread_mutex_lock(&s.lock);
+        CHECK(handle_rpc(&s, OP_CREATE_RENDER_PASS, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+        pthread_mutex_unlock(&s.lock);
+    }
+    HostRpMeta evicted;
+    CHECK(!host_meta_lookup_rp(hd, rp_id, &evicted));
+    uint64_t fb_id = session_ht_insert(&s, UML_VK_HT_FRAMEBUFFER, hd->id, 0x5503u, NULL);
+    req.len = 0u;
+    rb_u32(&req, CMD_BEGIN_RENDER_PASS);
+    rb_u64(&req, rp_id); rb_u64(&req, fb_id);
+    VkRect2D area = { {0, 0}, {128u, 64u} };
+    rb_write(&req, &area, sizeof(area));
+    rb_u32(&req, 0u); rb_u32(&req, 0u); rb_u32(&req, 0u); /* clearValueCount = 0 */
+    g_r16_last_begin_rp_clear_cnt = 0u;
+    CHECK(host_replay_cmd_stream(&s, hd, (VkCommandBuffer)0x1, req.data, req.len, NULL, NULL, NULL) == VK_SUCCESS);
+    CHECK(g_r16_last_begin_rp_clear_cnt == 1u);
+
+    /* 2c. BARRIER2_TO_BARRIER1 routes CMD_PIPELINE_BARRIER2 through vkCmdPipelineBarrier. */
+    req.len = 0u;
+    rb_u32(&req, CMD_PIPELINE_BARRIER2);
+    rb_u32(&req, 0u); rb_u32(&req, 1u); rb_u32(&req, 0u); rb_u32(&req, 0u);
+    rb_u64(&req, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+    rb_u64(&req, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    rb_u64(&req, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    rb_u64(&req, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    g_test_barrier_calls = 0u; g_test_barrier2_calls = 0u;
+    CHECK(host_replay_cmd_stream(&s, hd, (VkCommandBuffer)0x1, req.data, req.len, NULL, NULL, NULL) == VK_SUCCESS);
+    CHECK(g_test_barrier_calls == 1u && g_test_barrier2_calls == 0u);
+
+    /* 2d. SPLIT_SUBMIT_BATCHES splits batches=2 into 2 calls, fence on last only, and records submit_batch. */
+    HostQueue *hq = (HostQueue *)calloc(1u, sizeof(HostQueue));
+    pthread_mutex_init(&hq->queue_lock, NULL);
+    hq->queue = (VkQueue)(uintptr_t)0x5504u;
+    uint64_t q_id = session_ht_insert(&s, UML_VK_HT_QUEUE, hd->id, (uint64_t)(uintptr_t)hq->queue, hq);
+    uint64_t fence_id = session_ht_insert(&s, UML_VK_HT_FENCE, hd->id, 0x5505u, NULL);
+    uint64_t cb1_id = session_ht_insert(&s, UML_VK_HT_COMMAND_BUFFER, hd->id, 0x5506u, NULL);
+    uint64_t cb2_id = session_ht_insert(&s, UML_VK_HT_COMMAND_BUFFER, hd->id, 0x5507u, NULL);
+    req.len = 0u; resp.len = 0u;
+    rb_u64(&req, hd->id); rb_u64(&req, q_id); rb_u32(&req, 2u); rb_u64(&req, fence_id);
+    rb_u32(&req, 0u); rb_u32(&req, 1u); rb_u32(&req, 0u); rb_u32(&req, 0u); rb_u64(&req, cb1_id);
+    rb_u32(&req, 0u); rb_u32(&req, 1u); rb_u32(&req, 0u); rb_u32(&req, 0u); rb_u64(&req, cb2_id);
+    g_r16_submit_calls = 0u; g_r16_submit_nonnull_fences = 0u;
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_QUEUE_SUBMIT, 0u, req.data, req.len, &resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_r16_submit_calls == 2u && g_r16_submit_last_cnt == 1u);
+    CHECK(g_r16_submit_nonnull_fences == 1u && g_r16_submit_last_fence == (VkFence)(uintptr_t)0x5505u);
+    CHECK(hd->recent_submits[0].meta.batch_trace_count == 2u);
+    CHECK(hd->life_cursor >= 3u); /* 2 img_create + 1 rp_create */
+
+    rb_free(&req); rb_free(&resp);
+    pthread_mutex_lock(&s.lock);
+    destroy_session_locked(&s);
+    pthread_mutex_unlock(&s.lock);
+    pthread_mutex_destroy(&s.lock);
+    uml_vk_quota_destroy(&g_quota);
+    printf("PASS test_host_r16_diag_switches_and_unforwarded_exts\n");
+}
+
 int main(void) {
     test_quota_basic_and_boundaries();
     test_quota_overflow_single_count_handles_and_clamp();
@@ -2181,6 +2452,7 @@ int main(void) {
     test_host_diag_push_desc_draw_cap_and_sha256();
     test_host_bounded_destroy_device_and_quarantine();
     test_host_b2_diagnostics_aggregate_barriers_and_switches();
+    test_host_r16_diag_switches_and_unforwarded_exts();
     atomic_store(&g_quarantine_seen, false);
     test_concurrent_icd_connections(false);
     test_concurrent_icd_connections(true);

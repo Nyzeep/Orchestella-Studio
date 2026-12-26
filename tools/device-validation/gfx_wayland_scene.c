@@ -990,7 +990,8 @@ static int run_single_window(int target_frames, int width, int height,
     uint64_t *qp_samples = (uint64_t *)calloc((size_t)target_frames, sizeof(uint64_t));
     uint64_t *acq_samples = (uint64_t *)calloc((size_t)target_frames, sizeof(uint64_t));
     uint64_t *gpu_samples = (uint64_t *)calloc((size_t)target_frames, sizeof(uint64_t));
-    CHECK(qp_samples && acq_samples && gpu_samples, "oom");
+    uint64_t *submit_samples = calloc((size_t)target_frames, sizeof(uint64_t));
+    CHECK(qp_samples && acq_samples && gpu_samples && submit_samples, "oom");
     int qp_n = 0, acq_n = 0, gpu_n = 0;
 
     printf("[gfx-scene] mode=single start run_id=%s role=xdg_toplevel window_id=%u width=%d height=%d "
@@ -1090,7 +1091,9 @@ static int run_single_window(int target_frames, int width, int height,
             .signalSemaphoreCount = 1,
             .pSignalSemaphores = &ready,
         };
+        uint64_t submit_start = now_ns();
         VK(vkQueueSubmit(queue, 1, &submit, frame_fence));
+        submit_samples[queue_accepted] = (now_ns() - submit_start) / 1000ull;
         queue_accepted++;
 
         VK(vkWaitForFences(device, 1u, &frame_fence, VK_TRUE, 5000000000ull));
@@ -1161,6 +1164,8 @@ static int run_single_window(int target_frames, int width, int height,
     compute_percentiles_us(qp_samples, qp_n, &qp_p50, &qp_p95, &qp_max);
     compute_percentiles_us(acq_samples, acq_n, NULL, &acq_p95, NULL);
     compute_percentiles_us(gpu_samples, gpu_n, NULL, &gpu_p95, NULL);
+    uint64_t submit_p95 = 0;
+    compute_percentiles_us(submit_samples, queue_accepted, NULL, &submit_p95, NULL);
     compute_percentiles_us(win.disp_cb_us, win.disp_cb_n, &dc_p50, &dc_p95, &dc_max);
 
     char dc_p50_s[32], dc_p95_s[32], dc_max_s[32];
@@ -1202,8 +1207,8 @@ static int run_single_window(int target_frames, int width, int height,
            win.frame_callbacks);
     printf("[gfx-scene] latency qp_n=%d qp_p50_us=%" PRIu64 " qp_p95_us=%" PRIu64
            " qp_max_us=%" PRIu64 " acq_p95_us=%" PRIu64 " gpu_p95_us=%" PRIu64
-           " disp_cb_n=%d disp_cb_p50_us=%s disp_cb_p95_us=%s disp_cb_max_us=%s\n",
-           qp_n, qp_p50, qp_p95, qp_max, acq_p95, gpu_p95,
+           " submit_p95_us=%" PRIu64 " disp_cb_n=%d disp_cb_p50_us=%s disp_cb_p95_us=%s disp_cb_max_us=%s\n",
+           qp_n, qp_p50, qp_p95, qp_max, acq_p95, gpu_p95, submit_p95,
            win.disp_cb_n, dc_p50_s, dc_p95_s, dc_max_s);
     printf("[gfx-scene] mode=single frames=%d distinct=%d width=%d height=%d "
            "pattern=moving_bars elapsed_ms=%" PRId64 " exit=%s\n",
@@ -1215,6 +1220,7 @@ static int run_single_window(int target_frames, int width, int height,
     }
 
     free(qp_samples);
+    free(submit_samples);
     free(acq_samples);
     free(gpu_samples);
     xdg_window_destroy(&win);

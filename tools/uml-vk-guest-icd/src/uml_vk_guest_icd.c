@@ -240,7 +240,9 @@ static bool dev_is_timeline_sem_locked(IcdDevice *dev, VkSemaphore sem) {
 static bool is_supported_device_ext(const char *name) {
     if (!name) return false;
     return vkrem_is_device_ext_allowed(name) &&
-           strcmp(name, "VK_EXT_inline_uniform_block") != 0;
+           strcmp(name, "VK_EXT_inline_uniform_block") != 0 &&
+           strcmp(name, "VK_EXT_blend_operation_advanced") != 0 &&
+           strcmp(name, "VK_EXT_sample_locations") != 0;
 }
 
 struct IcdQueue {
