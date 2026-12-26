@@ -430,7 +430,20 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                                 onPressed: toolbar.onBack,
                                 icon: const Icon(Icons.chevron_left_rounded),
                               ),
-                              Expanded(child: search),
+                              Expanded(
+                                child: Semantics(
+                                  label: _snapshot?.sourceLabel,
+                                  child: InputDecorationTheme(
+                                    data: InputDecorationTheme.of(context)
+                                        .copyWith(
+                                          constraints: BoxConstraints(
+                                            maxHeight: bounds.maxHeight,
+                                          ),
+                                        ),
+                                    child: search,
+                                  ),
+                                ),
+                              ),
                               toolbar.action!,
                             ],
                           ),
