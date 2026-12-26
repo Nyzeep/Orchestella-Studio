@@ -5,6 +5,7 @@ import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
+import '../../core/surfaces/equal_height_row.dart';
 import '../../core/theme/optical_signature.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
@@ -442,28 +443,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           spacing: 16,
                           children: [
                             appearance,
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              spacing: 16,
-                              children: [
-                                Expanded(
-                                  child: Column(
-                                    spacing: 16,
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [system, connections, serverBase],
-                                  ),
-                                ),
-                                Expanded(
-                                  child: Column(
-                                    spacing: 16,
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [backup, about],
-                                  ),
-                                ),
-                              ],
-                            ),
+                            EqualHeightRow(children: [system, backup]),
+                            EqualHeightRow(children: [connections, about]),
+                            serverBase,
                           ],
                         );
                       },

@@ -11,6 +11,7 @@ import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/motion/interruptible_detail_sheet.dart';
 import '../../core/overlays/optical_overlays.dart';
+import '../../core/surfaces/equal_height_row.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../distros/create_instance_wizard_screen.dart';
@@ -494,19 +495,37 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       final compactDock =
           isShortLandscape ||
           (rail ? textScale > 1.6 : availableWidth - 32 < 5 * 40 * textScale);
-      final isWide = availableWidth - railInset >= 600 * textScale;
-      // A stationary dock has no moving lens. Keep controls and accessibility
-      // focus inside the visible scroll viewport, above its tinted backdrop.
-      final stationaryInset = !rail && (still || compactDock)
+      // Both halves must fit after the page margins and the center gutter.
+      final contentWidth = (availableWidth - railInset - 32).clamp(0.0, 960.0);
+      final isWide =
+          contentWidth - 16 >= 2 * TelemetryMeterStrip.minimumRowWidth(context);
+      final inlineHistory = isShortLandscape && contentWidth >= 690 * textScale;
+      final overviewHeight = inlineHistory && !rail
+          ? availableHeight + safePadding.bottom
+          : 0.0;
+      // Prism already resizes its body above the IME. Leave the remaining
+      // height for the focused field, including when the window is very short.
+      final hideDock =
+          isShortLandscape && View.of(context).viewInsets.bottom > 0;
+      final underlap =
+          isShortLandscape &&
+          !rail &&
+          !still &&
+          OrchestellaGlassHost.samplesBackdrop(
+            OrchestellaGlassHost.resolve(context, null),
+          );
+      final stationaryInset =
+          !hideDock && !rail && !underlap && (still || compactDock)
           ? safePadding.bottom + (isShortLandscape ? 62.0 : 84.0)
           : 0.0;
       final dockHeightReserve =
           safePadding.bottom +
-          (rail
+          (rail || hideDock
               ? 0.0
               : isShortLandscape
               ? 72.0
-              : 108.0);
+              : 108.0) -
+          stationaryInset;
 
       Widget buildTab() => switch (vm.activeTab) {
         'instances' => KeyedSubtree(
@@ -521,14 +540,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         ),
         'hardware' => KeyedSubtree(
           key: ValueKey((active?.id, vm.showConnections)),
-          child: Padding(
-            padding: EdgeInsets.only(bottom: stationaryInset),
-            child: HardwareScreen(
-              key: const ValueKey('shell_hardware_screen'),
-              viewModel: vm,
-              dockHeightReserve: dockHeightReserve - stationaryInset,
-              compact: isShortLandscape,
-            ),
+          child: HardwareScreen(
+            key: const ValueKey('shell_hardware_screen'),
+            viewModel: vm,
+            dockHeightReserve: dockHeightReserve,
+            compact: isShortLandscape,
           ),
         ),
         'distros' => DistrosScreen(
@@ -537,44 +553,57 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           dockHeightReserve: dockHeightReserve,
           compact: isShortLandscape,
         ),
-        'config' => Padding(
-          padding: EdgeInsets.only(bottom: stationaryInset),
-          child: SettingsScreen(
-            key: const ValueKey('shell_settings_screen'),
-            viewModel: vm,
-            dockHeightReserve: dockHeightReserve - stationaryInset,
-            compact: isShortLandscape,
-          ),
+        'config' => SettingsScreen(
+          key: const ValueKey('shell_settings_screen'),
+          viewModel: vm,
+          dockHeightReserve: dockHeightReserve,
+          compact: isShortLandscape,
         ),
-        _ => Padding(
-          padding: EdgeInsets.only(bottom: stationaryInset),
-          child: CustomScrollView(
-            key: const ValueKey('workstation_scroll_view'),
-            controller: _scrollController,
-            slivers: [
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  16,
-                  isShortLandscape ? 0 : 8,
-                  16,
-                  dockHeightReserve - stationaryInset + 16,
-                ),
-                sliver: SliverToBoxAdapter(
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 960),
-                      child: _buildDashboard(
-                        context,
-                        vm,
-                        isWide: isWide,
-                        compact: isShortLandscape,
+        _ => Builder(
+          builder: (context) {
+            final scroll = CustomScrollView(
+              key: const ValueKey('workstation_scroll_view'),
+              controller: _scrollController,
+              slivers: [
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    16,
+                    isShortLandscape ? 0 : 8,
+                    16,
+                    dockHeightReserve + 16,
+                  ),
+                  sliver: SliverToBoxAdapter(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 960),
+                        child: _buildDashboard(
+                          context,
+                          vm,
+                          isWide: isWide,
+                          compact: isShortLandscape,
+                          inlineHistory: inlineHistory,
+                          overviewHeight: overviewHeight,
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
+              ],
+            );
+            if (!isShortLandscape) return scroll;
+            return RawScrollbar(
+              controller: _scrollController,
+              thumbVisibility: true,
+              interactive: false,
+              thickness: 3,
+              radius: const Radius.circular(3),
+              crossAxisMargin: 5,
+              mainAxisMargin: 8,
+              thumbColor: OpticalTheme.of(context).textDim
+                  .withValues(alpha: .52),
+              child: scroll,
+            );
+          },
         ),
       };
 
@@ -595,7 +624,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                 child: FocusScope(
                   node: _tabBodyFocusScope,
                   child: Padding(
-                    padding: EdgeInsetsDirectional.only(start: railInset),
+                    padding: EdgeInsetsDirectional.only(
+                      start: railInset,
+                      bottom: stationaryInset,
+                    ),
                     child: NotificationListener<ScrollNotification>(
                       onNotification: _trackTabScroll,
                       // Keep all content-plane glass panes on level 0 so
@@ -610,6 +642,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                             _contentRevision,
                             isWide,
                             isShortLandscape,
+                            inlineHistory,
+                            overviewHeight,
                             dockHeightReserve,
                             stationaryInset,
                             vm.showConnections,
@@ -629,7 +663,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
       final overlayChrome = Stack(
         children: [
-          if (!rail && !vm.detailSheetOpen && vm.activeTab == 'workstation')
+          if (!rail &&
+              !hideDock &&
+              !underlap &&
+              !vm.detailSheetOpen &&
+              vm.activeTab == 'workstation')
             Positioned(
               left: 0,
               right: 0,
@@ -653,17 +691,16 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
               ),
             ),
           ExcludeFocus(
-            excluding: vm.detailSheetOpen,
+            excluding: vm.detailSheetOpen || hideDock,
             child: FocusTraversalOrder(
               order: const NumericFocusOrder(2),
               child: IgnorePointer(
-                ignoring: vm.detailSheetOpen,
+                ignoring: vm.detailSheetOpen || hideDock,
                 child: AnimatedOpacity(
-                  duration:
-                      vm.reduceMotion || MediaQuery.disableAnimationsOf(context)
+                  duration: hideDock || still
                       ? Duration.zero
                       : const Duration(milliseconds: 160),
-                  opacity: vm.detailSheetOpen ? 0.0 : 1.0,
+                  opacity: vm.detailSheetOpen || hideDock ? 0.0 : 1.0,
                   child: SafeArea(
                     top: rail,
                     child: Align(
@@ -807,6 +844,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     WorkstationViewModel vm, {
     required bool isWide,
     required bool compact,
+    required bool inlineHistory,
+    required double overviewHeight,
   }) {
     final snap = vm.snapshot;
     final layout = vm.dashboardLayout;
@@ -865,7 +904,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         (layout.order.indexOf('Storage') - layout.order.indexOf('Metrics'))
                 .abs() ==
             1;
-    Widget meters({bool storageOnly = false}) => ValueListenableBuilder(
+    Widget meters({
+      bool storageOnly = false,
+      bool besideSession = false,
+    }) => ValueListenableBuilder(
       valueListenable: vm.telemetryChanges,
       builder: (context, reading, _) => ValueListenableBuilder(
         valueListenable: _resource,
@@ -890,6 +932,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
               instanceName: vm.activeInstanceLabel,
               selection: ownSelection ? selection : null,
               storageOnly: storageOnly,
+              besideSession: besideSession,
               showStorageDial: combined || storageOnly,
               onSelect: (next) {
                 if (next == ResourceKind.cpu) {
@@ -903,22 +946,23 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         },
       ),
     );
+    bool hasActivity(TelemetrySnapshot? reading) =>
+        reading != null &&
+        (reading.ramKnown ||
+            reading.storageKnown ||
+            vm.history.samples.any(
+              (s) => s != null && (s.ramKnown || s.storageKnown),
+            ));
     final activityChart = ValueListenableBuilder(
       valueListenable: vm.telemetryChanges,
       builder: (context, reading, _) {
-        final history = vm.history.samples;
-        final showChart =
-            reading != null &&
-            (reading.ramKnown ||
-                reading.storageKnown ||
-                history.any(
-                  (s) => s != null && (s.ramKnown || s.storageKnown),
-                ));
-        if (!showChart) return const SizedBox.shrink();
+        if (reading == null || !hasActivity(reading)) {
+          return const SizedBox.shrink();
+        }
         return ValueListenableBuilder(
           valueListenable: _resource,
           builder: (context, selection, _) => ResourceActivity(
-            history: history,
+            history: vm.history.samples,
             current: reading,
             selection: selection,
             onSelect: (kind) => _resource.value = kind,
@@ -936,6 +980,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         ? null
         : InstanceSwitcherSection(
             key: ValueKey(vm.activeInstance!.id),
+            inline: inlineHistory,
             instances: vm.recentInstances,
             allInstances: snap?.instances,
             onSelectInstance: _selectInstance,
@@ -1029,34 +1074,34 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
             i + 1 < visibleCards.length &&
             (visibleCards[i + 1] == 'Storage' ||
                 visibleCards[i + 1] == 'Metrics')) {
-          final pairedRight = <String>[];
-          var j = i + 1;
-          while (j < visibleCards.length &&
-              (visibleCards[j] == 'Storage' || visibleCards[j] == 'Metrics')) {
-            pairedRight.add(visibleCards[j]);
-            j++;
-          }
-          final rightWidgets = <Widget>[
-            for (final rightId in pairedRight)
-              section(buildCardWidget(rightId)!),
-          ];
-          bodyChildren.add(
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 16,
-              children: [
-                Expanded(child: section(deck)),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: compact ? 8 : 12,
-                    children: rightWidgets,
-                  ),
-                ),
-              ],
+          final session = section(deck);
+          final readings = section(
+            meters(
+              storageOnly: visibleCards[i + 1] == 'Storage',
+              besideSession: true,
             ),
           );
-          i = j;
+          bodyChildren.add(
+            ValueListenableBuilder(
+              valueListenable: _resource,
+              builder: (context, selection, _) {
+                // A drilled-in report can grow to several screens. Keep the
+                // session actions at the top when the overview is expanded.
+                if (selection == null) {
+                  return EqualHeightRow(children: [session, readings]);
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 16,
+                  children: [
+                    Expanded(child: session),
+                    Expanded(child: readings),
+                  ],
+                );
+              },
+            ),
+          );
+          i += 2;
           continue;
         }
         final card = buildCardWidget(id);
@@ -1066,6 +1111,31 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         i++;
       }
       if (layout.isVisible('Metrics')) {
+        // A short overview can fit the session and both recent targets.
+        // Start the chart controls below the fold at rest, while preserving
+        // a single continuous scroll plane behind the glass.
+        if (overviewHeight > 8 && visibleCards.last == 'Recent') {
+          final overview = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            spacing: 8,
+            children: List.of(bodyChildren),
+          );
+          bodyChildren
+            ..clear()
+            ..add(
+              ValueListenableBuilder(
+                valueListenable: vm.telemetryChanges,
+                builder: (context, reading, child) => ConstrainedBox(
+                  constraints: BoxConstraints(
+                    minHeight: hasActivity(reading) ? overviewHeight - 8 : 0,
+                  ),
+                  child: child,
+                ),
+                child: overview,
+              ),
+            );
+        }
         bodyChildren.add(section(activityChart));
       }
     }

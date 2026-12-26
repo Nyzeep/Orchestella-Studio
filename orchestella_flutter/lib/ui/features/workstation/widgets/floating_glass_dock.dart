@@ -124,17 +124,27 @@ class FloatingGlassDock extends StatelessWidget {
     // The package's spring cannot be disabled. Retain 48dp targets on the
     // static rail, in accessibility mode and in the low-height landscape bar.
     if (vertical || still || compact) {
-      return OpticalGlassPane(
+      final horizontal = compact && !vertical;
+      final sampled =
+          horizontal && OrchestellaGlassHost.samplesBackdrop(resolution);
+      final bar = OpticalGlassPane(
         key: pane,
         tierOverride: tierOverride,
+        pill: sampled && liquid,
         padding: const EdgeInsets.all(4),
         borderRadius: BorderRadius.circular(28),
         child: _StationaryDestinations(
           vertical: vertical,
           compact: compact,
+          translucentSelection: sampled,
           current: current,
           onSelect: select,
         ),
+      );
+      if (!horizontal) return bar;
+      return ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: bar,
       );
     }
     return Shortcuts(
@@ -221,10 +231,11 @@ class _StationaryDestinations extends StatefulWidget {
   const _StationaryDestinations({
     required this.vertical,
     required this.compact,
+    this.translucentSelection = false,
     required this.current,
     required this.onSelect,
   });
-  final bool vertical, compact;
+  final bool vertical, compact, translucentSelection;
   final int current;
   final ValueChanged<int> onSelect;
 
@@ -274,6 +285,19 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final selected = _preview ?? widget.current;
+    final activeFill = widget.translucentSelection
+        ? Color.alphaBlend(
+            theme.signal.withValues(alpha: theme.isDark ? .16 : .12),
+            theme.activeFill.withValues(alpha: .48),
+          )
+        : theme.activeFill;
+    final activeInk = widget.translucentSelection
+        ? OpticalThemeData.legibleOn(
+            theme.signal,
+            Color.alphaBlend(activeFill, theme.surfaceFloating),
+            minimum: 6,
+          )
+        : theme.activeInk;
     return Listener(
       onPointerDown: !widget.vertical
           ? null
@@ -333,11 +357,15 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
                       child: prism.PressSurface(
                         key: ValueKey('dock_item_${item.keyId}'),
                         fill: selected == index
-                            ? theme.activeFill
+                            ? activeFill
                             : Colors.transparent,
                         shape: prism.AppShape.full,
                         side: _nodes[index].hasFocus
                             ? BorderSide(color: theme.focusRing, width: 2)
+                            : selected == index && widget.translucentSelection
+                            ? BorderSide(
+                                color: activeInk.withValues(alpha: .28),
+                              )
                             : BorderSide.none,
                         tapTarget: const Size.square(48),
                         minimum: const BoxConstraints(
@@ -346,34 +374,12 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
                         ),
                         selected: selected == index,
                         onPressed: () => widget.onSelect(index),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            OrchestellaIcon(
-                              item.iconAsset,
-                              size: 21,
-                              color: selected == index
-                                  ? theme.activeInk
-                                  : theme.text,
-                            ),
-                            if (!widget.compact)
-                              Text(
-                                item.label,
-                                style: Theme.of(context).textTheme.labelMedium
-                                    ?.copyWith(
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w700,
-                                      color: selected == index
-                                          ? OpticalThemeData.legibleOn(
-                                              theme.text,
-                                              theme.activeFill,
-                                              minimum: 15,
-                                            )
-                                          : theme.text,
-                                    ),
-                                maxLines: 1,
-                              ),
-                          ],
+                        child: _DestinationLabel(
+                          item: item,
+                          compact: widget.compact,
+                          vertical: widget.vertical,
+                          selected: selected == index,
+                          ink: selected == index ? activeInk : theme.text,
                         ),
                       ),
                     ),
@@ -383,6 +389,58 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
           ],
         ),
       ),
+    );
+  }
+}
+
+class _DestinationLabel extends StatelessWidget {
+  const _DestinationLabel({
+    required this.item,
+    required this.compact,
+    required this.vertical,
+    required this.selected,
+    required this.ink,
+  });
+
+  final WorkstationDockItem item;
+  final bool compact, vertical, selected;
+  final Color ink;
+
+  @override
+  Widget build(BuildContext context) {
+    final icon = OrchestellaIcon(item.iconAsset, size: 21, color: ink);
+    final theme = OpticalTheme.of(context);
+    final label = Text(
+      item.label,
+      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+        fontSize: compact ? 14 : 13,
+        fontWeight: FontWeight.w700,
+        color: selected && !compact
+            ? OpticalThemeData.legibleOn(
+                theme.text,
+                theme.activeFill,
+                minimum: 15,
+              )
+            : ink,
+      ),
+      maxLines: compact ? null : 1,
+    );
+    if (!compact) {
+      return Column(mainAxisSize: MainAxisSize.min, children: [icon, label]);
+    }
+    if (vertical) return icon;
+    return LayoutBuilder(
+      builder: (context, box) {
+        // The longest label has three CJK glyphs. Switch all five cells
+        // together, retaining full-size icons, semantics and touch targets.
+        final glyph = MediaQuery.textScalerOf(context).scale(14);
+        if (box.maxWidth < 21 + 6 + 3 * glyph + 16) return icon;
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          spacing: 6,
+          children: [icon, label],
+        );
+      },
     );
   }
 }

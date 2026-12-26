@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show RenderSliver;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -67,7 +68,18 @@ class _InstancesScreenState extends State<InstancesScreen> {
 
   void _change(VoidCallback edit) {
     setState(edit);
-    if (_scroll.hasClients && _scroll.offset != 0) _scroll.jumpTo(0);
+    if (!_scroll.hasClients) return;
+    // In a short IME window the masthead can be taller than the remaining
+    // viewport. Reset to the pinned search, not above it, on typing or clear.
+    final pinned =
+        _searchFocus.hasFocus && View.of(context).viewInsets.bottom > 0
+        ? _searchFocus.context?.findAncestorRenderObjectOfType<RenderSliver>()
+        : null;
+    final start = (pinned?.constraints.precedingScrollExtent ?? 0.0).clamp(
+      0.0,
+      _scroll.position.maxScrollExtent,
+    );
+    if (_scroll.offset != start) _scroll.jumpTo(start);
   }
 
   void _reset() {
@@ -360,7 +372,9 @@ class _InstancesScreenState extends State<InstancesScreen> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildCatalog);
+
+  Widget _buildCatalog(BuildContext context, BoxConstraints box) {
     final vm = widget.viewModel;
     final allInstances = vm.snapshot?.instances ?? const <InstanceSummary>[];
     final filtered = _catalog.results(allInstances);
@@ -383,10 +397,15 @@ class _InstancesScreenState extends State<InstancesScreen> {
     // A tall persistent toolbar can obscure results on short screens or
     // with enlarged text. Keep search pinned but let the filters scroll
     // with the summary in those cases.
+    final inline =
+        widget.compact &&
+        View.of(context).viewInsets.bottom == 0 &&
+        CatalogToolbar.fits(context, box.maxWidth - 48);
     final pinFilters =
-        !widget.compact &&
-        MediaQuery.sizeOf(context).height >= 540 &&
-        MediaQuery.textScalerOf(context).scale(13) <= 17;
+        inline ||
+        (!widget.compact &&
+            MediaQuery.sizeOf(context).height >= 540 &&
+            MediaQuery.textScalerOf(context).scale(13) <= 17);
     final filters = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -473,10 +492,10 @@ class _InstancesScreenState extends State<InstancesScreen> {
       pinnedSearch: OpticalSurfaceCard(
         key: const ValueKey('instance_search_panel'),
         padding: const EdgeInsets.all(8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: 8,
-          children: [_search(context), if (pinFilters) filters],
+        child: CatalogToolbar(
+          inline: inline,
+          search: _search(context),
+          filters: pinFilters ? filters : null,
         ),
       ),
       compact: widget.compact,
@@ -695,106 +714,116 @@ class _InstanceListCard extends StatelessWidget {
       hasBackdropArtwork: theme.hasWallpaper,
       padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
       child: Column(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 7,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              DistroEmblemBadge(
-                distroId: instance.distroId,
-                boxSize: 40,
-                iconSize: 36,
-                emphasized: isActive || isRunning,
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  DistroEmblemBadge(
+                    distroId: instance.distroId,
+                    boxSize: 40,
+                    iconSize: 36,
+                    emphasized: isActive || isRunning,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              instance.name,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleMedium
+                                  ?.copyWith(
+                                    color: theme.text,
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                            ),
+                            if (isActive)
+                              Text(
+                                '当前',
+                                style: Theme.of(context).textTheme.labelMedium
+                                    ?.copyWith(
+                                      color: ink(theme.primary),
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
                         Text(
-                          instance.name,
+                          '${instance.hostname}  ·  ${instance.engineLabel}',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(
-                                color: theme.text,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: theme.textDim),
                         ),
-                        if (isActive)
+                        if (distinguish)
                           Text(
-                            '当前',
-                            style: Theme.of(context).textTheme.labelMedium
-                                ?.copyWith(
-                                  color: ink(theme.primary),
-                                  fontWeight: FontWeight.w600,
-                                ),
+                            'ID · ${instance.id}',
+                            key: ValueKey('instance_identity_${instance.id}'),
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(color: ink(theme.textDim)),
                           ),
                       ],
                     ),
-                    const SizedBox(height: 3),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      key: ValueKey('instance_more_${instance.id}'),
+                      tooltip: '更多操作：${instance.name}（${instance.hostname}）',
+                      onPressed: onOpenMenu,
+                      icon: Icon(
+                        Icons.more_horiz_rounded,
+                        color: theme.textDim,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 3),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    '${instanceStatusGlyph(instance.status)} ${instanceStatusLabel(instance.status)}',
+                    style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                      color: ink(statusColor),
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    '${instance.cpuCores} vCPU  ·  ${(instance.ramMb / 1024).toStringAsFixed(1)}\u00A0GiB  ·  ${instance.diskGb}\u00A0GiB',
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: ink(theme.textDim),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                  if (instance.statusDetail != null &&
+                      instance.statusDetail!.isNotEmpty)
                     Text(
-                      '${instance.hostname}  ·  ${instance.engineLabel}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
+                      instance.statusDetail!,
                       style: Theme.of(context).textTheme.bodySmall
                           ?.copyWith(color: theme.textDim),
                     ),
-                    if (distinguish)
-                      Text(
-                        'ID · ${instance.id}',
-                        key: ValueKey('instance_identity_${instance.id}'),
-                        style: Theme.of(context).textTheme.bodySmall
-                            ?.copyWith(color: ink(theme.textDim)),
-                      ),
-                  ],
-                ),
+                ],
               ),
-              SizedBox(
-                width: 48,
-                height: 48,
-                child: IconButton(
-                  key: ValueKey('instance_more_${instance.id}'),
-                  tooltip: '更多操作：${instance.name}（${instance.hostname}）',
-                  onPressed: onOpenMenu,
-                  icon: Icon(Icons.more_horiz_rounded, color: theme.textDim),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 3),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text(
-                '${instanceStatusGlyph(instance.status)} ${instanceStatusLabel(instance.status)}',
-                style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                  color: ink(statusColor),
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              Text(
-                '${instance.cpuCores} vCPU  ·  ${(instance.ramMb / 1024).toStringAsFixed(1)}\u00A0GiB  ·  ${instance.diskGb}\u00A0GiB',
-                style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: ink(theme.textDim),
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-              if (instance.statusDetail != null &&
-                  instance.statusDetail!.isNotEmpty)
-                Text(
-                  instance.statusDetail!,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.textDim),
-                ),
             ],
           ),
           const SizedBox(height: 7),
