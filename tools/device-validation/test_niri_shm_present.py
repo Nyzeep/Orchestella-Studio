@@ -91,7 +91,7 @@ def draw(scene=None):
             # A blue rectangle in the top left checks vertical orientation.
             proc("glEnable", None, uint)(0x0C11)
             proc("glScissor", None, *([integer] * 4))(0, 80, 16, 16)
-            clear_color(0, 0, 1, 1)
+            clear_color(38 / 255, 38 / 255, 1, 1)  # R18 #2626ff
             clear(0x4000)
         store(0x0D02, 256)  # GL_PACK_ROW_LENGTH must survive the readback.
         assert swap(egl, target, (integer * 4)(0, 0, 128 if i < 2 else 192, 96), 1)
@@ -196,7 +196,13 @@ class WindowTest(unittest.TestCase):
         result = gfx_shadow_probe.run_pairs(1)
         self.assertTrue(result["ok"], result)
 
+    def test_readback_order(self):
+        self.check_swaps(True)
+
     def test_real_gles_swaps_reach_the_original_wayland_surface(self):
+        self.check_swaps(False)
+
+    def check_swaps(self, compare):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root)
             (folder / "niri").symlink_to(sys.executable)
@@ -205,6 +211,7 @@ class WindowTest(unittest.TestCase):
                        MESA_LOADER_DRIVER_OVERRIDE="swrast", MESA_SHADER_CACHE_DISABLE="true")
             env.pop("DISPLAY", None)
             env.pop("WAYLAND_DISPLAY", None)
+            env["OE_PRESENT_COMPARE_READS"] = str(int(compare))
             peer, client = socket.socketpair()
             with peer, client:
                 peer.settimeout(10)
@@ -223,10 +230,17 @@ class WindowTest(unittest.TestCase):
                         self.assertNotEqual(swaps[0].split("hash=")[1], swaps[1].split("hash=")[1])
                         self.assertEqual(swaps[0].split("hash=")[1], swaps[2].split("hash=")[1])
                         self.assertIn("presenter_done ", trace)
+                        pairs = [line for line in trace.splitlines() if "presenter_reads " in line]
+                        self.assertEqual(len(pairs), 5 if compare else 0, trace)
+                        if compare:
+                            for seq, line in enumerate(pairs, 1):
+                                blue = 256 if seq == 5 else 0
+                                self.assertIn(f"seq={seq} blue={blue},{blue},{blue} diff=0 repeat_diff=0", line)
+                            self.assertIn("first_blue=0,0", pairs[-1])
                     finally:
                         if proc.poll() is None:
                             proc.kill()
-            self.assertEqual([color for _, color in frames], [b"\0\xff\0", b"\0\0\xff"] * 2 + [b"\xff\0\0"])
+            self.assertEqual([color for _, color in frames], [b"\0\xff\0", b"\0\0\xff"] * 2 + [b"\xff&&"])
             self.assertEqual((frames[0][0], frames[-1][0]), (128, 192))
 
 

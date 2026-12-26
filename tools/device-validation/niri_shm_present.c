@@ -240,6 +240,50 @@ EGLBoolean eglChooseConfig(EGLDisplay d, const EGLint *attrs, EGLConfig *out,
     return ok;
 }
 
+/* Compare before the CPU flip/swizzle. Only the original RGBA buffer is presented.
+ * The repeat distinguishes order-dependent changes from a stable format difference. */
+static bool compare_reads(const uint8_t *rgba, int w, int h, PFNGLREADPIXELSPROC read_fn,
+                          PFNGLGETINTEGERVPROC query, PFNGLGETERRORPROC error) {
+    const GLenum bgra = 0x80e1; /* GL_BGRA_EXT */
+    GLint format = 0, type = 0;
+    query(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &format);
+    query(GL_IMPLEMENTATION_COLOR_READ_TYPE, &type);
+    if (format != (GLint)bgra || type != GL_UNSIGNED_BYTE) {
+        fprintf(stderr, "[uml-vk] presenter_reads seq=%u unsupported=%x,%x\n",
+                win.seq + 1u, (unsigned)format, (unsigned)type);
+        return false;
+    }
+    uint8_t *other = malloc((size_t)w * h * 4);
+    if (!other) return false;
+    unsigned blue[3] = {0}, diff[2] = {0};
+    int bx = -1, by = -1, dx = -1, dy = -1;
+    for (int pass = 0; pass < 2; ++pass) {
+        read_fn(0, 0, w, h, pass ? GL_RGBA : bgra, GL_UNSIGNED_BYTE, other);
+        if (error() != GL_NO_ERROR) { free(other); return false; }
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                size_t i = ((size_t)(h - 1 - y) * w + x) * 4;
+                const uint8_t *a = rgba + i, *b = other + i;
+                unsigned r = b[pass ? 0 : 2], g = b[1], z = b[pass ? 2 : 0];
+                if (!pass && a[0] == 38 && a[1] == 38 && a[2] == 255) {
+                    ++blue[0];
+                    if (bx < 0) { bx = x; by = y; }
+                }
+                if (r == 38 && g == 38 && z == 255) ++blue[pass + 1];
+                if (a[0] != r || a[1] != g || a[2] != z || a[3] != b[3]) {
+                    ++diff[pass];
+                    if (!pass && dx < 0) { dx = x; dy = y; }
+                }
+            }
+        }
+    }
+    free(other);
+    fprintf(stderr, "[uml-vk] presenter_reads seq=%u blue=%u,%u,%u diff=%u repeat_diff=%u "
+            "first_blue=%d,%d first_diff=%d,%d\n", win.seq + 1u, blue[0], blue[1], blue[2],
+            diff[0], diff[1], bx, by, dx, dy);
+    return true;
+}
+
 static bool read_pixels(uint8_t *data, int w, int h) {
 #define GL(name) __typeof__(&name) name = (void *)get_proc(#name)
     GL(glGetIntegerv); GL(glBindFramebuffer); GL(glPixelStorei); GL(glBindBuffer);
@@ -269,10 +313,13 @@ static bool read_pixels(uint8_t *data, int w, int h) {
         glPixelStorei(params[i], i ? 0 : 4);
     }
     glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    bool valid = win.seq >= 64u || !env_flag_on("OE_PRESENT_COMPARE_READS") ||
+                 (glGetError() == GL_NO_ERROR &&
+                  compare_reads(data, w, h, glReadPixels, glGetIntegerv, glGetError));
     for (unsigned i = 0; i < 4; ++i) glPixelStorei(params[i], previous[i + 2]);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, previous[1]);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, previous[0]);
-    if (glGetError() != GL_NO_ERROR) return false;
+    if (glGetError() != GL_NO_ERROR || !valid) return false;
     /* Bottom-up RGBA to top-down ARGB8888 in a single pass. */
     uint32_t *pixels = (uint32_t *)data;
     for (int y = 0; y < (h + 1) / 2; y++) {
