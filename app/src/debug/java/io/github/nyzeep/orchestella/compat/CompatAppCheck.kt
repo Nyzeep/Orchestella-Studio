@@ -1,6 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package io.github.nyzeep.orchestella.compat
 
+internal data class CompatCheckRequest(val json: Boolean, val output: String?) {
+    companion object {
+        fun parse(line: String, cwd: String): CompatCheckRequest? {
+            val json = when (line.substringBefore('>').trimEnd()) {
+                "apps --check" -> false
+                "apps --check --json" -> true
+                else -> return null
+            }
+            if ('>' !in line) return CompatCheckRequest(json, null)
+            val target = line.substringAfter('>').trim()
+            if (target.split('/').any { it.trim('\'', '"') == ".." }) return null
+            if (UpstreamCliRequest.tokenize(target)?.size != 1) return null
+            return CompatCheckRequest(json, CompatScript.resolvePath(target, cwd) ?: return null)
+        }
+    }
+}
+
 internal enum class CheckPhaseStatus(val wire: String) {
     PASS("pass"),
     FAIL("fail"),
@@ -91,6 +108,12 @@ internal data class CompatCheckReport(val entries: List<CompatCheckEntry>) {
 }
 
 internal object CompatCheckEvaluator {
+    private fun reapStatus(reaped: Boolean?) = when (reaped) {
+        true -> CheckPhaseStatus.PASS
+        false -> CheckPhaseStatus.FAIL
+        null -> CheckPhaseStatus.NOT_RUN
+    }
+
     fun evaluateFramed(
         id: String,
         command: String,
@@ -98,7 +121,7 @@ internal object CompatCheckEvaluator {
         responseExitCode: Int,
         responseMessage: String,
         outputMatched: Boolean,
-        childReaped: Boolean = true,
+        childReaped: Boolean? = true,
     ): CompatCheckEntry {
         val execOk = responseExitCode == 0
         val outStatus = when {
@@ -106,11 +129,11 @@ internal object CompatCheckEvaluator {
             outputMatched -> CheckPhaseStatus.PASS
             else -> CheckPhaseStatus.FAIL
         }
-        val reapStatus = if (childReaped) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL
-        val ok = execOk && outputMatched && childReaped
+        val ok = execOk && outputMatched && childReaped == true
         val status = when {
             !execOk -> "运行失败($responseExitCode): ${responseMessage.ifEmpty { "无输出" }}"
             !outputMatched -> "结果不符"
+            childReaped == null -> "未启动子进程"
             !childReaped -> "回收失败（子进程未退出）"
             else -> "通过"
         }
@@ -123,7 +146,7 @@ internal object CompatCheckEvaluator {
             executionStatus = if (execOk) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL,
             outputStatus = outStatus,
             interactiveStatus = CheckPhaseStatus.NOT_APPLICABLE,
-            reapStatus = reapStatus,
+            reapStatus = reapStatus(childReaped),
             passed = ok,
             statusText = status,
         )
@@ -166,7 +189,7 @@ internal object CompatCheckEvaluator {
         compressValidGzip: Boolean = false,
         decompressCode: Int? = null,
         decompressMatched: Boolean = false,
-        allReaped: Boolean = true,
+        allReaped: Boolean? = true,
     ): CompatCheckEntry {
         val depOk = ldCheckCode == 0
         val compressStatus = when {
@@ -202,8 +225,7 @@ internal object CompatCheckEvaluator {
             !decompressMatched -> CheckPhaseStatus.FAIL
             else -> CheckPhaseStatus.PASS
         }
-        val reapStatus = if (allReaped) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL
-        val ok = depOk && runCode == 0 && runMatched && deniedOk && roundtripOk && allReaped
+        val ok = depOk && runCode == 0 && runMatched && deniedOk && roundtripOk && allReaped == true
         val status = when {
             !depOk -> "加载器自检失败($ldCheckCode)"
             runCode != 0 -> "运行失败($runCode): ${runMessage.ifEmpty { "无输出" }}"
@@ -213,6 +235,7 @@ internal object CompatCheckEvaluator {
             roundtripRequired && !compressValidGzip -> "往返压缩输出非有效 gzip"
             roundtripRequired && decompressCode != 0 -> "往返解压失败(${decompressCode ?: -1})"
             roundtripRequired && !decompressMatched -> "往返解压结果不符"
+            allReaped == null -> "未启动子进程"
             !allReaped -> "子进程回收失败"
             else -> "通过 (PT_INTERP + seccomp)"
         }
@@ -225,7 +248,7 @@ internal object CompatCheckEvaluator {
             executionStatus = execStatus,
             outputStatus = outputStatus,
             interactiveStatus = CheckPhaseStatus.NOT_APPLICABLE,
-            reapStatus = reapStatus,
+            reapStatus = reapStatus(allReaped),
             roundtripCompressStatus = compressStatus,
             roundtripDecompressStatus = decompressStatus,
             passed = ok,
@@ -238,12 +261,13 @@ internal object CompatCheckEvaluator {
         command: String,
         dependencies: List<String>,
         ldCheckCode: Int,
-        childReaped: Boolean = true,
+        childReaped: Boolean? = true,
     ): CompatCheckEntry {
         val depOk = ldCheckCode == 0
-        val ok = depOk && childReaped
+        val ok = depOk && childReaped == true
         val status = when {
             !depOk -> "加载器自检失败($ldCheckCode)"
+            childReaped == null -> "未启动加载器自检子进程"
             !childReaped -> "加载器自检子进程回收失败"
             else -> "依赖与加载器通过（运行时需启动 $command 验收交互）"
         }
@@ -256,7 +280,7 @@ internal object CompatCheckEvaluator {
             executionStatus = CheckPhaseStatus.NOT_RUN,
             outputStatus = CheckPhaseStatus.NOT_RUN,
             interactiveStatus = CheckPhaseStatus.PENDING_RUNTIME,
-            reapStatus = if (childReaped) CheckPhaseStatus.PASS else CheckPhaseStatus.FAIL,
+            reapStatus = reapStatus(childReaped),
             passed = ok,
             statusText = status,
         )

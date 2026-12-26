@@ -363,10 +363,57 @@ class CompatLinuxAppsTest {
         assertEquals(1, CompatCheckReport(listOf(wlDepFail)).exitCode)
     }
 
+    @Test fun denialRequiresTheObservedToolResponseAndCannotPassWithAnUnrelatedFailure() {
+        for ((app, code, text) in listOf(
+            Triple(UpstreamCliApp.LUA54, 0, "DENIED\n"),
+            Triple(UpstreamCliApp.MINIGZIP, 1, "/etc/passwd: Operation not permitted\n"),
+            Triple(UpstreamCliApp.MD2HTML, 1, "Cannot open /etc/passwd.\n"),
+        )) {
+            assertTrue(app.matchesDenial(code, text.toByteArray()))
+            for (status in listOf(122, 124, 137, 139)) {
+                assertFalse(app.matchesDenial(status, text.toByteArray()))
+            }
+            assertFalse(app.matchesDenial(code, "Illegal option\n".toByteArray()))
+            assertFalse(app.matchesDenial(code, byteArrayOf()))
+        }
+    }
+
+    @Test fun noChildLaunchedIsNotAReapPass() {
+        val entries = listOf(
+            CompatCheckEvaluator.evaluateWayland("wlclient", "wlclient", listOf("musl"), 122, childReaped = null),
+            CompatCheckEvaluator.evaluateCli("lua54cli", "lua54", listOf("musl"), 122, -1, "", false, false,
+                allReaped = null),
+            CompatCheckEvaluator.evaluateFramed("sql", "sql", listOf("sqlite"), 122, "加载器未启动", false,
+                childReaped = null),
+        )
+        assertTrue(entries.all { it.reapStatus == CheckPhaseStatus.NOT_RUN && !it.passed })
+        val report = CompatCheckReport(entries)
+        assertEquals(1, report.exitCode)
+        assertTrue(report.formatJson().contains("\"reap_passed\":0"))
+    }
+
+    @Test fun checkReportCanOnlyCreateARegularWorkspaceFile() {
+        val project = "${CompatFiles.HOME}/study"
+        assertEquals(CompatCheckRequest(true, "$project/check.json"),
+            CompatCheckRequest.parse("apps --check --json > check.json", project))
+        assertEquals(CompatCheckRequest(false, "/tmp/check.txt"),
+            CompatCheckRequest.parse("apps --check > '/tmp/check.txt'", "/home"))
+        assertEquals(CompatCheckRequest(true, null),
+            CompatCheckRequest.parse("apps --check --json", "/home"))
+        for (suffix in listOf(" >> out", " > ", " > ../other", " > /etc/probe", " > a > b", " | sql", "x")) {
+            assertNull(CompatCheckRequest.parse("apps --check --json$suffix", "/home"))
+        }
+    }
+
     @Test fun sampleProjectGuideContainsOnlySupportedSingleCommands() {
         val guide = CompatAppManifest.sampleProjectGuide()
         assertTrue(guide.contains("md2html"))
         assertTrue(guide.contains("echo '# Quick Preview' | md2html --github"))
+        assertTrue(guide.contains("会替换原文件"))
+        val project = Regex("""mkdir (mdproj-[0-9a-f]{8})""").find(guide)!!.groupValues[1]
+        assertFalse(CompatAppManifest.sampleProjectGuide().contains(project))
+        assertFalse(guide.contains("mkdir -p"))
+        assertFalse(guide.contains("mdproj/"))
         val commands = guide.lines()
             .filter { it.startsWith("   ") }
             .map { it.trim() }
@@ -387,6 +434,11 @@ class CompatLinuxAppsTest {
         }
         val shellCommands = setOf("mkdir", "printf", "echo", "cat", "rm", "rmdir", "csvsql", "wc", "wlclient")
         for (line in commands) {
+            assertFalse(line.startsWith("rm ") || line.startsWith("rmdir "))
+            if (line.contains(" > ")) {
+                assertTrue(line.substringAfter(" > ").startsWith("$project/"))
+                assertTrue(line.contains("| unbase64 >") || UpstreamCliApp.named(LinuxRequest.command(line)) != null)
+            }
             assertFalse("unsupported shell operator in sample: $line", hasUnquotedCompoundOperator(line))
             val first = LinuxRequest.command(line)
             if (UpstreamCliApp.named(first) != null && !line.contains("| wc")) {

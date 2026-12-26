@@ -39,7 +39,17 @@ class CompatSqlVmTest(unittest.TestCase):
             # Each member expands to 32 KiB, including NULs and all byte values.
             # The guest joins members to exercise the exact limit and overflow.
             (root / "member.gz").write_bytes(gzip.compress(bytes(range(256)) * 128, mtime=0))
-            files = ["init", "lib", "member.gz"]
+            # Use the displayed command text, fixing only the random directory suffix.
+            # wlclient needs a real compositor and has its own integration suite.
+            source = assets.parents[1] / "debug/java/io/github/nyzeep/orchestella/compat/CompatLinuxApps.kt"
+            guide = source.read_text(encoding="utf-8").split("fun sampleProjectGuide(): String =", 1)[1]
+            commands = [line.strip() for line in guide.split('""".trim()', 1)[0].splitlines()
+                        if line.startswith("   ")]
+            self.assertEqual(commands.pop(), "wlclient")
+            self.assertEqual(commands[0], "mkdir mdproj")
+            self.assertFalse(any(cmd.startswith(("rm ", "rmdir ")) for cmd in commands))
+            (root / "sample").write_text("\n".join(commands) + "\n", encoding="utf-8")
+            files = ["init", "lib", "member.gz", "sample"]
             for tool in ("musl", "sql", "sqlite", "zlib", "zlibio", "crc32", "gzip", "gunzip", "gzstream", "json",
                          "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
                          "lua54", "lua54cli", "minigzip", "md4c", "md2html", "wlclient",
@@ -58,6 +68,9 @@ class CompatSqlVmTest(unittest.TestCase):
                 "-kernel", kernel, "-initrd", ramdisk, "-nic", "none", "-no-reboot", "-nographic",
                 "-monitor", "none", "-append", "console=ttyAMA0 rdinit=/init quiet panic=-1",
             ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
+            if "-v" in sys.argv or "--verbose" in sys.argv:
+                # Guest init only emits the fixed, non-user test workload.
+                print(guest.stdout.decode("utf-8", errors="replace"), flush=True)
             self.assertEqual(guest.returncode, 0, guest.stdout[-1024:])
             self.assertIn(b"COMPAT_SQL_VM_OK", guest.stdout.splitlines(), guest.stdout[-1024:])
 
