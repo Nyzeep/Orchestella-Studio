@@ -91,23 +91,30 @@ internal object CompatAppManifest {
     }
 
     fun sampleProjectGuide(): String = """
-示例工作区流程（不会自动写入文件，可逐行复制执行）：
-1. 创建示例数据与目录：
-   mkdir -p demo
-   printf 'item,qty\n"tea,hot",14\n"tea,hot",28\n' > demo/sales.csv
-2. 使用 framed-v1 查询与校验：
-   csvsql 'select item, sum(qty) from data group by item' < demo/sales.csv
-3. 使用未修改上游 minigzip (3 级动态库依赖) 压缩与解压：
-   minigzip < demo/sales.csv > demo/sales.min.gz
-   minigzip -d < demo/sales.min.gz | sha3sum
-4. 使用未修改上游 lua54 (PT_INTERP + liborchestella_lua54.so) 执行标准 Lua：
+示例 Markdown 与可信工具链流程（不会自动写入文件，可逐行复制执行）：
+1. 新建专用目录。若目录已存在或任一步报错，请停止并重新输入 apps --sample 获取新目录名。
+   mkdir mdproj
+内建 printf 直接使用 > 会替换原文件。这里经随包工具编码再解码，内容不变，管道的 > 只新建文件。
+   printf '# Release Notes\n\n- [x] md4c 0.5.2 ready\n- [x] seccomp active\n' | base64 | unbase64 > mdproj/notes.md
+   printf 'item,qty\n"tea,hot",14\n"tea,hot",28\n' | base64 | unbase64 > mdproj/sales.csv
+2. 内建文本输出直接管道接可信外部工具（无需临时文件）：
+   echo '# Quick Preview' | md2html --github
+   echo hello | minigzip | minigzip -d
+3. 文件重定向渲染 HTML、校验摘要与压缩归档（> 仅新建，拒绝覆盖已有文件）：
+   md2html --github < mdproj/notes.md > mdproj/notes.html
+   md2html --github < mdproj/notes.md | sha3sum
+   minigzip < mdproj/notes.html > mdproj/notes.html.gz
+   minigzip -d < mdproj/notes.html.gz | wc -c
+4. 使用 framed-v1 查询 CSV 与未修改上游 Lua 5.4.9：
+   csvsql 'select item, sum(qty) from data group by item' < mdproj/sales.csv
    lua54 -e 'print("sum=" .. (14+28))'
-5. 验证内核 seccomp 拒绝越界文件访问：
+5. 查看越界读取的拒绝结果。需要编辑时可用 edit mdproj/notes.md 打开本次新建的笔记。
    lua54 -e 'local f,e=io.open("/etc/passwd"); print(f,e)'
-6. 打开真实 Linux 用户态 Wayland 客户端窗口：
+保留需要的文件。清理时先用 ls mdproj 核对，只用 rm 删除本次新建且不再需要的文件，再用 rmdir 删除空目录。
+6. 打开独立 Linux 进程 Wayland 窗口（CPU wl_shm，区别于宿主示例 wlview 与 vkview）：
    wlclient
-注：输出重定向使用新建保护，不覆盖已有文件；任意未签名外部可执行文件会被拒绝。
-""".trim()
+安全边界为共享应用 UID，工具受 seccomp 和 no_new_privs 限制，仅可运行随包的可信程序。
+""".trim().replace("mdproj", "mdproj-" + java.util.UUID.randomUUID().toString().take(8))
 }
 
 /** Unmodified upstream ARM64 ELFs loaded via the shared musl ld.so (--elf-run). */
@@ -132,10 +139,15 @@ internal enum class UpstreamCliApp(
         }
     }
 
-    fun securityDenialProbe(): Pair<List<String>, String> = when (this) {
-        LUA54 -> listOf("-e", "local f,e=io.open('/etc/passwd'); if f then os.exit(9) end; print('DENIED')") to "DENIED\n"
-        MINIGZIP -> listOf("/etc/passwd") to ""
-        MD2HTML -> listOf("/etc/passwd") to ""
+    fun securityDenialProbe(): List<String> = when (this) {
+        LUA54 -> listOf("-e", "local f,e,n=io.open('/etc/passwd'); if f or n~=1 then os.exit(9) end; print('DENIED')")
+        MINIGZIP, MD2HTML -> listOf("/etc/passwd")
+    }
+
+    fun matchesDenial(code: Int, data: ByteArray): Boolean = when (this) {
+        LUA54 -> code == 0 && data.contentEquals("DENIED\n".toByteArray())
+        MINIGZIP -> code == 1 && data.contentEquals("/etc/passwd: Operation not permitted\n".toByteArray())
+        MD2HTML -> code == 1 && data.contentEquals("Cannot open /etc/passwd.\n".toByteArray())
     }
 
     companion object {
@@ -190,12 +202,12 @@ internal enum class LinuxApp(val command: String, val usage: String) {
             entries.joinToString("\n") { it.usage } +
             "\n\n【原生上游 ARM64 ELF · elf-cli-v1（共用 musl 加载器 + seccomp）】\n" +
             UpstreamCliApp.entries.joinToString("\n") { it.usage } +
-            "\n\n【Wayland 客户端】\n" +
-            "wlclient 打开独立 Linux 进程 Wayland 窗口 · wlview 打开宿主内私有示例" +
-            "\n\n可与 Lua、文本筛选和 wc 串联，也可将 framed-v1 写进可信的 .sh 脚本。" +
-            "\n文件限 /home、/tmp，每步输入和输出各 64 KiB，只能新建文件，不覆盖已有文件。" +
-            "\napps --check [--json] 自检依赖、PT_INTERP、RPATH、seccomp、往返与输出" +
-            "\napps --manifest 查看清单 · apps --info <名称> 查看详情 · apps --sample 示例 · apps --license 许可"
+            "\n\n【Wayland 客户端与绘图路径（严格区分）】\n" +
+            "wlclient 独立 Linux 进程 CPU wl_shm 窗口 · wlview 宿主内私有示例 · vkview 独立 Vulkan 绘图" +
+            "\n\n支持 echo/printf/cat 与文本筛选安全管道接 md2html/minigzip/lua54 及 framed-v1 工具，也可写进可信 .sh 脚本。" +
+            "\n文件限 /home、/tmp，每步输入和输出各 64 KiB。含随包工具的管道用 > 只新建文件，纯内建 echo 或 printf 用 > 会替换文件。共享应用 UID。" +
+            "\napps --sessions 查询当前独立 Wayland 客户端会话数和代际" +
+            "\napps --check [--json] [> 新文件] 分列检查依赖、执行、输出、交互与回收 · apps --manifest 清单 · apps --info <名> · apps --sample 示例 · apps --license 许可"
     }
 }
 

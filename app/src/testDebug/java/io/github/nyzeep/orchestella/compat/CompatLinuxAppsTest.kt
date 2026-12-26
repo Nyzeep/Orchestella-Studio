@@ -262,18 +262,159 @@ class CompatLinuxAppsTest {
                 id = "minigzip", command = "minigzip", dependencies = listOf("zlibio", "zlib", "musl"),
                 ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = true, deniedOk = true,
                 roundtripRequired = true, compressCode = 0, compressValidGzip = true,
-                decompressCode = 0, decompressMatched = true,
+                decompressCode = 0, decompressMatched = true, allReaped = true,
             ),
             wlPending,
         ))
         assertEquals(0, okReport.exitCode)
         assertTrue(okReport.formatJson().contains("\"interactive_pending\":1"))
         assertTrue(okReport.formatJson().contains("\"execution\":\"not_run\""))
+        assertTrue(okReport.formatJson().contains("\"output\":\"pass\""))
+        assertTrue(okReport.formatJson().contains("\"reap\":\"pass\""))
+        assertTrue(okReport.formatJson().contains("\"output_passed\":1"))
+        assertTrue(okReport.formatJson().contains("\"reap_passed\":2"))
         assertTrue(okReport.formatText().contains("待交互验收 1"))
+        assertTrue(okReport.formatText().contains("out=pass"))
+        assertTrue(okReport.formatText().contains("reap=pass"))
+    }
+
+    @Test fun appsCheckReportsConsistentFailureAndExitCodeForMissingLibraryOutputMismatchAndReapFailure() {
+        // 1. Missing library / dependency failure on md2html (e.g., liborchestella_md4c.so absent).
+        val missingDir = Files.createTempDirectory("compat-missing-lib").toFile()
+        try {
+            val depErr = assertThrows(IOException::class.java) {
+                CompatLinuxImages.inspectEntry(missingDir, "md2html")
+            }
+            val missingEntry = CompatCheckEvaluator.evaluateDependencyFailure(
+                id = "md2html",
+                command = "md2html",
+                kind = LinuxAppKind.ELF_CLI_V1,
+                message = depErr.message ?: "依赖不可用",
+            )
+            assertFalse(missingEntry.passed)
+            assertEquals(CheckPhaseStatus.FAIL, missingEntry.dependencyStatus)
+            assertEquals(CheckPhaseStatus.NOT_RUN, missingEntry.executionStatus)
+            assertEquals(CheckPhaseStatus.NOT_RUN, missingEntry.outputStatus)
+            assertEquals(CheckPhaseStatus.NOT_RUN, missingEntry.reapStatus)
+            val missingReport = CompatCheckReport(listOf(missingEntry))
+            assertEquals(1, missingReport.exitCode)
+            assertTrue(missingReport.formatJson().contains("\"exit_code\":1"))
+            assertTrue(missingReport.formatJson().contains("\"dependency\":\"fail\""))
+            assertTrue(missingReport.formatJson().contains("\"execution\":\"not_run\""))
+            assertTrue(missingReport.formatJson().contains("\"output\":\"not_run\""))
+            assertTrue(missingReport.formatJson().contains("\"reap\":\"not_run\""))
+            assertTrue(missingReport.formatText().contains("失败 1"))
+            assertFalse(missingReport.formatText().contains("通过 ("))
+        } finally {
+            missingDir.deleteRecursively()
+        }
+
+        // 2. Output mismatch while process exited 0: execution=pass, output=fail, exitCode=1.
+        val outMismatch = CompatCheckEvaluator.evaluateCli(
+            id = "md2html", command = "md2html", dependencies = listOf("md4c", "musl"),
+            ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = false, deniedOk = true,
+            allReaped = true,
+        )
+        assertFalse(outMismatch.passed)
+        assertEquals(CheckPhaseStatus.PASS, outMismatch.dependencyStatus)
+        assertEquals(CheckPhaseStatus.PASS, outMismatch.executionStatus)
+        assertEquals(CheckPhaseStatus.FAIL, outMismatch.outputStatus)
+        assertEquals(CheckPhaseStatus.PASS, outMismatch.reapStatus)
+        assertEquals(1, CompatCheckReport(listOf(outMismatch)).exitCode)
+        assertTrue(outMismatch.formatTextLine().contains("exec=pass out=fail"))
+
+        // 3. Process failed to reap on framed, cli, and wayland entries -> reap=fail, exitCode=1.
+        val framedUnreaped = CompatCheckEvaluator.evaluateFramed(
+            id = "csvsql", command = "csvsql", dependencies = listOf("sqlfuncs", "sqlite", "musl"),
+            responseExitCode = 0, responseMessage = "", outputMatched = true, childReaped = false,
+        )
+        assertFalse(framedUnreaped.passed)
+        assertEquals(CheckPhaseStatus.FAIL, framedUnreaped.reapStatus)
+        assertEquals(1, CompatCheckReport(listOf(framedUnreaped)).exitCode)
+        assertTrue(framedUnreaped.formatTextLine().contains("reap=fail"))
+        assertFalse(framedUnreaped.statusText.contains("通过"))
+
+        val cliUnreaped = CompatCheckEvaluator.evaluateCli(
+            id = "lua54cli", command = "lua54", dependencies = listOf("lua54", "musl"),
+            ldCheckCode = 0, runCode = 0, runMessage = "", runMatched = true, deniedOk = true,
+            allReaped = false,
+        )
+        assertFalse(cliUnreaped.passed)
+        assertEquals(CheckPhaseStatus.FAIL, cliUnreaped.reapStatus)
+        assertEquals(1, CompatCheckReport(listOf(cliUnreaped)).exitCode)
+        assertTrue(cliUnreaped.formatTextLine().contains("reap=fail"))
+
+        val wlUnreaped = CompatCheckEvaluator.evaluateWayland(
+            id = "wlclient", command = "wlclient", dependencies = listOf("musl"),
+            ldCheckCode = 0, childReaped = false,
+        )
+        assertFalse(wlUnreaped.passed)
+        assertEquals(CheckPhaseStatus.FAIL, wlUnreaped.reapStatus)
+        assertEquals(1, CompatCheckReport(listOf(wlUnreaped)).exitCode)
+        assertTrue(wlUnreaped.formatTextLine().contains("reap=fail"))
+
+        // 4. Loader check failure on wlclient -> dependency=fail, exitCode=1.
+        val wlDepFail = CompatCheckEvaluator.evaluateWayland(
+            id = "wlclient", command = "wlclient", dependencies = listOf("musl"),
+            ldCheckCode = 122, childReaped = true,
+        )
+        assertFalse(wlDepFail.passed)
+        assertEquals(CheckPhaseStatus.FAIL, wlDepFail.dependencyStatus)
+        assertEquals(1, CompatCheckReport(listOf(wlDepFail)).exitCode)
+    }
+
+    @Test fun denialRequiresTheObservedToolResponseAndCannotPassWithAnUnrelatedFailure() {
+        for ((app, code, text) in listOf(
+            Triple(UpstreamCliApp.LUA54, 0, "DENIED\n"),
+            Triple(UpstreamCliApp.MINIGZIP, 1, "/etc/passwd: Operation not permitted\n"),
+            Triple(UpstreamCliApp.MD2HTML, 1, "Cannot open /etc/passwd.\n"),
+        )) {
+            assertTrue(app.matchesDenial(code, text.toByteArray()))
+            for (status in listOf(122, 124, 137, 139)) {
+                assertFalse(app.matchesDenial(status, text.toByteArray()))
+            }
+            assertFalse(app.matchesDenial(code, "Illegal option\n".toByteArray()))
+            assertFalse(app.matchesDenial(code, byteArrayOf()))
+        }
+    }
+
+    @Test fun noChildLaunchedIsNotAReapPass() {
+        val entries = listOf(
+            CompatCheckEvaluator.evaluateWayland("wlclient", "wlclient", listOf("musl"), 122, childReaped = null),
+            CompatCheckEvaluator.evaluateCli("lua54cli", "lua54", listOf("musl"), 122, -1, "", false, false,
+                allReaped = null),
+            CompatCheckEvaluator.evaluateFramed("sql", "sql", listOf("sqlite"), 122, "加载器未启动", false,
+                childReaped = null),
+        )
+        assertTrue(entries.all { it.reapStatus == CheckPhaseStatus.NOT_RUN && !it.passed })
+        val report = CompatCheckReport(entries)
+        assertEquals(1, report.exitCode)
+        assertTrue(report.formatJson().contains("\"reap_passed\":0"))
+    }
+
+    @Test fun checkReportCanOnlyCreateARegularWorkspaceFile() {
+        val project = "${CompatFiles.HOME}/study"
+        assertEquals(CompatCheckRequest(true, "$project/check.json"),
+            CompatCheckRequest.parse("apps --check --json > check.json", project))
+        assertEquals(CompatCheckRequest(false, "/tmp/check.txt"),
+            CompatCheckRequest.parse("apps --check > '/tmp/check.txt'", "/home"))
+        assertEquals(CompatCheckRequest(true, null),
+            CompatCheckRequest.parse("apps --check --json", "/home"))
+        for (suffix in listOf(" >> out", " > ", " > ../other", " > /etc/probe", " > a > b", " | sql", "x")) {
+            assertNull(CompatCheckRequest.parse("apps --check --json$suffix", "/home"))
+        }
     }
 
     @Test fun sampleProjectGuideContainsOnlySupportedSingleCommands() {
-        val commands = CompatAppManifest.sampleProjectGuide().lines()
+        val guide = CompatAppManifest.sampleProjectGuide()
+        assertTrue(guide.contains("md2html"))
+        assertTrue(guide.contains("echo '# Quick Preview' | md2html --github"))
+        assertTrue(guide.contains("会替换原文件"))
+        val project = Regex("""mkdir (mdproj-[0-9a-f]{8})""").find(guide)!!.groupValues[1]
+        assertFalse(CompatAppManifest.sampleProjectGuide().contains(project))
+        assertFalse(guide.contains("mkdir -p"))
+        assertFalse(guide.contains("mdproj/"))
+        val commands = guide.lines()
             .filter { it.startsWith("   ") }
             .map { it.trim() }
         assertTrue(commands.isNotEmpty())
@@ -291,13 +432,19 @@ class CompatLinuxAppsTest {
             }
             return quote != '\u0000'
         }
+        val shellCommands = setOf("mkdir", "printf", "echo", "cat", "rm", "rmdir", "csvsql", "wc", "wlclient")
         for (line in commands) {
+            assertFalse(line.startsWith("rm ") || line.startsWith("rmdir "))
+            if (line.contains(" > ")) {
+                assertTrue(line.substringAfter(" > ").startsWith("$project/"))
+                assertTrue(line.contains("| unbase64 >") || UpstreamCliApp.named(LinuxRequest.command(line)) != null)
+            }
             assertFalse("unsupported shell operator in sample: $line", hasUnquotedCompoundOperator(line))
             val first = LinuxRequest.command(line)
-            if (UpstreamCliApp.named(first) != null) {
+            if (UpstreamCliApp.named(first) != null && !line.contains("| wc")) {
                 assertNotNull("UpstreamCliRequest rejected sample: $line", UpstreamCliRequest.parse(line, "/home"))
             } else {
-                assertTrue("unexpected sample command: $line", first in setOf("mkdir", "printf", "csvsql", "wlclient"))
+                assertTrue("unexpected sample command: $line", first in shellCommands || UpstreamCliApp.named(first) != null)
             }
         }
     }

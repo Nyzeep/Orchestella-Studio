@@ -465,11 +465,17 @@ enum : int {
     CloseFlagReaped = 1 << 1,
     CloseFlagSessionZeroed = 1 << 2,
     CloseFlagDrained = 1 << 3,
+    CloseFlagForcedKill = 1 << 4,
+    CloseFlagExitedBeforeReap = 1 << 5,
+    CloseFlagProtocolError = 1 << 6,
+    CloseFlagPeerClosed = 1 << 7,
 };
 
 struct ReapResult {
     bool reaped = true;
     int exitCode = -1;
+    bool forcedKill = false;
+    bool exitedBeforeReap = false;
 };
 
 struct CloseReceipt {
@@ -497,11 +503,17 @@ struct HostSession {
     Word pendingCb = 0;
     Word serial = 1;
     uint64_t token = 0;
+    uint64_t generation = 0;
     int refs = 1;
     bool closing = false;
     bool reaped = true;
+    bool forcedKill = false;
+    bool exitedBeforeReap = false;
     int exitCode = -1;
     int frameCount = 0;
+    // stepLock serializes writers. A close can finish before the UI dispatcher
+    // consumes step's result, so carry the first fault with the native receipt.
+    int stepFault = 0;
     pthread_mutex_t writeLock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t stepLock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t reapLock = PTHREAD_MUTEX_INITIALIZER;
@@ -543,10 +555,34 @@ struct HostSession {
         if (wire.fd >= 0) shutdown(wire.fd, SHUT_RDWR);
     }
 
+    void checkAlreadyExited() {
+        pthread_mutex_lock(&reapLock);
+        if (pid > 0) {
+            pid_t target = pid;
+            int status = 0;
+            pid_t r;
+            do { r = waitpid(target, &status, WNOHANG); } while (r < 0 && errno == EINTR);
+            if (r == target) {
+                pid = -1;
+                reaped = true;
+                forcedKill = false;
+                exitedBeforeReap = true;
+                exitCode = decodeWaitStatus(status);
+            } else if (r < 0 && errno == ECHILD) {
+                pid = -1;
+                reaped = true;
+                forcedKill = false;
+                exitedBeforeReap = true;
+                exitCode = -1;
+            }
+        }
+        pthread_mutex_unlock(&reapLock);
+    }
+
     ReapResult reapChild() {
         pthread_mutex_lock(&reapLock);
         if (pid <= 0) {
-            ReapResult cached{reaped, exitCode};
+            ReapResult cached{reaped, exitCode, forcedKill, exitedBeforeReap};
             pthread_mutex_unlock(&reapLock);
             return cached;
         }
@@ -557,16 +593,20 @@ struct HostSession {
         if (r == target) {
             pid = -1;
             reaped = true;
+            forcedKill = false;
+            exitedBeforeReap = false;
             exitCode = decodeWaitStatus(status);
             pthread_mutex_unlock(&reapLock);
-            return {reaped, exitCode};
+            return {reaped, exitCode, forcedKill, exitedBeforeReap};
         }
         if (r < 0 && errno == ECHILD) {
             pid = -1;
             reaped = true;
+            forcedKill = false;
+            exitedBeforeReap = false;
             exitCode = -1;
             pthread_mutex_unlock(&reapLock);
-            return {reaped, exitCode};
+            return {reaped, exitCode, forcedKill, exitedBeforeReap};
         }
         kill(target, SIGTERM);
         for (int i = 0; i < 15; ++i) {
@@ -574,16 +614,20 @@ struct HostSession {
             if (r == target) {
                 pid = -1;
                 reaped = true;
+                forcedKill = false;
+                exitedBeforeReap = false;
                 exitCode = decodeWaitStatus(status);
                 pthread_mutex_unlock(&reapLock);
-                return {reaped, exitCode};
+                return {reaped, exitCode, forcedKill, exitedBeforeReap};
             }
             if (r < 0 && errno == ECHILD) {
                 pid = -1;
                 reaped = true;
+                forcedKill = false;
+                exitedBeforeReap = false;
                 exitCode = -1;
                 pthread_mutex_unlock(&reapLock);
-                return {reaped, exitCode};
+                return {reaped, exitCode, forcedKill, exitedBeforeReap};
             }
             timespec ts{0, 10000000};
             nanosleep(&ts, nullptr);
@@ -594,24 +638,30 @@ struct HostSession {
             if (r == target) {
                 pid = -1;
                 reaped = true;
+                forcedKill = true;
+                exitedBeforeReap = false;
                 exitCode = decodeWaitStatus(status);
                 pthread_mutex_unlock(&reapLock);
-                return {reaped, exitCode};
+                return {reaped, exitCode, forcedKill, exitedBeforeReap};
             }
             if (r < 0 && errno == ECHILD) {
                 pid = -1;
                 reaped = true;
+                forcedKill = true;
+                exitedBeforeReap = false;
                 exitCode = -1;
                 pthread_mutex_unlock(&reapLock);
-                return {reaped, exitCode};
+                return {reaped, exitCode, forcedKill, exitedBeforeReap};
             }
             timespec ts{0, 10000000};
             nanosleep(&ts, nullptr);
         }
         reaped = false;
+        forcedKill = true;
+        exitedBeforeReap = false;
         exitCode = -1;
         pthread_mutex_unlock(&reapLock);
-        return {false, -1};
+        return {false, -1, true, false};
     }
 
     bool sendLocked(const Message &m, int descriptor = -1) {
@@ -654,6 +704,20 @@ struct HostSession {
         return __atomic_load_n(&closing, __ATOMIC_ACQUIRE);
     }
 
+    int finishStep(int result) {
+        if (result < 0) {
+            if (isClosing()) result = -1; // shutdown() also wakes a blocked receive/send.
+            else if (!__atomic_load_n(&stepFault, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&stepFault, result == -2 ? CloseFlagProtocolError : CloseFlagPeerClosed,
+                                 __ATOMIC_RELEASE);
+            }
+        }
+        pthread_mutex_unlock(&stepLock);
+        return result;
+    }
+
+    Word nextSerial() { return __atomic_fetch_add(&serial, 1u, __ATOMIC_RELAXED); }
+
     // Returns: 1 = frame copied, 0 = idle/timeout, -1 = clean exit/closing, -2 = error.
     template<typename CopyFn>
     int stepWithCopy(int timeoutMs, CopyFn &&copyFrame) {
@@ -673,9 +737,7 @@ struct HostSession {
             return -1;
         }
         if (ready < 0) {
-            int rc = errno == EINTR ? 0 : -2;
-            pthread_mutex_unlock(&stepLock);
-            return rc;
+            return finishStep(errno == EINTR ? 0 : -2);
         }
         if (ready == 0) {
             pthread_mutex_unlock(&stepLock);
@@ -687,8 +749,7 @@ struct HostSession {
         }
         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
             if (!(pfds[0].revents & POLLIN)) {
-                pthread_mutex_unlock(&stepLock);
-                return -1;
+                return finishStep(-1);
             }
         }
         int result = 0;
@@ -739,9 +800,9 @@ struct HostSession {
                     buffers[id - ObjBuffer0] = true;
                 } else { result = -2; break; }
             } else if (m.object == ObjSeat && op == 0 && (m.header >> 16) == 12 && m.args[0] == ObjPointer) {
-                hasPointer = true;
+                __atomic_store_n(&hasPointer, true, __ATOMIC_RELEASE);
             } else if (m.object == ObjSeat && op == 1 && (m.header >> 16) == 12 && m.args[0] == ObjKeyboard) {
-                hasKeyboard = true;
+                __atomic_store_n(&hasKeyboard, true, __ATOMIC_RELEASE);
             } else if (m.object == ObjSurface && op == Attach && (m.header >> 16) == 20) {
                 pendingAttach = m.args[0];
             } else if (m.object == ObjSurface && op == Damage && (m.header >> 16) == 24) {
@@ -751,7 +812,7 @@ struct HostSession {
             } else if (m.object == ObjSurface && op == Commit) {
                 if (!xdgConfigured) {
                     if (!sendLocked({ObjToplevel, 0, {Width, Height, 0}}) ||
-                        !sendLocked({ObjXdgSurface, 0, {serial++}})) { result = -2; break; }
+                        !sendLocked({ObjXdgSurface, 0, {nextSerial()}})) { result = -2; break; }
                 } else if (poolReady && (pendingAttach == ObjBuffer0 || pendingAttach == ObjBuffer1) && hasDamage) {
                     int slot = int(pendingAttach - ObjBuffer0);
                     Word cb = pendingCb;
@@ -769,8 +830,7 @@ struct HostSession {
                 }
             }
         }
-        pthread_mutex_unlock(&stepLock);
-        return result;
+        return finishStep(result);
     }
 
     bool sendPointer(int type, int x, int y, int button, int state) {
@@ -784,7 +844,7 @@ struct HostSession {
         if (type == 0) {
             if (!pointerEntered) {
                 pointerEntered = true;
-                ok = wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
+                ok = wire.send({ObjPointer, 0, {nextSerial(), ObjSurface, Word(x) << 8, Word(y) << 8}});
             } else {
                 ok = wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
             }
@@ -792,11 +852,11 @@ struct HostSession {
             bool enteredOk = true;
             if (!pointerEntered) {
                 pointerEntered = true;
-                enteredOk = wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
+                enteredOk = wire.send({ObjPointer, 0, {nextSerial(), ObjSurface, Word(x) << 8, Word(y) << 8}});
             } else {
                 enteredOk = wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
             }
-            ok = enteredOk && wire.send({ObjPointer, 3, {serial++, millis(), Word(button), Word(state ? 1 : 0)}});
+            ok = enteredOk && wire.send({ObjPointer, 3, {nextSerial(), millis(), Word(button), Word(state ? 1 : 0)}});
         }
         pthread_mutex_unlock(&writeLock);
         return ok;
@@ -811,9 +871,9 @@ struct HostSession {
         bool ok = true;
         if (!kbdEntered) {
             kbdEntered = true;
-            ok = wire.send({ObjKeyboard, 1, {serial++, ObjSurface, 0}});
+            ok = wire.send({ObjKeyboard, 1, {nextSerial(), ObjSurface, 0}});
         }
-        if (ok) ok = wire.send({ObjKeyboard, 3, {serial++, millis(), Word(keycode), Word(state ? 1 : 0)}});
+        if (ok) ok = wire.send({ObjKeyboard, 3, {nextSerial(), millis(), Word(keycode), Word(state ? 1 : 0)}});
         pthread_mutex_unlock(&writeLock);
         return ok;
     }
@@ -823,11 +883,30 @@ pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t gCond = PTHREAD_COND_INITIALIZER;
 HostSession *gSession = nullptr;
 uint64_t gNextToken = 1;
+uint64_t gFloorGeneration = 0;
+uint64_t gAutoGeneration = 0;
+
+uint64_t allocateGeneration() {
+    pthread_mutex_lock(&gLock);
+    uint64_t base = gAutoGeneration > gFloorGeneration ? gAutoGeneration : gFloorGeneration;
+    uint64_t gen = base + 1;
+    if (!gen) gen = 1;
+    gAutoGeneration = gen;
+    pthread_mutex_unlock(&gLock);
+    return gen;
+}
+
+bool isGenerationStale(uint64_t generation) {
+    pthread_mutex_lock(&gLock);
+    bool stale = (generation == 0 || generation <= gFloorGeneration);
+    pthread_mutex_unlock(&gLock);
+    return stale;
+}
 
 HostSession *acquireSession(uint64_t token) {
     if (!token) return nullptr;
     pthread_mutex_lock(&gLock);
-    HostSession *s = (gSession && !gSession->closing && gSession->token == token) ? gSession : nullptr;
+    HostSession *s = (gSession && !gSession->isClosing() && gSession->token == token) ? gSession : nullptr;
     if (s) ++s->refs;
     pthread_mutex_unlock(&gLock);
     return s;
@@ -840,7 +919,7 @@ void releaseSession(HostSession *s) {
     int remaining = --s->refs;
     if (remaining == 0) {
         destroy = true;
-    } else if (remaining == 1 && s->closing) {
+    } else if (remaining == 1 && s->isClosing()) {
         pthread_cond_broadcast(&gCond);
     }
     pthread_mutex_unlock(&gLock);
@@ -850,11 +929,14 @@ void releaseSession(HostSession *s) {
 CloseReceipt finishDetachedSession(HostSession *s) {
     CloseReceipt receipt{};
     receipt.flags |= CloseFlagHadSession;
+    __atomic_store_n(&s->closing, true, __ATOMIC_RELEASE);
+    s->checkAlreadyExited();
     s->signalClose();
     ReapResult rr = s->reapChild();
     if (rr.reaped) receipt.flags |= CloseFlagReaped;
+    if (rr.forcedKill) receipt.flags |= CloseFlagForcedKill;
+    if (rr.exitedBeforeReap) receipt.flags |= CloseFlagExitedBeforeReap;
     receipt.exitCode = rr.exitCode;
-    receipt.frameCount = __atomic_load_n(&s->frameCount, __ATOMIC_ACQUIRE);
 
     timespec deadline{};
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -868,6 +950,8 @@ CloseReceipt finishDetachedSession(HostSession *s) {
         if (pthread_cond_timedwait(&gCond, &gLock, &deadline) == ETIMEDOUT) break;
     }
     if (s->refs == 1) receipt.flags |= CloseFlagDrained;
+    receipt.flags |= __atomic_load_n(&s->stepFault, __ATOMIC_ACQUIRE);
+    receipt.frameCount = __atomic_load_n(&s->frameCount, __ATOMIC_ACQUIRE);
     if (gSession == nullptr) receipt.flags |= CloseFlagSessionZeroed;
     pthread_mutex_unlock(&gLock);
 
@@ -875,34 +959,64 @@ CloseReceipt finishDetachedSession(HostSession *s) {
     return receipt;
 }
 
-uint64_t publishSession(HostSession *session) {
-    HostSession *previous = nullptr;
-    pthread_mutex_lock(&gLock);
-    if (gSession) {
-        previous = gSession;
-        gSession = nullptr;
-        __atomic_store_n(&previous->closing, true, __ATOMIC_RELEASE);
-    }
-    pthread_mutex_unlock(&gLock);
-    if (previous) finishDetachedSession(previous);
-
-    pthread_mutex_lock(&gLock);
-    if (gSession) {
-        HostSession *raced = gSession;
-        gSession = nullptr;
-        __atomic_store_n(&raced->closing, true, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&gLock);
-        finishDetachedSession(raced);
+// Atomically verify monotonic generation ownership before touching gSession.
+// A cancelled or superseded start arriving late (generation <= gFloorGeneration)
+// tears down only its own detached session and never evicts a newer session.
+uint64_t publishSession(HostSession *session, uint64_t generation) {
+    if (!session) return 0;
+    for (;;) {
+        HostSession *previous = nullptr;
         pthread_mutex_lock(&gLock);
+        if (generation == 0 || generation <= gFloorGeneration) {
+            pthread_mutex_unlock(&gLock);
+            finishDetachedSession(session);
+            return 0;
+        }
+        if (gSession) {
+            previous = gSession;
+            gSession = nullptr;
+            __atomic_store_n(&previous->closing, true, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&gLock);
+            finishDetachedSession(previous);
+            continue;
+        }
+        gFloorGeneration = generation;
+        if (gAutoGeneration < generation) gAutoGeneration = generation;
+        uint64_t token = gNextToken++;
+        if (!token) token = gNextToken++;
+        session->token = token;
+        session->generation = generation;
+        session->refs = 1;
+        session->reaped = (session->pid <= 0);
+        gSession = session;
+        pthread_mutex_unlock(&gLock);
+        return token;
     }
-    uint64_t token = gNextToken++;
-    if (!token) token = gNextToken++;
-    session->token = token;
-    session->refs = 1;
-    session->reaped = (session->pid <= 0);
-    gSession = session;
+}
+
+CloseReceipt invalidateGeneration(uint64_t generation) {
+    HostSession *toClose = nullptr;
+    bool zeroed = false;
+    pthread_mutex_lock(&gLock);
+    if (generation > gFloorGeneration) {
+        gFloorGeneration = generation;
+        if (gAutoGeneration < generation) gAutoGeneration = generation;
+    }
+    // The floor blocks late publication, it does not transfer ownership of a
+    // different client's wait status to a retry or a host-only preview.
+    if (gSession && gSession->generation == generation) {
+        toClose = gSession;
+        gSession = nullptr;
+        __atomic_store_n(&toClose->closing, true, __ATOMIC_RELEASE);
+    }
+    zeroed = (gSession == nullptr);
     pthread_mutex_unlock(&gLock);
-    return token;
+    if (!toClose) {
+        CloseReceipt receipt{};
+        if (zeroed) receipt.flags |= CloseFlagSessionZeroed;
+        return receipt;
+    }
+    return finishDetachedSession(toClose);
 }
 
 CloseReceipt closeSessionByToken(uint64_t token) {
@@ -931,6 +1045,13 @@ bool hasActiveSession() {
     return active;
 }
 
+uint64_t activeGeneration() {
+    pthread_mutex_lock(&gLock);
+    uint64_t gen = gSession ? gSession->generation : 0;
+    pthread_mutex_unlock(&gLock);
+    return gen;
+}
+
 } // namespace wlhost
 
 #ifdef __ANDROID__
@@ -949,8 +1070,10 @@ Java_io_github_nyzeep_orchestella_compat_CompatWayland_renderNative(
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_startClientNative(
-        JNIEnv *env, jclass, jstring jLoader, jobjectArray jArgs) {
-    if (!jLoader) return 0;
+        JNIEnv *env, jclass, jstring jLoader, jobjectArray jArgs, jlong jGeneration) {
+    if (!jLoader || jGeneration <= 0) return 0;
+    const uint64_t generation = static_cast<uint64_t>(jGeneration);
+    if (wlhost::isGenerationStale(generation)) return 0;
     const char *loader = env->GetStringUTFChars(jLoader, nullptr);
     if (!loader || !wlhost::validLoaderPath(loader)) {
         if (loader) env->ReleaseStringUTFChars(jLoader, loader);
@@ -980,6 +1103,7 @@ Java_io_github_nyzeep_orchestella_compat_CompatWayland_startClientNative(
             env->DeleteLocalRef(jArg);
         }
     }
+    if (wlhost::isGenerationStale(generation)) return 0;
 
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets)) return 0;
@@ -1019,7 +1143,7 @@ Java_io_github_nyzeep_orchestella_compat_CompatWayland_startClientNative(
 
     auto *session = new wlhost::HostSession(sockets[0]);
     session->pid = pid;
-    return static_cast<jlong>(wlhost::publishSession(session));
+    return static_cast<jlong>(wlhost::publishSession(session, generation));
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -1081,18 +1205,41 @@ Java_io_github_nyzeep_orchestella_compat_CompatWayland_closeClientNative(
     return out;
 }
 
+extern "C" JNIEXPORT jintArray JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_invalidateGenerationNative(
+        JNIEnv *env, jclass, jlong jGeneration) {
+    if (jGeneration <= 0) return nullptr;
+    wlhost::CloseReceipt receipt = wlhost::invalidateGeneration(static_cast<uint64_t>(jGeneration));
+    jint values[3] = {receipt.flags, receipt.exitCode, receipt.frameCount};
+    jintArray out = env->NewIntArray(3);
+    if (env->ExceptionCheck() || !out) return nullptr;
+    env->SetIntArrayRegion(out, 0, 3, values);
+    return out;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_nyzeep_orchestella_compat_CompatWayland_hasActiveSessionNative(
         JNIEnv *, jclass) {
     return wlhost::hasActiveSession() ? JNI_TRUE : JNI_FALSE;
 }
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_nyzeep_orchestella_compat_CompatWayland_activeGenerationNative(
+        JNIEnv *, jclass) {
+    return static_cast<jlong>(wlhost::activeGeneration());
+}
 #else
 extern "C" bool render_sample(int x, int y, Word *output) { return render(x, y, output); }
 extern "C" bool run_sample_client(int fd) { return Client(fd).run(); }
 extern "C" bool validate_loader_path(const char *path) { return wlhost::validLoaderPath(path); }
+extern "C" uint64_t host_alloc_generation() { return wlhost::allocateGeneration(); }
+extern "C" uint64_t host_active_generation() { return wlhost::activeGeneration(); }
 
-extern "C" uint64_t host_start_exec(const char *exe, char *const argv[], int *child_pid_out) {
-    if (!exe || !argv) return 0;
+extern "C" uint64_t host_start_exec_gen_gate(
+        const char *exe, char *const argv[], uint64_t generation,
+        int ready_write_fd, int gate_read_fd, int *child_pid_out) {
+    if (child_pid_out) *child_pid_out = -1;
+    if (!exe || !argv || generation == 0 || wlhost::isGenerationStale(generation)) return 0;
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets)) return 0;
     pid_t pid = fork();
@@ -1103,6 +1250,8 @@ extern "C" uint64_t host_start_exec(const char *exe, char *const argv[], int *ch
     }
     if (pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        if (ready_write_fd >= 0 && ready_write_fd != sockets[1]) close(ready_write_fd);
+        if (gate_read_fd >= 0 && gate_read_fd != sockets[1]) close(gate_read_fd);
         if (dup2(sockets[1], 3) < 0) _exit(126);
         int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
         if (devnull >= 0) {
@@ -1125,7 +1274,35 @@ extern "C" uint64_t host_start_exec(const char *exe, char *const argv[], int *ch
     auto *session = new wlhost::HostSession(sockets[0]);
     session->pid = pid;
     if (child_pid_out) *child_pid_out = int(pid);
-    return wlhost::publishSession(session);
+    if (ready_write_fd >= 0) {
+        char ready = 1;
+        ssize_t ignored;
+        do { ignored = write(ready_write_fd, &ready, 1); } while (ignored < 0 && errno == EINTR);
+        (void)ignored;
+    }
+    if (gate_read_fd >= 0) {
+        char go = 0;
+        ssize_t ignored;
+        do { ignored = read(gate_read_fd, &go, 1); } while (ignored < 0 && errno == EINTR);
+        (void)ignored;
+    }
+    return wlhost::publishSession(session, generation);
+}
+
+extern "C" uint64_t host_start_exec_gen(
+        const char *exe, char *const argv[], uint64_t generation, int *child_pid_out) {
+    return host_start_exec_gen_gate(exe, argv, generation, -1, -1, child_pid_out);
+}
+
+extern "C" uint64_t host_start_exec(const char *exe, char *const argv[], int *child_pid_out) {
+    return host_start_exec_gen(exe, argv, wlhost::allocateGeneration(), child_pid_out);
+}
+
+extern "C" int host_invalidate_generation(uint64_t generation, int *exit_code_out, int *frame_count_out) {
+    wlhost::CloseReceipt r = wlhost::invalidateGeneration(generation);
+    if (exit_code_out) *exit_code_out = r.exitCode;
+    if (frame_count_out) *frame_count_out = r.frameCount;
+    return r.flags;
 }
 
 extern "C" int host_step(uint64_t token, Word *out_pixels, int timeout_ms) {

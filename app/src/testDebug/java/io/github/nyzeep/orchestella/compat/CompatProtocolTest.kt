@@ -180,6 +180,91 @@ class CompatProtocolTest {
     }
 
     @Test
+    fun cliFramesPreserveMultipleUtf8ArgsAndPipedStdin() {
+        val frames = ByteArrayOutputStream()
+        val argvRaw = "--github\u0000--fwiki-links\u0000".toByteArray(Charsets.UTF_8)
+        val stdinBytes = "# 标题\n".toByteArray(Charsets.UTF_8)
+        DataOutputStream(frames).use { out ->
+            out.writeInt(0x4f434331) // OCC1
+            out.writeInt("md2html".length)
+            out.writeInt(2) // argc
+            out.writeInt(argvRaw.size)
+            out.writeInt(stdinBytes.size)
+            out.writeBytes("md2html")
+            out.write(argvRaw)
+            out.write(stdinBytes)
+            val htmlBytes = "<h1>标题</h1>\n".toByteArray(Charsets.UTF_8)
+            out.writeInt(0x4f434131) // OCA1 sha3sum downstream
+            out.writeInt("sha3sum".length)
+            out.writeInt(0)
+            out.writeInt(htmlBytes.size)
+            out.writeBytes("sha3sum")
+            out.write(htmlBytes)
+            out.writeInt(0x4f435331) // OCS1 final
+            out.writeInt(0)
+            out.writeInt(5)
+            out.writeInt(4)
+            out.writeBytes("/homeOK!\n")
+        }
+        val sent = ByteArrayOutputStream()
+        val seenCli = mutableListOf<Triple<UpstreamCliApp, List<String>, String>>()
+        val reply = CompatProtocol.command(
+            "echo '# 标题' | md2html --github --fwiki-links | sha3sum".toByteArray(Charsets.UTF_8),
+            DataInputStream(frames.toByteArray().inputStream()),
+            DataOutputStream(sent),
+            System.nanoTime(),
+            cliStage = { app, args, data ->
+                seenCli.add(Triple(app, args, data.decodeToString()))
+                CompatProtocol.Reply(0, "<h1>标题</h1>\n".toByteArray(Charsets.UTF_8), 0, "/home")
+            },
+        ) { tool, _, data ->
+            assertEquals(LinuxApp.SHA3SUM, tool)
+            assertEquals("<h1>标题</h1>\n", data.decodeToString())
+            CompatProtocol.Reply(0, "OK!\n".toByteArray(), 0, "/home")
+        }
+        assertEquals(0, reply.exitCode)
+        assertEquals("OK!", reply.text().output)
+        assertEquals(
+            listOf(Triple(UpstreamCliApp.MD2HTML, listOf("--github", "--fwiki-links"), "# 标题\n")),
+            seenCli,
+        )
+    }
+
+    @Test
+    fun invalidCliFramesNeverReachTheLauncher() {
+        fun sendCli(id: String, argc: Int, argv: ByteArray, size: Int, withHandler: Boolean = true) {
+            val frames = ByteArrayOutputStream()
+            DataOutputStream(frames).use {
+                it.writeInt(0x4f434331)
+                it.writeInt(id.length)
+                it.writeInt(argc)
+                it.writeInt(argv.size)
+                it.writeInt(size)
+                it.writeBytes(id)
+                it.write(argv)
+            }
+            assertThrows(IOException::class.java) {
+                CompatProtocol.command(
+                    "x".toByteArray(),
+                    DataInputStream(frames.toByteArray().inputStream()),
+                    DataOutputStream(ByteArrayOutputStream()),
+                    0L,
+                    cliStage = if (withHandler) { _, _, _ -> error("unexpected cli launch") } else null,
+                ) { _, _, _ -> error("unexpected framed launch") }
+            }
+        }
+        sendCli("md2html", 0, ByteArray(0), 0, withHandler = false) // no cliStage opted in
+        sendCli("sh", 0, ByteArray(0), 0) // unknown CLI tool
+        sendCli("../md2html", 0, ByteArray(0), 0) // path traversal
+        sendCli("md2html", 17, ByteArray(17), 0) // argc > 16
+        sendCli("md2html", 1, "--github".toByteArray(), 0) // missing trailing NUL
+        sendCli("md2html", 2, "--github\u0000".toByteArray(), 0) // count mismatch
+        sendCli("md2html", 0, "\u0000".toByteArray(), 0) // argc==0 with non-empty argv
+        sendCli("md2html", 1, ("a".repeat(513) + "\u0000").toByteArray(), 0) // single arg > 512
+        sendCli("md2html", 1, "--github\u0000".toByteArray(), 65537) // stdin > 64 KiB
+    }
+
+    @Test
     fun invalidAppFramesNeverReachTheLauncher() {
         for ((id, arg, size) in listOf(
             Triple("../sql", 0, 0), Triple("sh", 0, 0), Triple("sqlfuncs", 0, 0),
