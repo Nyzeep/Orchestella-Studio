@@ -577,6 +577,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
               Text(
                 '${instanceStatusGlyph(summary.status)} ${instanceStatusLabel(summary.status)}',
                 style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  fontSize: summary.status == InstanceStatus.stopped ? 16 : null,
                   color: OpticalSurfaceCard.inkOnCard(
                     context,
                     statusColor,
@@ -1466,26 +1467,28 @@ class _KeyValueRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+    final labelInk = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
+    final valueInk = OpticalSurfaceCard.inkOnCard(context, theme.text);
+    final labelStyle = Theme.of(context).textTheme.titleSmall?.copyWith(
+      color: labelInk,
+      fontWeight: FontWeight.w600,
+    );
+    final valueStyle = Theme.of(context).textTheme.bodyMedium?.copyWith(
+      color: valueInk,
+      fontWeight: FontWeight.w500,
+    );
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth < 292 * textScale) {
+        if (constraints.maxWidth < 304 * textScale) {
           return Padding(
             padding: const EdgeInsets.symmetric(vertical: 4),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  label,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.textDim),
-                ),
+                Text(label, style: labelStyle),
                 const SizedBox(height: 2),
-                Text(
-                  value,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.text),
-                ),
+                Text(value, style: valueStyle),
               ],
             ),
           );
@@ -1496,19 +1499,11 @@ class _KeyValueRow extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               SizedBox(
-                width: (constraints.maxWidth * .30).clamp(88, 118),
-                child: Text(
-                  label,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.textDim),
-                ),
+                width: (constraints.maxWidth * .36).clamp(112, 140),
+                child: Text(label, style: labelStyle),
               ),
               Expanded(
-                child: Text(
-                  value,
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.text),
-                ),
+                child: Text(value, style: valueStyle),
               ),
             ],
           ),

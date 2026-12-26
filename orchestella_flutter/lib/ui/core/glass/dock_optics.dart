@@ -85,12 +85,15 @@ class DockOptics {
       : OpticalThemeData.legibleOn(colors.onSurfaceVariant, _track, minimum: 5);
   // Correct only low-contrast accents. Unlike navigation glyphs, small
   // preference labels need a full text-contrast budget on the actual platter.
-  late final Color selectedInk = plain
+  late final Color selectedInk = _selectedInk(5);
+  late final Color compactSelectedInk = _selectedInk(7);
+
+  Color _selectedInk(double minimum) => plain
       ? colors.onPrimary
       : OpticalThemeData.legibleOn(
           colors.primary,
           Color.alphaBlend(_platter, _track),
-          minimum: 5,
+          minimum: minimum,
         );
   late final Color liftedInk = _liftedInk();
 
