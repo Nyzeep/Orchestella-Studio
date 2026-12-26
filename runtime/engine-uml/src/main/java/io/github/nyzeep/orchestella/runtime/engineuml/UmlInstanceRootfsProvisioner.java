@@ -1240,7 +1240,7 @@ public final class UmlInstanceRootfsProvisioner {
                     false);
             writeUtf8(
                     systemdSystem.resolve("orchestella-uml-network.service"),
-                    UmlPersistentGuestScripts.debianUmlNetworkUnit(),
+                    UmlPersistentGuestScripts.debianUmlNetworkUnit(runtimeProfile.distroId(), runtimeProfile.version()),
                     0644,
                     false);
             writeUtf8(

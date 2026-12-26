@@ -3,7 +3,31 @@
 set -eu
 export LC_ALL=C
 umask 077
-token=$1 distro=$2 sample=$3
+token=$1 distro=$2 sample=$3 allow_xbps=no
+if [ "$#" = 4 ]; then
+    test "$2/$3/$4" = void/update-xbps/online
+    sample=$4 allow_xbps=yes
+else
+    test "$#" = 3
+fi
+
+install_void_tree() {
+    if plan=$(timeout 60 xbps-install -n tree 2>&1); then
+        echo XBPS_SELF_UPDATE=unneeded
+    else
+        printf '%s\n' "$plan"
+        printf '%s\n' "$plan" | grep -Fq "The 'xbps' package must be updated" || exit 33
+        before=$(xbps-query -p pkgver xbps)
+        test -n "$before"
+        timeout 60 xbps-install -un xbps
+        [ "$allow_xbps" = yes ] || { echo XBPS_SELF_UPDATE=approval_required; exit 34; }
+        timeout 180 xbps-install -uy xbps
+        after=$(xbps-query -p pkgver xbps)
+        test -n "$after" && test "$before" != "$after" || exit 35
+        printf 'XBPS_SELF_UPDATE=%s\n' "$after"
+    fi
+    timeout 240 xbps-install -y tree
+}
 case "$token" in *[!a-f0-9]*|'') exit 10 ;; esac
 test "${#token}" = 32
 test "$(id -u)" = 0
@@ -21,7 +45,9 @@ case "$distro" in
         test "$(awk -F: '$1=="root"{print $2}' /etc/shadow)" = '!'
         test "$(sha256sum /usr/bin/orchestella-guest-agent | cut -d' ' -f1)" = 35d6643224662495d60ed3ac6dd59a32b2e0455c86445869bd9d6b1d6c312893
         for svc in agent console network; do
-            sv status "/etc/runit/runsvdir/default/orchestella-$svc" | grep -q '^run:'
+            path=/etc/runit/runsvdir/default/orchestella-$svc
+            status=$(sv status "$path")
+            printf '%s\n' "$status" | grep -Eq "^run: $path: \\(pid [1-9][0-9]*\\) "
         done
         source=/usr/share/xbps.d/00-repository-main.conf
         grep -Fxq 'repository=https://repo-default.voidlinux.org/current/aarch64' "$source"
@@ -64,8 +90,9 @@ if [ "$sample" = online ]; then
         void)
             if xbps-query tree >/dev/null 2>&1; then exit 30; fi
             timeout 240 xbps-install -S
-            xbps-query -L | grep -F 'https://repo-default.voidlinux.org/current/aarch64'
-            timeout 240 xbps-install -y tree
+            repos=$(xbps-query -L)
+            printf '%s\n' "$repos" | grep -F 'https://repo-default.voidlinux.org/current/aarch64 (RSA signed)'
+            install_void_tree
             xbps-query -p pkgver tree
             su -s /bin/sh orchdev -c 'cd && tree -a .w0211 | grep -q proof'
             timeout 120 xbps-remove -y tree

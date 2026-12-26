@@ -148,6 +148,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
     private boolean w0208SkipSaf;
     /** W02·08: which RPM 9.9 distro the lifecycle targets; each keeps its own evidence file. */
     private String w0208Distro = "almalinux";
+    private boolean w0211UpdateXbps;
     private String w0208RunToken = "";
     private String w0207RunToken = "";
     private String w0207CacheMode = "";
@@ -168,6 +169,7 @@ public final class W0105FullValidationProbe extends Instrumentation {
             warmup = !"false".equalsIgnoreCase(arguments.getString("warmup", "true"));
             w0208SkipSaf = "true".equalsIgnoreCase(arguments.getString("skip_saf", "false"));
             w0208Distro = arguments.getString("distro", "almalinux");
+            w0211UpdateXbps = "true".equals(arguments.getString("w0211_update_xbps"));
             w0207RunToken = arguments.getString("w0207_run_token", "");
             w0207CacheMode = arguments.getString("w0207_cache_mode", "");
             w0207CacheDigest = arguments.getString("w0207_cache_sha256", "");
@@ -1190,16 +1192,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
         require(live != null, "UI start missing LiveSession");
         awaitPrompt(live, 900_000L);
         if ("void".equals(inst.distro().id())) {
-            String status = runGuestCmd(live,
-                    "cat /proc/1/comm; sv status /etc/runit/runsvdir/default/orchestella-*",
+            String nonce = java.util.UUID.randomUUID().toString().substring(0, 8);
+            String status = runGuestCmd(live, W0211Runit.command(nonce),
                     "__W0211_RUNIT__", 30_000L);
-            require(status.lines().anyMatch(line -> "runit".equals(line.trim())),
-                    "Void PID 1 is not runit");
-            for (String name : List.of("agent", "console", "network")) {
-                require(status.lines().anyMatch(line -> line.contains("run: ")
-                                && line.contains("orchestella-" + name + ": (pid ")),
-                        "runit service is not running: " + name);
-            }
+            require(W0211Runit.valid(status, nonce), "Void runit PID 1 or service receipt invalid");
         } else {
             awaitSystemdActive(live, 600_000L);
         }
@@ -3454,6 +3450,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
             String guestDir = "/var/tmp/orchestella-w0211-" + token;
             stageGuestFile(live, fixture, guestDir, "W0211", distro);
             String suite = "ubuntu".equals(distro) ? (resolute ? "resolute" : "noble") : distro;
+            if ("void".equals(distro) && "online".equals(variant) && w0211UpdateXbps) {
+                suite += " update-xbps";
+            }
             org.json.JSONObject fields = runGuestCheck(live, guestDir,
                     "check.sh " + token + " " + suite, "W0211", distro,
                     variant, "ORC_W0211_" + distro.toUpperCase(java.util.Locale.ROOT) + "_OK", 900_000L, evidence, null);
