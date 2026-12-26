@@ -45,6 +45,19 @@ class GfxLayeredHarnessTest(unittest.TestCase):
                      f"[uml-vk-host] submit_bar seq={seq} idx=0 kind=2 res=5@g{seq}\n")
         report = compare_wait(guest, host, "g")
         self.assertEqual(report["status"], "stalled")
+        def tagged(trace, device):
+            return "".join(line if "-meta]" in line else line.rstrip() + " dev=" + device + "\n"
+                           for line in trace.splitlines(True))
+        guest2 = tagged(guest.replace("count=1", "count=1 sem=91"), "3@g2")
+        host2 = tagged(host, "3@g2")
+        earlier = tagged(host[host.index("[uml-vk-host] submit "):].replace("q=4", "q=9"), "3@g1")
+        matched = compare_wait(guest2, earlier + host2, "g")
+        self.assertEqual(matched["status"], "stalled")
+        self.assertEqual(matched["device"], "3@g2")
+        for invalid in (host2.replace("3@g2", "3@g1"), host2.replace("3@g2", "3@g0"),
+                        host2.replace(" dev=3@g2", "", 1), host2.replace("recording=43", "recording=0")):
+            self.assertEqual(compare_wait(guest2, invalid, "g")["status"], "unverified")
+        self.assertEqual(compare_wait(guest, host2, "g")["status"], "unverified")
         self.assertTrue(report["first_pending"]["attachment_barrier_match"])
         self.assertIn("cb", report["changes"])
         self.assertEqual(compare_wait(guest.replace("same=1", "same=0"), host, "g")["status"], "unverified")
@@ -62,6 +75,32 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             self.assertEqual(result["status"], "unverified", old)
 
     # --- Mandatory R14 B0 counterexamples ---
+    def test_render_join_is_scoped_to_run_device_and_recording(self):
+        from gfx_timeline import compare_frames
+        guest = ("[session-meta] run_id=g\n"
+                 "Niri [uml-vk] render_submit seq=10 sem=91 sig=10 cmds=2 dev=3@g2 vr=0\n"
+                 "Niri [uml-vk] presenter_diag seq=3 w=1278 h=692 hash=90788664338c31bf chroma=13308\n")
+        row = ("[uml-vk-host] render_submit seq=10 sem=91 sig=10 cmds=2 vr=0 cb0=8@r49 cb1=7@r48 "
+               "first_att=17@g26 fb=1278x692 draw=7 skipped=0 dev=3@g2\n")
+        host = "[host-meta] run_id=g\n" + row.replace("3@g2", "3@g1").replace("draw=7", "draw=1") + row
+        result = compare_frames(guest, host, "g")
+        self.assertEqual((result["matched"], result["conflicts"]), (1, 0))
+        self.assertEqual(result["frames"][0]["preceding_submits"][0]["draw"], "7")
+        self.assertFalse(result["frames"][0]["commit_match"])
+        commit = "Niri [uml-vk] presenter_commit surface=19 seq=3 width=1278 height=692 hash=90788664338c31bf\n"
+        frame = compare_frames(guest + commit, host, "g")["frames"][0]
+        self.assertTrue(frame["commit_match"])
+        self.assertEqual(frame["devices"], ["3@g2"])
+        self.assertFalse(compare_frames(guest + commit.replace("692", "693"), host, "g")["frames"][0]["commit_match"])
+        with self.assertRaises(ValueError):
+            compare_frames(guest + commit + commit, host, "g")
+        self.assertTrue(result["stop"])
+        for bad in (host + row, host.replace("3@g2", "3@g4"), host.replace("@r48", "@r0"),
+                    host.replace("@g26", "@g0"), host.replace("skipped=0", "skipped=1")):
+            self.assertEqual(compare_frames(guest, bad, "g")["conflicts"], 1)
+        with self.assertRaises(ValueError):
+            compare_frames(guest, host, "wrong")
+
     def test_counterexample_l3_l4_l5_stall_and_bad_cleanup_must_not_pass(self):
         bad_log = "\n".join([
             SMITHAY_ZINK_LOG,
