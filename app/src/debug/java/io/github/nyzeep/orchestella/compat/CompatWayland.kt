@@ -78,6 +78,8 @@ internal data class WaylandCloseStats(
     val frameCount: Int,
     val forcedKill: Boolean = false,
     val exitedBeforeReap: Boolean = false,
+    val protocolError: Boolean = false,
+    val peerClosed: Boolean = false,
 ) {
     companion object {
         const val FLAG_HAD_SESSION = 1 shl 0
@@ -86,6 +88,8 @@ internal data class WaylandCloseStats(
         const val FLAG_DRAINED = 1 shl 3
         const val FLAG_FORCED_KILL = 1 shl 4
         const val FLAG_EXITED_BEFORE_REAP = 1 shl 5
+        const val FLAG_PROTOCOL_ERROR = 1 shl 6
+        const val FLAG_PEER_CLOSED = 1 shl 7
 
         fun fromNative(raw: IntArray?): WaylandCloseStats {
             if (raw == null || raw.size < 3) {
@@ -108,6 +112,8 @@ internal data class WaylandCloseStats(
                 frameCount = raw[2].coerceAtLeast(0),
                 forcedKill = (flags and FLAG_FORCED_KILL) != 0,
                 exitedBeforeReap = (flags and FLAG_EXITED_BEFORE_REAP) != 0,
+                protocolError = (flags and FLAG_PROTOCOL_ERROR) != 0,
+                peerClosed = (flags and FLAG_PEER_CLOSED) != 0,
             )
         }
     }
@@ -126,6 +132,8 @@ internal enum class WaylandCloseReason(
     START_FAILED_FALLBACK("start_failed_fallback", isFailure = true),
     PROTOCOL_ERROR("protocol_error", isFailure = true),
     CLIENT_UNEXPECTED_EXIT("client_unexpected_exit", isFailure = true),
+    CLIENT_STATUS_MISSING("client_status_missing", isFailure = true),
+    NO_FRAME("no_frame", isFailure = true),
     REAP_TIMEOUT("reap_timeout", isFailure = true),
     HOST_RENDER_FAILED("host_render_failed", isFailure = true),
     CANCELLED_OR_DISPOSED("cancelled_or_disposed", isFailure = false);
@@ -152,6 +160,8 @@ internal data class WaylandCloseReceipt(
     val clientDrained: Boolean? = null,
     val sessionZeroed: Boolean = true,
     val generation: Long = 0L,
+    val clientGeneration: Long = 0L,
+    val clientExitedEarly: Boolean = false,
 ) {
     val exitReason: String get() = closeReason.wire
     val presented: Boolean get() = frameCount > 0
@@ -173,6 +183,8 @@ internal data class WaylandCloseReceipt(
         get() = clientStartFailed ||
             firstError?.isFailure == true ||
             closeReason.isFailure ||
+            clientExitedEarly ||
+            (actualMode == WaylandMode.LINUX_CLIENT && (clientExitCode == null || clientReaped != true)) ||
             hasClientNonZeroExit ||
             hasReapOrCleanupFailure
 
@@ -192,9 +204,12 @@ internal data class WaylandCloseReceipt(
         val forcedKillSuffix = if (clientForcedKill) " · forced_kill=true" else ""
         val exitCodeSuffix = clientExitCode?.let { " · child_exit=$it" }.orEmpty()
         val genSuffix = if (generation > 0L) " · gen=$generation" else ""
+        val childSuffix = if (clientGeneration > 0L) " · child_gen=$clientGeneration" else ""
+        val drainSuffix = clientDrained?.let { " · drained=$it" }.orEmpty()
+        val earlySuffix = if (clientExitedEarly) " · early_exit=true" else ""
         val commonFields = "frames=$frameCount · reason=${closeReason.wire}$firstErrorSuffix" +
             "$triggerSuffix · reaped=$reapedText$forcedKillSuffix · session=$sessionText" +
-            "$exitCodeSuffix$genSuffix"
+            "$exitCodeSuffix$earlySuffix$drainSuffix$genSuffix$childSuffix · rc=$terminalExitCode"
         return when {
             fallbackFromClientFailure -> {
                 val sampleStatus = when {
@@ -241,6 +256,8 @@ internal data class WaylandCloseReceipt(
                     if (presented) "协议异常（已呈 $frameCount 帧）" else "协议异常（未呈现）"
                 WaylandCloseReason.CLIENT_UNEXPECTED_EXIT ->
                     if (presented) "子进程异常退出（已呈 $frameCount 帧）" else "子进程异常退出（未呈现）"
+                WaylandCloseReason.CLIENT_STATUS_MISSING -> "未取得子进程退出状态"
+                WaylandCloseReason.NO_FRAME -> "未呈现首帧"
                 WaylandCloseReason.REAP_TIMEOUT ->
                     if (presented) "回收超时或未排空（已呈 $frameCount 帧）" else "回收超时或未排空（未呈现）"
                 WaylandCloseReason.HOST_RENDER_FAILED ->
@@ -279,7 +296,7 @@ internal class WaylandCloseTracker(val requestedMode: WaylandMode) {
         private set
     var lastClientStats: WaylandCloseStats? = null
         private set
-    var closeTimedOut: Boolean = false
+    var clientGeneration: Long = 0L
         private set
 
     fun restoreSavedFailure(startFailed: Boolean, savedFirstErrorWire: String?) {
@@ -313,7 +330,7 @@ internal class WaylandCloseTracker(val requestedMode: WaylandMode) {
             clientStartFailed = false
             fallbackClientError = null
             lastClientStats = null
-            closeTimedOut = false
+            clientGeneration = generation
         } else if (switchingToHostAfterClientFailure) {
             firstError = fallbackClientError
         }
@@ -337,25 +354,24 @@ internal class WaylandCloseTracker(val requestedMode: WaylandMode) {
     fun recordClientClose(
         stats: WaylandCloseStats?,
         timedOut: Boolean,
-        userInitiated: Boolean,
+        owner: Long = clientGeneration,
     ) {
+        // A delayed finally from A may arrive after retry B has switched to the host.
+        if (owner != clientGeneration) return
         if (stats != null && (stats.hadSession || lastClientStats == null)) {
             lastClientStats = stats
         }
-        if (timedOut) {
-            closeTimedOut = true
-            recordError(WaylandCloseReason.REAP_TIMEOUT)
-        }
-        val effective = stats ?: return
-        if (effective.hadSession) {
-            if (!effective.reaped || effective.forcedKill || !effective.drained) {
-                recordError(WaylandCloseReason.REAP_TIMEOUT)
-            } else if (effective.exitCode != null && effective.exitCode != 0 &&
-                (effective.exitedBeforeReap || !userInitiated || effective.frameCount > 0)
-            ) {
-                recordError(WaylandCloseReason.CLIENT_UNEXPECTED_EXIT)
+        if (stats?.hadSession == true) {
+            when {
+                stats.protocolError -> recordError(WaylandCloseReason.PROTOCOL_ERROR)
+                stats.peerClosed || stats.exitedBeforeReap -> recordError(WaylandCloseReason.CLIENT_UNEXPECTED_EXIT)
+                !stats.reaped || stats.forcedKill -> recordError(WaylandCloseReason.REAP_TIMEOUT)
+                stats.exitCode == null -> recordError(WaylandCloseReason.CLIENT_STATUS_MISSING)
+                stats.exitCode != 0 -> recordError(WaylandCloseReason.CLIENT_UNEXPECTED_EXIT)
+                !stats.drained -> recordError(WaylandCloseReason.REAP_TIMEOUT)
             }
         }
+        if (timedOut) recordError(WaylandCloseReason.REAP_TIMEOUT)
     }
 
     fun resolveReceipt(
@@ -365,14 +381,17 @@ internal class WaylandCloseTracker(val requestedMode: WaylandMode) {
         sessionZeroed: Boolean,
         timedOut: Boolean = false,
     ): WaylandCloseReceipt {
-        recordClientClose(closeStats, timedOut = timedOut, userInitiated = trigger.isUserAction)
+        if (trigger.isFailure) recordError(trigger)
+        recordClientClose(closeStats, timedOut = timedOut)
         if (!sessionZeroed) {
             recordError(WaylandCloseReason.REAP_TIMEOUT)
         }
-        if (trigger.isFailure) {
-            recordError(trigger)
-        }
         val effectiveStats = lastClientStats
+        val hadClientSession = effectiveStats?.hadSession == true
+        if (!hadClientSession && (requestedMode == WaylandMode.LINUX_CLIENT || clientGeneration > 0L)) {
+            recordError(WaylandCloseReason.CLIENT_STATUS_MISSING)
+        }
+        if (frameCount == 0) recordError(WaylandCloseReason.NO_FRAME)
         val effectiveFirstError = firstError ?: fallbackClientError
         val isFallbackAfterStartFail =
             requestedMode == WaylandMode.LINUX_CLIENT &&
@@ -386,7 +405,6 @@ internal class WaylandCloseTracker(val requestedMode: WaylandMode) {
             else -> trigger
         }
         val effectiveUserTrigger = trigger.takeIf { it.isUserAction }
-        val hadClientSession = effectiveStats?.hadSession == true
         return WaylandCloseReceipt(
             requestedMode = requestedMode,
             actualMode = currentMode,
@@ -401,6 +419,8 @@ internal class WaylandCloseTracker(val requestedMode: WaylandMode) {
             clientDrained = if (hadClientSession) effectiveStats.drained else null,
             sessionZeroed = sessionZeroed,
             generation = generation,
+            clientGeneration = clientGeneration,
+            clientExitedEarly = hadClientSession && (effectiveStats.exitedBeforeReap || effectiveStats.peerClosed),
         )
     }
 }
@@ -440,10 +460,7 @@ internal class WaylandSessionOwner<H : WaylandClientHandle>(
     fun start(starter: () -> H?): H? {
         val localStartLatch = CountDownLatch(1)
         synchronized(lock) {
-            if (state != State.IDLE || cancelRequested) {
-                state = State.CLOSED
-                return null
-            }
+            if (state != State.IDLE || cancelRequested) return null
             state = State.STARTING
             startLatch = localStartLatch
         }
@@ -544,7 +561,9 @@ internal class WaylandSessionOwner<H : WaylandClientHandle>(
         var shouldInvalidate = false
         synchronized(lock) {
             cancelRequested = true
-            shouldInvalidate = generation > 0L && state != State.CLOSED
+            // A concurrent closer must wait for the token owner. Invalidating
+            // here could steal the native receipt before closeWithStats runs.
+            shouldInvalidate = generation > 0L && state != State.CLOSED && state != State.CLOSING
             when (state) {
                 State.IDLE -> {
                     state = State.CLOSED
@@ -644,7 +663,7 @@ internal class WaylandSessionCoordinator<H : WaylandClientHandle>(
     private var activeGeneration: Long = 0L
     private var activeHandle: H? = null
     private val owners = LinkedHashMap<Long, WaylandSessionOwner<H>>()
-    private var lastClientStats: WaylandCloseStats? = null
+    private var latestClientGeneration = 0L
 
     fun latestGeneration(): Long = synchronized(lock) { latestGeneration }
 
@@ -658,14 +677,21 @@ internal class WaylandSessionCoordinator<H : WaylandClientHandle>(
         if (expectedGeneration == null || activeGeneration == expectedGeneration) activeHandle else null
     }
 
-    fun allocateAttempt(): Long {
+    fun allocateAttempt(mode: WaylandMode = WaylandMode.LINUX_CLIENT): Long {
         val gen = nextGeneration()
         require(gen > 0L) { "Wayland generation must be positive" }
         synchronized(lock) {
             if (gen > latestGeneration) latestGeneration = gen
+            // A host example has no child of its own. Keep the preceding
+            // client's receipt across a switch, never across a client retry.
+            if (mode == WaylandMode.LINUX_CLIENT && gen > latestClientGeneration) {
+                latestClientGeneration = gen
+            }
             owners[gen] = WaylandSessionOwner(gen, onInvalidate)
             while (owners.size > 32) {
-                val oldestKey = owners.keys.firstOrNull { it != activeGeneration && it < latestGeneration } ?: break
+                val oldestKey = owners.keys.firstOrNull {
+                    it != activeGeneration && it != latestClientGeneration && it < latestGeneration
+                } ?: break
                 owners.remove(oldestKey)
             }
         }
@@ -675,8 +701,8 @@ internal class WaylandSessionCoordinator<H : WaylandClientHandle>(
     @WorkerThread
     fun start(generation: Long, starter: (Long) -> H?): H? {
         val owner = synchronized(lock) {
-            if (generation <= 0L || generation < latestGeneration) return null
-            owners.getOrPut(generation) { WaylandSessionOwner(generation, onInvalidate) }
+            if (generation != latestGeneration || generation != latestClientGeneration) return null
+            owners[generation] ?: return null
         }
         val started = owner.start {
             if (isSuperseded(generation)) return@start null
@@ -698,14 +724,10 @@ internal class WaylandSessionCoordinator<H : WaylandClientHandle>(
         }
         if (staleToClose != null) {
             // Stale late completion: close ONLY this stale handle, never touch activeHandle.
-            val stats = staleToClose!!.closeAwait()
-            recordStats(stats)
+            staleToClose!!.closeAwait()
             return null
         }
-        if (olderOwnerToClose != null) {
-            val stats = olderOwnerToClose!!.closeAwait()
-            recordStats(stats)
-        }
+        olderOwnerToClose?.closeAwait()
         return started
     }
 
@@ -720,47 +742,37 @@ internal class WaylandSessionCoordinator<H : WaylandClientHandle>(
         }
         if (owner == null) {
             val inv = if (generation > 0L) safeInvalidate(generation) else null
-            recordStats(inv)
             return inv to false
         }
-        val result = owner.closeAwaitResult(timeoutMs)
-        recordStats(result.first)
-        return result
+        return owner.closeAwaitResult(timeoutMs)
     }
 
     @WorkerThread
     fun closeAll(timeoutMs: Long = 1500): Pair<WaylandCloseStats?, Boolean> {
         val snapshot: List<WaylandSessionOwner<H>>
         val targetGen: Long
+        val receiptGen: Long
         synchronized(lock) {
             targetGen = latestGeneration
+            receiptGen = latestClientGeneration
             activeHandle = null
             activeGeneration = 0L
             snapshot = owners.values.toList()
         }
         var anyTimedOut = false
-        var bestStats: WaylandCloseStats? = null
-        for (owner in snapshot.asReversed()) {
+        var clientStats: WaylandCloseStats? = null
+        // Close the child first. An idle host generation must not invalidate
+        // its predecessor before that child's native token returns exit data.
+        for (owner in snapshot.sortedByDescending { it.generation == receiptGen }) {
             val (stats, timedOut) = owner.closeAwaitResult(timeoutMs)
             if (timedOut) anyTimedOut = true
-            if (stats != null && (stats.hadSession || bestStats == null)) {
-                bestStats = stats
-            }
+            if (owner.generation == receiptGen) clientStats = stats
         }
         if (targetGen > 0L) {
             val inv = safeInvalidate(targetGen)
-            if (inv != null && (inv.hadSession || bestStats == null)) {
-                bestStats = inv
-            }
+            if (targetGen == receiptGen && inv?.hadSession == true) clientStats = inv
         }
-        recordStats(bestStats)
-        val priorStats = synchronized(lock) { lastClientStats }
-        val resolved = when {
-            bestStats?.hadSession == true -> bestStats
-            priorStats?.hadSession == true -> priorStats
-            else -> bestStats ?: priorStats
-        }
-        return resolved to anyTimedOut
+        return clientStats to anyTimedOut
     }
 
     private fun safeInvalidate(generation: Long): WaylandCloseStats? = try {
@@ -769,14 +781,6 @@ internal class WaylandSessionCoordinator<H : WaylandClientHandle>(
         null
     }
 
-    private fun recordStats(stats: WaylandCloseStats?) {
-        if (stats == null) return
-        synchronized(lock) {
-            if (stats.hadSession || lastClientStats == null) {
-                lastClientStats = stats
-            }
-        }
-    }
 }
 
 internal sealed interface WaylandInputEvent {
@@ -882,25 +886,15 @@ internal object CompatWayland {
         }
     }
 
-    fun hasActiveSession(): Boolean {
-        if (!loaded) return false
-        return try {
-            hasActiveSessionNative()
-        } catch (_: LinkageError) {
-            false
-        } catch (_: SecurityException) {
-            false
-        }
-    }
-
-    fun activeGeneration(): Long {
-        if (!loaded) return 0L
+    @WorkerThread
+    fun activeGeneration(): Long? {
+        if (!ensureLoaded()) return null
         return try {
             activeGenerationNative()
         } catch (_: LinkageError) {
-            0L
+            null
         } catch (_: SecurityException) {
-            0L
+            null
         }
     }
 
@@ -970,7 +964,7 @@ internal object CompatWayland {
                 return lastCloseStats ?: WaylandCloseStats(
                     hadSession = false,
                     reaped = true,
-                    sessionZeroed = !hasActiveSession(),
+                    sessionZeroed = activeGeneration() == 0L,
                     drained = true,
                     exitCode = null,
                     frameCount = 0,
@@ -1073,7 +1067,6 @@ internal fun WaylandPanel(
     var focused by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val closeOnce = remember(initialMode) { AtomicBoolean(false) }
-    val userClosing = remember(initialMode) { AtomicBoolean(false) }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val store = remember(context) { ThemeStore(context) }
@@ -1091,13 +1084,13 @@ internal fun WaylandPanel(
 
     fun closeWithReason(reason: WaylandCloseReason) {
         if (!closeOnce.compareAndSet(false, true)) return
-        if (reason.isUserAction) userClosing.set(true)
         val currentFrames = frameCount
         scope.launch {
-            val (closedStats, timedOut) = withContext(NonCancellable + Dispatchers.IO) {
-                coordinator.closeAll()
+            val (closedStats, timedOut, activeGeneration) = withContext(NonCancellable + Dispatchers.IO) {
+                val (stats, timeout) = coordinator.closeAll()
+                Triple(stats, timeout, CompatWayland.activeGeneration())
             }
-            val sessionZeroed = !CompatWayland.hasActiveSession() &&
+            val sessionZeroed = activeGeneration == 0L &&
                 (closedStats?.takeIf { it.hadSession }?.sessionZeroed ?: true)
             val receipt = tracker.resolveReceipt(
                 frameCount = currentFrames,
@@ -1142,7 +1135,8 @@ internal fun WaylandPanel(
     }
 
     LaunchedEffect(mode, retry) {
-        val generation = coordinator.allocateAttempt()
+        if (closeOnce.get()) return@LaunchedEffect
+        val generation = coordinator.allocateAttempt(mode)
         tracker.beginGeneration(mode, generation)
         syncSavedErrors()
         failed = null
@@ -1232,17 +1226,18 @@ internal fun WaylandPanel(
                     }
                 }
             } finally {
-                activeInputQueue = null
+                if (activeInputQueue === inputQueue) activeInputQueue = null
                 inputQueue.close()
                 inputJob?.cancel()
                 val (stats, timedOut) = withContext(NonCancellable + Dispatchers.IO) {
                     coordinator.closeGeneration(generation)
                 }
-                val intentional = userClosing.get() || coordinator.isSuperseded(generation)
-                tracker.recordClientClose(stats, timedOut = timedOut, userInitiated = intentional)
-                syncSavedErrors()
+                if (tracker.clientGeneration == generation) {
+                    tracker.recordClientClose(stats, timedOut = timedOut, owner = generation)
+                    syncSavedErrors()
+                }
             }
-            if (unexpectedExit && !closeOnce.get()) {
+            if (unexpectedExit && !closeOnce.get() && !coordinator.isSuperseded(generation)) {
                 currentClose(WaylandCloseReason.CLIENT_UNEXPECTED_EXIT)
             }
         }
@@ -1408,9 +1403,9 @@ internal fun WaylandPanel(
             )
             Text(
                 if (mode == WaylandMode.LINUX_CLIENT) {
-                    "wl_shm · 独立 Linux musl 进程 · memfd 单拷贝\n480 × 300 · 帧 $frameCount · 指针 ${shown.x}, ${shown.y} · 非 GPU 加速"
+                    "wl_shm · 独立 Linux musl 进程 · memfd 单拷贝\n480 × 300 · 帧 $frameCount · 指针 ${shown.x}, ${shown.y} · 非 GPU 加速 · gen=${tracker.generation}"
                 } else {
-                    "wl_shm · 宿主内私有示例（与 vkview 独立）\n480 × 300 · 帧 $frameCount · 坐标 ${shown.x}, ${shown.y}"
+                    "wl_shm · 宿主内私有示例（与 vkview 独立）\n480 × 300 · 帧 $frameCount · 坐标 ${shown.x}, ${shown.y} · gen=${tracker.generation}"
                 },
                 fontFamily = OeFonts.JetBrainsMono,
                 style = MaterialTheme.typography.bodySmall,

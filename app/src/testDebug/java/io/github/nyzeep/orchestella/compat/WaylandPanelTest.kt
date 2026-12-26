@@ -134,6 +134,34 @@ class WaylandPanelTest {
         }
     }
 
+    @Test fun duplicateStartsAndConcurrentClosersCannotStealTheTokenOwnersReceipt() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val invalidations = AtomicInteger()
+        val owner = WaylandSessionOwner<FakeClientHandle>(1L) { invalidations.incrementAndGet(); null }
+        val client = FakeClientHandle(exitCode = 7, onCloseCallback = {
+            entered.countDown()
+            check(release.await(3, TimeUnit.SECONDS))
+        })
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            assertEquals(client, owner.start { client })
+            assertNull(owner.start { error("duplicate launch") })
+            assertEquals(client, owner.current())
+            val first = pool.submit<WaylandCloseStats?> { owner.closeAwait() }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            assertTrue(owner.closeAwaitResult(0).second)
+            assertEquals(0, invalidations.get())
+            release.countDown()
+            assertEquals(7, first.get(2, TimeUnit.SECONDS)?.exitCode)
+            assertEquals(7, owner.closeAwait()?.exitCode)
+            assertEquals(1, client.closeCalls.get())
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
     @Test fun staleHandleCannotCloseNewSession() {
         val oldOwner = WaylandSessionOwner<FakeClientHandle>()
         val newOwner = WaylandSessionOwner<FakeClientHandle>()
@@ -326,6 +354,95 @@ class WaylandPanelTest {
         }
     }
 
+    @Test fun retryReceiptUsesOnlyTheLatestClientEvenIfPreviousExitWasDifferent() {
+        for ((oldCode, newCode) in listOf(0 to 7, 7 to 0)) {
+            val coordinator = WaylandSessionCoordinator<FakeClientHandle>(AtomicLong()::incrementAndGet)
+            val tracker = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+            val previous = coordinator.allocateAttempt()
+            tracker.beginGeneration(WaylandMode.LINUX_CLIENT, previous)
+            coordinator.start(previous) { FakeClientHandle(exitCode = oldCode) }
+            val (oldStats, _) = coordinator.closeGeneration(previous)
+            tracker.recordClientClose(oldStats, timedOut = false, owner = previous)
+
+            val current = coordinator.allocateAttempt()
+            tracker.beginGeneration(WaylandMode.LINUX_CLIENT, current)
+            coordinator.start(current) { FakeClientHandle(exitCode = newCode) }
+            val (stats, timedOut) = coordinator.closeAll()
+            val receipt = tracker.resolveReceipt(
+                3, WaylandCloseReason.USER_BACK, stats, sessionZeroed = true, timedOut = timedOut,
+            )
+            assertEquals(current, receipt.generation)
+            assertEquals(newCode, receipt.clientExitCode)
+            assertEquals(if (newCode == 0) 0 else 1, receipt.terminalExitCode)
+        }
+    }
+
+    @Test fun aFreshFailedStartDoesNotBorrowThePreviousChildExit() {
+        val coordinator = WaylandSessionCoordinator<FakeClientHandle>(AtomicLong()::incrementAndGet)
+        val previous = coordinator.allocateAttempt()
+        coordinator.start(previous) { FakeClientHandle(exitCode = 0) }
+        coordinator.closeGeneration(previous)
+        val retry = coordinator.allocateAttempt()
+        assertNull(coordinator.start(retry) { null })
+        coordinator.allocateAttempt(WaylandMode.HOST_SAMPLE)
+        val (stats, timedOut) = coordinator.closeAll()
+        assertFalse(timedOut)
+        assertNull(stats?.exitCode)
+    }
+
+    @Test fun aValidHostSwitchRetainsOnlyTheImmediatelyPrecedingClient() {
+        val coordinator = WaylandSessionCoordinator<FakeClientHandle>(AtomicLong()::incrementAndGet)
+        val previous = coordinator.allocateAttempt()
+        coordinator.start(previous) { FakeClientHandle(exitCode = 7) }
+        coordinator.closeGeneration(previous)
+        val retry = coordinator.allocateAttempt()
+        coordinator.start(retry) { FakeClientHandle(exitCode = 0) }
+        coordinator.allocateAttempt(WaylandMode.HOST_SAMPLE)
+        val (stats, timedOut) = coordinator.closeAll()
+        assertFalse(timedOut)
+        assertEquals(0, stats?.exitCode)
+    }
+
+    @Test fun earlyExitAndUnobservedExitAreNotSuccessfulReturns() {
+        val clean = WaylandCloseStats(true, true, true, true, 0, 3)
+        for (stats in listOf(clean.copy(exitedBeforeReap = true), clean.copy(exitCode = null), null)) {
+            val tracker = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+            tracker.beginGeneration(WaylandMode.LINUX_CLIENT, 1L)
+            val receipt = tracker.resolveReceipt(3, WaylandCloseReason.USER_BACK, stats, sessionZeroed = true)
+            assertEquals(1, receipt.terminalExitCode)
+            assertFalse(receipt.wlClientRedrew)
+            assertTrue(receipt.closeReason.isFailure)
+        }
+    }
+
+    @Test fun lateClientErrorAfterRetryAndHostSwitchCannotPoisonTheNewerReceipt() {
+        val tracker = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+        tracker.beginGeneration(WaylandMode.LINUX_CLIENT, 1)
+        tracker.beginGeneration(WaylandMode.LINUX_CLIENT, 2)
+        tracker.beginGeneration(WaylandMode.HOST_SAMPLE, 3)
+        val clean = WaylandCloseStats(true, true, true, true, 0, 3)
+        tracker.recordClientClose(clean, timedOut = false, owner = 2)
+        tracker.recordClientClose(clean.copy(exitCode = 7), timedOut = true, owner = 1)
+        val receipt = tracker.resolveReceipt(1, WaylandCloseReason.USER_BACK, null, true)
+        assertEquals(0, receipt.terminalExitCode)
+        assertEquals(WaylandCloseReason.MODE_SWITCHED, receipt.closeReason)
+        assertTrue(receipt.formatTerminalLine().contains("gen=3 · child_gen=2 · rc=0"))
+    }
+
+    @Test fun nativeStepFailureSurvivesBackEvenIfUiDidNotConsumeTheFinalStep() {
+        for ((flag, expected) in listOf(
+            64 to WaylandCloseReason.PROTOCOL_ERROR, 128 to WaylandCloseReason.CLIENT_UNEXPECTED_EXIT,
+        )) {
+            val tracker = WaylandCloseTracker(WaylandMode.LINUX_CLIENT)
+            tracker.beginGeneration(WaylandMode.LINUX_CLIENT, 1)
+            val stats = WaylandCloseStats.fromNative(intArrayOf(15 or flag, 0, 3))
+            val receipt = tracker.resolveReceipt(3, WaylandCloseReason.USER_BACK, stats, true)
+            assertEquals(expected, receipt.firstError)
+            assertEquals(1, receipt.terminalExitCode)
+            assertTrue(receipt.formatTerminalLine().contains("rc=1"))
+        }
+    }
+
     @Test fun rotationAndExitRecreateRacesNeverCloseNewGeneration() {
         // Shared monotonic clock + simulated native generation floor/active slot.
         val processClock = AtomicLong(0L)
@@ -434,7 +551,7 @@ class WaylandPanelTest {
             hadSession = true, reaped = true, sessionZeroed = true,
             drained = true, exitCode = 0, frameCount = 3,
         )
-        tracker.recordClientClose(cleanClose, timedOut = false, userInitiated = false)
+        tracker.recordClientClose(cleanClose, timedOut = false)
         val receipt = tracker.resolveReceipt(
             frameCount = 3,
             trigger = WaylandCloseReason.USER_BACK,
@@ -464,7 +581,7 @@ class WaylandPanelTest {
                 drained = true, exitCode = code, frameCount = 2,
                 forcedKill = false, exitedBeforeReap = true,
             )
-            tracker.recordClientClose(stats, timedOut = false, userInitiated = false)
+            tracker.recordClientClose(stats, timedOut = false)
             val receipt = tracker.resolveReceipt(
                 frameCount = 2,
                 trigger = WaylandCloseReason.USER_BACK,
@@ -571,7 +688,7 @@ class WaylandPanelTest {
             hadSession = true, reaped = true, sessionZeroed = true,
             drained = true, exitCode = 0, frameCount = 2,
         )
-        cleanSwitch.recordClientClose(okStats, timedOut = false, userInitiated = true)
+        cleanSwitch.recordClientClose(okStats, timedOut = false)
         cleanSwitch.beginGeneration(WaylandMode.HOST_SAMPLE, 5L)
         val switchReceipt = cleanSwitch.resolveReceipt(
             frameCount = 1,

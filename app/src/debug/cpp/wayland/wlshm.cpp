@@ -467,6 +467,8 @@ enum : int {
     CloseFlagDrained = 1 << 3,
     CloseFlagForcedKill = 1 << 4,
     CloseFlagExitedBeforeReap = 1 << 5,
+    CloseFlagProtocolError = 1 << 6,
+    CloseFlagPeerClosed = 1 << 7,
 };
 
 struct ReapResult {
@@ -509,6 +511,9 @@ struct HostSession {
     bool exitedBeforeReap = false;
     int exitCode = -1;
     int frameCount = 0;
+    // stepLock serializes writers. A close can finish before the UI dispatcher
+    // consumes step's result, so carry the first fault with the native receipt.
+    int stepFault = 0;
     pthread_mutex_t writeLock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t stepLock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t reapLock = PTHREAD_MUTEX_INITIALIZER;
@@ -699,6 +704,20 @@ struct HostSession {
         return __atomic_load_n(&closing, __ATOMIC_ACQUIRE);
     }
 
+    int finishStep(int result) {
+        if (result < 0) {
+            if (isClosing()) result = -1; // shutdown() also wakes a blocked receive/send.
+            else if (!__atomic_load_n(&stepFault, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&stepFault, result == -2 ? CloseFlagProtocolError : CloseFlagPeerClosed,
+                                 __ATOMIC_RELEASE);
+            }
+        }
+        pthread_mutex_unlock(&stepLock);
+        return result;
+    }
+
+    Word nextSerial() { return __atomic_fetch_add(&serial, 1u, __ATOMIC_RELAXED); }
+
     // Returns: 1 = frame copied, 0 = idle/timeout, -1 = clean exit/closing, -2 = error.
     template<typename CopyFn>
     int stepWithCopy(int timeoutMs, CopyFn &&copyFrame) {
@@ -718,9 +737,7 @@ struct HostSession {
             return -1;
         }
         if (ready < 0) {
-            int rc = errno == EINTR ? 0 : -2;
-            pthread_mutex_unlock(&stepLock);
-            return rc;
+            return finishStep(errno == EINTR ? 0 : -2);
         }
         if (ready == 0) {
             pthread_mutex_unlock(&stepLock);
@@ -732,8 +749,7 @@ struct HostSession {
         }
         if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
             if (!(pfds[0].revents & POLLIN)) {
-                pthread_mutex_unlock(&stepLock);
-                return -1;
+                return finishStep(-1);
             }
         }
         int result = 0;
@@ -784,9 +800,9 @@ struct HostSession {
                     buffers[id - ObjBuffer0] = true;
                 } else { result = -2; break; }
             } else if (m.object == ObjSeat && op == 0 && (m.header >> 16) == 12 && m.args[0] == ObjPointer) {
-                hasPointer = true;
+                __atomic_store_n(&hasPointer, true, __ATOMIC_RELEASE);
             } else if (m.object == ObjSeat && op == 1 && (m.header >> 16) == 12 && m.args[0] == ObjKeyboard) {
-                hasKeyboard = true;
+                __atomic_store_n(&hasKeyboard, true, __ATOMIC_RELEASE);
             } else if (m.object == ObjSurface && op == Attach && (m.header >> 16) == 20) {
                 pendingAttach = m.args[0];
             } else if (m.object == ObjSurface && op == Damage && (m.header >> 16) == 24) {
@@ -796,7 +812,7 @@ struct HostSession {
             } else if (m.object == ObjSurface && op == Commit) {
                 if (!xdgConfigured) {
                     if (!sendLocked({ObjToplevel, 0, {Width, Height, 0}}) ||
-                        !sendLocked({ObjXdgSurface, 0, {serial++}})) { result = -2; break; }
+                        !sendLocked({ObjXdgSurface, 0, {nextSerial()}})) { result = -2; break; }
                 } else if (poolReady && (pendingAttach == ObjBuffer0 || pendingAttach == ObjBuffer1) && hasDamage) {
                     int slot = int(pendingAttach - ObjBuffer0);
                     Word cb = pendingCb;
@@ -814,8 +830,7 @@ struct HostSession {
                 }
             }
         }
-        pthread_mutex_unlock(&stepLock);
-        return result;
+        return finishStep(result);
     }
 
     bool sendPointer(int type, int x, int y, int button, int state) {
@@ -829,7 +844,7 @@ struct HostSession {
         if (type == 0) {
             if (!pointerEntered) {
                 pointerEntered = true;
-                ok = wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
+                ok = wire.send({ObjPointer, 0, {nextSerial(), ObjSurface, Word(x) << 8, Word(y) << 8}});
             } else {
                 ok = wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
             }
@@ -837,11 +852,11 @@ struct HostSession {
             bool enteredOk = true;
             if (!pointerEntered) {
                 pointerEntered = true;
-                enteredOk = wire.send({ObjPointer, 0, {serial++, ObjSurface, Word(x) << 8, Word(y) << 8}});
+                enteredOk = wire.send({ObjPointer, 0, {nextSerial(), ObjSurface, Word(x) << 8, Word(y) << 8}});
             } else {
                 enteredOk = wire.send({ObjPointer, 2, {millis(), Word(x) << 8, Word(y) << 8}});
             }
-            ok = enteredOk && wire.send({ObjPointer, 3, {serial++, millis(), Word(button), Word(state ? 1 : 0)}});
+            ok = enteredOk && wire.send({ObjPointer, 3, {nextSerial(), millis(), Word(button), Word(state ? 1 : 0)}});
         }
         pthread_mutex_unlock(&writeLock);
         return ok;
@@ -856,9 +871,9 @@ struct HostSession {
         bool ok = true;
         if (!kbdEntered) {
             kbdEntered = true;
-            ok = wire.send({ObjKeyboard, 1, {serial++, ObjSurface, 0}});
+            ok = wire.send({ObjKeyboard, 1, {nextSerial(), ObjSurface, 0}});
         }
-        if (ok) ok = wire.send({ObjKeyboard, 3, {serial++, millis(), Word(keycode), Word(state ? 1 : 0)}});
+        if (ok) ok = wire.send({ObjKeyboard, 3, {nextSerial(), millis(), Word(keycode), Word(state ? 1 : 0)}});
         pthread_mutex_unlock(&writeLock);
         return ok;
     }
@@ -891,7 +906,7 @@ bool isGenerationStale(uint64_t generation) {
 HostSession *acquireSession(uint64_t token) {
     if (!token) return nullptr;
     pthread_mutex_lock(&gLock);
-    HostSession *s = (gSession && !gSession->closing && gSession->token == token) ? gSession : nullptr;
+    HostSession *s = (gSession && !gSession->isClosing() && gSession->token == token) ? gSession : nullptr;
     if (s) ++s->refs;
     pthread_mutex_unlock(&gLock);
     return s;
@@ -904,7 +919,7 @@ void releaseSession(HostSession *s) {
     int remaining = --s->refs;
     if (remaining == 0) {
         destroy = true;
-    } else if (remaining == 1 && s->closing) {
+    } else if (remaining == 1 && s->isClosing()) {
         pthread_cond_broadcast(&gCond);
     }
     pthread_mutex_unlock(&gLock);
@@ -922,7 +937,6 @@ CloseReceipt finishDetachedSession(HostSession *s) {
     if (rr.forcedKill) receipt.flags |= CloseFlagForcedKill;
     if (rr.exitedBeforeReap) receipt.flags |= CloseFlagExitedBeforeReap;
     receipt.exitCode = rr.exitCode;
-    receipt.frameCount = __atomic_load_n(&s->frameCount, __ATOMIC_ACQUIRE);
 
     timespec deadline{};
     clock_gettime(CLOCK_REALTIME, &deadline);
@@ -936,6 +950,8 @@ CloseReceipt finishDetachedSession(HostSession *s) {
         if (pthread_cond_timedwait(&gCond, &gLock, &deadline) == ETIMEDOUT) break;
     }
     if (s->refs == 1) receipt.flags |= CloseFlagDrained;
+    receipt.flags |= __atomic_load_n(&s->stepFault, __ATOMIC_ACQUIRE);
+    receipt.frameCount = __atomic_load_n(&s->frameCount, __ATOMIC_ACQUIRE);
     if (gSession == nullptr) receipt.flags |= CloseFlagSessionZeroed;
     pthread_mutex_unlock(&gLock);
 
@@ -986,7 +1002,9 @@ CloseReceipt invalidateGeneration(uint64_t generation) {
         gFloorGeneration = generation;
         if (gAutoGeneration < generation) gAutoGeneration = generation;
     }
-    if (gSession && gSession->generation <= generation) {
+    // The floor blocks late publication, it does not transfer ownership of a
+    // different client's wait status to a retry or a host-only preview.
+    if (gSession && gSession->generation == generation) {
         toClose = gSession;
         gSession = nullptr;
         __atomic_store_n(&toClose->closing, true, __ATOMIC_RELEASE);
