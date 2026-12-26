@@ -105,8 +105,11 @@ public class DebianSetupPtyTest {
                             .replace("/etc/apt/", "./")
                             .replace("$(id -u)", simulateGuestAdmin ? "0" : "$(id -u)")
                             .replace("apt-get", "./apt-fixture")
-                            .replace("probe git --version", "probe test -f installed")
-                            .replace("probe editor", "probe true");
+                            .replace("systemctl is-active", file("unit-fixture").exists()
+                                    ? "./unit-fixture is-active" : "systemctl is-active")
+                            .replace("probe git --version", simulateGuestAdmin
+                                    ? "probe test -f installed" : "probe git --version")
+                            .replace("probe editor", simulateGuestAdmin ? "probe true" : "probe editor");
                     port.terminalInput().write(stage.getBytes(US_ASCII));
                 }
             }, () -> true, release);
@@ -142,16 +145,16 @@ public class DebianSetupPtyTest {
         }
     }
 
-    @Test(timeout = 15000) public void ordinarySecondaryShellCannotReportSuccessOrInstall() throws Exception {
+    @Test(timeout = 15000) public void ordinarySecondaryShellCanInspectButCannotInstall() throws Exception {
         DebianSetup.Report plan;
         try (Guest guest = new Guest()) {
             plan = guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT);
         }
         simulateGuestAdmin = false; // fixture() requires an actual unprivileged Linux account.
         try (Guest guest = new Guest()) {
-            var denied = assertThrows(DebianSetup.Problem.class,
-                    () -> guest.setup.inspect(DebianSetup.Profile.SERVER));
-            assertTrue(denied.getMessage().contains("独立终端"));
+            var inspection = guest.setup.inspect(DebianSetup.Profile.SERVER);
+            assertEquals(DebianSetup.Profile.SERVER, inspection.profile);
+            assertFalse(inspection.admin || inspection.canStartNotes() || inspection.canInstall());
         }
         try (Guest guest = new Guest()) {
             var denied = assertThrows(DebianSetup.Problem.class, () -> guest.setup.install(plan));
@@ -159,6 +162,59 @@ public class DebianSetupPtyTest {
         }
         assertFalse(file("updated").exists());
         assertFalse(file("installed").exists());
+    }
+
+    @Test(timeout = 15000) public void ordinaryResoluteReadsUnitsWithoutRunningAnAptPlanOrWritingFiles() throws Exception {
+        selected = ServerWorkspacePolicy.RESOLUTE;
+        simulateGuestAdmin = false;
+        writeFixture(file("os-release").toPath(), "ID=ubuntu\nVERSION_ID=\"26.04\"\n");
+        writeFixture(file("apt-fixture").toPath(), "#!/bin/sh\ntouch apt-invoked\nexit 1\n");
+        writeFixture(file("unit-fixture").toPath(), """
+                #!/bin/sh
+                case "$*" in
+                    'is-active docker.service') echo active; exit 0;;
+                    'is-active ssh.service') echo inactive; exit 3;;
+                    'is-active ssh.socket') echo active; exit 1;;
+                    *) touch unexpected-unit-call; exit 1;;
+                esac
+                """);
+        assertTrue(file("unit-fixture").setExecutable(true));
+        try (Guest guest = new Guest()) {
+            var report = guest.setup.inspect(DebianSetup.Profile.SERVER);
+            assertFalse(report.admin || report.canStartNotes() || report.canInstall());
+            assertEquals(DebianSetup.UnitState.ACTIVE, report.docker);
+            assertEquals(DebianSetup.UnitState.INACTIVE, report.ssh);
+            assertEquals(DebianSetup.UnitState.UNKNOWN, report.sshSocket);
+            assertEquals(DebianSetup.Api.UNKNOWN, report.api);
+        }
+        try (Guest guest = new Guest()) {
+            var report = guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT);
+            assertFalse(report.canInstall() || report.projectVerified());
+            if (new File("/usr/bin/git").canExecute()) {
+                assertFalse(report.missing.contains("git") || report.unknown.contains("git"));
+            }
+        }
+        try (Guest guest = new Guest()) {
+            var issue = assertThrows(DebianSetup.Problem.class,
+                    () -> guest.setup.startNotes("notes-api-ab1234", new byte[0]));
+            assertTrue(issue.getMessage().contains("管理员"));
+        }
+        assertFalse(file("apt-invoked").exists());
+        assertFalse(file("unexpected-unit-call").exists());
+        assertFalse(file("mnt").exists());
+    }
+
+    @Test(timeout = 15000) public void ordinaryInspectionStillRequiresTheMatchingUmlGuest() throws Exception {
+        simulateGuestAdmin = false;
+        try (Guest guest = new Guest(ServerWorkspacePolicy.RESOLUTE)) {
+            var issue = assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.SERVER));
+            assertTrue(issue.getMessage().contains("Ubuntu 26.04.1"));
+        }
+        writeFixture(file("state").toPath(), "runtime=qemu\nstatus=ready\n");
+        try (Guest guest = new Guest()) {
+            var issue = assertThrows(DebianSetup.Problem.class, () -> guest.setup.inspect(DebianSetup.Profile.DEVELOPMENT));
+            assertTrue(issue.getMessage().contains("基础系统"));
+        }
     }
 
     @Test(timeout = 15000) public void ubuntuServerInspectionNeedsNoInstallOrServiceChange() throws Exception {

@@ -55,10 +55,20 @@ final class DebianSetup {
         }
     }
 
+    private record Session(boolean admin, long freeMiB) {
+        void requireAdmin() throws Problem {
+            if (!admin) throw new Problem(ADMIN_REQUIRED);
+        }
+    }
+
+    private record Tools(List<String> missing, List<String> unknown) {}
+
     static final class Report {
         final Profile profile;
+        final boolean admin;
         final long freeMiB;
         final List<String> missing;
+        final List<String> unknown;
         final long downloadBytes;
         final Api api;
         final UnitState docker;
@@ -66,10 +76,12 @@ final class DebianSetup {
         final UnitState sshSocket;
         private final String notesRun;
 
-        private Report(Profile profile, long freeMiB, List<String> missing, long downloadBytes, String services) {
+        private Report(Profile profile, Session session, Tools tools, long downloadBytes, String services) {
             this.profile = profile;
-            this.freeMiB = freeMiB;
-            this.missing = List.copyOf(missing);
+            this.admin = session.admin();
+            this.freeMiB = session.freeMiB();
+            this.missing = List.copyOf(tools.missing());
+            this.unknown = List.copyOf(tools.unknown());
             this.downloadBytes = downloadBytes;
             String[] fields = services.split(" ");
             api = Api.valueOf(fields[1]);
@@ -85,8 +97,17 @@ final class DebianSetup {
             return api == Api.UP && run != null && run.equals(notesRun);
         }
 
+        boolean canInstall() {
+            return admin && !missing.isEmpty();
+        }
+
+        boolean projectVerified() {
+            return admin && profile == Profile.DEVELOPMENT && missing.isEmpty() && unknown.isEmpty();
+        }
+
         boolean canStartNotes() {
-            return profile == Profile.SERVER && api == Api.CLOSED && !missing.contains("python3");
+            return admin && profile == Profile.SERVER && api == Api.CLOSED
+                    && !missing.contains("python3") && !unknown.contains("python3");
         }
     }
 
@@ -95,22 +116,36 @@ final class DebianSetup {
     }
 
     private static final String INVALID = "未收到有效回执。请检查独立终端和实例状态，再重新检测。";
+    private static final String ADMIN_REQUIRED = "当前独立终端仅可只读检查。安装工具和管理便签需要实例管理员权限。";
     private static final String PREPARE = "exec /bin/sh -c 'PATH=/usr/bin:/bin; export PATH; "
             + "stty -echo -echonl icanon icrnl || exit 1; printf \"\\n%s%s\\n\" OE_ENV: READY; "
-            + "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/root "
+            + "exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C HOME=/ "
             + "DEBIAN_FRONTEND=noninteractive /bin/sh -s 2>/dev/null'\r";
     private static final String PRECHECK = """
             reply() { printf 'OE_ENV:%s\\n' "$1"; }
             fail() { reply "$1"; exit 1; }
-            [ "$(id -u)" = 0 ] || fail PTY_USER
+            uid=$(id -u) || fail PTY_USER
+            case "$uid" in
+                0) role=ADMIN; export HOME=/root;;
+                ''|*[!0-9]*|0?*) fail PTY_USER;;
+                *) [ "${#uid}" -le 10 ] || fail PTY_USER; role=USER;;
+            esac
             cd / || fail BASE_ERROR
             """;
     private static final String BASE = """
             state=/var/lib/orchestella/provision/state
             grep -Fxq runtime=uml "$state" && grep -Fxq status=ready "$state" &&
               grep -Fxq systemd /proc/1/comm && [ ! -e /run/orchestella-provision.lock ] || fail BASE_ERROR
-            probe() { if "$@" </dev/null >/dev/null 2>&1; then bits=$bits'1'; else bits=$bits'0'; fi; }
-            reply "BASE $(df -Pm / | awk 'NR==2 {print $4}')"
+            probe() {
+                "$@" </dev/null >/dev/null 2>&1
+                case $? in
+                    0) bits=${bits}1;;
+                    127) bits=${bits}0;;
+                    126) bits=${bits}U;;
+                    *) if [ "$role" = ADMIN ]; then bits=${bits}0; else bits=${bits}U; fi;;
+                esac
+            }
+            reply "BASE $role $(df -Pm / | awk 'NR==2 {print $4}')"
             """;
     // Exercise a real interpreter in a throwaway venv. No project files, Git hooks or pip downloads.
     private static final String DEV_CHECK = """
@@ -127,7 +162,7 @@ final class DebianSetup {
             reply VERIFIED
             """;
     // No proxy, redirects, socket activation of Docker, LAN leases, or user notebook content.
-    private static final String SERVICES = """
+    private static final String NOTES_HEALTH = """
             api=UNKNOWN
             marker=
             if [ -x /usr/bin/python3 ]; then
@@ -149,13 +184,16 @@ final class DebianSetup {
             ' </dev/null)
                 case $? in 0) api=UP; marker=$result;; 2) api=CLOSED;; *) api=OTHER;; esac
             fi
+            """;
+    private static final String UNITS = """
             bits=
             for unit in docker.service ssh.service ssh.socket; do
-                case "$(timeout 4 systemctl is-active "$unit" </dev/null)" in
-                    active) bits=${bits}A;;
-                    inactive) bits=${bits}I;;
-                    failed) bits=${bits}F;;
-                    activating) bits=${bits}S;;
+                status=$(timeout 4 systemctl is-active "$unit" </dev/null)
+                case "$?:$status" in
+                    0:active) bits=${bits}A;;
+                    3:inactive) bits=${bits}I;;
+                    3:failed) bits=${bits}F;;
+                    3:activating) bits=${bits}S;;
                     *) bits=${bits}U;;
                 esac
             done
@@ -195,7 +233,7 @@ final class DebianSetup {
         this.release = release;
     }
 
-    private long begin() throws IOException {
+    private Session begin() throws IOException {
         send(PREPARE);
         int remaining = 16384;
         while (true) {
@@ -204,25 +242,34 @@ final class DebianSetup {
             remaining -= banner.length() + 1;
         }
         String base = PRECHECK + release.guestCheck() + BASE;
-        return Long.parseLong(request(base, "BASE [0-9]{1,12}").substring(5));
+        String[] fields = request(base, "BASE (ADMIN|USER) [0-9]{1,12}").split(" ");
+        return new Session(fields[1].equals("ADMIN"), Long.parseLong(fields[2]));
     }
 
     Report inspect(Profile profile) throws IOException {
         return report(profile, begin(), detect(profile));
     }
 
-    private Report report(Profile profile, long freeMiB, List<String> missing) throws IOException {
-        if (profile == Profile.DEVELOPMENT && missing.isEmpty()) request(DEV_CHECK, "VERIFIED");
-        String services = profile == Profile.SERVER
-                ? request(SERVICES, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [AIFSU]{3}( [a-f0-9]{32})?")
-                : "SERVICES UNKNOWN UUU";
-        long bytes = missing.isEmpty() ? 0 : estimate(missing);
-        return new Report(profile, freeMiB, missing, bytes, services);
+    private Report report(Profile profile, Session session, Tools tools) throws IOException {
+        if (session.admin() && profile == Profile.DEVELOPMENT && tools.missing().isEmpty()
+                && tools.unknown().isEmpty()) request(DEV_CHECK, "VERIFIED");
+        String services = "SERVICES UNKNOWN UUU";
+        if (profile == Profile.SERVER) {
+            // A read-only inspection must not connect to an unknown HTTP listener.
+            services = session.admin()
+                    ? request(NOTES_HEALTH + UNITS, "SERVICES (UP|CLOSED|OTHER|UNKNOWN) [AIFSU]{3}( [a-f0-9]{32})?")
+                    : request("api=UNKNOWN\nmarker=\n" + UNITS, "SERVICES UNKNOWN [AIFSU]{3}");
+        }
+        long bytes = !session.admin() ? -1 : tools.missing().isEmpty() ? 0 : estimate(tools.missing());
+        return new Report(profile, session, tools, bytes, services);
     }
 
     /** Explicit second action only. A changed guest cannot expand the approved package list. */
     Report install(Report approved) throws IOException {
-        Report now = inspect(approved.profile);
+        if (!approved.canInstall()) throw new Problem(ADMIN_REQUIRED);
+        Session session = begin();
+        session.requireAdmin();
+        Report now = report(approved.profile, session, detect(approved.profile));
         if (now.missing.isEmpty()) return now;
         if (!approved.missing.containsAll(now.missing)) {
             throw new Problem("所需工具已变化。请重新检测并核对安装清单。");
@@ -233,21 +280,23 @@ final class DebianSetup {
         request("apt_step INSTALL " + (cached ? "--no-download " : "")
                 + "--yes --no-remove --no-install-recommends install " + String.join(" ", now.missing)
                 + "\nreply INSTALLED\n", "INSTALLED");
-        List<String> missing = detect(now.profile);
-        if (!missing.isEmpty()) {
-            throw new Problem("安装后仍无法使用 " + String.join("、", missing) + "。请检查软件包和剩余空间后重试。");
+        Tools tools = detect(now.profile);
+        if (!tools.missing().isEmpty()) {
+            throw new Problem("安装后仍无法使用 " + String.join("、", tools.missing()) + "。请检查软件包和剩余空间后重试。");
         }
-        return report(now.profile, now.freeMiB, missing);
+        return report(now.profile, session, tools);
     }
 
-    private List<String> detect(Profile profile) throws IOException {
+    private Tools detect(Profile profile) throws IOException {
         String tools = request("bits=\n" + profile.probes + "reply \"TOOLS $bits\"\n",
-                "TOOLS [01]{" + profile.packages.size() + "}").substring(6);
+                "TOOLS [01U]{" + profile.packages.size() + "}").substring(6);
         List<String> absent = new ArrayList<>();
+        List<String> unknown = new ArrayList<>();
         for (int i = 0; i < tools.length(); i++) {
             if (tools.charAt(i) == '0') absent.add(profile.packages.get(i));
+            if (tools.charAt(i) == 'U') unknown.add(profile.packages.get(i));
         }
-        return absent;
+        return new Tools(absent, unknown);
     }
 
     private long estimate(List<String> missing) throws IOException {
@@ -333,7 +382,7 @@ final class DebianSetup {
     // mode=rw prohibits creating a fresh database when a moved project is selected.
     String startNotes(String name, byte[] original, boolean resume) throws IOException {
         if (!isNotesProject(name)) throw new Problem("请重新选择便签模板目录。");
-        begin();
+        begin().requireAdmin();
         String run = UUID.randomUUID().toString().replace("-", "");
         try {
             String digest = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(original));
@@ -415,7 +464,7 @@ final class DebianSetup {
     int backupNotes(String name, String destination) throws IOException {
         if (!isNotesProject(name) || !destination.matches("notes-backup-[0-9a-f]{6}"))
             throw new Problem("请重新选择便签项目。");
-        begin();
+        begin().requireAdmin();
         String receipt = request(BACKUP + name + " " + destination + " </dev/null || fail BACKUP\n",
                 "COPY ([0-9]{1,3}|1000)");
         return Integer.parseInt(receipt.substring(5));
@@ -441,7 +490,7 @@ final class DebianSetup {
         String line = line(128);
         checkCurrent();
         switch (line) {
-            case "OE_ENV:PTY_USER" -> throw new Problem("无法确认独立终端的实例管理员权限，已停止操作。请核对次级终端账号，主终端切换用户不会改变此会话。");
+            case "OE_ENV:PTY_USER" -> throw new Problem("无法判定独立终端的账号权限，已停止检查。请重新连接实例。");
             case "OE_ENV:DISTRO" -> throw new Problem("实例系统与所选的 " + release.title + " 不符。请核对发行版。");
             case "OE_ENV:BASE_ERROR" -> throw new Problem("基础系统尚未就绪。请等待实例初始化完成后重试。");
             case "OE_ENV:PROJECT_ERROR" -> throw new Problem("工具已安装，但试建 Git 仓库或运行虚拟环境失败。请检查 /tmp 权限和可用空间。");

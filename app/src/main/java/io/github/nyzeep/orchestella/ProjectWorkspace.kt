@@ -287,7 +287,11 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun templates(target: ProjectTarget) {
         val options = ProjectTemplates.available(target.bindingKey == "lite")
         menu("开发模板", "只创建源文件。内容可以先查看，运行命令由你决定。", options.map { starter ->
-            starter.title to { create(target, starter) }
+            if (starter === ProjectTemplates.notes && target is TerminalProjectTarget && target.server != null) {
+                "便签 API · 先检查权限和端口" to { setup.inspectServer(target) }
+            } else {
+                starter.title to { create(target, starter) }
+            }
         })
     }
 

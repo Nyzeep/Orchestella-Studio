@@ -49,6 +49,7 @@ internal class DebianWorkspace(
     }
 
     private enum class Relay(val result: String) {
+        READ_ONLY("只读检查未探测转发通道"),
         UNAVAILABLE("实例转发通道不可用"),
         FAILED("转发未通过核验，可在网络详情中重试"),
         LOCAL("转发正常 · 手机离线"),
@@ -124,27 +125,30 @@ internal class DebianWorkspace(
         if (running != null && running?.generation != target.bound.generation) release()
         val options = mutableListOf<Pair<String, () -> Unit>>()
         options.add("开发环境 · Git、Python 与编辑器" to { confirmCheck(target, Profile.DEVELOPMENT) })
-        options.add("本机服务器 · 便签 API 与服务状态" to { confirmCheck(target, Profile.SERVER) })
+        options.add("本机服务器 · 工具与服务状态" to { inspectServer(target) })
         running?.let { options.add("停止便签 API · ${it.name}" to { stop(target, it) }) }
         val detail = when {
             interruptedGeneration == target.bound.generation -> "便签服务的终端已断开。请先检测本机服务器，再选择是否续用。"
             running != null -> "便签服务使用独立终端。离开后可在本机服务器中复查状态。"
-            else -> "先检查实例已有的工具。缺少软件时会列出安装清单，确认后才访问软件源。"
+            else -> "普通账号可只读检查工具和服务。安装工具和管理便签需要实例内的管理员权限。"
         }
         menu("${requireNotNull(target.server).title} 开发与服务器", detail, options)
     }
 
+    fun inspectServer(target: TerminalProjectTarget) = confirmCheck(target, Profile.SERVER)
+
     private fun confirmCheck(target: TerminalProjectTarget, profile: Profile) {
         val detail = if (profile == Profile.DEVELOPMENT) {
-            "检查 Git、Python 3、venv 和终端编辑器。工具齐全时会在临时目录试建 Git 仓库并运行虚拟环境，完成后清理。"
+            "检查 Git、Python 3、venv 和终端编辑器。仅在管理员终端且工具齐全时试建临时 Git 仓库和虚拟环境，完成后清理。"
         } else {
-            "检查 Python 3、SQLite、curl、ss 和服务状态。访问实例内 127.0.0.1:8001/health，核验转发通道。已有本机 SSH 转发时会读取一次 OpenSSH 标识，不登录或新增监听。"
+            "检查 Python 3、SQLite、curl、ss 和系统服务。仅在管理员终端访问实例内 127.0.0.1:8001/health、核验转发和读取已有本机 SSH 标识，不登录或新增监听。"
         }
-        confirm("检查${title(profile)}？", "使用实例内独立的管理员终端，不切换当前账号。\n\n$detail",
+        confirm("检查${title(profile)}？", "使用独立终端的现有权限。普通账号只读检查，不安装或切换账号。\n\n$detail",
             "开始检测") { check(target, profile) }
     }
 
     private fun confirmInstall(target: TerminalProjectTarget, plan: Report) {
+        if (!plan.canInstall()) return
         val bytes = plan.downloadBytes
         val size = when {
             bytes < 0 -> "本地索引不足，暂时无法估算下载量。"
@@ -158,29 +162,47 @@ internal class DebianWorkspace(
     }
 
     private fun developmentReport(target: TerminalProjectTarget, state: Report) {
-        val detail = tools(state) + if (state.missing.isEmpty())
-            "\n\n临时 Git 仓库和虚拟环境已验证。可在交换目录外运行 python3 -m venv ~/myenv，方便单独同步项目源码。" else ""
+        val detail = tools(state) + when {
+            state.projectVerified() -> "\n\n临时 Git 仓库和虚拟环境已验证。可在交换目录外运行 python3 -m venv ~/myenv，方便单独同步项目源码。"
+            !state.admin -> "\n\n未试建 Git 仓库或虚拟环境。安装工具需实例管理员权限。"
+            else -> ""
+        }
         val actions = mutableListOf<Pair<String, () -> Unit>>()
-        if (state.missing.isNotEmpty()) actions.add("查看安装清单" to { confirmInstall(target, state) })
-        actions.add("从开发模板新建" to { templates(target) })
-        val last = running?.name ?: projects().last(target)
-        if (last != null && runCatching { ProjectRules.checkRoot(last) }.isSuccess) {
-            actions.add("复制进入命令 · $last" to { copy(target, last) })
+        if (state.canInstall()) actions.add("查看安装清单" to { confirmInstall(target, state) })
+        if (state.admin) {
+            actions.add("从开发模板新建" to { templates(target) })
+            val last = running?.name ?: projects().last(target)
+            if (last != null && runCatching { ProjectRules.checkRoot(last) }.isSuccess) {
+                actions.add("复制进入命令 · $last" to { copy(target, last) })
+            }
         }
         actions.add("重新检测" to { check(target, state.profile) })
-        menu(title(state.profile) + if (state.missing.isEmpty()) " · 工具已就绪" else " · 检测结果", detail, actions)
+        menu(title(state.profile) + if (state.projectVerified()) " · 工具已就绪" else " · 检测结果", detail, actions)
     }
 
     private fun tools(state: Report) = buildString {
         val labels = if (state.profile == Profile.SERVER) listOf("Python 3 与 SQLite", "curl", "ss")
             else listOf("Git", "Python 3", "venv 与 ensurepip", "nano 或 Vim")
-        val ready = labels.filterIndexed { i, _ -> state.profile.packages[i] !in state.missing }
-        if (ready.isNotEmpty()) append("可用工具  " + ready.joinToString("、"))
-        if (state.missing.isNotEmpty()) append("\n待安装  " + state.missing.joinToString("、"))
+        val ready = labels.filterIndexed { i, _ ->
+            val pkg = state.profile.packages[i]
+            pkg !in state.missing && pkg !in state.unknown
+        }
+        append(if (state.admin) "独立终端 · 实例管理员" else "独立终端 · 普通账号（只读）")
+        if (ready.isNotEmpty()) append("\n可用工具  " + ready.joinToString("、"))
+        if (state.missing.isNotEmpty()) append("\n未找到  " + state.missing.joinToString("、"))
+        if (state.unknown.isNotEmpty()) append("\n无法判定  " + state.unknown.joinToString("、"))
     }.trim()
 
     private fun serverReport(target: TerminalProjectTarget, state: Report, relay: Relay, ssh: String) {
         val demo = running
+        if (!state.admin) {
+            val detail = tools(state) + "\n\n" + units(state) +
+                "\n\n未探测 HTTP、SSH 或转发端口。安装工具和管理便签需实例管理员权限。"
+            menu("本机服务器 · 只读检查", detail,
+                listOf("重新检测" to { check(target, Profile.SERVER) }))
+            reportTarget = target
+            return
+        }
         val last = projects().lastNotes(target)
         val detail = buildString {
             append("实例内 127.0.0.1:8001\n")
@@ -196,9 +218,7 @@ internal class DebianWorkspace(
                 state.api == DebianSetup.Api.OTHER -> "未收到预期响应。请检查端口占用或数据库后重试。"
                 else -> "无法检测，请先检查 Python。"
             })
-            append("\nDocker " + unit(state.docker) + " · ssh.service " + unit(state.ssh))
-            if (state.sshSocket == UnitState.ACTIVE) append("\nssh.socket 已启用按需监听")
-            if (state.ssh == UnitState.FAILED) append("\n请在终端运行 systemctl status ssh.service 查看失败原因。")
+            append("\n" + units(state))
             append("\n" + relay.result)
             append("\n本机 SSH · " + ssh)
         }
@@ -218,7 +238,7 @@ internal class DebianWorkspace(
             }
         }
         actions.add("重新检测" to { check(target, Profile.SERVER) })
-        actions.add((if (state.missing.isEmpty()) "工具、后台与网络" else "补齐工具、后台与网络") to {
+        actions.add((if (state.canInstall()) "补齐工具、后台与网络" else "工具、后台与网络") to {
             if (current(target)) serverDetails(target, state, relay)
         })
         menu("本机服务器 · 检测结果", detail, actions)
@@ -245,7 +265,7 @@ internal class DebianWorkspace(
             append("实例回环可离线使用。\n${relay.result}。局域网访问请在实例详情中单独确认。")
         }
         val actions = mutableListOf<Pair<String, () -> Unit>>()
-        if (state.missing.isNotEmpty()) actions.add("查看安装清单" to { confirmInstall(target, state) })
+        if (state.canInstall()) actions.add("查看安装清单" to { confirmInstall(target, state) })
         val name = running?.name ?: projects().lastNotes(target)
         if (name != null) actions.add("复制进入命令 · $name" to { copy(target, name) })
         val release = requireNotNull(target.server)
@@ -302,12 +322,18 @@ internal class DebianWorkspace(
         }
     }
 
+    private fun units(state: Report) = buildString {
+        append("Docker " + unit(state.docker) + " · ssh.service " + unit(state.ssh))
+        append("\nssh.socket " + if (state.sshSocket == UnitState.ACTIVE) "已启用按需监听" else unit(state.sshSocket))
+        if (state.ssh == UnitState.FAILED) append("\n请在终端运行 systemctl status ssh.service 查看失败原因。")
+    }
+
     private fun unit(state: UnitState) = when (state) {
         UnitState.ACTIVE -> "运行中"
         UnitState.STARTING -> "启动中"
         UnitState.FAILED -> "启动失败"
         UnitState.INACTIVE -> "未运行"
-        UnitState.UNKNOWN -> "状态未知"
+        UnitState.UNKNOWN -> "无法判定"
     }
     private fun title(profile: Profile) = if (profile == Profile.SERVER) "本机服务器" else "开发环境"
 
@@ -385,14 +411,18 @@ internal class DebianWorkspace(
                                 if (pending == null) child.close()
                             }
                         }
-                        val recovered = if (recover) relayHealth(target, true) else null
                         val port = target.openGuestPort()
                         val report = try {
                             val channel = wire(port, target)
                             if (approved == null) channel.inspect(profile) else channel.install(approved)
                         } finally { port.close() }
-                        val relay = recovered ?: if (profile == Profile.SERVER) relayHealth(target, false) else null
+                        val relay = when {
+                            profile != Profile.SERVER -> null
+                            !report.admin -> Relay.READ_ONLY
+                            else -> relayHealth(target, recover)
+                        }
                         val ssh = when {
+                            !report.admin -> "只读检查未探测登录端口"
                             relay == null || relay == Relay.UNAVAILABLE || relay == Relay.FAILED -> "转发通道未核验"
                             report.ssh != UnitState.ACTIVE && report.sshSocket == UnitState.ACTIVE ->
                                 "未探测登录端口，以免触发按需启动。"
