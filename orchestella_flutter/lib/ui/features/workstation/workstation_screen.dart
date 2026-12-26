@@ -492,7 +492,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       final railInset = rail ? 92.0 : 0.0;
       final compactDock =
           isShortLandscape ||
-          (rail ? textScale > 1.6 : availableWidth - 32 < 5 * 34 * textScale);
+          (rail ? textScale > 1.6 : availableWidth - 32 < 5 * 40 * textScale);
       final isWide = availableWidth - railInset >= 600 * textScale;
       // A stationary dock has no moving lens. Keep controls and accessibility
       // focus inside the visible scroll viewport, above its tinted backdrop.
@@ -520,11 +520,14 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         ),
         'hardware' => KeyedSubtree(
           key: ValueKey((active?.id, vm.showConnections)),
-          child: HardwareScreen(
-            key: const ValueKey('shell_hardware_screen'),
-            viewModel: vm,
-            dockHeightReserve: dockHeightReserve,
-            compact: isShortLandscape,
+          child: Padding(
+            padding: EdgeInsets.only(bottom: stationaryInset),
+            child: HardwareScreen(
+              key: const ValueKey('shell_hardware_screen'),
+              viewModel: vm,
+              dockHeightReserve: dockHeightReserve - stationaryInset,
+              compact: isShortLandscape,
+            ),
           ),
         ),
         'distros' => DistrosScreen(
@@ -533,11 +536,14 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           dockHeightReserve: dockHeightReserve,
           compact: isShortLandscape,
         ),
-        'config' => SettingsScreen(
-          key: const ValueKey('shell_settings_screen'),
-          viewModel: vm,
-          dockHeightReserve: dockHeightReserve,
-          compact: isShortLandscape,
+        'config' => Padding(
+          padding: EdgeInsets.only(bottom: stationaryInset),
+          child: SettingsScreen(
+            key: const ValueKey('shell_settings_screen'),
+            viewModel: vm,
+            dockHeightReserve: dockHeightReserve - stationaryInset,
+            compact: isShortLandscape,
+          ),
         ),
         _ => Padding(
           padding: EdgeInsets.only(bottom: stationaryInset),
@@ -832,6 +838,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       key: _primaryDeckKey,
       header: primaryVisible ? errorBanner : null,
       instance: vm.activeInstance,
+      instanceLabel: vm.activeInstanceLabel,
       hostConnected: !vm.bridgeDisconnected,
       desktopEntryAllowed:
           snap?.capabilities.supportsDesktopPublicEntry ?? false,
@@ -878,7 +885,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
             },
             child: TelemetryMeterStrip(
               telemetry: reading ?? _unknownTelemetry(),
-              instanceName: vm.activeInstance?.name,
+              instanceName: vm.activeInstanceLabel,
               selection: ownSelection ? selection : null,
               storageOnly: storageOnly,
               showStorageDial: combined || storageOnly,

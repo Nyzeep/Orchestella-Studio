@@ -159,7 +159,8 @@ class _TravelingGlassTabsState extends State<TravelingGlassTabs> {
             .of(context, emphasized: true)
             .copyWith(
               inherit: false,
-              fontWeight: widget.compact ? FontWeight.w700 : null,
+              fontSize: widget.compact ? 14 : null,
+              fontWeight: FontWeight.w700,
               locale: OpticalThemeData.uiLocale,
               leadingDistribution: TextLeadingDistribution.even,
             );

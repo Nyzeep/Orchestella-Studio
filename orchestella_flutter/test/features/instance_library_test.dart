@@ -420,6 +420,32 @@ void main() {
   );
 
   testWidgets(
+    'stale active ID and history never reselect a removed guest on reopen',
+    (tester) async {
+      final store = _Store()..ids = ['lab-1', 'deleted', 'lab-2'];
+      final sample = _fixture(3);
+      sample.instances = sample.instances.reversed.toList();
+      sample.activeInstanceId = 'deleted';
+      final bridge = FakeWorkspaceBridgeService(initialSnapshot: sample);
+      final repo = WorkspaceRepository(bridge: bridge);
+      final vm = WorkstationViewModel(
+        repository: repo,
+        recentHistoryStore: store,
+      );
+      await vm.initialize();
+      expect(vm.activeInstance?.id, 'inst-ubuntu');
+      expect(vm.recentInstances.map((item) => item.id), ['lab-1', 'lab-2']);
+      expect(store.ids, ['lab-1', 'deleted', 'lab-2']);
+      vm.openInstanceDetail('lab-1');
+      await tester.pump();
+      expect(store.ids, ['lab-1', 'lab-2']);
+      expect(bridge.selectInstanceCalls, isEmpty);
+      vm.dispose();
+      repo.dispose();
+    },
+  );
+
+  testWidgets(
     'history failure rolls back, failed use does not revive shortcuts',
     (tester) async {
       final store = _Store()..fail = true;

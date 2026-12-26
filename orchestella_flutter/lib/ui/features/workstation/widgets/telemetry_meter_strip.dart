@@ -69,7 +69,7 @@ class TelemetryMeterStrip extends StatelessWidget {
         color: theme.telemetryGlow,
         semantics: cpu == null
             ? 'CPU 核心，${cores > 0 ? '共 $cores 核，未分配' : '未采样'}'
-            : 'CPU 分配，当前实例 ${t.cpuAllocatedCores} 核，宿主共 $cores 核，非实时负载，$time',
+            : 'CPU 分配，${instanceName ?? '当前实例'} ${t.cpuAllocatedCores} 核，宿主共 $cores 核，非实时负载，$time',
       ),
       _Gauge(
         key: const ValueKey('telemetry_ram_slot'),

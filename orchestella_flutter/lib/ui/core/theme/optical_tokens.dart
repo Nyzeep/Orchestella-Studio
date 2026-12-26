@@ -570,7 +570,10 @@ class OpticalThemeData {
         (plates ? 8 : 0) |
         (frosted ? 16 : 0);
     return _cardInkCache.putIfAbsent((preferred.toARGB32(), flags), () {
-      if (plain) return legibleOn(preferred, surface);
+      // Small accent labels (group headings and card actions) need extra
+      // contrast after CJK glyph edges blend into the translucent plate.
+      final minimum = preferred.toARGB32() == primary.toARGB32() ? 7.0 : 4.5;
+      if (plain) return legibleOn(preferred, surface, minimum: minimum);
       final worst = _cardWorstPlateCache.putIfAbsent(flags, () {
         final fill = hero && !art && plates
             ? (frosted ? frostFill : featureFill)
@@ -600,7 +603,7 @@ class OpticalThemeData {
               : (a.computeLuminance() <= b.computeLuminance() ? a : b),
         );
       });
-      return legibleOn(preferred, worst);
+      return legibleOn(preferred, worst, minimum: minimum);
     });
   }
 
@@ -847,10 +850,10 @@ class OpticalThemeData {
         titleMedium: _type(text, 15, FontWeight.w600, 1.32),
         titleSmall: _type(text, 14, FontWeight.w500, 1.40),
         bodyLarge: _type(text, 16, FontWeight.w400, 1.5),
-        bodyMedium: _type(text, 14, FontWeight.w400, 1.5),
-        bodySmall: _type(textDim, 12, FontWeight.w500, 1.38),
+        bodyMedium: _type(text, 14, FontWeight.w600, 1.5),
+        bodySmall: _type(textDim, 12, FontWeight.w700, 1.38),
         labelLarge: _type(text, 14, FontWeight.w500, 1.32),
-        labelMedium: _type(text, 12, FontWeight.w500, 1.35),
+        labelMedium: _type(text, 12, FontWeight.w700, 1.35),
         labelSmall: _type(text, 11, FontWeight.w500, 1.3),
       ),
     );

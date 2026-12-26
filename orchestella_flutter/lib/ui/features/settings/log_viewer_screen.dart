@@ -35,8 +35,11 @@ class LogViewerScreen extends StatefulWidget {
 class _LogViewerScreenState extends State<LogViewerScreen> {
   final TextEditingController _searchCtrl = TextEditingController();
   late String _kind;
-  late final String? _instanceId =
-      widget.instanceId ?? widget.viewModel.activeInstance?.id;
+  String? _instanceId;
+  bool get _hasGuest =>
+      widget.viewModel.snapshot?.instances.any((i) => i.id == _instanceId) ??
+      false;
+  String? get _target => _kind == 'app' ? null : _instanceId;
   int _loadId = 0;
   String _levelFilter = 'ALL';
   String _query = '';
@@ -49,7 +52,22 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
   void initState() {
     super.initState();
     _kind = widget.initialKind;
+    _instanceId = widget.instanceId ?? widget.viewModel.activeInstance?.id;
     _loadLogs();
+  }
+
+  @override
+  void didUpdateWidget(LogViewerScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.instanceId != oldWidget.instanceId) {
+      _instanceId = widget.instanceId;
+      _loadLogs();
+    } else if (_kind == 'guest' &&
+        !_hasGuest &&
+        (_loading || _snapshot != null)) {
+      // Invalidate pending reads and the source captured by any open dialog.
+      _loadLogs();
+    }
   }
 
   @override
@@ -60,13 +78,15 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
 
   Future<void> _loadLogs({String? feedback}) async {
     final loadId = ++_loadId;
+    final unavailable = _kind == 'guest' && !_hasGuest;
     setState(() {
-      _loading = true;
+      _loading = !unavailable;
       _snapshot = null;
-      _feedback = feedback;
+      _feedback = unavailable ? '控制台不可用，请重新选择实例。' : feedback;
     });
+    if (unavailable) return;
     try {
-      final snap = await widget.viewModel.readLogs(_kind, _instanceId);
+      final snap = await widget.viewModel.readLogs(_kind, _target);
       if (!mounted || loadId != _loadId) return;
       setState(() {
         _snapshot = snap;
@@ -102,7 +122,8 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
       destructive: true,
     );
     if (confirmed == null || !mounted || !identical(source, _snapshot)) return;
-    final res = await widget.viewModel.clearLogs(source.kind, _instanceId);
+    if (source.kind == 'guest' && !_hasGuest) return _loadLogs();
+    final res = await widget.viewModel.clearLogs(source.kind, _target);
     if (!mounted || !identical(source, _snapshot)) return;
     await _loadLogs(feedback: res.message ?? '已清空日志');
   }
@@ -110,7 +131,8 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
   Future<void> _exportLogs() async {
     final source = _snapshot;
     if (source == null) return;
-    final res = await widget.viewModel.exportLogs(source.kind, _instanceId);
+    if (source.kind == 'guest' && !_hasGuest) return _loadLogs();
+    final res = await widget.viewModel.exportLogs(source.kind, _target);
     if (!mounted || !identical(source, _snapshot)) return;
     setState(() => _feedback = res.message ?? '已分享日志');
   }
@@ -127,6 +149,208 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
     final filtered = _filteredEntries;
     final ready = _snapshot != null;
 
+    final filters = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          spacing: 8,
+          children: [
+            Expanded(
+              child: CatalogFilterBar(
+                children: [
+                  for (final source in const [
+                    ('guest', 'Linux 控制台'),
+                    ('app', '应用日志'),
+                  ])
+                    CatalogFilter(
+                      key: ValueKey('log_kind_${source.$1}'),
+                      label: source.$2,
+                      selected: _kind == source.$1,
+                      onTap: () {
+                        setState(() => _kind = source.$1);
+                        _loadLogs();
+                      },
+                    ),
+                ],
+              ),
+            ),
+            IconButton(
+              key: const ValueKey('log_wrap_toggle'),
+              tooltip: '自动换行',
+              isSelected: _wrapLines,
+              style: IconButton.styleFrom(
+                minimumSize: const Size.square(48),
+                backgroundColor: _wrapLines ? theme.activeFill : theme.bubble,
+                foregroundColor: _wrapLines ? theme.activeInk : theme.bubbleInk,
+              ),
+              onPressed: () => setState(() => _wrapLines = !_wrapLines),
+              icon: const Icon(Icons.wrap_text_rounded),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        CatalogSearch(
+          fieldKey: const ValueKey('log_search_field'),
+          controller: _searchCtrl,
+          hint: '搜索日志',
+          onQueryChanged: (v) => setState(() => _query = v),
+          filters: [
+            for (final lv in const [
+              ('ALL', '全部'),
+              ('E', '错误'),
+              ('W', '警告'),
+              ('I', '信息'),
+              ('D', '调试'),
+            ])
+              CatalogFilter(
+                key: ValueKey('log_level_${lv.$1}'),
+                label: lv.$2,
+                selected: _levelFilter == lv.$1,
+                onTap: () => setState(() => _levelFilter = lv.$1),
+              ),
+          ],
+        ),
+      ],
+    );
+    final feedback = _feedback == null
+        ? const SizedBox.shrink()
+        : Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Semantics(
+              container: true,
+              liveRegion: true,
+              child: Text(
+                _feedback!,
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: theme.canvasInk(theme.primaryOnSurface)),
+              ),
+            ),
+          );
+    final actions = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+      child: OpticalSurfaceCard(
+        key: const ValueKey('log_actions_panel'),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+        child: Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 4,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: OutlinedButton.icon(
+                key: const ValueKey('log_copy_btn'),
+                onPressed: ready ? () => _copyLogs(filtered) : null,
+                icon: OrchestellaIcon(
+                  OrchestellaIconAssets.icSymContentCopy,
+                  size: 16,
+                  color: theme.text,
+                ),
+                label: Text('复制', style: TextStyle(color: theme.text)),
+              ),
+            ),
+            ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 48),
+              child: FilledButton.icon(
+                key: const ValueKey('log_export_btn'),
+                onPressed: ready ? _exportLogs : null,
+                icon: OrchestellaIcon(
+                  OrchestellaIconAssets.icOeExport,
+                  size: 16,
+                  color: theme.onPrimary,
+                ),
+                label: Text('导出日志', style: TextStyle(color: theme.onPrimary)),
+              ),
+            ),
+            IconButton(
+              key: const ValueKey('log_clear_btn'),
+              tooltip: '清空日志',
+              onPressed: ready ? _clearLogs : null,
+              icon: OrchestellaIcon(
+                OrchestellaIconAssets.icSymDelete,
+                size: 21,
+                color: theme.statusError,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    final logs = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Container(
+        decoration: BoxDecoration(
+          color: theme.terminalBg,
+          borderRadius: BorderRadius.circular(theme.cardCornerRadius),
+        ),
+        child: _loading
+            ? const Center(child: prism.ActivityIndicator(semanticLabel: '加载中'))
+            : filtered.isEmpty
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Text(
+                    '暂无匹配的日志记录。',
+                    style: TextStyle(
+                      color: OpticalThemeData.legibleOn(
+                        theme.terminalFg,
+                        theme.terminalBg,
+                      ),
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+              )
+            : SelectionArea(
+                child: ListView.builder(
+                  key: const ValueKey('log_entries_list'),
+                  padding: const EdgeInsets.all(12),
+                  itemCount: filtered.length,
+                  itemBuilder: (context, idx) {
+                    final entry = filtered[idx];
+                    final errorSeed = theme.terminalBg.computeLuminance() < 0.25
+                        ? const Color(0xFFFFB4AB)
+                        : const Color(0xFFBA1A1A);
+                    final warnSeed = theme.ansiColors.length > 11
+                        ? theme.ansiColors[11]
+                        : theme.statusBusy;
+                    final color = switch (entry.level) {
+                      'E' => OpticalThemeData.legibleOn(
+                        errorSeed,
+                        theme.terminalBg,
+                      ),
+                      'W' => OpticalThemeData.legibleOn(
+                        warnSeed,
+                        theme.terminalBg,
+                      ),
+                      _ => OpticalThemeData.legibleOn(
+                        theme.terminalFg,
+                        theme.terminalBg,
+                      ),
+                    };
+                    final textWidget = Text(
+                      entry.message,
+                      style: TextStyle(
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                        height: 1.45,
+                        color: color,
+                      ),
+                    );
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: _wrapLines
+                          ? textWidget
+                          : SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: textWidget,
+                            ),
+                    );
+                  },
+                ),
+              ),
+      ),
+    );
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -140,269 +364,81 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
             wallpaperBlurSigma: widget.viewModel.wallpaperBlurSigma,
           ),
           SafeArea(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                OpticalPageBar(
-                  backKey: const ValueKey('log_viewer_back_btn'),
-                  onBack: widget.onClose,
-                  title: '诊断日志查看器',
-                  subtitle: ready
-                      ? '${_snapshot!.sourceLabel} · ${filtered.length} 行'
-                      : _loading
-                      ? '读取中…'
-                      : '读取失败',
-                  action: IconButton(
-                    key: const ValueKey('log_viewer_refresh_btn'),
-                    tooltip: '刷新日志',
-                    onPressed: _loadLogs,
-                    icon: OrchestellaIcon(
-                      OrchestellaIconAssets.icOeRefresh,
-                      size: 19,
-                      color: theme.bubbleInk,
+            child: Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.viewInsetsOf(context).bottom,
+              ),
+              child: LayoutBuilder(
+                builder: (context, bounds) {
+                  // Leave the back and refresh buttons pinned. On a short
+                  // screen the filters and actions scroll with the log list.
+                  final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+                  final compact = bounds.maxHeight < 460 * scale;
+                  final toolbar = OpticalPageBar(
+                    backKey: const ValueKey('log_viewer_back_btn'),
+                    onBack: widget.onClose,
+                    title: '诊断日志查看器',
+                    subtitle: ready
+                        ? '${_snapshot!.sourceLabel} · ${filtered.length} 行'
+                        : _loading
+                        ? '读取中…'
+                        : '读取失败',
+                    action: IconButton(
+                      key: const ValueKey('log_viewer_refresh_btn'),
+                      tooltip: '刷新日志',
+                      onPressed: _loadLogs,
+                      icon: OrchestellaIcon(
+                        OrchestellaIconAssets.icOeRefresh,
+                        size: 19,
+                        color: theme.bubbleInk,
+                      ),
                     ),
-                  ),
-                  bottom: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxHeight: MediaQuery.sizeOf(context).height * .32,
-                    ),
-                    child: SingleChildScrollView(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            spacing: 8,
-                            children: [
-                              Expanded(
-                                child: CatalogFilterBar(
+                    bottom: compact
+                        ? null
+                        : ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxHeight: bounds.maxHeight * .32,
+                            ),
+                            child: SingleChildScrollView(child: filters),
+                          ),
+                  );
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      toolbar,
+                      if (compact)
+                        Expanded(
+                          child: NestedScrollView(
+                            headerSliverBuilder: (context, _) => [
+                              SliverToBoxAdapter(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
                                   children: [
-                                    for (final source in const [
-                                      ('guest', 'Linux 控制台'),
-                                      ('app', '应用日志'),
-                                    ])
-                                      CatalogFilter(
-                                        key: ValueKey('log_kind_${source.$1}'),
-                                        label: source.$2,
-                                        selected: _kind == source.$1,
-                                        onTap: () {
-                                          setState(() => _kind = source.$1);
-                                          _loadLogs();
-                                        },
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
                                       ),
+                                      child: filters,
+                                    ),
+                                    feedback,
+                                    actions,
                                   ],
                                 ),
                               ),
-                              IconButton(
-                                key: const ValueKey('log_wrap_toggle'),
-                                tooltip: '自动换行',
-                                isSelected: _wrapLines,
-                                style: IconButton.styleFrom(
-                                  minimumSize: const Size.square(48),
-                                  backgroundColor: _wrapLines
-                                      ? theme.activeFill
-                                      : theme.bubble,
-                                  foregroundColor: _wrapLines
-                                      ? theme.activeInk
-                                      : theme.bubbleInk,
-                                ),
-                                onPressed: () =>
-                                    setState(() => _wrapLines = !_wrapLines),
-                                icon: const Icon(Icons.wrap_text_rounded),
-                              ),
                             ],
+                            body: logs,
                           ),
-                          const SizedBox(height: 8),
-                          CatalogSearch(
-                            fieldKey: const ValueKey('log_search_field'),
-                            controller: _searchCtrl,
-                            hint: '搜索日志',
-                            onQueryChanged: (v) => setState(() => _query = v),
-                            filters: [
-                              for (final lv in const [
-                                ('ALL', '全部'),
-                                ('E', '错误'),
-                                ('W', '警告'),
-                                ('I', '信息'),
-                                ('D', '调试'),
-                              ])
-                                CatalogFilter(
-                                  key: ValueKey('log_level_${lv.$1}'),
-                                  label: lv.$2,
-                                  selected: _levelFilter == lv.$1,
-                                  onTap: () =>
-                                      setState(() => _levelFilter = lv.$1),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-                if (_feedback != null)
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                    child: Semantics(
-                      container: true,
-                      liveRegion: true,
-                      child: Text(
-                        _feedback!,
-                        style: Theme.of(context).textTheme.bodySmall
-                            ?.copyWith(color: theme.primaryOnSurface),
-                      ),
-                    ),
-                  ),
-
-                const SizedBox(height: 10),
-
-                // Terminal-toned log output panel
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: Container(
-                      decoration: BoxDecoration(
-                        color: theme.terminalBg,
-                        borderRadius: BorderRadius.circular(
-                          theme.cardCornerRadius,
-                        ),
-                      ),
-                      child: _loading
-                          ? const Center(
-                              child: prism.ActivityIndicator(
-                                semanticLabel: '加载中',
-                              ),
-                            )
-                          : filtered.isEmpty
-                          ? Center(
-                              child: Padding(
-                                padding: const EdgeInsets.all(20),
-                                child: Text(
-                                  '暂无匹配的日志记录。',
-                                  style: TextStyle(
-                                    color: OpticalThemeData.legibleOn(
-                                      theme.terminalFg,
-                                      theme.terminalBg,
-                                    ),
-                                    fontFamily: 'monospace',
-                                  ),
-                                ),
-                              ),
-                            )
-                          : SelectionArea(
-                              child: ListView.builder(
-                                key: const ValueKey('log_entries_list'),
-                                padding: const EdgeInsets.all(12),
-                                itemCount: filtered.length,
-                                itemBuilder: (context, idx) {
-                                  final entry = filtered[idx];
-                                  final errorSeed =
-                                      theme.terminalBg.computeLuminance() < 0.25
-                                      ? const Color(0xFFFFB4AB)
-                                      : const Color(0xFFBA1A1A);
-                                  final warnSeed = theme.ansiColors.length > 11
-                                      ? theme.ansiColors[11]
-                                      : theme.statusBusy;
-                                  final color = switch (entry.level) {
-                                    'E' => OpticalThemeData.legibleOn(
-                                      errorSeed,
-                                      theme.terminalBg,
-                                    ),
-                                    'W' => OpticalThemeData.legibleOn(
-                                      warnSeed,
-                                      theme.terminalBg,
-                                    ),
-                                    _ => OpticalThemeData.legibleOn(
-                                      theme.terminalFg,
-                                      theme.terminalBg,
-                                    ),
-                                  };
-                                  final textWidget = Text(
-                                    entry.message,
-                                    style: TextStyle(
-                                      fontFamily: 'monospace',
-                                      fontSize: 12,
-                                      height: 1.45,
-                                      color: color,
-                                    ),
-                                  );
-                                  return Padding(
-                                    padding: const EdgeInsets.only(bottom: 4),
-                                    child: _wrapLines
-                                        ? textWidget
-                                        : SingleChildScrollView(
-                                            scrollDirection: Axis.horizontal,
-                                            child: textWidget,
-                                          ),
-                                  );
-                                },
-                              ),
-                            ),
-                    ),
-                  ),
-                ),
-
-                // Actions stay on one surface, even when text wraps.
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                  child: OpticalSurfaceCard(
-                    key: const ValueKey('log_actions_panel'),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 6,
-                    ),
-                    child: Wrap(
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 4,
-                      children: [
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 48),
-                          child: OutlinedButton.icon(
-                            key: const ValueKey('log_copy_btn'),
-                            onPressed: ready ? () => _copyLogs(filtered) : null,
-                            icon: OrchestellaIcon(
-                              OrchestellaIconAssets.icSymContentCopy,
-                              size: 16,
-                              color: theme.text,
-                            ),
-                            label: Text(
-                              '复制',
-                              style: TextStyle(color: theme.text),
-                            ),
-                          ),
-                        ),
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 48),
-                          child: FilledButton.icon(
-                            key: const ValueKey('log_export_btn'),
-                            onPressed: ready ? _exportLogs : null,
-                            icon: OrchestellaIcon(
-                              OrchestellaIconAssets.icOeExport,
-                              size: 16,
-                              color: theme.onPrimary,
-                            ),
-                            label: Text(
-                              '导出日志',
-                              style: TextStyle(color: theme.onPrimary),
-                            ),
-                          ),
-                        ),
-                        IconButton(
-                          key: const ValueKey('log_clear_btn'),
-                          tooltip: '清空日志',
-                          onPressed: ready ? _clearLogs : null,
-                          icon: OrchestellaIcon(
-                            OrchestellaIconAssets.icSymDelete,
-                            size: 21,
-                            color: theme.statusError,
-                          ),
-                        ),
+                        )
+                      else ...[
+                        if (_feedback != null) feedback,
+                        const SizedBox(height: 10),
+                        Expanded(child: logs),
+                        actions,
                       ],
-                    ),
-                  ),
-                ),
-              ],
+                    ],
+                  );
+                },
+              ),
             ),
           ),
         ],

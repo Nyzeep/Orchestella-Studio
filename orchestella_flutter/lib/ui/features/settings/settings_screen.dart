@@ -8,7 +8,6 @@ import '../../core/overlays/optical_overlays.dart';
 import '../../core/theme/optical_signature.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
-import '../instances/instance_catalog.dart';
 import '../shared/compat_lab_entry.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
@@ -68,6 +67,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final theme = OpticalTheme.of(context);
     final vm = widget.viewModel;
     final active = vm.activeInstance;
+    final activeLabel = vm.activeInstanceLabel;
 
     return CustomScrollView(
       key: const ValueKey('settings_hub_scroll_view'),
@@ -233,7 +233,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 ),
                                 iconAsset: OrchestellaGlyphs.features,
                                 title: '访客增强特性',
-                                subtitle: 'Docker、开发工具与本地编辑器',
+                                subtitle:
+                                    '${activeLabel ?? '暂无实例'}，Docker、开发工具与本地编辑器',
                                 onTap: () =>
                                     vm.openSettingsSubpage('guest_features'),
                               ),
@@ -267,18 +268,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 showSubtitle: true,
                                 subtitle: active == null
                                     ? '暂无可导出的实例'
-                                    : () {
-                                        final activeLabel =
-                                            disambiguatedInstanceLabel(
-                                              active,
-                                              vm.snapshot?.instances ??
-                                                  const <InstanceSummary>[],
-                                            );
-                                        return active.status ==
-                                                InstanceStatus.stopped
-                                            ? '$activeLabel · ZIP'
-                                            : '请先关闭 $activeLabel';
-                                      }(),
+                                    : active.status == InstanceStatus.stopped
+                                    ? '$activeLabel · ZIP'
+                                    : '请先关闭 $activeLabel',
                                 onTap: () async {
                                   if (active == null) {
                                     _showFeedback('暂无可导出的实例', isError: true);
@@ -316,7 +308,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 key: const ValueKey('settings_nav_logs'),
                                 iconAsset: OrchestellaIconAssets.icOeLog,
                                 title: '诊断日志',
-                                subtitle: '控制台与应用日志',
+                                subtitle: activeLabel == null
+                                    ? '应用日志'
+                                    : '$activeLabel 控制台与应用日志',
                                 onTap: () => vm.openSettingsSubpage('logs'),
                               ),
                             ],

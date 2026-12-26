@@ -366,7 +366,10 @@ class _InteractivePreviewState extends State<_InteractivePreview> {
                     backgroundColor: theme.surfaceRaised,
                     shape: theme.roundedActionShape,
                   ),
-                  child: const Text('重置示例'),
+                  child: const Text(
+                    '重置示例',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
                 ),
               ),
               SizedBox(

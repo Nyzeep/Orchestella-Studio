@@ -80,9 +80,11 @@ class DockOptics {
   }
 
   late final Color _track = _level.colorOf(colors);
-  late final Color outsideInk = plain
-      ? theme.bubbleInk
-      : OpticalThemeData.legibleOn(colors.onSurfaceVariant, _track, minimum: 5);
+  late final Color outsideInk = OpticalThemeData.legibleOn(
+    plain ? theme.bubbleInk : colors.onSurfaceVariant,
+    plain ? theme.bubble : _track,
+    minimum: 8,
+  );
   // Correct only low-contrast accents. Unlike navigation glyphs, small
   // preference labels need a full text-contrast budget on the actual platter.
   late final Color selectedInk = _selectedInk(5);

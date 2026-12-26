@@ -193,6 +193,13 @@ void main() {
         }
         await tap('dock_item_hardware');
         await capture('hardware');
+        expect(
+          tester
+              .getRect(workspaceTarget('hardware_scroll_view'))
+              .overlaps(dock),
+          isFalse,
+          reason: '$id hardware viewport under dock',
+        );
         check('hardware_refresh_btn');
         if (checkDetails) {
           await tap('hardware_ram_available');
@@ -220,6 +227,13 @@ void main() {
         Scrollable.of(tester.element(find.text('配置与系统'))).position.jumpTo(0);
         await tester.pumpAndSettle();
         await capture('config');
+        expect(
+          tester
+              .getRect(workspaceTarget('settings_hub_scroll_view'))
+              .overlaps(dock),
+          isFalse,
+          reason: '$id settings viewport under dock',
+        );
         await tap('settings_nav_system');
         await capture('system');
         await tap('settings_sub_back_btn');
@@ -242,6 +256,43 @@ void main() {
       expect(cells, hasLength(224));
     }
   });
+
+  testWidgets(
+    'home, CPU and backup identify same-name guests across switches',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final snapshot = buildSampleSnapshot(reduceMotion: true);
+      snapshot.instances[0].name = 'Ubuntu 24.04 LTS';
+      snapshot.instances[1].name = 'Ubuntu 24.04 LTS';
+      snapshot.instances[2].name = 'Ubuntu 26.04.1 LTS';
+      final bridge = FakeWorkspaceBridgeService(initialSnapshot: snapshot);
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+      String text(String key) =>
+          tester.widget<Text>(workspaceTarget(key)).data!;
+      expect(text('primary_instance_name'), 'Ubuntu 24.04 LTS · ubuntu-dev');
+      expect(text('primary_engine'), contains('UML'));
+      expect(find.text('Ubuntu 26.04.1 LTS'), findsOneWidget);
+      await tester.tap(workspaceTarget('telemetry_cpu_slot'));
+      await tester.pumpAndSettle();
+      expect(find.text('Ubuntu 24.04 LTS · ubuntu-dev'), findsNWidgets(2));
+      bridge.pushHostSnapshot(
+        copySnapshot(snapshot, version: 2, activeInstanceId: 'inst-debian'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('当前实例分配'), findsNothing);
+      expect(text('primary_instance_name'), 'Ubuntu 24.04 LTS · debian-lab');
+      expect(text('primary_engine'), contains('QEMU'));
+      await tester.tap(workspaceTarget('dock_item_config'));
+      await tester.pumpAndSettle();
+      final backup = workspaceTarget('settings_backup_export_btn');
+      await tester.ensureVisible(backup);
+      await tester.pumpAndSettle();
+      expect(find.text('Ubuntu 24.04 LTS · debian-lab · ZIP'), findsOneWidget);
+      expect(bridge.selectInstanceCalls, isEmpty);
+    },
+  );
 
   testWidgets('sheet follows its original ID across refresh and rotation', (
     tester,

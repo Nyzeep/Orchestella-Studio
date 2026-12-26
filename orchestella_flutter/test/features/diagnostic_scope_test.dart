@@ -377,6 +377,88 @@ void main() {
     expect(bridge.selectInstanceCalls, isEmpty);
   });
 
+  testWidgets('removal during log confirmation invalidates the original read', (
+    tester,
+  ) async {
+    final bridge = await launch(tester);
+    await tap(tester, 'dock_item_config');
+    await tap(tester, 'settings_nav_logs');
+    await tap(tester, 'log_clear_btn');
+    final remaining = buildSampleSnapshot(
+      version: 2,
+      activeInstanceId: 'inst-debian',
+      reduceMotion: true,
+    );
+    remaining.instances = remaining.instances
+        .where((item) => item.id != 'inst-ubuntu')
+        .toList();
+    bridge.pushHostSnapshot(remaining);
+    await tester.pumpAndSettle();
+    await tap(tester, 'confirm_dialog_confirm_btn');
+    expect(bridge.calls, [('read:guest', 'inst-ubuntu')]);
+    expect(find.textContaining('UML fast kernel'), findsNothing);
+    expect(find.textContaining('请重新选择实例'), findsOneWidget);
+    expect(
+      tester.widget<IconButton>(workspaceTarget('log_clear_btn')).onPressed,
+      isNull,
+    );
+    await tap(tester, 'log_kind_app');
+    expect(bridge.calls.last.$1, 'read:app');
+    await tap(tester, 'log_viewer_back_btn');
+    await tap(tester, 'settings_nav_logs');
+    expect(bridge.calls.last, ('read:guest', 'inst-debian'));
+  });
+
+  testWidgets('short landscape log search, actions and back survive the IME', (
+    tester,
+  ) async {
+    final bridge = await launch(tester);
+    await tap(tester, 'dock_item_config');
+    await tap(tester, 'settings_nav_logs');
+    await tester.binding.setSurfaceSize(null);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(640, 320);
+    addTearDown(tester.view.resetPhysicalSize);
+    tester.view.padding = const FakeViewPadding(left: 48, top: 24);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 136);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    for (final id in ['log_search_field', 'log_export_btn', 'log_clear_btn']) {
+      final target = workspaceTarget(id);
+      await tester.ensureVisible(target);
+      await tester.pumpAndSettle();
+      expect(target.hitTestable(), findsOneWidget, reason: id);
+      final rect = tester.getRect(target);
+      expect(
+        rect.top,
+        greaterThanOrEqualTo(
+          tester.getBottomLeft(workspaceTarget('detail_navigation_panel')).dy,
+        ),
+      );
+      expect(rect.bottom, lessThanOrEqualTo(184), reason: id);
+      expect(rect.left, greaterThanOrEqualTo(48), reason: id);
+      expect(rect.shortestSide, greaterThanOrEqualTo(48), reason: id);
+      if (id == 'log_search_field') {
+        await tester.enterText(target, 'UML');
+        await tester.pumpAndSettle();
+        expect(find.text('UML'), findsOneWidget);
+      }
+    }
+    await tap(tester, 'log_export_btn');
+    expect(bridge.calls.last, ('export:guest', 'inst-ubuntu'));
+    expect(
+      workspaceTarget('log_viewer_back_btn').hitTestable(),
+      findsOneWidget,
+    );
+    await tap(tester, 'log_viewer_back_btn');
+    expect(workspaceTarget('settings_hub_scroll_view'), findsOneWidget);
+  });
+
   testWidgets('settings pins the active instance until diagnostics close', (
     tester,
   ) async {

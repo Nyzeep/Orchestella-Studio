@@ -382,7 +382,13 @@ class PreferenceSwitch extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              title,
+              DefaultTextStyle.merge(
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  color: OpticalTheme.of(context).text,
+                ),
+                child: title,
+              ),
               if (subtitle != null)
                 DefaultTextStyle.merge(
                   style: TextStyle(
