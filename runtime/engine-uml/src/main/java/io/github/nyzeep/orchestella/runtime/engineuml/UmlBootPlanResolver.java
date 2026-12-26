@@ -19,20 +19,47 @@ public final class UmlBootPlanResolver {
 
     public record RequestInputs(
             String distroId,
+            String distroVersion,
             String explicitKernelProfile,
-            Path rootVolumePath) {}
+            Path rootVolumePath) {
+        public RequestInputs(
+                String distroId,
+                String explicitKernelProfile,
+                Path rootVolumePath) {
+            this(distroId, null, explicitKernelProfile, rootVolumePath);
+        }
+    }
 
     public record PersistedMetadata(
             boolean present,
             String distroId,
+            String distroVersion,
             String kernelProfile,
             Path rootVolumePath,
             ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
             boolean hasProvisioningEvidence) {
 
+        public PersistedMetadata(
+                boolean present,
+                String distroId,
+                String kernelProfile,
+                Path rootVolumePath,
+                ExecutionPolicyContract.InstanceExecutionIdentity executionIdentity,
+                boolean hasProvisioningEvidence) {
+            this(
+                    present,
+                    distroId,
+                    null,
+                    kernelProfile,
+                    rootVolumePath,
+                    executionIdentity,
+                    hasProvisioningEvidence);
+        }
+
         public static PersistedMetadata absent() {
             return new PersistedMetadata(
                     false,
+                    null,
                     null,
                     null,
                     null,
@@ -73,6 +100,17 @@ public final class UmlBootPlanResolver {
         if (effectiveDistro == null) {
             effectiveDistro = "alpine";
         }
+        String requestVersion = normalize(request.distroVersion());
+        String persistedVersion = meta.present() ? normalize(meta.distroVersion()) : null;
+        if (requestVersion != null && persistedVersion != null && !requestVersion.equals(persistedVersion)) {
+            return refused(
+                    UmlBootPlan.ResolutionKind.REFUSED_DETERMINISTIC,
+                    UmlBootPlan.RefusalCode.CONFIG_MISMATCH,
+                    null,
+                    "distroVersion mismatch: request=" + requestVersion + ", persisted=" + persistedVersion,
+                    "");
+        }
+        String effectiveVersion = persistedVersion != null ? persistedVersion : requestVersion;
 
         ProfileResolution profileResolution = resolveEffectiveProfile(request, meta);
         if (profileResolution.refusal() != null) {
@@ -80,7 +118,8 @@ public final class UmlBootPlanResolver {
         }
 
         UmlDistroRuntimeProfile runtimeProfile =
-                UmlDistroCapabilityCatalog.resolveRuntimeProfile(effectiveDistro, profileResolution.profile());
+                UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                        effectiveDistro, effectiveVersion, profileResolution.profile());
         if (runtimeProfile.requiresIsolatedQaChannel() && !isolatedQaChannelAllowed) {
             return refused(
                     UmlBootPlan.ResolutionKind.REFUSED_DETERMINISTIC,

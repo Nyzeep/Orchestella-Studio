@@ -74,6 +74,7 @@ def _make_synthetic_ubuntu_base(dest: Path, include_init: bool) -> None:
 
 
 class UbuntuRootfsDerivationTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "build_ubuntu_2404_uml_rootfs.sh requires POSIX shell")
     def test_inspect_distinguishes_bootable_base_and_missing_init_base(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)

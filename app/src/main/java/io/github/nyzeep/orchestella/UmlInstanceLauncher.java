@@ -484,7 +484,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         appContext,
                         filesDir.toPath(),
                         UmlDistroCapabilityCatalog.resolveRuntimeProfile(
-                                distroId, resolveKernelProfile(parameters)));
+                                distroId,
+                                resolveDistroVersionOrNull(parameters.rootfsFileName),
+                                resolveKernelProfile(parameters)));
     }
 
     /** Pure-JVM injectable constructor preserving W3-01 disposable HOSTFS contract tests. */
@@ -1608,7 +1610,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 String distroId = requestedDistroId != null ? requestedDistroId : "alpine";
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile = resolveKernelProfile(parameters);
                 UmlDistroRuntimeProfile runtimeProfile =
-                        UmlDistroCapabilityCatalog.resolveRuntimeProfile(distroId, kernelProfile);
+                        UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                                distroId, resolveDistroVersionOrNull(parameters.rootfsFileName), kernelProfile);
                 kernelProfileId = runtimeProfile.profileDescriptor().profileId();
                 // W02·03: same single validated CPU selection point for the ephemeral path.
                 // See the persistent-branch note: a null hardwareConfig resolves to the
@@ -1927,15 +1930,17 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             throws IOException {
         UmlBootPlanResolver.PersistedMetadata persisted = loadPersistedMetadata(parameters.instanceId);
         String candidateDistroId = persisted.present() ? persisted.distroId() : distroId;
+        String requestedVersion = resolveDistroVersionOrNull(parameters.rootfsFileName);
+        String candidateVersion = persisted.present() ? persisted.distroVersion() : requestedVersion;
         UmlVolumeInspector.VolumeInspection volInspection =
                 UmlVolumeInspector.inspect(rootVolumePath);
         UmlBootPlan plan = UmlBootPlanResolver.resolve(
                 new UmlBootPlanResolver.RequestInputs(
-                        distroId, parameters.kernelProfile, rootVolumePath),
+                        distroId, requestedVersion, parameters.kernelProfile, rootVolumePath),
                 persisted,
                 volInspection,
                 isolatedQaChannelAllowed.getAsBoolean(),
-                StandaloneUmlPreflightProbe.isDistroValidationBuild(candidateDistroId));
+                StandaloneUmlPreflightProbe.isDistroValidationBuild(candidateDistroId, candidateVersion));
         if (!plan.isAllowed()) {
             if (plan.refusalCode() == UmlBootPlan.RefusalCode.DISTRO_UNSUPPORTED_ON_PROFILE
                     && plan.runtimeProfile() != null) {
@@ -1960,6 +1965,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             return new UmlBootPlanResolver.PersistedMetadata(
                     true,
                     loaded.distro().id(),
+                    loaded.distro().version(),
                     loaded.kernelProfile(),
                     loaded.rootVolume(),
                     loaded.executionIdentity(),
@@ -2021,9 +2027,14 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             "完整档内核仅允许在隔离 QA 通道运行，已保留实例元数据与原盘。"));
         }
         if (preflightEvaluator != null) {
+            String preflightDistroSelector =
+                    io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604(
+                                    runtimeProfile.distroId(), runtimeProfile.version())
+                            ? io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS
+                            : runtimeProfile.distroId();
             ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight profileCheck =
                     preflightEvaluator.evaluate(
-                            kernelProfile, runtimeProfile.distroId(), requireRootfsSeed);
+                            kernelProfile, preflightDistroSelector, requireRootfsSeed);
             if (profileCheck.status()
                     != ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.READY) {
                 if (profileCheck.status()
@@ -2143,7 +2154,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             Path filesDir,
             UmlDistroRuntimeProfile runtimeProfile) throws IOException {
         UmlDistroCapabilityCatalog.DistroGateVerdict verdict = runtimeProfile.verdict();
-        if (!verdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(verdict.distroId()))) {
+        if (!verdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(
+                verdict.distroId(), verdict.version()))) {
             throw new UmlDistroCapabilityCatalog.DistroNotCreatableException(verdict);
         }
         if (!"alpine".equals(verdict.distroId())) {
@@ -2401,9 +2413,27 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         return "uml-" + UUID.randomUUID();
     }
 
+    static String resolveDistroVersionOrNull(String rootfsFileName) {
+        if (rootfsFileName == null || rootfsFileName.isBlank()) {
+            return null;
+        }
+        String trimmed = rootfsFileName.trim();
+        if (io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME
+                        .equals(trimmed)
+                || io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604Selector(trimmed)) {
+            return io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_VERSION;
+        }
+        return null;
+    }
+
     static String resolveDistroIdOrNull(String rootfsFileName) {
         if (rootfsFileName == null || rootfsFileName.isBlank()) {
             return null;
+        }
+        if (io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604Selector(rootfsFileName)
+                || io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_FILE_NAME
+                        .equals(rootfsFileName.trim())) {
+            return "ubuntu";
         }
         if (ALPINE_MINIROOTFS_RESOURCE.equals(rootfsFileName) || rootfsFileName.startsWith("alpine-")) {
             return "alpine";

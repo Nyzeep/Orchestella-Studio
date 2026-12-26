@@ -233,20 +233,36 @@ public final class StandaloneUmlPreflightProbe {
         return allowsDistroValidation(BuildConfig.IS_ISOLATED_QA_BUILD, BuildConfig.APPLICATION_ID, distroId);
     }
 
+    public static boolean isDistroValidationBuild(String distroId, String distroVersion) {
+        return allowsDistroValidation(
+                BuildConfig.IS_ISOLATED_QA_BUILD, BuildConfig.APPLICATION_ID, distroId, distroVersion);
+    }
+
     static boolean allowsDistroValidation(boolean isolatedQa, String applicationId, String distroId) {
+        return allowsDistroValidation(isolatedQa, applicationId, distroId, null);
+    }
+
+    static boolean allowsDistroValidation(
+            boolean isolatedQa, String applicationId, String distroId, String distroVersion) {
         if (!isolatedQa || distroId == null) {
             return false;
         }
+        String normalized = distroId.trim().toLowerCase(java.util.Locale.ROOT);
+        boolean ubuntu2604 = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
+                .isUbuntu2604(normalized, distroVersion);
         // Wave 03 / Wave 04 inherit the Wave 02 QA instances without widening public admission.
         if ("io.github.nyzeep.orchestella.qa.w0211".equals(applicationId)
                 || "io.github.nyzeep.orchestella.qa.w03".equals(applicationId)
                 || "io.github.nyzeep.orchestella.qa.w04".equals(applicationId)) {
-            return switch (distroId) {
+            if (ubuntu2604) {
+                return true;
+            }
+            return switch (normalized) {
                 case "arch", "almalinux", "rocky", "fedora", "opensuse" -> true;
                 default -> false;
             };
         }
-        return switch (distroId) {
+        return switch (normalized) {
             case "arch" -> "io.github.nyzeep.orchestella.qa.w0207".equals(applicationId);
             case "almalinux", "rocky" -> "io.github.nyzeep.orchestella.qa.w0208".equals(applicationId);
             case "fedora" -> "io.github.nyzeep.orchestella.qa.w0209".equals(applicationId);
@@ -297,7 +313,7 @@ public final class StandaloneUmlPreflightProbe {
         if (distroId != null && !runtimeProfile.verdict().isCreatable()) {
             ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight distroCheck =
                     checkDistroProfile(runtimeProfile.verdict(), pageSize,
-                            isDistroValidationBuild(runtimeProfile.distroId()));
+                            isDistroValidationBuild(runtimeProfile.distroId(), runtimeProfile.version()));
             if (distroCheck != null) {
                 return distroCheck;
             }

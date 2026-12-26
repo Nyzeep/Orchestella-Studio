@@ -70,4 +70,26 @@ class InstallWizardProjectionTest {
         val hardware = WizardUiState.of(model, WizardQualifiedQaFixture.facts).snapshot()
         assertEquals(context.getString(R.string.wizard_gpu_note_unavailable), hardware["gpuNote"])
     }
+
+    @Test fun ubuntu2604CandidateProjectsResoluteLocalImportWithoutLabelingUbuntu2404AsQa() {
+        val base = WizardUiState.of(WizardQualifiedQaFixture.model(), WizardQualifiedQaFixture.facts)
+        val qa26State = base.copy(
+            storage = base.storage.copy(selectedDistroId = "ubuntu"),
+            distroVersion = "26.04.1",
+        )
+        val qa26Snapshot = qa26State.snapshot()
+        assertEquals("26.04.1", qa26Snapshot["umlCandidateVersion"])
+        assertEquals("resolute", qa26Snapshot["umlCandidateCodename"])
+        assertEquals("tar.xz", qa26Snapshot["umlCandidateArchiveFormat"])
+        assertEquals(true, qa26Snapshot["umlCandidateLocalImportOnly"])
+
+        val legacy24State = base.copy(
+            storage = base.storage.copy(selectedDistroId = "ubuntu"),
+            distroVersion = "24.04",
+        )
+        val legacy24Snapshot = legacy24State.snapshot()
+        assertNull(legacy24Snapshot["umlCandidateVersion"])
+        assertNull(legacy24Snapshot["umlCandidateCodename"])
+        assertEquals(false, legacy24Snapshot["umlCandidateLocalImportOnly"])
+    }
 }

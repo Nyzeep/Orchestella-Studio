@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella;
 
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -51,10 +52,17 @@ public final class DistroMirrorProvisioner {
     }
 
     public static String getTargetConfigPath(String distroId) {
+        return getTargetConfigPath(distroId, null);
+    }
+
+    public static String getTargetConfigPath(String distroId, String distroVersion) {
         if (distroId == null) {
             return "/etc/apt/sources.list";
         }
         String id = distroId.trim().toLowerCase(Locale.ROOT);
+        if (OfficialUbuntuCatalog.isUbuntu2604(id, distroVersion)) {
+            return "/etc/apt/sources.list.d/ubuntu.sources";
+        }
         switch (id) {
             case "alpine":
                 return "/etc/apk/repositories";
@@ -76,7 +84,11 @@ public final class DistroMirrorProvisioner {
     }
 
     public static String getConfigFileName(String distroId) {
-        String path = getTargetConfigPath(distroId);
+        return getConfigFileName(distroId, null);
+    }
+
+    public static String getConfigFileName(String distroId, String distroVersion) {
+        String path = getTargetConfigPath(distroId, distroVersion);
         int lastSlash = path.lastIndexOf('/');
         return lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
     }
@@ -107,6 +119,13 @@ public final class DistroMirrorProvisioner {
     public static String generateMirrorConfig(String distroId, String distroVersion, MirrorSource source) {
         Objects.requireNonNull(source, "source");
         String id = distroId != null ? distroId.trim().toLowerCase(Locale.ROOT) : "debian";
+        if (OfficialUbuntuCatalog.isUbuntu2604Selector(id)) {
+            return generateUbuntuSources(
+                    distroVersion == null || distroVersion.isBlank() || "latest".equalsIgnoreCase(distroVersion.trim())
+                            ? OfficialUbuntuCatalog.UBUNTU_2604_VERSION
+                            : distroVersion,
+                    source);
+        }
         switch (id) {
             case "alpine":
                 return generateAlpineRepositories(distroVersion, source);
@@ -132,6 +151,11 @@ public final class DistroMirrorProvisioner {
         Objects.requireNonNull(source, "source");
         String id = distroId != null ? distroId.trim().toLowerCase(Locale.ROOT) : "debian";
         List<String> list = new ArrayList<>();
+        if (OfficialUbuntuCatalog.isUbuntu2604Selector(id)) {
+            list.add("http://archive.ubuntu.com/ubuntu/");
+            list.add("http://security.ubuntu.com/ubuntu/");
+            return Collections.unmodifiableList(list);
+        }
         switch (id) {
             case "alpine":
                 String branch = alpineBranch(distroVersion);
@@ -163,6 +187,11 @@ public final class DistroMirrorProvisioner {
                 }
                 break;
             case "ubuntu":
+                if (OfficialUbuntuCatalog.UBUNTU_2604_CODENAME.equals(parseUbuntuCodename(distroVersion))) {
+                    list.add("http://archive.ubuntu.com/ubuntu/");
+                    list.add("http://security.ubuntu.com/ubuntu/");
+                    break;
+                }
                 if (source == MirrorSource.MULTI_TIER) {
                     list.add("https://mirrors.aliyun.com/ubuntu-ports/");
                     list.add("https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/");
@@ -293,17 +322,16 @@ public final class DistroMirrorProvisioner {
         return "trixie";
     }
 
+    /**
+     * Resolves an explicit Ubuntu version or codename without silently falling back to
+     * {@code noble}. Legacy null/blank/"latest" stay pinned to 24.04 ({@code noble}).
+     */
+    public static String resolveUbuntuCodename(String version) {
+        return parseUbuntuCodename(version);
+    }
+
     private static String parseUbuntuCodename(String version) {
-        if (version == null || version.trim().isEmpty() || "latest".equalsIgnoreCase(version)) {
-            return "noble";
-        }
-        String v = version.trim().toLowerCase(Locale.ROOT);
-        if (v.contains("24.04") || v.contains("noble")) {
-            return "noble";
-        } else if (v.contains("22.04") || v.contains("jammy")) {
-            return "jammy";
-        }
-        return "noble";
+        return OfficialUbuntuCatalog.resolveCodename(version);
     }
 
     private static String generateDebianSources(String distroVersion, MirrorSource source) {
@@ -360,8 +388,28 @@ public final class DistroMirrorProvisioner {
     private static final String UBUNTU_ARCHIVE_SIGNED_BY =
             "[signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg]";
 
+    private static final String UBUNTU_ARCHIVE_KEYRING_PATH =
+            "/usr/share/keyrings/ubuntu-archive-keyring.gpg";
+
     private static String generateUbuntuSources(String distroVersion, MirrorSource source) {
         String codename = parseUbuntuCodename(distroVersion);
+        if (OfficialUbuntuCatalog.UBUNTU_2604_CODENAME.equals(codename)) {
+            // Verified directly from the local Ubuntu 26.04.1 ARM64 cloudimg ubuntu.sources and
+            // signed apt_lists (archive.ubuntu.com/ubuntu & security.ubuntu.com/ubuntu serve arm64).
+            return "# Ubuntu 26.04.1 LTS (resolute) Deb822 Signed-By configuration\n"
+                    + "Types: deb\n"
+                    + "URIs: http://archive.ubuntu.com/ubuntu/\n"
+                    + "Suites: resolute resolute-updates resolute-backports\n"
+                    + "Components: main restricted universe multiverse\n"
+                    + "Architectures: arm64\n"
+                    + "Signed-By: " + UBUNTU_ARCHIVE_KEYRING_PATH + "\n\n"
+                    + "Types: deb\n"
+                    + "URIs: http://security.ubuntu.com/ubuntu/\n"
+                    + "Suites: resolute-security\n"
+                    + "Components: main restricted universe multiverse\n"
+                    + "Architectures: arm64\n"
+                    + "Signed-By: " + UBUNTU_ARCHIVE_KEYRING_PATH + "\n";
+        }
         if (source == MirrorSource.MULTI_TIER) {
             return "# orchestella-mirror-policy=multi-tier\n# Orchestella Multi-Tier Mirror Configuration (Ubuntu)\n"
                     + "# Tier 1: Aliyun Cloud (国内极速云镜像)\n"

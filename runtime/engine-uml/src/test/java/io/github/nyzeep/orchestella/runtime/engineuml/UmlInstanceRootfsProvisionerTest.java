@@ -1923,4 +1923,392 @@ public final class UmlInstanceRootfsProvisionerTest {
         @Override public boolean resizeTerminal(int columns, int rows) { return true; }
         @Override public void closeChannels() {}
     }
+
+    @Test
+    public void provisionsUbuntu2604ResoluteQaWithDeb822TmpfsCloudInitMaskAndPersistence()
+            throws Exception {
+        Path workDir = tempFolder.newFolder("ubuntu-2604-qa").toPath();
+        Path volumesDir = Files.createDirectories(workDir.resolve("root-volumes"));
+        Path runtimeDir = Files.createDirectories(workDir.resolve("runtime"));
+        Path targetVolume = volumesDir.resolve("inst-ubu26.raw");
+        Path seedTar = Files.createFile(
+                workDir.resolve("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"));
+        byte[] tarBytes = "SYNTHETIC_UBUNTU_2604_TAR_XZ_PAYLOAD".getBytes(StandardCharsets.UTF_8);
+        Files.write(seedTar, tarBytes);
+        String sha = sha256(tarBytes);
+
+        String resoluteDeb822 = ""
+                + "Types: deb\n"
+                + "URIs: http://archive.ubuntu.com/ubuntu/\n"
+                + "Suites: resolute resolute-updates resolute-backports\n"
+                + "Components: main restricted universe multiverse\n"
+                + "Architectures: arm64\n"
+                + "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n\n"
+                + "Types: deb\n"
+                + "URIs: http://security.ubuntu.com/ubuntu/\n"
+                + "Suites: resolute-security\n"
+                + "Components: main restricted universe multiverse\n"
+                + "Architectures: arm64\n"
+                + "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n";
+        UmlInstanceRootfsProvisioner.GuestProvisionSpec guestSpec =
+                new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                        GuestInitTestFixture.loadFeatureBundle(),
+                        "orchdev",
+                        "orch-pass-u26",
+                        true,
+                        "ubuntu.sources",
+                        resoluteDeb822.getBytes(StandardCharsets.UTF_8));
+
+        AtomicReference<String> provisionScript = new AtomicReference<>();
+        AtomicReference<String> markerRef = new AtomicReference<>();
+        AtomicReference<Integer> seenMemMb = new AtomicReference<>();
+        UmlProcessFactory fakeFactory = (spec, cols, rows) -> {
+            seenMemMb.set(spec.memMb());
+            Path stageDir = spec.ephemeralRootDir();
+            try {
+                provisionScript.set(Files.readString(stageDir.resolve("um-command.sh")));
+                markerRef.set(Files.readString(
+                        stageDir.resolve("guest-assets/etc/orchestella/provision-marker")));
+                assertEquals(
+                        resoluteDeb822,
+                        Files.readString(stageDir.resolve("guest-assets/etc/apt/ubuntu.sources")));
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+            writeValidExt4Magic(spec.ubd0Path(), 4L * 1024L * 1024L * 1024L);
+            String okLine = extractSuccessTokenFromScript(provisionScript.get());
+            return new FakeProvisionProcess(0, okLine + "\n", false, true);
+        };
+
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                fakeFactory,
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        // Unauthorized (public) channel MUST be refused for QA_CANDIDATE Ubuntu 26.04.1.
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_DISTRO_REFUSED,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-ubu26-pub",
+                        "gen-ubu26-pub",
+                        volumesDir.resolve("pub-ubu26.raw"),
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seedTar, null, null, sha, tarBytes.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null,
+                        "/system/lib/libuml_kernel_full.so",
+                        "/system/lib/libuml_stub_full.so",
+                        runtimeDir,
+                        new Object(),
+                        (id, gen) -> true,
+                        null,
+                        UmlInstanceRootfsProvisioner.DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS,
+                        500L,
+                        500L,
+                        500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        guestSpec,
+                        false)));
+
+        // Isolated QA channel provisions with xzcat, 512m tmpfs, cloud-init mask, and Deb822 target path.
+        UmlInstanceRootfsProvisioner.ProvisionReceipt receipt =
+                provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-ubu26",
+                        "gen-ubu26",
+                        targetVolume,
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seedTar, null, null, sha, tarBytes.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null,
+                        "/system/lib/libuml_kernel_full.so",
+                        "/system/lib/libuml_stub_full.so",
+                        runtimeDir,
+                        new Object(),
+                        (id, gen) -> true,
+                        null,
+                        UmlInstanceRootfsProvisioner.DEFAULT_UBUNTU_2604_PROVISION_TIMEOUT_MS,
+                        500L,
+                        500L,
+                        500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        guestSpec,
+                        true));
+
+        assertEquals("ubuntu", receipt.distroId());
+        assertEquals("26.04.1", receipt.distroVersion());
+        assertEquals(sha, receipt.rootfsSha256());
+        assertEquals(Integer.valueOf(1024), seenMemMb.get());
+
+        String script = provisionScript.get();
+        assertTrue(script.contains("\"$BB\" xzcat "));
+        assertTrue(script.contains("size=512m"));
+        assertTrue(script.contains("cloud-init-main.service"));
+        assertTrue(script.contains("cloud-init-local.service"));
+        assertTrue(script.contains("rm -rf /mnt/target/var/lib/apt/lists/*"));
+        assertTrue(script.contains("cp /guest-assets/etc/apt/ubuntu.sources /mnt/target/etc/apt/sources.list.d/ubuntu.sources"));
+        assertTrue(script.contains("verify_init"));
+        assertTrue(script.contains("verify_agent"));
+        assertTrue(script.contains("verify_usrmerge"));
+        assertTrue(script.contains("useradd -m -s /bin/bash 'orchdev'"));
+
+        // Stop/reopen & backup->restore persistence of version/codename/source/digest identity.
+        String marker = markerRef.get();
+        assertTrue(marker.contains("distro_id=ubuntu\n"));
+        assertTrue(marker.contains("distro_version=26.04.1\n"));
+        assertTrue(marker.contains("distro_codename=resolute\n"));
+        assertTrue(marker.contains("source_file=ubuntu-26.04-server-cloudimg-arm64-root.tar.xz\n"));
+        assertTrue(marker.contains("archive_format=TAR_XZ\n"));
+        assertTrue(marker.contains("rootfs_sha256=" + sha + "\n"));
+        assertTrue(marker.contains("volume_id=" + receipt.volumeId() + "\n"));
+        Path reopenedMarker = workDir.resolve("marker-snapshot.txt");
+        Files.writeString(reopenedMarker, marker, StandardCharsets.UTF_8);
+        Path restoredMarker = workDir.resolve("restored-volume-marker.txt");
+        Files.copy(reopenedMarker, restoredMarker);
+        assertEquals(marker, Files.readString(restoredMarker, StandardCharsets.UTF_8));
+
+        // Undersized root volume (< 4 GiB) is rejected for Ubuntu 26.04.1.
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_INSUFFICIENT_SPACE,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-ubu26-small",
+                        "gen-ubu26-small",
+                        volumesDir.resolve("small-ubu26.raw"),
+                        2L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seedTar, null, null, sha, tarBytes.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null,
+                        "/system/lib/libuml_kernel_full.so",
+                        "/system/lib/libuml_stub_full.so",
+                        runtimeDir,
+                        new Object(),
+                        (id, gen) -> true,
+                        null,
+                        5_000L,
+                        500L,
+                        500L,
+                        500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        guestSpec,
+                        true)));
+    }
+
+    @Test
+    public void rejectsUbuntuCrossVersionAptSuitesMissingSignedByCorruptAndCoexistenceCollisions()
+            throws Exception {
+        Path workDir = tempFolder.newFolder("ubuntu-coexist").toPath();
+        Path volumesDir = Files.createDirectories(workDir.resolve("root-volumes"));
+        Path runtimeDir = Files.createDirectories(workDir.resolve("runtime"));
+
+        Path seed24 = Files.createFile(workDir.resolve("ubuntu-24.04.5-uml-arm64-rootfs.tar.gz"));
+        byte[] bytes24 = "SYNTHETIC_2404_GZ".getBytes(StandardCharsets.UTF_8);
+        Files.write(seed24, bytes24);
+        String sha24 = sha256(bytes24);
+
+        Path seed26 = Files.createFile(
+                workDir.resolve("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"));
+        byte[] bytes26 = "SYNTHETIC_2604_XZ".getBytes(StandardCharsets.UTF_8);
+        Files.write(seed26, bytes26);
+        String sha26 = sha256(bytes26);
+
+        AtomicReference<String> lastMarker = new AtomicReference<>();
+        UmlProcessFactory fakeFactory = (spec, cols, rows) -> {
+            Path stageDir = spec.ephemeralRootDir();
+            try {
+                lastMarker.set(Files.readString(
+                        stageDir.resolve("guest-assets/etc/orchestella/provision-marker")));
+                String script = Files.readString(stageDir.resolve("um-command.sh"));
+                writeValidExt4Magic(spec.ubd0Path(), 4L * 1024L * 1024L * 1024L);
+                return new FakeProvisionProcess(
+                        0, extractSuccessTokenFromScript(script) + "\n", false, true);
+            } catch (IOException e) {
+                throw new RuntimeException(e);
+            }
+        };
+        UmlInstanceRootfsProvisioner provisioner = new UmlInstanceRootfsProvisioner(
+                fakeFactory,
+                new UmlRootReservationRegistry(),
+                debianToolchainStager(),
+                path -> 16L * 1024L * 1024L * 1024L,
+                FIXED_CLOCK);
+
+        String nobleSources =
+                "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports/ noble main\n";
+        String resoluteDeb822 = ""
+                + "Types: deb\n"
+                + "URIs: http://archive.ubuntu.com/ubuntu/\n"
+                + "Suites: resolute resolute-updates\n"
+                + "Components: main universe\n"
+                + "Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n";
+        String resoluteNoSignedBy = ""
+                + "Types: deb\n"
+                + "URIs: http://archive.ubuntu.com/ubuntu/\n"
+                + "Suites: resolute\n"
+                + "Components: main\n";
+
+        // Cross-version APT suite rewrite MUST fail closed in both directions.
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_APT_SUITE_MISMATCH,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "u26-noble-apt",
+                        "g1",
+                        volumesDir.resolve("u26-noble-apt.raw"),
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seed26, null, null, sha26, bytes26.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                null, null, null, false, "sources.list",
+                                nobleSources.getBytes(StandardCharsets.UTF_8)),
+                        true)));
+
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_APT_SUITE_MISMATCH,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "u24-resolute-apt",
+                        "g2",
+                        volumesDir.resolve("u24-resolute-apt.raw"),
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "24.04", seed24, null, null, sha24, bytes24.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                null, null, null, false, "ubuntu.sources",
+                                resoluteDeb822.getBytes(StandardCharsets.UTF_8)),
+                        true)));
+
+        // Deb822 missing Signed-By MUST be rejected.
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_APT_SUITE_MISMATCH,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "u26-unsigned",
+                        "g3",
+                        volumesDir.resolve("u26-unsigned.raw"),
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seed26, null, null, sha26, bytes26.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                null, null, null, false, "ubuntu.sources",
+                                resoluteNoSignedBy.getBytes(StandardCharsets.UTF_8)),
+                        true)));
+
+        // Cross-version seed archive passed under the wrong Ubuntu version MUST fail closed.
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_UNSUPPORTED_ARCHIVE_FORMAT,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "u26-with-24-seed",
+                        "g4",
+                        volumesDir.resolve("u26-bad-seed.raw"),
+                        4L * 1024L * 1024L * 1024L,
+                        "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seed24, null, null, sha24, bytes24.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        null, true)));
+
+        // Missing, .part, and digest-mismatched 26.04.1 seed rejection.
+        Path missing26 = workDir.resolve("missing-ubuntu-26.04.tar.xz");
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_PARTIAL_INPUT,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "u26-missing", "g5", volumesDir.resolve("u26-missing.raw"),
+                        4L * 1024L * 1024L * 1024L, "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", missing26, null, null, sha26, bytes26.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, null, true)));
+
+        Path part26 = Files.write(
+                workDir.resolve("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz.part"), bytes26);
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_PARTIAL_INPUT,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "u26-part", "g6", volumesDir.resolve("u26-part.raw"),
+                        4L * 1024L * 1024L * 1024L, "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", part26, null, null, sha26, bytes26.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, null, true)));
+
+        assertReason(
+                UmlInstanceRootfsProvisioner.REASON_CHECKSUM_MISMATCH,
+                () -> provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "u26-bad-sha", "g7", volumesDir.resolve("u26-bad-sha.raw"),
+                        4L * 1024L * 1024L * 1024L, "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seed26, null, null, "0".repeat(64), bytes26.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, null, true)));
+
+        // Side-by-side coexistence: 24.04 and 26.04.1 write distinct markers and volumes.
+        UmlInstanceRootfsProvisioner.ProvisionReceipt r24 =
+                provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-coexist-24", "g8", volumesDir.resolve("coexist-24.raw"),
+                        4L * 1024L * 1024L * 1024L, "qa-uml-ubuntu",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "24.04", seed24, null, null, sha24, bytes24.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                null, null, null, false, "sources.list",
+                                nobleSources.getBytes(StandardCharsets.UTF_8)),
+                        false));
+        String marker24 = lastMarker.get();
+
+        UmlInstanceRootfsProvisioner.ProvisionReceipt r26 =
+                provisioner.provision(new UmlInstanceRootfsProvisioner.ProvisionRequest(
+                        "inst-coexist-26", "g9", volumesDir.resolve("coexist-26.raw"),
+                        4L * 1024L * 1024L * 1024L, "qa-uml-ubuntu26",
+                        new UmlInstanceRootfsProvisioner.SeedInput(
+                                "ubuntu", "26.04.1", seed26, null, null, sha26, bytes26.length),
+                        UmlInstanceRootfsProvisioner.ProvisionMode.CREATE_NEW,
+                        null, "/k", "/s", runtimeDir, new Object(), (i, g) -> true, null,
+                        5_000L, 500L, 500L, 500L,
+                        UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+                        new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
+                                null, null, null, false, "ubuntu.sources",
+                                resoluteDeb822.getBytes(StandardCharsets.UTF_8)),
+                        true));
+        String marker26 = lastMarker.get();
+
+        assertEquals("24.04", r24.distroVersion());
+        assertEquals("26.04.1", r26.distroVersion());
+        assertFalse(r24.volumeId().equals(r26.volumeId()));
+        assertFalse(r24.rootfsSha256().equals(r26.rootfsSha256()));
+        assertTrue(marker24.contains("distro_codename=noble\n"));
+        assertTrue(marker24.contains("archive_format=TAR_GZ\n"));
+        assertTrue(marker26.contains("distro_codename=resolute\n"));
+        assertTrue(marker26.contains("archive_format=TAR_XZ\n"));
+    }
 }

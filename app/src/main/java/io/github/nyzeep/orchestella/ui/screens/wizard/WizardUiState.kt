@@ -219,11 +219,14 @@ data class WizardUiState(
             model: InstanceCreationWizardModel,
             facts: WizardFacts,
         ): NetworkUi {
-            val path = DistroMirrorProvisioner.getTargetConfigPath(model.distroId)
+            val path = DistroMirrorProvisioner.getTargetConfigPath(model.distroId, model.distroVersion)
             val packageSpec = if (facts.distroCandidateValidationEnabled &&
-                UmlDistroCapabilityCatalog.rpmFullProfileManifest(model.distroId) != null
+                (UmlDistroCapabilityCatalog.rpmFullProfileManifest(model.distroId) != null ||
+                    io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604(
+                        model.distroId, model.distroVersion,
+                    ))
             ) {
-                UmlDistroCapabilityCatalog.packageManagerSpecFor(model.distroId)
+                UmlDistroCapabilityCatalog.packageManagerSpecFor(model.distroId, model.distroVersion)
             } else {
                 null
             }
@@ -804,7 +807,9 @@ data class WizardUiState(
             model: InstanceCreationWizardModel,
             executionStrategy: ExecutionStrategyUi?,
         ): DistroManifest? =
-            WizardController.resolveEffectiveManifest(model.distroId, executionStrategy)
+            WizardController.resolveEffectiveManifest(
+                model.distroId, executionStrategy, model.distroVersion,
+            )
     }
 }
 

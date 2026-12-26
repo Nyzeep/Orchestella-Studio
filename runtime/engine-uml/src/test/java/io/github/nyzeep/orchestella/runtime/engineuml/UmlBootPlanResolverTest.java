@@ -337,6 +337,57 @@ public final class UmlBootPlanResolverTest {
         assertEquals(UmlBootPlan.RefusalCode.CONFIG_MISMATCH, legacyToFull.refusalCode());
     }
 
+    @Test
+    public void ubuntu2604PreservesVersionIdentityAndRefusesCrossVersionMismatch() {
+        UmlVolumeInspector.VolumeInspection ext4Ready =
+                new UmlVolumeInspector.VolumeInspection(
+                        UmlVolumeInspector.VolumeState.EXT4_READY, 4096L, "ext4");
+        UmlBootPlanResolver.PersistedMetadata persisted2604 =
+                new UmlBootPlanResolver.PersistedMetadata(
+                        true,
+                        "ubuntu",
+                        "26.04.1",
+                        "full-smp-arm64",
+                        VOL_A,
+                        ExecutionPolicyContract.InstanceExecutionIdentity.explicit(
+                                FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                                StorageContract.RootVolumeFormat.RAW_SPARSE),
+                        true);
+
+        // Same-version reboot stays pinned to 26.04.1 TAR_XZ without needing the seed tarball.
+        UmlBootPlan reboot2604 = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("ubuntu", "26.04.1", "full-smp-arm64", VOL_A),
+                persisted2604,
+                ext4Ready,
+                true,
+                true);
+        assertTrue(reboot2604.isAllowed());
+        assertEquals("26.04.1", reboot2604.runtimeProfile().version());
+        assertEquals(
+                UmlDistroRuntimeProfile.ArchiveFormat.TAR_XZ,
+                reboot2604.runtimeProfile().archiveFormat());
+
+        // Cross-version request (24.04 against persisted 26.04.1) fails closed with CONFIG_MISMATCH.
+        UmlBootPlan mismatch = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("ubuntu", "24.04", "full-smp-arm64", VOL_A),
+                persisted2604,
+                ext4Ready,
+                true,
+                true);
+        assertEquals(UmlBootPlan.Status.REFUSED, mismatch.status());
+        assertEquals(UmlBootPlan.RefusalCode.CONFIG_MISMATCH, mismatch.refusalCode());
+
+        // Isolated QA boundary: 26.04.1 stays refused outside isolated QA channel.
+        UmlBootPlan outsideQa = UmlBootPlanResolver.resolve(
+                new UmlBootPlanResolver.RequestInputs("ubuntu", "26.04.1", "full-smp-arm64", VOL_A),
+                persisted2604,
+                ext4Ready,
+                false,
+                true);
+        assertEquals(UmlBootPlan.Status.REFUSED, outsideQa.status());
+        assertEquals(UmlBootPlan.RefusalCode.CHANNEL_NOT_ALLOWED, outsideQa.refusalCode());
+    }
+
     private static UmlBootPlanResolver.PersistedMetadata persistedDebianFull(
             Path rootVolume, boolean hasProvisioningEvidence) {
         return new UmlBootPlanResolver.PersistedMetadata(

@@ -591,4 +591,189 @@ class DistroCreatabilityProjectionTest {
         assertFalse(unbundledAlpine.creatable)
         assertTrue(unbundledAlpine.refusalReason?.contains("未内置") == true)
     }
+
+    @Test
+    fun ubuntu2604StaysIsolatedQaCandidateWithLocalImportAndDoesNotCollideWith2404() {
+        val filesDir = tempFolder.newFolder("ubuntu-2604-proj").toPath()
+        val qa26 = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            distroVersion = "26.04.1",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 4096,
+        )
+        assertFalse(qa26.creatable)
+        assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, qa26.status)
+        assertEquals("26.04.1", qa26.version)
+        assertEquals("resolute", qa26.codename)
+        assertTrue(qa26.requiresLocalQaImport)
+        assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", qa26.rootfsFileName)
+        assertEquals(
+            "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",
+            qa26.expectedSha256,
+        )
+        assertEquals(241_502_076L, qa26.expectedSizeBytes)
+        assertEquals(DistroCreatabilityProjection.VerificationState.NOT_STAGED, qa26.verificationState)
+
+        // Alias selector resolves to the same isolated QA entry.
+        val qa26Alias = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu-26.04",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 4096,
+        )
+        assertEquals(qa26, qa26Alias)
+
+        // Public build & 16 KB host stay DISABLED and non-creatable.
+        val public26 = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            distroVersion = "26.04.1",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 4096,
+            publicUmlProfileAllowed = true,
+        )
+        assertFalse(public26.creatable)
+        assertEquals(DistroCreatabilityProjection.VerificationState.DISABLED, public26.verificationState)
+
+        val host16k26 = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            distroVersion = "26.04.1",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 16384,
+        )
+        assertFalse(host16k26.creatable)
+        assertEquals(DistroCreatabilityProjection.VerificationState.DISABLED, host16k26.verificationState)
+        assertTrue(host16k26.refusalReason?.contains("16 KB") == true)
+
+        // QEMU strategy keeps ubuntu pinned to 24.04 and rejects ubuntu 26.04.1 QA entry.
+        val qemu26 = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            distroId = "ubuntu",
+            distroVersion = "26.04.1",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+        )
+        assertFalse(qemu26.creatable)
+
+        val qemuLegacy = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = false,
+            umlRootfsDownloadEnabled = true,
+        )
+        assertTrue(qemuLegacy.creatable)
+        assertEquals("24.04", qemuLegacy.version)
+
+        // Cache coexistence: corrupt 26.04.1 seed does not alter legacy 24.04 status, and .part is ignored.
+        val umlRootfsDir = Files.createDirectories(filesDir.resolve("uml-rootfs"))
+        Files.write(umlRootfsDir.resolve("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz.part"), byteArrayOf(1, 2))
+        val verdict26 = UmlDistroCapabilityCatalog.evaluate(
+            "ubuntu", "26.04.1", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        )
+        assertEquals(
+            UmlKernelAssets.StagedSeedStatus.NOT_STAGED,
+            UmlKernelAssets.probeStagedDistroSeed(filesDir, verdict26).status(),
+        )
+        val corrupt26 = umlRootfsDir.resolve("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz")
+        Files.write(corrupt26, byteArrayOf(1, 2, 3))
+        assertEquals(
+            UmlKernelAssets.StagedSeedStatus.SIZE_MISMATCH,
+            UmlKernelAssets.verifyLocalQaSeed(corrupt26, verdict26).status(),
+        )
+        val legacy24 = DistroCreatabilityProjection.evaluateForStrategy(
+            strategy = FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+            distroId = "ubuntu",
+            filesDir = filesDir,
+            isolatedQaEnabled = true,
+            umlRootfsDownloadEnabled = true,
+            kernelProfile = UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+            hostPageSizeBytes = 4096,
+        )
+        assertTrue(legacy24.creatable)
+        assertEquals("24.04", legacy24.version)
+        assertEquals(DistroCreatabilityProjection.VerificationState.NOT_STAGED, legacy24.verificationState)
+    }
+
+    @Test
+    fun distroMirrorProvisionerSeparatesResoluteDeb822FromNobleAndRejectsUnknownVersions() {
+        assertEquals("noble", DistroMirrorProvisioner.resolveUbuntuCodename(null))
+        assertEquals("noble", DistroMirrorProvisioner.resolveUbuntuCodename(""))
+        assertEquals("noble", DistroMirrorProvisioner.resolveUbuntuCodename("latest"))
+        assertEquals("noble", DistroMirrorProvisioner.resolveUbuntuCodename("24.04"))
+        assertEquals("noble", DistroMirrorProvisioner.resolveUbuntuCodename("24.04.5"))
+        assertEquals("noble", DistroMirrorProvisioner.resolveUbuntuCodename("noble"))
+        assertEquals("jammy", DistroMirrorProvisioner.resolveUbuntuCodename("22.04"))
+        assertEquals("resolute", DistroMirrorProvisioner.resolveUbuntuCodename("26.04"))
+        assertEquals("resolute", DistroMirrorProvisioner.resolveUbuntuCodename("26.04.1"))
+        assertEquals("resolute", DistroMirrorProvisioner.resolveUbuntuCodename("resolute"))
+
+        for (bad in listOf("25.04", "26.10", "99.04", "unknown", "focal", "26.04 noble")) {
+            val thrown = runCatching { DistroMirrorProvisioner.resolveUbuntuCodename(bad) }.exceptionOrNull()
+            assertTrue("expected IllegalArgumentException for '$bad'", thrown is IllegalArgumentException)
+            val genThrown = runCatching {
+                DistroMirrorProvisioner.generateMirrorConfig(
+                    "ubuntu", bad, DistroMirrorProvisioner.MirrorSource.OFFICIAL,
+                )
+            }.exceptionOrNull()
+            assertTrue("expected generateMirrorConfig failure for '$bad'", genThrown is IllegalArgumentException)
+        }
+
+        assertEquals(
+            "/etc/apt/sources.list.d/ubuntu.sources",
+            DistroMirrorProvisioner.getTargetConfigPath("ubuntu", "26.04.1"),
+        )
+        assertEquals(
+            "ubuntu.sources",
+            DistroMirrorProvisioner.getConfigFileName("ubuntu", "26.04.1"),
+        )
+        assertEquals(
+            "/etc/apt/sources.list",
+            DistroMirrorProvisioner.getTargetConfigPath("ubuntu", "24.04"),
+        )
+        assertEquals(
+            "/etc/apt/sources.list",
+            DistroMirrorProvisioner.getTargetConfigPath("ubuntu"),
+        )
+
+        val resoluteCfg = DistroMirrorProvisioner.generateMirrorConfig(
+            "ubuntu", "26.04.1", DistroMirrorProvisioner.MirrorSource.MULTI_TIER,
+        )
+        assertTrue(resoluteCfg.contains("URIs: http://archive.ubuntu.com/ubuntu/"))
+        assertTrue(resoluteCfg.contains("URIs: http://security.ubuntu.com/ubuntu/"))
+        assertTrue(resoluteCfg.contains("Suites: resolute resolute-updates resolute-backports"))
+        assertTrue(resoluteCfg.contains("Suites: resolute-security"))
+        assertTrue(resoluteCfg.contains("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg"))
+        assertFalse(resoluteCfg.contains("noble"))
+        assertFalse(resoluteCfg.contains("ports.ubuntu.com"))
+        assertFalse(resoluteCfg.contains("trusted=yes"))
+
+        val nobleCfg = DistroMirrorProvisioner.generateMirrorConfig(
+            "ubuntu", "24.04", DistroMirrorProvisioner.MirrorSource.OFFICIAL,
+        )
+        assertTrue(nobleCfg.contains("ports.ubuntu.com/ubuntu-ports/ noble"))
+        assertFalse(nobleCfg.contains("resolute"))
+
+        assertEquals(
+            listOf("http://archive.ubuntu.com/ubuntu/", "http://security.ubuntu.com/ubuntu/"),
+            DistroMirrorProvisioner.resolveMirrorUrls(
+                "ubuntu", "26.04.1", DistroMirrorProvisioner.MirrorSource.MULTI_TIER,
+            ),
+        )
+    }
 }

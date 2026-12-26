@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "distro_id": "ubuntu",
+  "version": "26.04.1",
+  "version_id": "26.04",
+  "codename": "resolute",
+  "pretty_name": "Ubuntu 26.04.1 LTS",
+  "architecture": "aarch64",
+  "kernel_profile": "full-smp-arm64",
+  "public_admission": "QA_CANDIDATE",
+  "delivery_mode": "qa-local-import",
+  "redistributable_release_asset": null,
+  "source_kind": "raw-upstream-cloudimg",
+  "upstream_cloudimg": {
+    "file_name": "ubuntu-26.04-server-cloudimg-arm64-root.tar.xz",
+    "url": "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-arm64-root.tar.xz",
+    "archive_format": "tar.xz",
+    "size_bytes": 241502076,
+    "sha256": "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",
+    "codename": "resolute",
+    "verification": "Canonical Ubuntu cloud images SHA256SUMS.gpg (key D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81)",
+    "local_sha256sums_file": "verification/ubsha",
+    "local_sha256sums_sha256": "28eace5c44102dd36995c5c503bac9e9b4fc7d2bfc5810076e4fdedd559d6669",
+    "local_sha256sums_sig_file": "verification/ubsig",
+    "local_sha256sums_sig_sha256": "e7467e4ecc766a503f5712d1d200a4ae20b597cceb70ecbfa78be7ee8e2416d5",
+    "local_sha256sums_lists_exact_digest": true,
+    "gpg_reverified_this_run": false,
+    "trust_fingerprint": "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
+  },
+  "inspection": {
+    "entry_count": 54747,
+    "dpkg_package_count": 614,
+    "total_regular_bytes": 1145444568,
+    "estimated_4k_block_bytes": 1296531456,
+    "stage1_gnutar_lib_arm64_bytes": 265443680,
+    "usrmerge": true,
+    "init_present": true,
+    "init_target": "../lib/systemd/systemd",
+    "requires_derivation": false,
+    "systemd_version": "259.9-0ubuntu0.1",
+    "apt_version": "3.2.2ubuntu0.1",
+    "curl_preinstalled": true,
+    "cloud_init_present": true,
+    "machine_id_empty": true,
+    "baked_ssh_host_keys": [],
+    "default_ubuntu_uid_1000_present": false
+  },
+  "apt_policy": {
+    "format": "deb822",
+    "config_path": "/etc/apt/sources.list.d/ubuntu.sources",
+    "signed_by": "/usr/share/keyrings/ubuntu-archive-keyring.gpg",
+    "primary_uri": "http://archive.ubuntu.com/ubuntu/",
+    "security_uri": "http://security.ubuntu.com/ubuntu/",
+    "suites": [
+      "resolute",
+      "resolute-updates",
+      "resolute-backports",
+      "resolute-security"
+    ],
+    "components": [
+      "main",
+      "restricted",
+      "universe",
+      "multiverse"
+    ]
+  },
+  "provisioning_hygiene": {
+    "required_tmpfs_mb": 512,
+    "recommended_mem_mb": 1024,
+    "min_root_volume_bytes": 4294967296,
+    "masked_units": [
+      "cloud-init-local.service",
+      "cloud-init-main.service",
+      "cloud-init-network.service",
+      "cloud-config.service",
+      "cloud-final.service",
+      "cloud-init-hotplugd.socket",
+      "systemd-networkd-wait-online.service"
+    ],
+    "cleaned_paths": [
+      "var/lib/apt/lists/*",
+      "var/lib/dpkg/lock",
+      "var/lib/dpkg/lock-frontend",
+      "var/lib/apt/lists/lock",
+      "var/cache/apt/archives/lock"
+    ]
+  },
+  "separate_trial_artifacts_not_reused": {
+    "r12_trial_root_ext4_gz_sha256": "23f5a0462eaf2b9c30b63c8a118bd68e613d637f2347d35057f70693a4d8f935",
+    "r12_trial_root_ext4_sha256": "5cd9eda8ee00df3f08ac72522ee994b7d4157f9e18d4b17887231326c7ffa032"
+  }
+}

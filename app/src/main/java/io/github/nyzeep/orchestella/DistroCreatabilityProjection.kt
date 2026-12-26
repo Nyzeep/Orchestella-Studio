@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import java.io.IOException
 import java.nio.file.Files
@@ -38,6 +39,11 @@ object DistroCreatabilityProjection {
         val creatable: Boolean,
         val missingRequirements: List<UmlDistroCapabilityCatalog.KernelRequirementGap>,
         val refusalReason: String?,
+        val status: UmlDistroCapabilityCatalog.DistroProfileStatus =
+            if (creatable) UmlDistroCapabilityCatalog.DistroProfileStatus.CREATABLE
+            else UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED,
+        val codename: String? = null,
+        val requiresLocalQaImport: Boolean = false,
     )
 
     @JvmStatic
@@ -99,6 +105,21 @@ object DistroCreatabilityProjection {
         allowIsolated16kValidation: Boolean = false,
     ): CreatableDistroStatus {
         val normalized = distroId.trim().lowercase(Locale.ROOT)
+        if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
+            return evaluateForStrategy(
+                strategy = strategy,
+                distroId = "ubuntu",
+                distroVersion = OfficialUbuntuCatalog.UBUNTU_2604_VERSION,
+                filesDir = filesDir,
+                isolatedQaEnabled = isolatedQaEnabled,
+                umlRootfsDownloadEnabled = umlRootfsDownloadEnabled,
+                catalog = catalog,
+                kernelProfile = kernelProfile,
+                hostPageSizeBytes = hostPageSizeBytes,
+                publicUmlProfileAllowed = publicUmlProfileAllowed,
+                allowIsolated16kValidation = allowIsolated16kValidation,
+            )
+        }
         val existing = project(
             strategy = strategy,
             filesDir = filesDir,
@@ -164,6 +185,117 @@ object DistroCreatabilityProjection {
             creatable = creatable,
             missingRequirements = umlVerdict.missingRequirements(),
             refusalReason = refusalReason,
+            status = umlVerdict.status(),
+            codename = if (umlVerdict.distroId() == "ubuntu") {
+                runCatching { OfficialUbuntuCatalog.resolveCodename(catalogManifest?.version() ?: umlVerdict.version()) }
+                    .getOrNull()
+            } else null,
+            requiresLocalQaImport = OfficialUbuntuCatalog.isUbuntu2604(umlVerdict.distroId(), umlVerdict.version()),
+        )
+    }
+
+    /**
+     * Evaluates an explicit {@code (distroId, distroVersion)} identity so isolated QA version
+     * candidates (e.g. Ubuntu 26.04.1 {@code resolute}) never collide with legacy 24.04 ({@code noble}).
+     */
+    @JvmStatic
+    @JvmOverloads
+    fun evaluateForStrategy(
+        strategy: FullLinuxContract.ExecutionStrategy,
+        distroId: String,
+        distroVersion: String?,
+        filesDir: Path,
+        isolatedQaEnabled: Boolean = BuildConfig.IS_ISOLATED_QA_BUILD,
+        umlRootfsDownloadEnabled: Boolean = BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED,
+        catalog: DistroCatalogRegistry = DistroCatalogRegistry.getInstance(),
+        kernelProfile: UmlDistroCapabilityCatalog.KernelProfile =
+            UmlDistroCapabilityCatalog.KernelProfile.FAST_UP_ARM64,
+        hostPageSizeBytes: Int = StandaloneUmlPreflightProbe.detectHostPageSizeBytes(),
+        publicUmlProfileAllowed: Boolean = defaultPublicProfileAllowed(kernelProfile),
+        allowIsolated16kValidation: Boolean = false,
+    ): CreatableDistroStatus {
+        val normalized = distroId.trim().lowercase(Locale.ROOT)
+        val isQa2604 = OfficialUbuntuCatalog.isUbuntu2604(normalized, distroVersion)
+        if (!isQa2604 && (distroVersion.isNullOrBlank() || distroVersion.equals("latest", ignoreCase = true)
+                || (normalized == "ubuntu" && OfficialUbuntuCatalog.isLegacyUbuntu2404Version(distroVersion)))) {
+            return evaluateForStrategy(
+                strategy = strategy,
+                distroId = normalized,
+                filesDir = filesDir,
+                isolatedQaEnabled = isolatedQaEnabled,
+                umlRootfsDownloadEnabled = umlRootfsDownloadEnabled,
+                catalog = catalog,
+                kernelProfile = kernelProfile,
+                hostPageSizeBytes = hostPageSizeBytes,
+                publicUmlProfileAllowed = publicUmlProfileAllowed,
+                allowIsolated16kValidation = allowIsolated16kValidation,
+            )
+        }
+        if (strategy != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
+            return CreatableDistroStatus(
+                distroId = if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) "ubuntu" else normalized,
+                version = distroVersion.orEmpty().ifBlank { "unknown" },
+                strategy = strategy,
+                rootfsFileName = "",
+                expectedSha256 = "",
+                expectedSizeBytes = -1L,
+                verificationState = VerificationState.NOT_STAGED,
+                creatable = false,
+                missingRequirements = emptyList(),
+                refusalReason = "Distro '$normalized' version '$distroVersion' is not registered in DistroCatalogRegistry for strategy $strategy.",
+                status = UmlDistroCapabilityCatalog.DistroProfileStatus.REFUSED,
+                codename = if (isQa2604) OfficialUbuntuCatalog.UBUNTU_2604_CODENAME else null,
+                requiresLocalQaImport = isQa2604,
+            )
+        }
+        val umlVerdict = UmlDistroCapabilityCatalog.evaluate(normalized, distroVersion, kernelProfile)
+        val pageBucketAllowed = StandaloneUmlPreflightProbe.allowsHostPageSize(
+            hostPageSizeBytes.toLong(),
+            isolatedQaEnabled && allowIsolated16kValidation,
+        )
+        val qaAllowed = isolatedQaEnabled && pageBucketAllowed && umlVerdict.canRunInQa(true)
+        val verificationState = if (!qaAllowed && !umlVerdict.isCreatable()) {
+            VerificationState.DISABLED
+        } else if (!pageBucketAllowed || (!isolatedQaEnabled && !publicUmlProfileAllowed)) {
+            VerificationState.DISABLED
+        } else {
+            try {
+                when (UmlKernelAssets.probeStagedDistroSeed(filesDir, umlVerdict).status()) {
+                    UmlKernelAssets.StagedSeedStatus.VERIFIED -> VerificationState.VERIFIED_READY
+                    UmlKernelAssets.StagedSeedStatus.SIZE_MISMATCH -> VerificationState.SIZE_MISMATCH
+                    UmlKernelAssets.StagedSeedStatus.CHECKSUM_MISMATCH -> VerificationState.CHECKSUM_MISMATCH
+                    UmlKernelAssets.StagedSeedStatus.NOT_STAGED -> VerificationState.NOT_STAGED
+                }
+            } catch (_: IOException) {
+                VerificationState.NOT_STAGED
+            }
+        }
+        val creatable = umlVerdict.isCreatable()
+            && (isolatedQaEnabled || publicUmlProfileAllowed)
+            && pageBucketAllowed
+        val refusalReason = when {
+            !pageBucketAllowed -> pageSizeRefusal(hostPageSizeBytes)
+            !umlVerdict.isCreatable() -> umlVerdict.summary()
+            !isolatedQaEnabled && !publicUmlProfileAllowed -> "当前安装包未内置对应 UML 内核档位。"
+            else -> null
+        }
+        val resolvedCodename = if (umlVerdict.distroId() == "ubuntu") {
+            runCatching { OfficialUbuntuCatalog.resolveCodename(umlVerdict.version()) }.getOrNull()
+        } else null
+        return CreatableDistroStatus(
+            distroId = umlVerdict.distroId(),
+            version = umlVerdict.version(),
+            strategy = strategy,
+            rootfsFileName = umlVerdict.expectedFileName().orEmpty(),
+            expectedSha256 = umlVerdict.expectedSha256().orEmpty(),
+            expectedSizeBytes = umlVerdict.expectedSizeBytes(),
+            verificationState = verificationState,
+            creatable = creatable,
+            missingRequirements = umlVerdict.missingRequirements(),
+            refusalReason = refusalReason,
+            status = umlVerdict.status(),
+            codename = resolvedCodename,
+            requiresLocalQaImport = OfficialUbuntuCatalog.isUbuntu2604(umlVerdict.distroId(), umlVerdict.version()),
         )
     }
 
@@ -269,6 +401,11 @@ object DistroCreatabilityProjection {
                     creatable = creatable,
                     missingRequirements = verdict.missingRequirements(),
                     refusalReason = refusalReason,
+                    status = verdict.status(),
+                    codename = if (verdict.distroId() == "ubuntu") {
+                        runCatching { OfficialUbuntuCatalog.resolveCodename(verdict.version()) }.getOrNull()
+                    } else null,
+                    requiresLocalQaImport = OfficialUbuntuCatalog.isUbuntu2604(verdict.distroId(), verdict.version()),
                 )
             }
     }
