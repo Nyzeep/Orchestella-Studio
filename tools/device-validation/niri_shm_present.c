@@ -471,12 +471,30 @@ static EGLBoolean damage_khr(EGLDisplay d, EGLSurface s, const EGLint *r, EGLint
     return present(d, s, r, n, "eglSwapBuffersWithDamageKHR");
 }
 
+/* Timed niri-only control. Smithay uploads one static unit strip and
+ * instances damage rectangles. Rotate its vertex order by 90 degrees so the
+ * shared edge changes from TL-BR to BL-TR. Same corners, winding, primitive
+ * count and instance attributes. No shader, scissor or attachment edits. */
+static void GL_APIENTRY quad_buffer_data(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
+    static const GLfloat unit[] = {1, 0, 0, 0, 1, 1, 0, 1};
+    static const GLfloat rotated[] = {0, 0, 0, 1, 1, 0, 1, 1};
+    PFNGLBUFFERDATAPROC upload = (PFNGLBUFFERDATAPROC)get_proc("glBufferData");
+    if (target == GL_ARRAY_BUFFER && usage == GL_STATIC_DRAW && size == (GLsizeiptr)sizeof(unit)
+            && data && !memcmp(data, unit, sizeof(unit))) {
+        data = rotated;
+        fprintf(stderr, "[uml-vk] presenter_quad diagonal=flipped\n");
+    }
+    upload(target, size, data, usage);
+}
+
 Proc eglGetProcAddress(const char *name) {
     if (!init() || !name) return NULL;
     if (!strcmp(name, "eglGetProcAddress")) return (Proc)eglGetProcAddress;
     if (!strcmp(name, "eglChooseConfig")) return (Proc)eglChooseConfig;
     Proc real = get_proc(name);
     if (!real) return NULL;
+    if (!strcmp(name, "glBufferData") && env_flag_on("OE_PRESENT_COMPARE_READS") &&
+            env_flag_on("OE_PRESENT_FLIP_DIAGONAL")) return (Proc)quad_buffer_data;
     if (!strcmp(name, "eglGetPlatformDisplay")) return (Proc)eglGetPlatformDisplay;
     if (!strcmp(name, "eglGetPlatformDisplayEXT")) return (Proc)platform_ext;
     if (!strcmp(name, "eglCreatePlatformWindowSurfaceEXT")) return (Proc)window_ext;

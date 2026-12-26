@@ -71,6 +71,26 @@ def draw(scene=None):
     assert window, "no Wayland EGL window"
     assert target, "no EGL surface"
     assert current(egl, target, target, ctx)
+    if os.environ.get("TEST_UNIT_STRIP"):
+        buf = uint()
+        proc("glGenBuffers", None, integer, ptr)(1, c.byref(buf))
+        proc("glBindBuffer", None, uint, uint)(0x8892, buf)
+        upload = proc("glBufferData", None, uint, c.c_ssize_t, ptr, uint)
+        read = proc("glMapBufferRange", ptr, uint, c.c_ssize_t, c.c_ssize_t, uint)
+        unmap = proc("glUnmapBuffer", c.c_ubyte, uint)
+        original = (1., 0., 0., 0., 1., 1., 0., 1.)
+        flipped = (0., 0., 0., 1., 1., 0., 1., 1.)
+        for usage, points in ((0x88e8, original), (0x88e4, original[:-1] + (2.,)), (0x88e4, original)):
+            src = (c.c_float * 8)(*points)
+            upload(0x8892, 32, src, usage)
+            address = read(0x8892, 0, 32, 1)
+            assert address
+            actual = struct.unpack("=8f", c.string_at(address, 32))
+            assert unmap(0x8892)
+            changed = usage == 0x88e4 and points == original and os.environ["TEST_UNIT_STRIP"] == "flip"
+            assert actual == (flipped if changed else points), actual
+            assert tuple(src) == points
+        proc("glDeleteBuffers", None, integer, ptr)(1, c.byref(buf))
     # Half alpha must survive the actual attachment and readback.
     clear_color(0.125, 0.25, 0.375, 0.5)
     clear(0x4000)
@@ -199,10 +219,14 @@ class WindowTest(unittest.TestCase):
     def test_readback_order(self):
         self.check_swaps(True)
 
+    def test_diagonal_only_changes_the_static_unit_strip(self):
+        self.check_swaps(True, "original")
+        self.check_swaps(True, "flip")
+
     def test_real_gles_swaps_reach_the_original_wayland_surface(self):
         self.check_swaps(False)
 
-    def check_swaps(self, compare):
+    def check_swaps(self, compare, strip=""):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root)
             (folder / "niri").symlink_to(sys.executable)
@@ -212,6 +236,8 @@ class WindowTest(unittest.TestCase):
             env.pop("DISPLAY", None)
             env.pop("WAYLAND_DISPLAY", None)
             env["OE_PRESENT_COMPARE_READS"] = str(int(compare))
+            env["TEST_UNIT_STRIP"] = strip
+            env["OE_PRESENT_FLIP_DIAGONAL"] = str(int(strip == "flip"))
             peer, client = socket.socketpair()
             with peer, client:
                 peer.settimeout(10)
@@ -223,6 +249,7 @@ class WindowTest(unittest.TestCase):
                         frames = receive_frames(peer)
                         self.assertEqual(proc.wait(timeout=5), 0)
                         trace = proc.stderr.read().decode()
+                        self.assertEqual(trace.count("presenter_quad diagonal=flipped"), int(strip == "flip"))
                         swaps = [line for line in trace.splitlines() if "presenter_commit " in line]
                         self.assertEqual(len(swaps), 5, trace)
                         self.assertIn("seq=1 ", swaps[0])

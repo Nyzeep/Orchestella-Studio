@@ -463,6 +463,7 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None, quit_log
                 continue
             if (PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line) or PRESENTER_DIAG.fullmatch(line)
                     or PRESENTER_READS.fullmatch(line)
+                    or line == "[uml-vk] presenter_quad diagonal=flipped"
                     or re.fullmatch(r"\[uml-vk\] presenter_config rgba=\d{1,2}(?:,\d{1,2}){3}", line)):
                 print(f"Niri {line}", flush=True)
                 continue
@@ -1119,7 +1120,7 @@ def configured(env, prefix, native, qt_gl=False, zink_descriptors=None):
                 "PS1", "PROMPT_COMMAND", "BASH_ENV", "ENV", "PROMPT_DIRTRIM",
                 "OE_CLOSE_FOOT_VIA_IPC", "OE_NIRI_QUIT_ON_EXIT", "OE_QA_FOOT_EOF",
                 "OE_PRESENT_GL_FINISH", "OE_PRESENT_TRACE_REGIONS", "OE_PRESENT_NATIVE_CONFIG",
-                "OE_PRESENT_COMPARE_READS",
+                "OE_PRESENT_COMPARE_READS", "OE_PRESENT_FLIP_DIAGONAL",
                 "MESA_GL_VERSION_OVERRIDE", "MESA_GLES_VERSION_OVERRIDE", "MESA_LOADER_DRIVER_OVERRIDE",
                 "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_ADD_DRIVER_FILES", "MESA_VK_DEVICE_SELECT",
                 "ZINK_DESCRIPTORS", "ORCHESTELLA_QA_WINDOW_FD", "ORCHESTELLA_VK_TOKEN",
@@ -1256,6 +1257,8 @@ def main():
     parser.add_argument("--gl-finish", action="store_true", help="finish draws before isolated readback")
     parser.add_argument("--compare-reads", action="store_true",
                         help="trace RGBA/BGRA/RGBA on the same frame, presenting only the first read")
+    parser.add_argument("--flip-diagonal", action="store_true",
+                        help="change only the instanced strip diagonal in an isolated Niri overview")
     parser.add_argument("--native-config", action="store_true",
                         help="compare the original EGL format selection in a timed readback run")
     parser.add_argument("--zink-descriptors", choices=ZINK_DESC_MODES, default=None,
@@ -1271,6 +1274,9 @@ def main():
         parser.error("--duration must be between 0 and 600 seconds")
     if args.qa_foot_eof and args.qa_close_foot:
         parser.error("choose a single QA terminal exit method")
+    if args.flip_diagonal and (args.mode != "niri-only" or not args.compare_reads or args.native_config
+                               or args.gl_finish or args.zink_descriptors or args.fallback_software):
+        parser.error("--flip-diagonal requires niri-only --compare-reads without other presenter overrides")
     if (args.trace_regions or args.gl_finish or args.native_config or args.compare_reads) and (
             not args.readback or not args.run_id or not args.duration or args.check or args.probe):
         parser.error("presenter diagnostics require a timed, named --driver --readback session")
@@ -1358,6 +1364,8 @@ def run_session(parser, args, runtime):
     if args.driver and args.readback:
         if getattr(args, "compare_reads", False):
             env["OE_PRESENT_COMPARE_READS"] = "1"
+        if getattr(args, "flip_diagonal", False):
+            env["OE_PRESENT_FLIP_DIAGONAL"] = "1"
         if getattr(args, "trace_regions", False) or getattr(args, "compare_reads", False):
             env["OE_PRESENT_TRACE_REGIONS"] = "1"
         if getattr(args, "gl_finish", False):
