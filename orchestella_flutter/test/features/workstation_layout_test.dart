@@ -134,6 +134,10 @@ void main() {
         final dock = tester.getRect(
           workspaceTarget('floating_glass_dock_pane'),
         );
+        final viewport = tester.getRect(
+          workspaceTarget('workstation_scroll_view'),
+        );
+        expect(viewport.overlaps(dock), isFalse, reason: '$id stationary dock');
         for (final key in [
           'primary_cta_btn',
           'secondary_detail_btn',
@@ -207,9 +211,9 @@ void main() {
             await capture('hardware-detail-end');
           }
           await tap('hardware_resource_close');
-          Scrollable.of(
-            tester.element(workspaceTarget('hardware_refresh_btn')),
-          ).position.jumpTo(0);
+          Scrollable.of(tester.element(workspaceTarget('hardware_refresh_btn')))
+              .position
+              .jumpTo(0);
           await tester.pumpAndSettle();
         }
         await tap('dock_item_config');
