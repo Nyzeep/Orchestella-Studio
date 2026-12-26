@@ -19,6 +19,8 @@ Hardware mode closes the private nested group if a submitted GPU wait stays
 blocked and the compositor cannot answer a health check within 12 seconds.
 Device loss or a failed presentation closes the test even after the first frame.
 Close the nested window or press Ctrl+C in the parent terminal to finish.
+For a timed, dedicated QA session, --qa-foot-eof requests a normal logout
+from the single focused, idle Bash terminal before stopping the compositor.
 """
 import argparse
 from concurrent.futures import Future
@@ -679,15 +681,63 @@ def _wait_bounded_or_exit(proc_or_check, duration_s, request=None):
         time.sleep(0.5)
 
 
+def _is_idle_bash(stat, parent):
+    # /proc/PID/stat fields 1..8. An active foreground job has its own tpgid.
+    fields = stat.split()
+    return (len(fields) >= 8 and fields[1:4] == ["(bash)", "S", str(parent)]
+            and fields[0] == fields[4] == fields[7] and fields[6] != "0")
+
+
+def _foreground_bash(parent):
+    for path in Path("/proc").glob("[0-9]*"):
+        try:
+            if path.stat().st_uid == os.getuid() and _is_idle_bash((path / "stat").read_text(), parent):
+                return (path / "exe").resolve(strict=True) == Path("/bin/bash").resolve(strict=True)
+        except (OSError, UnicodeError):
+            continue
+    return False
+
+
+def _request_foot_eof(child):
+    """A failed or misdirected logout must never count as a successful close."""
+    display = os.environ.get("WAYLAND_DISPLAY", "")
+    parent = os.environ.get("OE_PARENT", "")
+    sock = Path(os.environ.get("NIRI_SOCKET", ""))
+    if (not parent or display == parent or not re.fullmatch(r"wayland-\d+", display)
+            or not re.fullmatch(rf"niri\.{re.escape(display)}\.\d+\.sock", sock.name)):
+        return False
+    try:
+        windows = query("windows")
+        if not isinstance(windows, list) or len(windows) != 1 or not isinstance(windows[0], dict):
+            return False
+        window = windows[0]
+        if (window.get("app_id") != APP or window.get("pid") != child.pid
+                or window.get("is_focused") is not True or not _foreground_bash(child.pid)
+                or child.poll() is not None):
+            return False
+        sp.run(["wtype", "-M", "ctrl", "-k", "d", "-m", "ctrl"], check=True,
+               timeout=2, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        child.wait(timeout=2)
+        return True
+    except (sp.SubprocessError, ValueError, OSError):
+        return False
+
+
 def _finish_clients(folder, mode, rc, **children):
     # Reap the real children BEFORE publishing the atomic duration marker.
     # A successfully terminated helper cannot hide an earlier application exit.
     for name, child in children.items():
         live = child.poll() is None
+        logout = name == "foot" and os.environ.get("OE_QA_FOOT_EOF") == "1"
+        closed = logout and live and rc == 0 and _request_foot_eof(child)
         stop(child)
         raw = child.returncode
         print(f"[session-client] mode={mode} {name}_rc={raw} requested_stop={int(live)}", flush=True)
-        if not live or raw not in (0, -15, 143):
+        if logout:
+            print(f"[session-client] mode={mode} foot_eof_completed={int(closed)}", flush=True)
+            if not closed or raw != 0:
+                rc = rc or (raw if raw not in (0, -15, 143) else 2)
+        elif not live or raw not in (0, -15, 143):
             rc = rc or raw or 2
     print(f"[session-client] mode={mode} exit_rc={rc}", flush=True)
     _write_duration_done(folder, rc)
@@ -970,6 +1020,8 @@ def main():
     parser.add_argument("--duration", type=int, default=0,
                         help="bounded runtime in seconds after ready (1..600; 0=interactive)")
     parser.add_argument("--run-id", default="", help="optional run correlation ID [A-Za-z0-9._-]{1,48}")
+    parser.add_argument("--qa-foot-eof", action="store_true",
+                        help="timed software QA only: log out the owned focused Bash shell using Ctrl+D")
     parser.add_argument("--zink-descriptors", choices=ZINK_DESC_MODES, default=None,
                         help="explicit A/B override for ZINK_DESCRIPTORS with --driver only")
     args = parser.parse_args()
@@ -981,6 +1033,9 @@ def main():
         parser.error("--mode dms-diag runs software DMS independently (omit --driver and --qt-gl)")
     if args.duration < 0 or args.duration > 600:
         parser.error("--duration must be between 0 and 600 seconds")
+    if args.qa_foot_eof and (not args.run_id or not args.duration or args.driver or args.check
+                             or args.mode not in ("full", "foot-only")):
+        parser.error("--qa-foot-eof requires a timed, named software foot-only or full session")
     if args.run_id and not RUN_ID_RE.fullmatch(args.run_id):
         parser.error("--run-id must match [A-Za-z0-9._-]{1,48}")
     if args.probe and (args.check or not args.driver):
@@ -1054,6 +1109,11 @@ def run_session(parser, args, runtime):
     env = configured(os.environ, args.prefix, args.driver, args.qt_gl, zink_descriptors=zink_desc)
     env["OE_NIRI_MODE"] = mode
     env["OE_NIRI_DURATION"] = str(duration_s)
+    env.pop("OE_QA_FOOT_EOF", None)
+    if getattr(args, "qa_foot_eof", False):
+        if not shutil.which("wtype", path=env["PATH"]):
+            parser.error("Missing wtype for the optional terminal logout")
+        env["OE_QA_FOOT_EOF"] = "1"
     if run_id:
         env["OE_RUN_ID"] = run_id
     else:
