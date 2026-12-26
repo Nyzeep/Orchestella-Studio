@@ -2306,6 +2306,23 @@ static void test_host_b2_diagnostics_aggregate_barriers_and_switches(void) {
     snprintf(valid_skip_fs_hex, sizeof(valid_skip_fs_hex), "%016llx", (unsigned long long)fs_hash_target);
     setenv("ORCHESTELLA_VK_DIAG_SKIP_FS", valid_skip_fs_hex, 1);
     CHECK(host_diag_skip_fs_hash_env() == fs_hash_target);
+    /* A compiler A/B changes only the requested pipeline creation bit.
+     * The FS and the draw stream must remain intact. */
+    VkPipelineCreateFlags flags = VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT;
+    setenv("ORCHESTELLA_VK_DIAG_TOGGLE_OPT_FS", valid_skip_fs_hex, 1);
+    CHECK(!host_toggle_optimization(fs_hash_target, true, &flags));
+    g_isolated_diagnostics = true;
+    CHECK(!host_toggle_optimization(fs_hash_other, true, &flags));
+    CHECK(!host_toggle_optimization(fs_hash_target, false, &flags));
+    CHECK(host_toggle_optimization(fs_hash_target, true, &flags));
+    CHECK(flags == (VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT | VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT));
+    CHECK(host_toggle_optimization(fs_hash_target, true, &flags));
+    CHECK(flags == VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT);
+    setenv("ORCHESTELLA_VK_DIAG_TOGGLE_OPT_FS", "short", 1);
+    CHECK(!host_toggle_optimization(fs_hash_target, true, &flags));
+    CHECK(!host_toggle_optimization(0, true, &flags));
+    g_isolated_diagnostics = false;
+    unsetenv("ORCHESTELLA_VK_DIAG_TOGGLE_OPT_FS");
     setenv("ORCHESTELLA_VK_DIAG_SKIP_FS", "short", 1);
     CHECK(host_diag_skip_fs_hash_env() == 0u);
     unsetenv("ORCHESTELLA_VK_DIAG_SKIP_FS");

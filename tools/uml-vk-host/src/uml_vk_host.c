@@ -703,8 +703,7 @@ static bool host_fmt_is_depth_stencil(VkFormat fmt) {
     }
 }
 
-static uint64_t host_diag_skip_fs_hash_env(void) {
-    const char *env = getenv("ORCHESTELLA_VK_DIAG_SKIP_FS");
+static uint64_t host_parse_shader_hash(const char *env) {
     if (!env || strlen(env) != 16u) return 0u;
     uint64_t val = 0u;
     for (size_t i = 0u; i < 16u; ++i) {
@@ -717,6 +716,20 @@ static uint64_t host_diag_skip_fs_hash_env(void) {
         val = (val << 4) | nib;
     }
     return val;
+}
+
+static uint64_t host_diag_skip_fs_hash_env(void) {
+    return host_parse_shader_hash(getenv("ORCHESTELLA_VK_DIAG_SKIP_FS"));
+}
+
+/* Zink can create either optimized or fast-compile pipelines. Compare
+ * the opposite setting on one measured source-over shader, without
+ * changing its SPIR-V, descriptor state, draw count or blend equation. */
+static bool host_toggle_optimization(uint64_t fs, bool over, VkPipelineCreateFlags *flags) {
+    if (!fs || !over || fs != host_parse_shader_hash(host_isolated_env("ORCHESTELLA_VK_DIAG_TOGGLE_OPT_FS")))
+        return false;
+    *flags ^= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    return true;
 }
 
 static bool host_diag_dump_spv_dir_env(char out_dir[256]) {
@@ -5304,6 +5317,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         uint64_t pipe_fs_hash[VKREM_MAX_PIPELINE_BATCH] = {0};
         bool pipe_blend[VKREM_MAX_PIPELINE_BATCH] = {false};
         bool pipe_over[VKREM_MAX_PIPELINE_BATCH] = {false};
+        bool toggled[VKREM_MAX_PIPELINE_BATCH] = {false};
+        VkPipelineCreateFlags old_flags[VKREM_MAX_PIPELINE_BATCH] = {0};
         bool pipe_depth[VKREM_MAX_PIPELINE_BATCH] = {false};
         memset(gpcis, 0, sizeof(gpcis));
         TempArena ta = {0};
@@ -5563,6 +5578,9 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             if (!lookup_typed_raw(s, hd->id, rr_u64(&r), UML_VK_HT_PIPELINE, &bp_raw)) { ok = false; break; }
             g->basePipelineHandle = (VkPipeline)bp_raw;
             g->basePipelineIndex = rr_i32(&r);
+            old_flags[i] = g->flags;
+            if (hd->trace_sync && !hd->diag_max_draws && !hd->diag_skip_fs_hash)
+                toggled[i] = host_toggle_optimization(pipe_fs_hash[i], pipe_over[i], &g->flags);
         }
         VkPipeline pipes[VKREM_MAX_PIPELINE_BATCH];
         memset(pipes, 0, sizeof(pipes));
@@ -5590,6 +5608,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 }
                 ids[inserted++] = id;
                 host_meta_record_pipe(hd, id, pipe_vs_hash[i], pipe_fs_hash[i], pipe_blend[i], pipe_depth[i], pipe_over[i]);
+                if (toggled[i] && hd->pipe_meta_cursor <= HOST_SHADER_RING)
+                    fprintf(stderr, "[uml-vk-host] color_compile dev=%llu@g%u pipeline=%llu "
+                            "fs=%016llx old_flags=%x new_flags=%x\n",
+                            (unsigned long long)hd->id, hd->trace_generation, (unsigned long long)id,
+                            (unsigned long long)pipe_fs_hash[i], old_flags[i],
+                            old_flags[i] ^ VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT);
                 rb_u64(resp, id);
             }
         }
