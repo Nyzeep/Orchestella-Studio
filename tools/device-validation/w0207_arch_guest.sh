@@ -1488,10 +1488,24 @@ package_transferred_in_log() {
     fname=$1
     log_path=$2
     [ -n "$log_path" ] && [ -f "$log_path" ] || return 1
-    # Check whether pacman's download log reported fetching this exact filename.
-    # Never match `debug: checking signature for ...` which fires for cached files too.
+    # libalpm 7 prefixes curl records with "debug: <file>: ". Compare the entire
+    # literal basename (including epoch colons). A signature or failed mirror
+    # cannot supply the HTTP result for a different transfer.
     awk -v name="$fname" '
-        /downloading |retrieving |url:|curl/ {
+        BEGIN { prefix="debug: " name ": " }
+        index($0,prefix)==1 {
+            event=substr($0,length(prefix)+1)
+            if (event ~ /^url is /) pending=0
+            if (event ~ /^curl returned result /) {
+                pending=(event=="curl returned result 0 from transfer")
+            }
+            if (event ~ /^response code /) {
+                if (pending && event ~ /^response code (200|206)$/) found=1
+                pending=0
+            }
+            next
+        }
+        /^[[:space:]]*(downloading|retrieving)[[:space:]]/ {
             start=index($0,name)
             if (!start) next
             suffix=substr($0,start+length(name))
