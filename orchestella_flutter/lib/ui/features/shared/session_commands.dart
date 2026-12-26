@@ -47,11 +47,12 @@ class SessionCommands extends StatelessWidget {
         // Keep equal halves unless the actual primary label needs more room.
         // Two 8 dp insets, 20 dp icon, 8 dp gap and the scaled CJK glyphs.
         final minimum = (44 + 14 * primaryGlyphs * scale).clamp(
-          144.0,
+          primaryGlyphs <= 2 ? 48.0 : 144.0,
           double.infinity,
         );
         final count = tools.length;
-        final toolMin = (28 * scale + 8).clamp(48.0, double.infinity);
+        // Allow breathing room between adjacent two-character actions.
+        final toolMin = (28 * scale + 14).clamp(48.0, double.infinity);
         final stack = box.maxWidth < minimum + 8 + toolMin * count;
         final group = OpticalGrip(
           key: groupKey,

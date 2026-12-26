@@ -141,6 +141,7 @@ void main() {
         for (final key in [
           'primary_cta_btn',
           'secondary_detail_btn',
+          'secondary_services_btn',
           'secondary_stop_btn',
         ]) {
           final action = check(key);
@@ -227,6 +228,53 @@ void main() {
       }
     });
   }
+
+  testWidgets('split window keeps desktop and services beside the terminal', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(440, 380);
+    tester.view.padding = const FakeViewPadding(top: 24, bottom: 24);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final snapshot = buildSampleSnapshot(reduceMotion: true);
+    snapshot.capabilities.supportsDesktopPublicEntry = true;
+    snapshot.instances.first.canOpenDesktop = true;
+    final bridge = FakeWorkspaceBridgeService(initialSnapshot: snapshot);
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    final dock = tester.getRect(workspaceTarget('floating_glass_dock_pane'));
+    final buttons = <Rect>[];
+    for (final key in [
+      'primary_cta_btn',
+      'secondary_desktop_btn',
+      'secondary_detail_btn',
+      'secondary_services_btn',
+      'secondary_stop_btn',
+    ]) {
+      final target = workspaceTarget(key);
+      expect(target.hitTestable(), findsOneWidget, reason: key);
+      final rect = tester.getRect(target);
+      expect(rect.shortestSide, greaterThanOrEqualTo(48), reason: key);
+      expect(rect.bottom, lessThanOrEqualTo(dock.top), reason: key);
+      expect(buttons.any(rect.overlaps), isFalse, reason: key);
+      buttons.add(rect);
+    }
+    expect(find.bySemanticsLabel('续接原生终端'), findsOneWidget);
+    await tester.tap(workspaceTarget('secondary_desktop_btn'));
+    await tester.pumpAndSettle();
+    expect(bridge.openDesktopCalls, ['inst-ubuntu']);
+    await tester.tap(workspaceTarget('secondary_services_btn'));
+    await tester.pumpAndSettle();
+    expect(workspaceTarget('instance_detail_inst-ubuntu'), findsOneWidget);
+    expect(workspaceTarget('lan_ssh_card'), findsOneWidget);
+    expect(workspaceTarget('detail_ssh_command_text'), findsOneWidget);
+    // The Ubuntu fixture must not acquire Debian's service permissions.
+    expect(workspaceTarget('docker_services_list'), findsNothing);
+  });
 
   test('memory history cells stay square and inside every plot', () {
     for (final width in [240.0, 288.0, 328.0, 380.0, 608.0, 960.0]) {

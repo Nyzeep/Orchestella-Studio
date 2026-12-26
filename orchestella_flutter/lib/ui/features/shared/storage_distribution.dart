@@ -28,10 +28,13 @@ class StorageDistribution extends StatelessWidget {
     required this.parts,
     this.gibDecimals = 1,
     this.onCard = false,
+    this.showSegmentPercent = true,
   });
   final List<StoragePart> parts;
   final int gibDecimals;
   final bool onCard;
+  // A parent meter may already announce the allocation percentage.
+  final bool showSegmentPercent;
 
   static const _tints = [
     Color(0xff4989ee),
@@ -77,14 +80,15 @@ class StorageDistribution extends StatelessWidget {
     return Semantics(
       label: [
         for (final (i, p) in parts.indexed)
-          '${p.label} ${capacityText(p.bytes, gibDecimals: gibDecimals)}，${percent(i)}',
+          '${p.label} ${capacityText(p.bytes, gibDecimals: gibDecimals)}'
+              '${showSegmentPercent ? '，${percent(i)}' : ''}',
       ].join('，'),
       excludeSemantics: true,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            height: math.max(38, scale * 26),
+            height: showSegmentPercent ? math.max(38, scale * 26) : 12,
             child: prism.LiquidGlassGroup(
               shared: OrchestellaGlassHost.contentPlaneGlassGroup,
               child: Row(
@@ -109,7 +113,8 @@ class StorageDistribution extends StatelessWidget {
                             .47,
                           )!;
                           final label = Center(
-                            child: box.maxWidth < 35 * scale
+                            child:
+                                !showSegmentPercent || box.maxWidth < 35 * scale
                                 ? null
                                 : Text(
                                     box.maxWidth > 96 * scale &&

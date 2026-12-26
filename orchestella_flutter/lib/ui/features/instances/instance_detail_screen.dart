@@ -787,7 +787,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     : overQuota
                     ? '>100%'
                     : '${(usedRatio * 100).round()}%',
-                fraction: known ? usedRatio : null,
+                // The segmented bar below already represents normal usage.
+                fraction: overQuota ? usedRatio : null,
                 detail: known
                     ? overQuota
                           ? '$allocatedLabel / $capacityLabel（超过虚拟逻辑容量）'
@@ -801,6 +802,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                 StorageDistribution(
                   gibDecimals: 2,
                   onCard: true,
+                  showSegmentPercent: false,
                   parts: [
                     (label: '宿主已分配', bytes: detail.diskPhysicalBytes),
                     (

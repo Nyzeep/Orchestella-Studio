@@ -128,9 +128,23 @@ Future<void> _openDetail(WidgetTester tester, _DetailFixtureBridge bridge) async
   await tester.tap(tab);
   await tester.pumpAndSettle();
   final btn = workspaceTarget('instance_detail_btn_inst-debian');
-  await tester.ensureVisible(btn);
+  // Large text can put the second card beyond the sliver cache. Scroll the
+  // catalog itself until it builds the row, then clear the pinned search bar.
+  if (btn.evaluate().isEmpty) {
+    final list = find.descendant(
+      of: workspaceTarget('instances_scroll_view'),
+      matching: find.byWidgetPredicate(
+        (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+      ),
+    );
+    await tester.scrollUntilVisible(btn, 160, scrollable: list, maxScrolls: 12);
+  }
+  await Scrollable.ensureVisible(tester.element(btn), alignment: .5);
+  await tester.pumpAndSettle();
+  expect(btn.hitTestable(), findsOneWidget);
   await tester.tap(btn);
   await tester.pumpAndSettle();
+  expect(workspaceTarget('instance_detail_inst-debian'), findsOneWidget);
 }
 
 void main() {
@@ -305,6 +319,9 @@ void main() {
 
       expect(find.text('根卷宿主占用'), findsOneWidget);
       expect(find.text('46%'), findsOneWidget);
+      expect(find.textContaining('46%'), findsOneWidget);
+      expect(find.text('宿主已分配  2.76 GiB'), findsOneWidget);
+      expect(find.text('未分配配额  3.24 GiB'), findsOneWidget);
       expect(find.text('2.76 GiB / 6.00 GiB'), findsOneWidget);
       expect(find.textContaining('宿主已分配'), findsWidgets);
       expect(find.textContaining('未分配配额'), findsWidgets);

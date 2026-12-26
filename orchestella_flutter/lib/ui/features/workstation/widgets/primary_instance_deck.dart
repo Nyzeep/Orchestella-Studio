@@ -147,6 +147,14 @@ class PrimaryInstanceDeck extends StatelessWidget {
 
         final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
         final compactHeader = compact && scale > 1.45;
+        // Keep the tool row alongside the terminal action in a short split
+        // window. The full action name remains available to screen readers.
+        final actionText =
+            compactHeader && room < 220 * scale && resume && !pending
+            ? showDesktop
+                  ? '终端'
+                  : '续接终端'
+            : primaryLabel;
         final narrow = room < 274 * scale && !compactHeader;
         final showMark = room >= 228 * scale;
         final type = Theme.of(context).textTheme;
@@ -304,7 +312,8 @@ class PrimaryInstanceDeck extends StatelessWidget {
                           const SizedBox(width: 8),
                           Flexible(
                             child: Text(
-                              primaryLabel,
+                              actionText,
+                              semanticsLabel: primaryLabel,
                               textAlign: TextAlign.center,
                             ),
                           ),
@@ -314,7 +323,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
                   );
                   return SessionCommands(
                     primary: primary,
-                    primaryGlyphs: primaryLabel.runes.length,
+                    primaryGlyphs: actionText.runes.length,
                     groupKey: const ValueKey('primary_utility_grip'),
                     tools: [
                       if (showDesktop)
