@@ -1267,6 +1267,220 @@ verify_restored_boot iso-arch-copy-1
         self.assertEqual(list(self.home.glob("r15-restore-rw-*")), [], "dedicated rw dir must be cleaned")
         self.assert_user_file_intact()
 
+    def test_24_transfer_parser_epochs_prefixes_sig_only_mirror_fallback_and_truncation(self):
+        # 1. Epoch colons + similar filename prefixes (foo-1.0 vs foo-bar-1.0, libfoo vs libfoo-compat)
+        epoch_pkg = "nftables-1:1.1.7-3-aarch64.pkg.tar.xz"
+        foo = "foo-1.0-1-aarch64.pkg.tar.xz"
+        foo_bar = "foo-bar-1.0-1-aarch64.pkg.tar.xz"
+        libfoo = "libfoo-1.0-1-aarch64.pkg.tar.xz"
+        libfoo_compat = "libfoo-compat-1.0-1-aarch64.pkg.tar.xz"
+        log = self.probe_dir / "r16-transfers.log"
+        log.write_text(
+            f"debug: {epoch_pkg}: url is https://m1.invalid/{epoch_pkg}\n"
+            f"debug: {epoch_pkg}: curl returned result 0 from transfer\n"
+            f"debug: {epoch_pkg}: response code 200\n"
+            f"debug: {foo_bar}: url is https://m1.invalid/{foo_bar}\n"
+            f"debug: {foo_bar}: curl returned result 0 from transfer\n"
+            f"debug: {foo_bar}: response code 200\n"
+            f"debug: {libfoo_compat}: url is https://m1.invalid/{libfoo_compat}\n"
+            f"debug: {libfoo_compat}: curl returned result 0 from transfer\n"
+            f"debug: {libfoo_compat}: response code 200\n"
+            # Mirror fallback: first mirror fails (28 / 503), second mirror succeeds (0 / 200)
+            f"debug: {libfoo}: url is https://m1.invalid/{libfoo}\n"
+            f"debug: {libfoo}: curl returned result 28 from transfer\n"
+            f"debug: {libfoo}: url is https://m2.invalid/{libfoo}\n"
+            f"debug: {libfoo}: curl returned result 0 from transfer\n"
+            f"debug: {libfoo}: response code 503\n"
+            f"debug: {libfoo}: url is https://m3.invalid/{libfoo}\n"
+            f"debug: {libfoo}: curl returned result 0 from transfer\n"
+            f"debug: {libfoo}: response code 200\n"
+            # Signature-only fetch for foo (no payload transfer)
+            f"debug: {foo}.sig: url is https://m1.invalid/{foo}.sig\n"
+            f"debug: {foo}.sig: curl returned result 0 from transfer\n"
+            f"debug: {foo}.sig: response code 200\n",
+            encoding="utf-8",
+        )
+        for pkg, expected in (
+            (epoch_pkg, True),
+            (foo_bar, True),
+            (libfoo_compat, True),
+            (libfoo, True),
+            (foo, False),
+            (foo + ".sig", False),  # foo.sig IS transferred; check below
+        ):
+            if pkg == foo + ".sig":
+                continue
+            with self.subTest(pkg=pkg):
+                res = self.sh(f"package_transferred_in_log '{pkg}' '{log}'")
+                self.assertEqual(res.returncode == 0, expected, f"{pkg}: {res.stdout} {res.stderr}")
+        self.assertEqual(self.sh(f"package_transferred_in_log '{foo}.sig' '{log}'").returncode, 0)
+
+        # 2. Truncated curl logs MUST NOT fall back to bare "downloading" lines.
+        for label, body in (
+            (
+                "missing_http_status",
+                f"downloading {foo}...\n"
+                f"debug: {foo}: url is https://m1.invalid/{foo}\n"
+                f"debug: {foo}: curl returned result 0 from transfer\n",
+            ),
+            (
+                "missing_curl_end",
+                f"downloading {foo}...\n"
+                f"debug: {foo}: maxsize 4096\n",
+            ),
+            (
+                "curl_timeout_after_downloading",
+                f"downloading {foo}...\n"
+                f"debug: {foo}: url is https://m1.invalid/{foo}\n"
+                f"debug: {foo}: curl returned result 28 from transfer\n",
+            ),
+            (
+                "orphan_200_after_maxsize_reset",
+                f"debug: {foo}: curl returned result 0 from transfer\n"
+                f"debug: {foo}: maxsize 4096\n"
+                f"debug: {foo}: response code 200\n",
+            ),
+        ):
+            with self.subTest(trunc=label):
+                tlog = self.probe_dir / f"trunc-{label}.log"
+                tlog.write_text(body, encoding="utf-8")
+                res = self.sh(f"package_transferred_in_log '{foo}' '{tlog}'")
+                self.assertNotEqual(res.returncode, 0, f"{label} falsely counted as transferred")
+
+    def test_25_reconcile_prefix_collision_redownload_unknown_and_byte_range_flag(self):
+        # Plan has 5 packages:
+        # 1) libfoo-1.0: pre-existed (valid), NOT transferred -> REUSED
+        # 2) foo-1.0: NOT pre-existed, newly transferred (HTTP 206) -> ADDED_NEW (NOT replaced despite libfoo prefix!)
+        # 3) zlib-1:1.4-1: pre-existed (valid), re-downloaded across attempts -> ADDED + REPLACED
+        # 4) sigonly-1.0: pre-existed (no sig), only .sig transferred -> SIGNATURE_ONLY
+        # 5) trunc-1.0: NOT pre-existed, truncated curl log -> UNCONFIRMED (NEVER added!)
+        pkgs = [
+            "libfoo-1.0-1-aarch64.pkg.tar.xz",
+            "foo-1.0-1-aarch64.pkg.tar.xz",
+            "zlib-1:1.4-1-aarch64.pkg.tar.xz",
+            "sigonly-1.0-1-aarch64.pkg.tar.xz",
+            "trunc-1.0-1-aarch64.pkg.tar.xz",
+        ]
+        self.verified_pkg.unlink()
+        self.verified_sig.unlink()
+        (self.probe_dir / "payloads").write_text("\n".join(pkgs) + "\n", encoding="utf-8")
+        for idx, name in enumerate(pkgs, 1):
+            (self.cache / name).write_bytes(bytes([65 + idx]) * (1000 * idx))
+            if name != "sigonly-1.0-1-aarch64.pkg.tar.xz":
+                (self.cache / (name + ".sig")).write_bytes(b"GOOD_SIG")
+
+        # Snapshot before download: libfoo, zlib, sigonly exist; foo and trunc do NOT.
+        res = self.sh(f"""
+pacman-key() {{
+    case "$2" in
+        *sigonly*) return 1 ;;
+        *) return 0 ;;
+    esac
+}}
+snapshot_pre_download_verified_cache "$probe_dir/pre" "$probe_dir/existed"
+# Remove foo and trunc from BOTH pre_verified and pre_existed to simulate fresh transfers.
+awk -F'|' '$1 != "foo-1.0-1-aarch64.pkg.tar.xz" && $1 != "trunc-1.0-1-aarch64.pkg.tar.xz"' "$probe_dir/pre" > "$probe_dir/pre.tmp"
+mv "$probe_dir/pre.tmp" "$probe_dir/pre"
+awk -F'|' '$1 != "foo-1.0-1-aarch64.pkg.tar.xz" && $1 != "trunc-1.0-1-aarch64.pkg.tar.xz"' "$probe_dir/existed" > "$probe_dir/existed.tmp"
+mv "$probe_dir/existed.tmp" "$probe_dir/existed"
+printf 'GOOD_SIG' > "$cache/sigonly-1.0-1-aarch64.pkg.tar.xz.sig"
+cat > "$probe_dir/r16-attempt.log" <<'LOG'
+downloading foo-1.0-1-aarch64.pkg.tar.xz...
+debug: foo-1.0-1-aarch64.pkg.tar.xz: url is https://m1.invalid/foo-1.0-1-aarch64.pkg.tar.xz
+debug: foo-1.0-1-aarch64.pkg.tar.xz: curl returned result 0 from transfer
+debug: foo-1.0-1-aarch64.pkg.tar.xz: response code 206
+debug: zlib-1:1.4-1-aarch64.pkg.tar.xz: url is https://m1.invalid/zlib-1:1.4-1-aarch64.pkg.tar.xz
+debug: zlib-1:1.4-1-aarch64.pkg.tar.xz: curl returned result 28 from transfer
+debug: zlib-1:1.4-1-aarch64.pkg.tar.xz: url is https://m2.invalid/zlib-1:1.4-1-aarch64.pkg.tar.xz
+debug: zlib-1:1.4-1-aarch64.pkg.tar.xz: curl returned result 0 from transfer
+debug: zlib-1:1.4-1-aarch64.pkg.tar.xz: response code 200
+debug: sigonly-1.0-1-aarch64.pkg.tar.xz.sig: url is https://m1.invalid/sigonly-1.0-1-aarch64.pkg.tar.xz.sig
+debug: sigonly-1.0-1-aarch64.pkg.tar.xz.sig: curl returned result 0 from transfer
+debug: sigonly-1.0-1-aarch64.pkg.tar.xz.sig: response code 200
+downloading trunc-1.0-1-aarch64.pkg.tar.xz...
+debug: trunc-1.0-1-aarch64.pkg.tar.xz: url is https://m1.invalid/trunc-1.0-1-aarch64.pkg.tar.xz
+debug: trunc-1.0-1-aarch64.pkg.tar.xz: curl returned result 0 from transfer
+LOG
+reconcile_download_cache_reuse "$probe_dir/pre" "$probe_dir/existed" "$probe_dir/r16-attempt.log"
+""", interpreter="bash")
+        self.assertEqual(res.returncode, 0, res.stdout + "\n" + res.stderr)
+        fields = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+        self.assertEqual(fields["PLANNED_PACKAGE_COUNT"], "5")
+        self.assertEqual(fields["DOWNLOAD_REUSED_CACHED_PACKAGES"], "1")
+        self.assertEqual(fields["DOWNLOAD_REUSED_BYTES"], "1000")
+        self.assertEqual(fields["DOWNLOAD_ADDED_PACKAGES"], "2")
+        self.assertEqual(fields["DOWNLOAD_ADDED_NEW_PACKAGES"], "1")  # foo only, NOT libfoo prefix collision!
+        self.assertEqual(fields["DOWNLOAD_REPLACED_PACKAGES"], "1")  # zlib only
+        self.assertEqual(fields["DOWNLOAD_REPLACED_SUBSET_OF_ADDED"], "1")
+        self.assertEqual(fields["DOWNLOAD_ADDED_BYTES"], "5000")  # foo(2000) + zlib(3000)
+        self.assertEqual(fields["DOWNLOAD_SIGNATURE_ONLY"], "1")  # sigonly
+        self.assertEqual(fields["DOWNLOAD_UNCONFIRMED_PACKAGES"], "1")  # trunc MUST be unknown, never added
+        self.assertEqual(fields["BYTE_RANGE_RESUME_VERIFIED"], "0")
+        breakdown = validation.classify_transfer_breakdown(fields)
+        self.assertTrue(breakdown["accounting_balanced"])
+        self.assertFalse(breakdown["byte_range_resume_verified"])
+        self.assertTrue(breakdown["overlaps"]["replaced_subset_of_added"])
+        with self.assertRaisesRegex(ValueError, "Unconfirmed transfers"):
+            validation.verify_positive_cache_reuse(fields | {"VERIFIED_PACKAGES": "5"})
+
+    def test_26_state_updated_at_and_readonly_reject_preserves_lock_pid_and_state(self):
+        before = hashlib.sha256((self.probe_dir / "before").read_bytes()).hexdigest()
+        self.sh(
+            f"sync_db_sha256='{self.sync_db_sha}'; plan_sha256='{self.plan_sha}'; "
+            "write_state DOWNLOAD download DOWNLOAD_INTERRUPTED",
+            before_manifest=before,
+        )
+        plan = self.sh("recover_upgrade plan", before_manifest=before)
+        self.assertEqual(plan.returncode, 0, plan.stderr)
+        self.assertRegex(plan.stdout, r"STATE_UPDATED_AT_UTC=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+
+        state_path = self.probe_dir / "upgrade-state.env"
+        state_bytes = state_path.read_bytes()
+        lock = self.var_pacman / "db.lck"
+        lock.write_text("lock\n", encoding="utf-8")
+        marker = self.tx_dir / "active.pid"
+        marker.write_text(
+            f"PID=999999\nOPERATION_ID={self.op_id}\nBOOT_ID_SHA256={'c' * 64}\nSTART_TICKS=1\n",
+            encoding="utf-8",
+        )
+        # Lock present: reject read-only, never delete db.lck or mutate state.
+        lock_res = self.sh("recover_upgrade execute", before_manifest=before)
+        self.assertNotEqual(lock_res.returncode, 0)
+        self.assertTrue(lock.exists())
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        lock.unlink()
+
+        # Live pacman PID: reject read-only, never mutate state.
+        pid_res = self.sh("active_pacman_pid() { echo 4321; }; recover_upgrade execute", before_manifest=before)
+        self.assertNotEqual(pid_res.returncode, 0)
+        self.assertIn("DB_LOCK_ACTIVE", pid_res.stdout)
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+
+        # Snapshot drift: reject read-only, never mutate state.
+        orig_state = state_path.read_text(encoding="utf-8")
+        drifted = orig_state.replace(f"INPUT_SNAPSHOT={before}", f"INPUT_SNAPSHOT={'0' * 64}")
+        state_path.write_text(drifted, encoding="utf-8")
+        os.chmod(state_path, 0o600)
+        drift_res = self.sh("recover_upgrade execute", before_manifest=before)
+        self.assertNotEqual(drift_res.returncode, 0)
+        self.assertIn("INPUT_SNAPSHOT_MISMATCH", drift_res.stdout)
+        self.assertIn("READ_ONLY=1", drift_res.stdout)
+        self.assertEqual(state_path.read_text(encoding="utf-8"), drifted)
+
+        # Install-started: reject execute, never mutate state.
+        state_path.write_text(orig_state, encoding="utf-8")
+        os.chmod(state_path, 0o600)
+        self.sh(
+            "install_started=1; install_ever_started=1; write_state INSTALL_UPGRADE transaction NONE",
+            before_manifest=before,
+        )
+        inst_bytes = state_path.read_bytes()
+        inst_res = self.sh("recover_upgrade execute", before_manifest=before)
+        self.assertNotEqual(inst_res.returncode, 0)
+        self.assertIn("INTERRUPTED_TRANSACTION", inst_res.stdout)
+        self.assertIn("RETRY_SAFE=0", inst_res.stdout)
+        self.assertEqual(state_path.read_bytes(), inst_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

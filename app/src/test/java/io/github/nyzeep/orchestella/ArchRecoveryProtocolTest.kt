@@ -321,4 +321,83 @@ class ArchRecoveryProtocolTest {
         }
         assertEquals(0, wire.size())
     }
+
+    @Test fun exposesFreshnessMetadataCancellabilityProgressStreamAndLocalizedFallback() {
+        val pre = listOf(
+            "SCRIPT_PRESENT=1", "STATE_FILE_PRESENT=1", "PLAN_LINE_COUNT=100",
+            "CACHE_DIR_KIB=524288", "INSPECTED_AT_UTC=2026-12-26T06:00:00Z",
+            "STATE_UPDATED_AT_UTC=2026-12-26T05:55:00Z",
+            "META_RUN_TOKEN=$token", "META_MODE=https", "META_CACHE_DIGEST=none",
+            "STATE_VALID=1", "OPERATION_ID=$opId", "UPGRADE_STATE_STAGE=FAILED",
+            "UPGRADE_PHASE_CLASS=download", "INSTALL_STARTED=0", "INSTALL_EVER_STARTED=0",
+            "INSTALL_COMPLETED=0", "DB_LOCK_PRESENT=0", "FAILURE_REASON=DOWNLOAD_INTERRUPTED",
+            "RETRY_SAFE=1", "PARTIAL_FILE_COUNT=2", "PLANNED_CACHED_PACKAGES=5", "BACKUP_READY=0",
+        )
+        val post = listOf(
+            "SCRIPT_PRESENT=1", "STATE_FILE_PRESENT=1", "PLAN_LINE_COUNT=100",
+            "CACHE_DIR_KIB=1048576", "INSPECTED_AT_UTC=2026-12-26T06:02:00Z",
+            "META_RUN_TOKEN=$token", "META_MODE=https", "META_CACHE_DIGEST=none",
+            "STATE_VALID=1", "OPERATION_ID=$opId", "UPGRADE_STATE_STAGE=FINALIZED",
+            "UPGRADE_PHASE_CLASS=done", "INSTALL_STARTED=0", "INSTALL_EVER_STARTED=1",
+            "INSTALL_COMPLETED=1", "DB_LOCK_PRESENT=0", "FAILURE_REASON=NONE",
+            "RETRY_SAFE=0", "VERIFIED_PACKAGES=100", "BACKUP_READY=1", "BACKUP_KIND=config_and_metadata",
+        )
+        val stream = ready + inspectBlock(pre) + actionBlock(
+            listOf(
+                "PACMAN_DOWNLOAD_CACHE_KB=600000",
+                "VERIFIED_PACKAGES=100",
+                "BACKUP_READY=1",
+                "OPERATION_ID=$opId",
+                "UPGRADE_FINAL_STAGE=FINALIZED",
+                "DOWNLOAD_REUSED_CACHED_PACKAGES=5",
+                "DOWNLOAD_ADDED_PACKAGES=95",
+            ),
+            rc = 0,
+        ) + inspectBlock(post)
+        val seen = mutableListOf<Map<String, String>>()
+        val wire = ByteArrayOutputStream()
+        val snap = ArchRecoveryProtocol.exchange(
+            stream.byteInputStream(), wire, instId, gen, "resume", opId,
+            onProgress = { seen += it },
+        ) { true }
+        assertEquals(true, snap.lastActionSucceeded)
+        assertEquals("2026-12-26T06:02:00Z", snap.refreshedAtUtc)
+        assertEquals(1048576L, snap.cacheDirKib)
+        assertFalse(snap.cancellable)
+        assertTrue(seen.any { it["PACMAN_DOWNLOAD_CACHE_KB"] == "600000" })
+        assertTrue(seen.any { it["BACKUP_READY"] == "1" })
+
+        val downloadSnap = ArchRecoveryProtocol.classifySnapshot(
+            instId, gen, 0,
+            mapOf(
+                "SCRIPT_PRESENT" to "1", "STATE_FILE_PRESENT" to "1", "STATE_VALID" to "1",
+                "OPERATION_ID" to opId, "UPGRADE_STATE_STAGE" to "DOWNLOAD",
+                "UPGRADE_PHASE_CLASS" to "download", "INSTALL_STARTED" to "0",
+                "INSTALL_EVER_STARTED" to "0", "INSTALL_COMPLETED" to "0",
+                "DB_LOCK_PRESENT" to "0", "FAILURE_REASON" to "DOWNLOAD_INTERRUPTED",
+                "RETRY_SAFE" to "1", "STATE_UPDATED_AT_UTC" to "2026-12-26T05:55:00Z",
+                "INSPECTED_AT_UTC" to "2026-12-26T06:00:00Z", "CACHE_DIR_KIB" to "1234",
+            ),
+            null, null, null,
+        )
+        assertTrue(downloadSnap.cancellable)
+        assertEquals("2026-12-26T05:55:00Z", downloadSnap.stateUpdatedAtUtc)
+        assertEquals(1234L, downloadSnap.cacheDirKib)
+
+        // Unrecognized raw English remainingWork must never leak into nextStep.
+        val unknownSnap = ArchRecoveryProtocol.classifySnapshot(
+            instId, gen, 0,
+            mapOf(
+                "SCRIPT_PRESENT" to "1", "STATE_FILE_PRESENT" to "1", "STATE_VALID" to "1",
+                "OPERATION_ID" to opId, "UPGRADE_STATE_STAGE" to "FAILED",
+                "UPGRADE_PHASE_CLASS" to "download", "INSTALL_STARTED" to "0",
+                "DB_LOCK_PRESENT" to "0", "FAILURE_REASON" to "WEIRD_CASE",
+                "RETRY_SAFE" to "0", "RECOVERY_ACTION" to "INSPECT_STATE",
+                "REMAINING_WORK" to "some raw english diagnostic sentence",
+            ),
+            null, null, null,
+        )
+        assertFalse(unknownSnap.nextStep.contains("raw english"))
+        assertTrue(unknownSnap.nextStep.contains("只读"))
+    }
 }

@@ -40,6 +40,7 @@ state_snapshot_id=
 state_input_snapshot=
 state_db_lock_present=0
 state_backup_dir=
+state_updated_at_utc=
 state_error=NONE
 state_detail=
 current_stage=INIT
@@ -336,6 +337,7 @@ reset_state_vars() {
     state_input_snapshot=
     state_db_lock_present=0
     state_backup_dir=
+    state_updated_at_utc=
     state_error=NONE
     state_detail=
     current_stage=INIT
@@ -537,7 +539,7 @@ load_state() {
             BACKUP_READY) backup_ready=$v ;;
             BACKUP_KIND) backup_kind=$v ;;
             BACKUP_DIR) state_backup_dir=$v ;;
-            UPDATED_AT_UTC) ;;
+            UPDATED_AT_UTC) state_updated_at_utc=$v ;;
             *) state_fail CORRUPT_STATE "unknown key $k in state file"; return 1 ;;
         esac
     done < "$target_state"
@@ -698,6 +700,7 @@ emit_recovery_summary() {
     printf 'PARTIAL_FILE_COUNT=%s\n' "$part_count"
     printf 'BACKUP_READY=%s\n' "$backup_ready"
     printf 'BACKUP_KIND=%s\n' "$backup_kind"
+    printf 'STATE_UPDATED_AT_UTC=%s\n' "${state_updated_at_utc:-unknown}"
     printf 'RECOVERY_LAYER=qa_guest_shell\n'
 }
 
@@ -1490,30 +1493,45 @@ package_transferred_in_log() {
     [ -n "$log_path" ] && [ -f "$log_path" ] || return 1
     # libalpm 7 prefixes curl records with "debug: <file>: ". Compare the entire
     # literal basename (including epoch colons). A signature or failed mirror
-    # cannot supply the HTTP result for a different transfer.
+    # cannot supply the HTTP result for a different transfer. Once libalpm 7
+    # debug transfer lines exist for this exact filename, a bare "downloading"
+    # progress line must never override a failed or truncated curl transfer.
     awk -v name="$fname" '
         BEGIN { prefix="debug: " name ": " }
         index($0,prefix)==1 {
             event=substr($0,length(prefix)+1)
-            if (event ~ /^url is /) pending=0
+            if (event ~ /^(url is |maxsize |opened tempfile |curl returned result |response code )/) {
+                saw_curl_debug=1
+            }
+            if (event ~ /^(url is |maxsize |opened tempfile )/) pending=0
             if (event ~ /^curl returned result /) {
                 pending=(event=="curl returned result 0 from transfer")
             }
             if (event ~ /^response code /) {
-                if (pending && event ~ /^response code (200|206)$/) found=1
+                if (pending && event ~ /^response code (200|206)$/) curl_found=1
                 pending=0
             }
             next
         }
         /^[[:space:]]*(downloading|retrieving)[[:space:]]/ {
-            start=index($0,name)
-            if (!start) next
-            suffix=substr($0,start+length(name))
-            if (suffix ~ /^\.sig/) next
-            if (start > 1 && substr($0,start-1,1) ~ /[A-Za-z0-9@._+:-]/) next
-            if (suffix == "" || suffix ~ /^\.\.\./ || suffix ~ /^[^A-Za-z0-9@._+:-]/) found=1
+            rest=$0
+            offset=0
+            while ((rel=index(rest,name)) > 0) {
+                start=offset+rel
+                suffix=substr($0,start+length(name))
+                prev_ok=(start == 1 || substr($0,start-1,1) !~ /[A-Za-z0-9@._+:-]/)
+                sig_hit=(suffix ~ /^\.sig/)
+                next_ok=(suffix == "" || suffix ~ /^\.\.\./ || suffix ~ /^[^A-Za-z0-9@._+:-]/)
+                if (prev_ok && !sig_hit && next_ok) {
+                    fallback_found=1
+                    break
+                }
+                step=rel+length(name)
+                offset+=step
+                rest=substr(rest,step+1)
+            }
         }
-        END { exit !found }
+        END { exit !(saw_curl_debug ? curl_found : fallback_found) }
     ' "$log_path"
 }
 
@@ -1543,7 +1561,7 @@ reconcile_download_cache_reuse() {
         if package_transferred_in_log "$filename" "$dl_log"; then
             added_pkgs=$((added_pkgs + 1))
             added_bytes=$((added_bytes + after_sz))
-            if grep -Fq -- "$filename|" "$pre_existed"; then
+            if awk -F'|' -v f="$filename" '$1 == f { found=1; exit } END { exit !found }' "$pre_existed"; then
                 replaced_pkgs=$((replaced_pkgs + 1))
             fi
         elif [ -f "$dl_log" ] && grep -Fxq -- "$expected_row" "$pre_verified"; then
@@ -1574,6 +1592,7 @@ reconcile_download_cache_reuse() {
     if [ $((reused_pkgs + added_pkgs + signature_only + uncertain_pkgs)) -ne "$planned_pkgs" ]; then
         fail_with POLICY_VIOLATION 'download reuse accounting does not sum to planned package count'
     fi
+    added_new_pkgs=$((added_pkgs - replaced_pkgs))
 
     mkdir -p -m 700 "$probe_dir/attempts"
     attempt_receipt=$(mktemp "$probe_dir/attempts/${operation_id}-XXXXXXXX.env")
@@ -1586,10 +1605,13 @@ reconcile_download_cache_reuse() {
         printf 'DOWNLOAD_REUSED_CACHED_PACKAGES=%s\n' "$reused_pkgs"
         printf 'DOWNLOAD_REUSED_BYTES=%s\n' "$reused_bytes"
         printf 'DOWNLOAD_ADDED_PACKAGES=%s\n' "$added_pkgs"
+        printf 'DOWNLOAD_ADDED_NEW_PACKAGES=%s\n' "$added_new_pkgs"
         printf 'DOWNLOAD_ADDED_BYTES=%s\n' "$added_bytes"
         printf 'DOWNLOAD_REPLACED_PACKAGES=%s\n' "$replaced_pkgs"
+        printf 'DOWNLOAD_REPLACED_SUBSET_OF_ADDED=1\n'
         printf 'DOWNLOAD_SIGNATURE_ONLY=%s\nDOWNLOAD_UNCONFIRMED_PACKAGES=%s\n' "$signature_only" "$uncertain_pkgs"
         printf 'UNRELATED_CACHE_PACKAGES=%s\n' "$unrelated_pkgs"
+        printf 'BYTE_RANGE_RESUME_VERIFIED=0\n'
     } > "$attempt_receipt"
     chmod 600 "$attempt_receipt"
 
@@ -1597,10 +1619,13 @@ reconcile_download_cache_reuse() {
     printf 'DOWNLOAD_REUSED_CACHED_PACKAGES=%s\n' "$reused_pkgs"
     printf 'DOWNLOAD_REUSED_BYTES=%s\n' "$reused_bytes"
     printf 'DOWNLOAD_ADDED_PACKAGES=%s\n' "$added_pkgs"
+    printf 'DOWNLOAD_ADDED_NEW_PACKAGES=%s\n' "$added_new_pkgs"
     printf 'DOWNLOAD_ADDED_BYTES=%s\n' "$added_bytes"
     printf 'DOWNLOAD_REPLACED_PACKAGES=%s\n' "$replaced_pkgs"
+    printf 'DOWNLOAD_REPLACED_SUBSET_OF_ADDED=1\n'
     printf 'DOWNLOAD_SIGNATURE_ONLY=%s\nDOWNLOAD_UNCONFIRMED_PACKAGES=%s\n' "$signature_only" "$uncertain_pkgs"
     printf 'UNRELATED_CACHE_PACKAGES=%s\n' "$unrelated_pkgs"
+    printf 'BYTE_RANGE_RESUME_VERIFIED=0\n'
 }
 
 complete_upgrade_pipeline() {

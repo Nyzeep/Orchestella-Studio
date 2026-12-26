@@ -6,6 +6,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.time.Instant
 
 /**
  * Isolated-QA protocol for inspecting and driving the real Arch Linux ARM upgrade
@@ -71,6 +72,13 @@ internal object ArchRecoveryProtocol {
         val lastAction: String?,
         val lastActionSucceeded: Boolean?,
         val lastActionSummary: String?,
+        val stateUpdatedAtUtc: String? = null,
+        val refreshedAtUtc: String? = null,
+        val cacheDirKib: Long? = null,
+        val inFlight: Boolean = false,
+        val activeAction: String? = null,
+        val staleSnapshot: Boolean = false,
+        val cancellable: Boolean = false,
     ) {
         fun toChannelMap(): Map<String, Any?> = mapOf(
             "instanceId" to instanceId,
@@ -96,6 +104,7 @@ internal object ArchRecoveryProtocol {
             "partialFiles" to partialFiles,
             "freeSpaceKib" to freeSpaceKib,
             "requiredSpaceKib" to requiredSpaceKib,
+            "cacheDirKib" to cacheDirKib,
             "backupReady" to backupReady,
             "backupKind" to backupKind,
             "recoveryAction" to recoveryAction,
@@ -106,6 +115,12 @@ internal object ArchRecoveryProtocol {
             "lastAction" to lastAction,
             "lastActionSucceeded" to lastActionSucceeded,
             "lastActionSummary" to lastActionSummary,
+            "stateUpdatedAtUtc" to stateUpdatedAtUtc,
+            "refreshedAtUtc" to refreshedAtUtc,
+            "inFlight" to inFlight,
+            "activeAction" to activeAction,
+            "staleSnapshot" to staleSnapshot,
+            "cancellable" to cancellable,
         )
     }
 
@@ -160,6 +175,7 @@ internal object ArchRecoveryProtocol {
         lastAction = null,
         lastActionSucceeded = null,
         lastActionSummary = null,
+        refreshedAtUtc = Instant.now().toString(),
     )
 
     internal fun buildReadOnlyInspectCommand(): String = """
@@ -168,6 +184,7 @@ internal object ArchRecoveryProtocol {
         S='$SCRIPT_PATH'
         E='$STATE_FILE'
         echo OE_ARCH_REC:BEGIN
+        echo "OE_ARCH_REC:KV INSPECTED_AT_UTC=${'$'}(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo unknown)"
         if [ "$(id -u)" != 0 ] || [ -L "${'$'}P" ] || [ "$(stat -c %u:%a "${'$'}P")" != 0:700 ] ||
            [ ! -f "${'$'}S" ] || [ -L "${'$'}S" ] || [ "$(stat -c %u:%a "${'$'}S")" != 0:700 ]; then
             echo 'OE_ARCH_REC:KV SCRIPT_PRESENT=0'
@@ -177,6 +194,8 @@ internal object ArchRecoveryProtocol {
         echo 'OE_ARCH_REC:KV SCRIPT_PRESENT=1'
         avail=${'$'}(df -Pk / 2>/dev/null | awk 'NR==2{print ${'$'}4}')
         case "${'$'}avail" in ''|*[!0-9]*) ;; *) echo "OE_ARCH_REC:KV HOST_DF_AVAIL_KIB=${'$'}avail" ;; esac
+        cache_kb=${'$'}(du -sk /var/cache/pacman/pkg 2>/dev/null | awk 'NR==1{print ${'$'}1}')
+        case "${'$'}cache_kb" in ''|*[!0-9]*) ;; *) echo "OE_ARCH_REC:KV CACHE_DIR_KIB=${'$'}cache_kb" ;; esac
         if [ -f "${'$'}P/plan" ] && [ ! -L "${'$'}P/plan" ]; then
             echo "OE_ARCH_REC:KV PLAN_LINE_COUNT=${'$'}(wc -l < "${'$'}P/plan" | tr -d ' ')"
         fi
@@ -220,11 +239,22 @@ internal object ArchRecoveryProtocol {
         return """
             set -u
             S='$SCRIPT_PATH'
+            rcf=${'$'}(mktemp /tmp/oe-arch-rec-rc.XXXXXX 2>/dev/null || printf '')
+            if [ -z "${'$'}rcf" ]; then
+                echo OE_ARCH_REC:ACT_BEGIN
+                echo 'OE_ARCH_REC:ACT_END 1'
+                exit 1
+            fi
             echo OE_ARCH_REC:ACT_BEGIN
-            out=${'$'}(W0207_EXPECTED_OP_ID='$expectedOpId' sh "${'$'}S" '$runToken' '$mode' '$cacheDigest' $subcmd </dev/null 2>&1); rc=${'$'}?
-            printf '%s\n' "${'$'}out" | while IFS= read -r l; do
+            (
+                W0207_EXPECTED_OP_ID='$expectedOpId' sh "${'$'}S" '$runToken' '$mode' '$cacheDigest' $subcmd </dev/null 2>&1
+                printf '%s\n' "${'$'}?" > "${'$'}rcf"
+            ) | while IFS= read -r l || [ -n "${'$'}l" ]; do
                 case "${'$'}l" in [A-Z0-9_]*=*) printf 'OE_ARCH_REC:AKV %s\n' "${'$'}l" ;; esac
             done
+            rc=${'$'}(cat "${'$'}rcf" 2>/dev/null || echo 1)
+            rm -f -- "${'$'}rcf"
+            case "${'$'}rc" in ''|*[!0-9]*) rc=1 ;; esac
             echo "OE_ARCH_REC:ACT_END ${'$'}rc"
         """.trimIndent() + "\n"
     }
@@ -242,6 +272,7 @@ internal object ArchRecoveryProtocol {
         generation: String,
         action: String,
         expectedOpId: String?,
+        onProgress: ((Map<String, String>) -> Unit)? = null,
         current: () -> Boolean,
     ): Snapshot {
         validate(action, expectedOpId)
@@ -330,6 +361,7 @@ internal object ArchRecoveryProtocol {
         }
         val actKv = linkedMapOf<String, String>()
         var actRc = 1
+        onProgress?.invoke(emptyMap())
         while (true) {
             val line = readLine()
             when {
@@ -340,7 +372,10 @@ internal object ArchRecoveryProtocol {
                 line.startsWith("OE_ARCH_REC:AKV ") -> {
                     val body = line.removePrefix("OE_ARCH_REC:AKV ")
                     val eq = body.indexOf('=')
-                    if (eq > 0) actKv[body.substring(0, eq)] = body.substring(eq + 1)
+                    if (eq > 0) {
+                        actKv[body.substring(0, eq)] = body.substring(eq + 1)
+                        onProgress?.invoke(actKv.toMap())
+                    }
                 }
             }
         }
@@ -415,6 +450,10 @@ internal object ArchRecoveryProtocol {
         val freeKib = kv["FREE_SPACE_AVAILABLE_KIB"]?.toLongOrNull()
             ?: kv["HOST_DF_AVAIL_KIB"]?.toLongOrNull()
         val reqKib = kv["FREE_SPACE_REQUIRED_KIB"]?.toLongOrNull()
+        val cacheDirKib = kv["CACHE_DIR_KIB"]?.toLongOrNull()
+        val refreshedAtUtc = kv["INSPECTED_AT_UTC"]?.takeIf { it.isNotBlank() && it != "unknown" }
+            ?: Instant.now().toString()
+        val stateUpdatedAtUtc = kv["STATE_UPDATED_AT_UTC"]?.takeIf { it.isNotBlank() && it != "unknown" }
         val plannedPkgs = kv["PLANNED_PACKAGE_COUNT"]?.toIntOrNull()
             ?: kv["PLAN_LINE_COUNT"]?.toIntOrNull() ?: 0
         val dbLock = kv["DB_LOCK_PRESENT"] == "1"
@@ -444,6 +483,7 @@ internal object ArchRecoveryProtocol {
                 partialFiles = 0,
                 freeSpaceKib = freeKib,
                 requiredSpaceKib = reqKib,
+                cacheDirKib = cacheDirKib,
                 backupReady = false,
                 backupKind = "none",
                 recoveryAction = if (dbLock) "INSPECT_LOCK_AND_PROCESS" else "NONE",
@@ -455,6 +495,9 @@ internal object ArchRecoveryProtocol {
                 lastAction = lastAction,
                 lastActionSucceeded = lastActionSucceeded,
                 lastActionSummary = lastActionSummary,
+                stateUpdatedAtUtc = stateUpdatedAtUtc,
+                refreshedAtUtc = refreshedAtUtc,
+                cancellable = false,
             )
         }
 
@@ -545,10 +588,21 @@ internal object ArchRecoveryProtocol {
             else -> {
                 category = Category.INSTALL_STATE_UNKNOWN
                 refusal = "当前状态（$stage / $failure）不满足安全续跑条件，已拒绝自动继续。"
-                nextStep = remainingWork.takeIf { it.isNotBlank() && it != "none" }
-                    ?: "请在终端排查失败日志，或从宿主外部冷备恢复。"
+                nextStep = when (recoveryAction) {
+                    "FREE_DISK_SPACE" -> "请先释放根盘可用空间，再重新执行只读预检。"
+                    "CHECK_MIRROR_OR_TLS" -> "请检查网络、DNS 与 TLS 镜像证书，切勿跳过签名校验。"
+                    "REFRESH_AND_REPLAN" -> "仓库元数据已变化，请刷新同步库并重新规划升级。"
+                    "INSPECT_CACHE" -> "请先排查软件包缓存中的异常残片或非本事务文件。"
+                    "INSPECT_LOCK_AND_PROCESS" -> "请先确认无存活 pacman 进程及 db.lck 锁原因，禁止盲目删锁。"
+                    "RESTORE_BACKUP" -> "请正常停机，再由宿主外部冷备核验并还原。"
+                    "INSPECT_STATE" -> "请先在终端只读核对状态文件与升级日志，未做任何改动。"
+                    else -> "请在终端排查失败日志，或从宿主外部冷备恢复。"
+                }
             }
         }
+        val cancellable = !installStarted && !installEverStarted && !installCompleted &&
+            phaseClass == "download" &&
+            stage !in setOf("INSTALL_UPGRADE", "INSTALL_PROBE", "FINALIZED", "CONFIG_RESTORED", "ROLLED_BACK")
 
         return Snapshot(
             instanceId = instanceId,
@@ -574,6 +628,7 @@ internal object ArchRecoveryProtocol {
             partialFiles = partialFiles,
             freeSpaceKib = freeKib,
             requiredSpaceKib = reqKib,
+            cacheDirKib = cacheDirKib,
             backupReady = backupReady,
             backupKind = backupKind,
             recoveryAction = recoveryAction,
@@ -588,6 +643,9 @@ internal object ArchRecoveryProtocol {
             lastAction = lastAction,
             lastActionSucceeded = lastActionSucceeded,
             lastActionSummary = lastActionSummary,
+            stateUpdatedAtUtc = stateUpdatedAtUtc,
+            refreshedAtUtc = refreshedAtUtc,
+            cancellable = cancellable,
         )
     }
 
