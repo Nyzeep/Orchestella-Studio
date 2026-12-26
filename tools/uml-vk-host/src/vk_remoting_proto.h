@@ -558,12 +558,11 @@ static inline uint64_t proto_monotonic_ms(void) {
 
 /* Bounded-timeout TCP send/recv using poll() + MSG_DONTWAIT so an unresponsive
  * host peer can never wedge guest teardown or UI threads indefinitely. */
-static inline bool sock_send_all_timeout(int fd, const void *buf, size_t len, uint32_t timeout_ms) {
-    if (timeout_ms == 0u) return sock_send_all(fd, buf, len);
+static inline bool sock_send_until(int fd, const void *buf, size_t len, uint64_t deadline) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0u;
-    uint64_t deadline = proto_monotonic_ms() + (uint64_t)timeout_ms;
     while (sent < len) {
+        if (proto_monotonic_ms() >= deadline) { errno = ETIMEDOUT; return false; }
         ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (n > 0) {
             sent += (size_t)n;
@@ -593,12 +592,11 @@ static inline bool sock_send_all_timeout(int fd, const void *buf, size_t len, ui
     return true;
 }
 
-static inline bool sock_recv_all_timeout(int fd, void *buf, size_t len, uint32_t timeout_ms) {
-    if (timeout_ms == 0u) return sock_recv_all(fd, buf, len);
+static inline bool sock_recv_until(int fd, void *buf, size_t len, uint64_t deadline) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0u;
-    uint64_t deadline = proto_monotonic_ms() + (uint64_t)timeout_ms;
     while (got < len) {
+        if (proto_monotonic_ms() >= deadline) { errno = ETIMEDOUT; return false; }
         ssize_t n = recv(fd, p + got, len - got, MSG_DONTWAIT);
         if (n > 0) {
             got += (size_t)n;

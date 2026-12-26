@@ -234,6 +234,47 @@ static void test_full_chain_unresponsive_host_resize_exit_and_device_lost(void) 
     setenv("ORCHESTELLA_VK_PORT", port, 1);
     setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
 
+    /* A missing FIRST fence reply blocks before device teardown starts. Exercise
+     * both a lone tail operation and a real queued mutation + wait batch. */
+    for (unsigned batched = 0; batched < 2; ++batched) {
+        IcdInstance inst = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+        assert(icd_connect(&inst));
+        inst.rpc_timeout_ms = 120u;
+        IcdDevice *dev = calloc(1, sizeof(*dev));
+        assert(dev);
+        dev->inst = &inst;
+        dev->remote_id = 10u;
+        dev->batch_rpc_enabled = true;
+        pthread_mutex_init(&dev->batch_lock, NULL);
+        pthread_mutex_init(&dev->mem_lock, NULL);
+        pthread_mutex_init(&dev->diag_lock, NULL);
+        rb_init(&dev->batch_buf, 256u);
+        reset_mock_destroy_counters(&mock);
+        IcdSwapchain sc;
+        init_busy_swapchain(&sc, dev, 650u);
+        if (batched) {
+            VkFence other = (VkFence)9u;
+            assert(icd_ResetFences((VkDevice)dev, 1u, &other) == VK_SUCCESS);
+            assert(dev->batch_count == 1u);
+        }
+        atomic_store(&mock.hang_all_rpcs, true);
+        uint64_t t0 = wait_now_ns();
+        assert(wsi_wait_readback_fence_bounded(&sc, 8000000ull) == VK_ERROR_DEVICE_LOST);
+        assert(inst.lost && inst.fd == -1 && !dev->in_teardown);
+        assert(!pthread_mutex_trylock(&dev->batch_lock));
+        pthread_mutex_unlock(&dev->batch_lock);
+        wsi_destroy_swapchain_resources(&sc);
+        pthread_mutex_destroy(&sc.lock);
+        icd_DestroyDevice((VkDevice)dev, NULL);
+        uint64_t elapsed_ms = (wait_now_ns() - t0) / 1000000ull;
+        assert(elapsed_ms >= 80u && elapsed_ms < 800u);
+        assert(!atomic_load(&mock.seen_destroy_device) && !atomic_load(&mock.seen_destroy_fence));
+        assert(!atomic_load(&mock.seen_destroy_img) && !atomic_load(&mock.seen_free_cmd_bufs));
+        atomic_store(&mock.hang_all_rpcs, false);
+        pthread_mutex_destroy(&inst.lock);
+        printf("PASS first_fence_no_reply batch=%u elapsed_ms=%llu\n", batched, (unsigned long long)elapsed_ms);
+    }
+
     /* Case A: Unresponsive host during icd_DestroyDevice (with retired busy swapchain).
      * Must return within bounded teardown timeout, mark inst.lost=true, never send
      * illegal destroy RPCs, and free all local guest memory with zero leaks. */

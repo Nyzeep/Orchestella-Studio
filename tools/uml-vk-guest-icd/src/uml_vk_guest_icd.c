@@ -303,14 +303,15 @@ static bool icd_connect(IcdInstance *inst) {
     areq.magic = VKREM_MAGIC;
     areq.version = VKREM_PROTO_VERSION;
     memcpy(areq.token, cfg.token, VKREM_TOKEN_HEX_LEN);
-    if (!sock_send_all_timeout(fd, &areq, sizeof(areq), 5000u)) {
+    uint64_t auth_deadline = proto_monotonic_ms() + 5000u;
+    if (!sock_send_until(fd, &areq, sizeof(areq), auth_deadline)) {
         close(fd);
         return false;
     }
 
     VkRemAuthResp aresp;
     memset(&aresp, 0, sizeof(aresp));
-    if (!sock_recv_all_timeout(fd, &aresp, sizeof(aresp), 5000u) ||
+    if (!sock_recv_until(fd, &aresp, sizeof(aresp), auth_deadline) ||
         aresp.magic != VKREM_MAGIC || aresp.status != VKREM_AUTH_OK) {
         close(fd);
         return false;
@@ -370,18 +371,22 @@ static VkResult icd_rpc_receive_timeout(IcdInstance *inst, uint32_t opcode, uint
         .payload_len = req ? (uint32_t)req->len : 0u,
         .reserved = 0u,
     };
-    bool ok = sock_send_all_timeout(inst->fd, &hdr, sizeof(hdr), timeout_ms);
-    if (ok && req && req->len > 0u) ok = sock_send_all_timeout(inst->fd, req->data, req->len, timeout_ms);
+    /* The Vulkan wait quantum only limits the peer's GPU wait. Give this
+     * entire transaction one transport deadline, including partial replies. */
+    if (!timeout_ms) timeout_ms = inst->rpc_timeout_ms ? inst->rpc_timeout_ms : 15000u;
+    uint64_t deadline = proto_monotonic_ms() + timeout_ms;
+    bool ok = sock_send_until(inst->fd, &hdr, sizeof(hdr), deadline);
+    if (ok && req && req->len > 0u) ok = sock_send_until(inst->fd, req->data, req->len, deadline);
 
     VkRemRespHdr rhdr;
     memset(&rhdr, 0, sizeof(rhdr));
-    if (ok) ok = sock_recv_all_timeout(inst->fd, &rhdr, sizeof(rhdr), timeout_ms);
+    if (ok) ok = sock_recv_until(inst->fd, &rhdr, sizeof(rhdr), deadline);
     if (ok && rhdr.payload_len > VKREM_MAX_PAYLOAD_BYTES) ok = false;
     if (ok && read_dst) {
         /* Never grow or free the caller's mapping on length mismatch. */
         if (rhdr.vk_result == VK_SUCCESS) {
             ok = (rhdr.payload_len == read_size) &&
-                 (read_size == 0u || sock_recv_all_timeout(inst->fd, read_dst, read_size, timeout_ms));
+                 (read_size == 0u || sock_recv_until(inst->fd, read_dst, read_size, deadline));
         } else {
             ok = (rhdr.payload_len == 0u);
         }
@@ -393,7 +398,7 @@ static VkResult icd_rpc_receive_timeout(IcdInstance *inst, uint32_t opcode, uint
             if (!rb_reserve(resp, rhdr.payload_len)) {
                 ok = false;
             } else {
-                ok = sock_recv_all_timeout(inst->fd, resp->data, rhdr.payload_len, timeout_ms);
+                ok = sock_recv_until(inst->fd, resp->data, rhdr.payload_len, deadline);
                 if (ok) resp->len = rhdr.payload_len;
             }
         }
@@ -419,9 +424,8 @@ static VkResult icd_rpc_receive_timeout(IcdInstance *inst, uint32_t opcode, uint
 static VkResult icd_rpc_receive(IcdInstance *inst, uint32_t opcode, uint32_t flags,
                                 const RemBuf *req, RemBuf *resp, uint32_t *out_flags,
                                 void *read_dst, size_t read_size, uint32_t *out_reserved) {
-    uint32_t tms = (inst && inst->rpc_timeout_ms > 0u) ? inst->rpc_timeout_ms : 15000u;
     return icd_rpc_receive_timeout(inst, opcode, flags, req, resp, out_flags,
-                                   read_dst, read_size, out_reserved, tms);
+                                   read_dst, read_size, out_reserved, 0u);
 }
 
 static VkResult icd_rpc(IcdInstance *inst, uint32_t opcode, uint32_t flags,
@@ -481,7 +485,7 @@ static VkResult dev_batch_flush_locked(IcdDevice *dev, uint32_t tail_op, uint32_
         VkResult pvr = dev_append_pending_acq_sem_locked(dev);
         if (pvr != VK_SUCCESS) return pvr;
     }
-    uint32_t rpc_tms = 0u;
+    uint32_t rpc_tms = dev->inst ? dev->inst->rpc_timeout_ms : 0u;
     if (dev->in_teardown && dev->inst) {
         rpc_tms = dev->inst->teardown_rpc_timeout_ms ? dev->inst->teardown_rpc_timeout_ms : 2000u;
     }
