@@ -239,6 +239,73 @@ static void host_cmd_record_rp_fb(HostDevice *hd, HostCmdStats *out_stats,
     }
 }
 
+/* Isolated Winit control. Materialize the opaque instanced background before
+ * source-over, keeping the same image, layout, draw order and command buffer.
+ * The begin packet's pointers are block-local, so own the one attachment. */
+typedef struct HostColorResume {
+    VkRenderingInfo dynamic;
+    VkRenderingAttachmentInfo color;
+    VkRenderPassBeginInfo pass;
+    VkRenderPassAttachmentBeginInfo attachments;
+    VkImageView view;
+} HostColorResume;
+
+static void host_save_color_pass(HostColorResume *saved, HostDevice *hd, uint64_t id,
+                                 const VkRenderPassBeginInfo *bi, uint32_t contents) {
+    HostRpMeta rp;
+    if (contents != VK_SUBPASS_CONTENTS_INLINE || !hd->fn.vkCmdEndRenderPass ||
+        !hd->fn.vkCmdBeginRenderPass || !host_meta_lookup_rp(hd, id, &rp) || !rp.restartable) return;
+    if (bi->pNext) {
+        const VkRenderPassAttachmentBeginInfo *views = bi->pNext;
+        if (views->attachmentCount != 1u || !views->pAttachments[0]) return;
+        saved->view = views->pAttachments[0];
+        saved->attachments = *views;
+        saved->attachments.pAttachments = &saved->view;
+    }
+    saved->pass = *bi;
+    saved->pass.pNext = bi->pNext ? &saved->attachments : NULL;
+    saved->pass.clearValueCount = 0;
+    saved->pass.pClearValues = NULL;
+}
+
+static void host_save_color_rendering(HostColorResume *saved, const VkRenderingInfo *ri) {
+    const VkRenderingAttachmentInfo *a = ri->pColorAttachments;
+    if (ri->flags || ri->viewMask || ri->layerCount != 1 || ri->colorAttachmentCount != 1 ||
+        ri->pDepthAttachment || ri->pStencilAttachment || !a->imageView || a->resolveMode ||
+        a->imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+        a->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || a->storeOp != VK_ATTACHMENT_STORE_OP_STORE) return;
+    saved->color = *a;
+    saved->dynamic = *ri;
+    saved->dynamic.pColorAttachments = &saved->color;
+}
+
+static void host_color_boundary(const HostDevFns *df, VkCommandBuffer cmd,
+                                const HostColorResume *saved, HostCmdStats *stats) {
+    HostCmdDetail *d = &stats->detail;
+    if (stats->draws != 2 || stats->rps + stats->dyn_rend != 1 || stats->queries ||
+        stats->exec_sec || stats->clears || d->draw_detail_count != 2 || d->draw_indexed_mask ||
+        d->draw_depth_mask || d->draw_blend_mask != 2 || d->draw_over_mask != 2 ||
+        !d->draw_pipe_id[0] || d->draw_cnt[0] != 4 || d->draw_inst[0] <= 1 ||
+        d->draw_cnt[1] != 4 || d->draw_inst[1] != 1 ||
+        (d->rp_fmt != VK_FORMAT_B8G8R8A8_UNORM && d->rp_fmt != VK_FORMAT_R8G8B8A8_UNORM)) return;
+    if (saved->dynamic.sType) df->vkCmdEndRenderingKHR(cmd);
+    else if (saved->pass.sType) df->vkCmdEndRenderPass(cmd);
+    else return;
+    /* STORE -> LOAD and blending on the same color attachment. No layout
+     * change, queue idle, or dependency inside a rendering instance. */
+    const VkMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+    };
+    df->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             0, 1, &barrier, 0, NULL, 0, NULL);
+    if (saved->dynamic.sType) df->vkCmdBeginRenderingKHR(cmd, &saved->dynamic);
+    else df->vkCmdBeginRenderPass(cmd, &saved->pass, VK_SUBPASS_CONTENTS_INLINE);
+    ++d->color_restarts;
+}
+
 static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommandBuffer cmd,
                                        const uint8_t *stream, size_t stream_len,
                                        uint32_t *out_fail_op, size_t *out_fail_offset,
@@ -248,6 +315,11 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
     HostDevFns *df = &hd->fn;
     uint32_t draws_seen = 0u;
     uint32_t bound_desc_ver = 0u;
+    uint64_t last_bind = 0u;
+    HostColorResume resume = {0};
+    const bool boundary = out_stats && hd->trace_sync && df->vkCmdPipelineBarrier &&
+        !hd->diag_force_load_clear && !hd->diag_max_draws && !hd->diag_skip_fs_hash &&
+        host_color_boundary_enabled();
     HostPipeMeta bound_pipe;
     memset(&bound_pipe, 0, sizeof(bound_pipe));
     if (out_fail_op) *out_fail_op = 0u;
@@ -323,6 +395,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 host_cmd_record_rp_fb(hd, out_stats, 1u, rp_id, fb_id, att_bi.attachmentCount, view_ids);
                 if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
                 df->vkCmdBeginRenderPass(cmd, &rpbi, (VkSubpassContents)contents);
+                if (boundary) host_save_color_pass(&resume, hd, rp_id, &rpbi, contents);
             }
             break;
         }
@@ -396,6 +469,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 } else if (df->vkCmdBeginRenderPass) {
                     df->vkCmdBeginRenderPass(cmd, &rpbi, (VkSubpassContents)contents);
                 }
+                if (boundary) host_save_color_pass(&resume, hd, rp_id, &rpbi, contents);
             }
             break;
         }
@@ -421,11 +495,13 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             break;
         }
         case CMD_END_RENDER_PASS: {
+            resume.pass.sType = 0;
             if (df->vkCmdEndRenderPass) df->vkCmdEndRenderPass(cmd);
             if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
             break;
         }
         case CMD_END_RENDER_PASS2: {
+            resume.pass.sType = 0;
             if (df->vkCmdEndRenderPass2KHR) {
                 VkSubpassEndInfo sei = { .sType = VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
                 df->vkCmdEndRenderPass2KHR(cmd, &sei);
@@ -524,10 +600,12 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 }
                 if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
                 df->vkCmdBeginRenderingKHR(cmd, &ri);
+                if (boundary && df->vkCmdEndRenderingKHR) host_save_color_rendering(&resume, &ri);
             }
             break;
         }
         case CMD_END_RENDERING: {
+            resume.dynamic.sType = 0;
             if (df->vkCmdEndRenderingKHR) df->vkCmdEndRenderingKHR(cmd);
             if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
             break;
@@ -609,6 +687,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             uint32_t dyn_cnt = rr_u32(&r);
             if (set_cnt > 32u || dyn_cnt > 128u) return VK_ERROR_OUT_OF_HOST_MEMORY;
             VkDescriptorSet sets[32];
+            uint64_t bound_updates = 0;
             uint32_t dyns[128];
             for (uint32_t i = 0u; i < set_cnt; ++i) {
                 uint64_t ds_id = rr_u64(&r);
@@ -622,6 +701,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                     out_stats->detail.desc_bind_count++;
                     if (host_meta_lookup_desc(hd, ds_id, &dm)) {
                         bound_desc_ver = dm.update_ver;
+                        bound_updates = host_fnv1a64_mix_u64(bound_updates, dm.content_hash);
                         out_stats->detail.desc_last_ver = dm.update_ver;
                         out_stats->detail.desc_ver_hash = host_fnv1a64_mix_u64(
                             out_stats->detail.desc_ver_hash,
@@ -631,6 +711,9 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             }
             for (uint32_t i = 0u; i < dyn_cnt; ++i) dyns[i] = rr_u32(&r);
             if (!r.err && df->vkCmdBindDescriptorSets) {
+                if (out_stats && hd->trace_sync)
+                    last_bind = host_fnv1a64_mix_u64(host_fnv1a64(stream + op_off, r.pos - op_off),
+                                                    bound_updates);
                 df->vkCmdBindDescriptorSets(cmd, (VkPipelineBindPoint)bp,
                                             (VkPipelineLayout)layout_raw,
                                             first, set_cnt, set_cnt ? sets : NULL,
@@ -711,8 +794,9 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                     out_stats->detail.desc_last_ver = bound_desc_ver;
                     /* Wire fields carry typed IDs, bindings, layouts, offsets
                      * and ranges. No native pointers or buffer contents. */
+                    last_bind = host_fnv1a64(stream + op_off, r.pos - op_off);
                     out_stats->detail.desc_ver_hash = host_fnv1a64_mix_u64(
-                        out_stats->detail.desc_ver_hash, host_fnv1a64(stream + op_off, r.pos - op_off));
+                        out_stats->detail.desc_ver_hash, last_bind);
                 }
                 df->vkCmdPushDescriptorSetKHR(cmd, (VkPipelineBindPoint)bp,
                                               (VkPipelineLayout)layout_raw,
@@ -872,7 +956,9 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 out_stats->detail.draw_pipe_id[di] = bound_pipe.id;
                 out_stats->detail.draw_pipe_gen[di] = bound_pipe.gen;
                 out_stats->detail.draw_desc_ver[di] = bound_desc_ver;
+                out_stats->detail.draw_bind_hash[di] = last_bind;
                 if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
+                if (bound_pipe.source_over) out_stats->detail.draw_over_mask |= (1u << di);
                 if (bound_pipe.depth_test) out_stats->detail.draw_depth_mask |= (1u << di);
             }
             bool skip_fs = (hd->diag_skip_fs_hash != 0u && bound_pipe.fs_hash == hd->diag_skip_fs_hash);
@@ -881,6 +967,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             if (skip_draw) {
                 if (out_stats) out_stats->detail.draws_skipped++;
             } else if (!r.err && df->vkCmdDraw) {
+                if (boundary) host_color_boundary(df, cmd, &resume, out_stats);
                 df->vkCmdDraw(cmd, vc, ic, fv, fi);
             }
             break;
@@ -898,8 +985,10 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 out_stats->detail.draw_pipe_id[di] = bound_pipe.id;
                 out_stats->detail.draw_pipe_gen[di] = bound_pipe.gen;
                 out_stats->detail.draw_desc_ver[di] = bound_desc_ver;
+                out_stats->detail.draw_bind_hash[di] = last_bind;
                 out_stats->detail.draw_indexed_mask |= (1u << di);
                 if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
+                if (bound_pipe.source_over) out_stats->detail.draw_over_mask |= (1u << di);
                 if (bound_pipe.depth_test) out_stats->detail.draw_depth_mask |= (1u << di);
             }
             bool skip_fs = (hd->diag_skip_fs_hash != 0u && bound_pipe.fs_hash == hd->diag_skip_fs_hash);

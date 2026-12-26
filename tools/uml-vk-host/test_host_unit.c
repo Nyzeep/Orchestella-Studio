@@ -1655,7 +1655,7 @@ static void test_host_diag_push_desc_draw_cap_and_sha256(void) {
     /* 4. Timeline pair dump reports last_completed and first_incomplete seq cleanly. */
     host_meta_record_sm(&hd, 10u, 128u, 0x1111ull);
     host_meta_record_sm(&hd, 11u, 256u, 0x2222ull);
-    host_meta_record_pipe(&hd, 20u, 0x1111ull, 0x2222ull, true, false);
+    host_meta_record_pipe(&hd, 20u, 0x1111ull, 0x2222ull, true, false, true);
     host_meta_record_rp(&hd, 30u, 1u, VK_FORMAT_B8G8R8A8_UNORM, 1u, 0u, 0u, 2u);
     host_meta_record_fb(&hd, 40u, 512u, 384u, 1u, 0u, NULL);
     HostRpMeta rpm; HostFbMeta fbm; HostPipeMeta pm;
@@ -1927,6 +1927,124 @@ static void test_host_bounded_destroy_device_and_quarantine(void) {
     printf("PASS test_host_bounded_destroy_device_and_quarantine\n");
 }
 
+static unsigned boundary_step;
+static void check_color_begin(VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    (void)cb;
+    CHECK(boundary_step == 0 || boundary_step == 4);
+    CHECK(ri->renderArea.extent.width == 1278 && ri->renderArea.extent.height == 692);
+    CHECK(ri->colorAttachmentCount == 1 && ri->pColorAttachments->imageView == (VkImageView)0x102u);
+    CHECK(ri->pColorAttachments->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          ri->pColorAttachments->storeOp == VK_ATTACHMENT_STORE_OP_STORE);
+    ++boundary_step;
+}
+
+static void check_color_end(VkCommandBuffer cb) {
+    (void)cb;
+    CHECK(boundary_step == 2 || boundary_step == 8 || boundary_step == 11);
+    ++boundary_step;
+}
+
+static void check_color_draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
+    (void)cb;
+    CHECK(vc == 4 && ic == (boundary_step == 1 ? 4u : 1u) && !fv && !fi);
+    ++boundary_step;
+}
+
+static void check_color_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+        VkDependencyFlags flags, uint32_t mc, const VkMemoryBarrier *mb, uint32_t bc,
+        const VkBufferMemoryBarrier *bb, uint32_t ic, const VkImageMemoryBarrier *ib) {
+    (void)cb;
+    CHECK(boundary_step == 3 && !flags && !bc && !bb && !ic && !ib);
+    CHECK(src == VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT && src == dst);
+    CHECK(mc == 1 && mb->srcAccessMask == VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT &&
+          mb->dstAccessMask == (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
+    ++boundary_step;
+}
+
+static void check_color_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *rp, VkSubpassContents c) {
+    (void)cb;
+    const VkRenderPassAttachmentBeginInfo *views = rp->pNext;
+    CHECK(c == VK_SUBPASS_CONTENTS_INLINE && rp->framebuffer == (VkFramebuffer)0x104u);
+    CHECK(views && views->attachmentCount == 1 && views->pAttachments[0] == (VkImageView)0x102u);
+    CHECK(!rp->clearValueCount && !rp->pClearValues && (boundary_step == 0 || boundary_step == 4));
+    ++boundary_step;
+}
+
+static void check_overview_boundary(HostSession *s, HostDevice *hd, uint64_t view, uint64_t opaque,
+                                    uint64_t over) {
+    HostDevFns saved = hd->fn;
+    hd->fn.vkCmdBeginRenderingKHR = check_color_begin;
+    hd->fn.vkCmdEndRenderingKHR = check_color_end;
+    hd->fn.vkCmdBeginRenderPass = check_color_rp;
+    hd->fn.vkCmdEndRenderPass = check_color_end;
+    hd->fn.vkCmdDraw = check_color_draw;
+    hd->fn.vkCmdPipelineBarrier = check_color_barrier;
+    RemBuf stream;
+    rb_init(&stream, 512);
+    VkRect2D area = {{0, 0}, {1278, 692}};
+    VkClearValue clear = {0};
+    rb_u32(&stream, CMD_BEGIN_RENDERING); rb_u32(&stream, 0);
+    rb_write(&stream, &area, sizeof(area));
+    rb_u32(&stream, 1); rb_u32(&stream, 0); rb_u32(&stream, 1);
+    rb_u32(&stream, 0); rb_u32(&stream, 0);
+    rb_u64(&stream, view); rb_u32(&stream, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    rb_u32(&stream, 0); rb_u64(&stream, 0); rb_u32(&stream, 0);
+    rb_u32(&stream, VK_ATTACHMENT_LOAD_OP_LOAD); rb_u32(&stream, VK_ATTACHMENT_STORE_OP_STORE);
+    rb_write(&stream, &clear, sizeof(clear));
+    size_t draw_start = stream.len;
+    for (unsigned i = 0; i < 7; ++i) {
+        rb_u32(&stream, CMD_BIND_PIPELINE); rb_u32(&stream, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        rb_u64(&stream, (0x5eu & (1u << i)) ? over : opaque);
+        rb_u32(&stream, CMD_DRAW); rb_u32(&stream, 4); rb_u32(&stream, i ? 1 : 4);
+        rb_u32(&stream, 0); rb_u32(&stream, 0);
+    }
+    rb_u32(&stream, CMD_END_RENDERING);
+    for (unsigned on = 0; on < 2; ++on) {
+        boundary_step = 0;
+        HostCmdStats st = {0};
+        g_isolated_diagnostics = on;
+        setenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY", "1", 1);
+        CHECK(host_replay_cmd_stream(s, hd, (VkCommandBuffer)0x1, stream.data, stream.len,
+                                     NULL, NULL, &st) == VK_SUCCESS);
+        CHECK(st.draws == 7 && !st.detail.draws_skipped && st.detail.draw_over_mask == 0x5eu);
+        CHECK(boundary_step == (on ? 12u : 9u) && st.detail.color_restarts == on);
+        unsetenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY");
+        g_isolated_diagnostics = false;
+    }
+    /* The legacy imageless attachment lives only inside the begin decoder.
+     * A restart must own its copy and never re-run a CLEAR. */
+    uint64_t rp = session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, 0x1031u, NULL);
+    uint64_t fb = session_ht_insert(s, UML_VK_HT_FRAMEBUFFER, hd->id, 0x104u, NULL);
+    host_meta_record_fb(hd, fb, 1278, 692, 1, 0, NULL);
+    RemBuf legacy;
+    rb_init(&legacy, 512);
+    rb_u32(&legacy, CMD_BEGIN_RENDER_PASS); rb_u64(&legacy, rp); rb_u64(&legacy, fb);
+    rb_write(&legacy, &area, sizeof(area));
+    rb_u32(&legacy, 0); rb_u32(&legacy, 0); rb_u32(&legacy, 1);
+    rb_u32(&legacy, 1); rb_u64(&legacy, view);
+    rb_write(&legacy, stream.data + draw_start, stream.len - draw_start - sizeof(uint32_t));
+    rb_u32(&legacy, CMD_END_RENDER_PASS);
+    g_isolated_diagnostics = true;
+    setenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY", "1", 1);
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t pass = i ? session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, 0x1032u, NULL) : rp;
+        memcpy(legacy.data + 4, &pass, sizeof(pass));
+        host_meta_record_rp(hd, pass, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                            i ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                            VK_ATTACHMENT_STORE_OP_STORE, 2, 2);
+        boundary_step = 0;
+        HostCmdStats st = {0};
+        CHECK(host_replay_cmd_stream(s, hd, (VkCommandBuffer)0x1, legacy.data, legacy.len,
+                                     NULL, NULL, &st) == VK_SUCCESS);
+        CHECK(boundary_step == (i ? 12u : 9u) && st.detail.color_restarts == i);
+    }
+    unsetenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY");
+    g_isolated_diagnostics = false;
+    rb_free(&legacy);
+    rb_free(&stream);
+    hd->fn = saved;
+}
+
 static void test_host_b2_diagnostics_aggregate_barriers_and_switches(void) {
     UmlVkQuotaConfig cfg = {
         .quota_bytes = 64u * 1024u * 1024u,
@@ -1988,8 +2106,11 @@ static void test_host_b2_diagnostics_aggregate_barriers_and_switches(void) {
     host_meta_record_desc_update(hd, ds_id, 0xABCD1234ull);
     const uint64_t fs_hash_target = (0x11223344ull << 32) | 0x55667788ull;
     const uint64_t fs_hash_other  = (0x88776655ull << 32) | 0x44332211ull;
-    host_meta_record_pipe(hd, pipe1_id, 0xAAAA0001ull, fs_hash_target, true, false);
-    host_meta_record_pipe(hd, pipe2_id, 0xAAAA0002ull, fs_hash_other, false, true);
+    host_meta_record_pipe(hd, pipe1_id, 0xAAAA0001ull, fs_hash_target, true, false, true);
+    uint64_t solid = session_ht_insert(&s, UML_VK_HT_PIPELINE, hd->id, 0x1090u, NULL);
+    host_meta_record_pipe(hd, solid, 0xAAAA0002ull, fs_hash_other, false, false, false);
+    check_overview_boundary(&s, hd, view_id, solid, pipe1_id);
+    host_meta_record_pipe(hd, pipe2_id, 0xAAAA0002ull, fs_hash_other, false, true, false);
 
     /* CB1: CMD_PIPELINE_BARRIER + CMD_PIPELINE_BARRIER2 (image transitions). */
     RemBuf s1;
