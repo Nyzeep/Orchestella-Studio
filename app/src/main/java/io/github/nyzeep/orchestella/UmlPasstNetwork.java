@@ -18,6 +18,7 @@ import io.github.nyzeep.orchestella.runtime.network.SocketPortForwarder;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.BindException;
 import java.net.Inet4Address;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -127,6 +128,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private final boolean allowHostLoopbackForGpu;
     private final Map<String, LoopbackEndpointRegistry.EndpointLease> ownedEndpoints =
             new LinkedHashMap<>();
+    // Guarded by lock. Only persisted user rules have an entry, never transient SSH leases.
+    // Pause follows the saved rule ID through edits, not the previous port or description.
+    private final Map<String, InactiveReason> inactive = new LinkedHashMap<>();
     private final SecureRandom random = new SecureRandom();
     private final NetworkLimitPolicy limitPolicy;
     private final SocketPortForwarder forwarding;
@@ -683,6 +687,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 try {
                     applyRuleWithLeaseLocked(rule, null);
                 } catch (IOException refused) {
+                    inactive.put(rule.id(), refused instanceof BindException
+                            ? InactiveReason.PORT_UNAVAILABLE : InactiveReason.RESTORE_FAILED);
                     Log.w(TAG, "forwarding=RESTORE_BIND_REFUSED endpoint=USER_LOOPBACK");
                 }
             }
@@ -841,6 +847,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                     endpointRegistry.release(lease);
                 }
                 ownedEndpoints.clear();
+                inactive.clear();
                 listenersStarted = false;
             }
             cancelAttemptLocked(true);
@@ -937,11 +944,34 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             ownedEndpoints.put(target.id(), acquired);
             if (existing != null && existing != acquired) endpointRegistry.release(existing);
         });
+        inactive.remove(target.id());
+    }
+
+    @Override
+    public boolean isTransportReady() {
+        return readyAttempt() != null;
+    }
+
+    @Override
+    public InactiveReason inactiveReason(PortForwardingRule rule) {
+        synchronized (lock) {
+            return inactive.getOrDefault(rule.id(), InactiveReason.NONE);
+        }
+    }
+
+    @Override
+    public void pauseRule(PortForwardingRule rule) throws IOException {
+        synchronized (lock) {
+            requireListeners();
+            removeRule(rule);
+            if (!rule.isLanExposed()) inactive.put(rule.id(), InactiveReason.PAUSED);
+        }
     }
 
     @Override
     public void removeRule(PortForwardingRule rule) throws IOException {
         synchronized (lock) {
+            inactive.remove(rule.id());
             if (!forwarding.isApplied(rule)) return;
             unbindLocked(rule);
             lan.remove(rule.id());

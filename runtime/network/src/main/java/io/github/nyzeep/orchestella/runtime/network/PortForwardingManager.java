@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.runtime.network;
 
 import io.github.nyzeep.orchestella.runtime.contract.PortConflictException;
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine;
+import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine.Live.InactiveReason;
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule;
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -116,7 +117,7 @@ public final class PortForwardingManager {
     public void applyRule(String ruleId, PortForwardingEngine.Live candidate) throws IOException {
         synchronized (lock) {
             PortForwardingRule rule = getRule(ruleId).orElse(null);
-            if (rule == null || !PortForwardingRule.LOOPBACK_ADDRESS.equals(rule.bindAddress())) return;
+            if (rule == null || !mayReplay(candidate, rule)) return;
             setListening(ruleId, candidate, true);
         }
     }
@@ -134,7 +135,7 @@ public final class PortForwardingManager {
             requireUserEndpoint(rule);
             requireSupported(candidate, rule);
             if (enabled) candidate.addRule(rule);
-            else candidate.removeRule(rule);
+            else candidate.pauseRule(rule);
         }
     }
 
@@ -153,9 +154,16 @@ public final class PortForwardingManager {
                 commit(updated, null);
             } else {
                 requireSupported(candidate, replacement);
-                if (!isApplied(candidate, previous)) {
+                boolean paused = candidate.inactiveReason(previous) == InactiveReason.PAUSED;
+                if (paused && !replacement.isLanExposed()) {
+                    // An edit is not an explicit resume. Preserve the session pause even if saving fails.
+                    commit(updated, null);
+                } else if (!isApplied(candidate, previous)) {
                     candidate.addRule(replacement);
-                    commit(updated, () -> candidate.removeRule(replacement));
+                    commit(updated, () -> {
+                        candidate.removeRule(replacement);
+                        if (paused) candidate.pauseRule(previous);
+                    });
                 } else {
                     candidate.replaceRule(previous, replacement);
                     commit(updated, previous.isLanExposed()
@@ -199,6 +207,10 @@ public final class PortForwardingManager {
                 commit(updated, target.isLanExposed() ? null : () -> running.addRule(target));
             } else {
                 commit(updated, null);
+                if (running instanceof PortForwardingEngine.Live live
+                        && live.inactiveReason(target) != InactiveReason.NONE) {
+                    live.removeRule(target);
+                }
             }
             return true;
         }
@@ -231,7 +243,7 @@ public final class PortForwardingManager {
             if (engine != null && engine.isRunning()) {
                 for (PortForwardingRule rule : activeRules) {
                     // Stored LAN rules are templates. Only an explicit live request can open one.
-                    if (!rule.isLanExposed() && canApply(engine, rule)) engine.addRule(rule);
+                    if (mayReplay(engine, rule) && canApply(engine, rule)) engine.addRule(rule);
                 }
             }
         }
@@ -241,6 +253,12 @@ public final class PortForwardingManager {
         synchronized (lock) {
             this.engine = null;
         }
+    }
+
+    private static boolean mayReplay(PortForwardingEngine engine, PortForwardingRule rule) {
+        return PortForwardingRule.LOOPBACK_ADDRESS.equals(rule.bindAddress())
+                && (!(engine instanceof PortForwardingEngine.Live live)
+                    || live.inactiveReason(rule) != InactiveReason.PAUSED);
     }
 
     private static PortForwardingEngine runningEngine(PortForwardingEngine candidate) {

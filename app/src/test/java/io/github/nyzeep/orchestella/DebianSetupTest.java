@@ -17,8 +17,25 @@ public class DebianSetupTest {
     };
 
     private DebianSetup guest(String replies) {
-        String wire = "login\r\nOE_ENV:READY\r\nOE_ENV:BASE 2048\r\n" + replies;
-        return new DebianSetup(new ByteArrayInputStream(wire.getBytes(US_ASCII)), sent, () -> true);
+        return guest("ADMIN", replies);
+    }
+
+    private DebianSetup guest(String role, String replies) {
+        String wire = "login\r\nOE_ENV:READY\r\nOE_ENV:BASE " + role + " 2048\r\n" + replies;
+        return new DebianSetup(new ByteArrayInputStream(wire.getBytes(US_ASCII)), sent, () -> true,
+                ServerWorkspacePolicy.DEBIAN);
+    }
+
+    @Test public void workspaceMatchesOnlyRecordedFullImages() {
+        String full = "full-smp-arm64";
+        assertEquals(ServerWorkspacePolicy.DEBIAN, ServerWorkspacePolicy.select(full, "debian", "13"));
+        assertEquals(ServerWorkspacePolicy.NOBLE, ServerWorkspacePolicy.select(full, "ubuntu", "24.04"));
+        assertEquals(ServerWorkspacePolicy.RESOLUTE, ServerWorkspacePolicy.select(full, "ubuntu", "26.04.1"));
+        assertNull(ServerWorkspacePolicy.select(full, "ubuntu", "26.04"));
+        assertNull(ServerWorkspacePolicy.select(full, "ubuntu", "13"));
+        assertNull(ServerWorkspacePolicy.select(full, "fedora", "45"));
+        assertNull(ServerWorkspacePolicy.select(null, "debian", "13"));
+        assertNull(ServerWorkspacePolicy.select("fast", "ubuntu", "24.04"));
     }
 
     @Test public void readyDeveloperChecksLocallyWithoutApt() throws Exception {
@@ -26,7 +43,49 @@ public class DebianSetupTest {
                 .inspect(DebianSetup.Profile.DEVELOPMENT);
         assertEquals(List.of(), state.missing);
         assertEquals(2048, state.freeMiB);
+        assertTrue(state.admin && state.projectVerified());
         assertFalse(sent.toString(US_ASCII).contains("apt-get"));
+    }
+
+    @Test public void readOnlyToolsDoNotCreateProjectsOrSuggestInstallation() throws Exception {
+        var usable = guest("USER", "OE_ENV:TOOLS 1111\n").inspect(DebianSetup.Profile.DEVELOPMENT);
+        assertFalse(usable.admin || usable.canInstall() || usable.projectVerified());
+        assertTrue(usable.missing.isEmpty() && usable.unknown.isEmpty());
+        var limited = guest("USER", "OE_ENV:TOOLS 01U1\n").inspect(DebianSetup.Profile.DEVELOPMENT);
+        assertEquals(List.of("git"), limited.missing);
+        assertEquals(List.of("python3-venv"), limited.unknown);
+        assertFalse(limited.canInstall());
+        assertThrows(DebianSetup.Problem.class, () -> guest("").install(limited));
+        String wire = sent.toString(US_ASCII);
+        assertFalse(wire.contains("TemporaryDirectory") || wire.contains("apt-get") || wire.contains("sudo"));
+    }
+
+    @Test public void readOnlyServerNeverConnectsOrWritesEvenWithAStaleApproval() throws Exception {
+        var approval = guest("OE_ENV:TOOLS 0111\nOE_ENV:PLAN unknown\n").inspect(DebianSetup.Profile.DEVELOPMENT);
+        sent.reset();
+        var report = guest("USER", "OE_ENV:TOOLS 110\nOE_ENV:SERVICES UNKNOWN UFA\n")
+                .inspect(DebianSetup.Profile.SERVER);
+        assertFalse(report.admin || report.canInstall() || report.canStartNotes());
+        assertEquals(DebianSetup.UnitState.UNKNOWN, report.docker);
+        assertEquals(DebianSetup.UnitState.FAILED, report.ssh);
+        assertEquals(DebianSetup.UnitState.ACTIVE, report.sshSocket);
+        assertThrows(DebianSetup.Problem.class, () -> guest("USER", "").install(approval));
+        assertThrows(DebianSetup.Problem.class, () -> guest("USER", "").startNotes("notes-api-abc123", new byte[0]));
+        assertThrows(DebianSetup.Problem.class, () -> guest("USER", "").backupNotes("notes-api-abc123", "notes-backup-abc123"));
+        String wire = sent.toString(US_ASCII);
+        assertTrue(wire.contains("systemctl is-active"));
+        for (String forbidden : List.of("sudo", "apt-get", "HTTPConnection", "notes.sqlite3", "server.py", "mkdir")) {
+            assertFalse(forbidden, wire.contains(forbidden));
+        }
+    }
+
+    @Test public void invalidIdentityOrUnexpectedHealthCannotEnableServiceActions() {
+        for (String role : List.of("ROOT", "UNKNOWN", "", "ADMIN EXTRA")) {
+            assertThrows(DebianSetup.Problem.class, () -> guest(role, "").inspect(DebianSetup.Profile.SERVER));
+        }
+        assertFalse(sent.toString(US_ASCII).contains("probe python3"));
+        assertThrows(DebianSetup.Problem.class, () -> guest("USER", "OE_ENV:TOOLS 111\nOE_ENV:SERVICES UP AAA\n")
+                .inspect(DebianSetup.Profile.SERVER));
     }
 
     @Test public void installedCommandsAloneCannotConfirmAWorkingProject() {
@@ -66,12 +125,13 @@ public class DebianSetupTest {
     }
 
     @Test public void notesHealthIsIndependentOfOptionalDiagnosticsAndManagedServices() throws Exception {
-        DebianSetup.Report state = guest("OE_ENV:TOOLS 110\nOE_ENV:SERVICES UP 10\nOE_ENV:PLAN unknown\n")
+        DebianSetup.Report state = guest("OE_ENV:TOOLS 110\nOE_ENV:SERVICES UP AIA\nOE_ENV:PLAN unknown\n")
                 .inspect(DebianSetup.Profile.SERVER);
         assertEquals(List.of("iproute2"), state.missing);
         assertEquals(DebianSetup.Api.UP, state.api);
-        assertTrue(state.dockerActive);
-        assertFalse(state.sshActive);
+        assertEquals(DebianSetup.UnitState.ACTIVE, state.docker);
+        assertEquals(DebianSetup.UnitState.INACTIVE, state.ssh);
+        assertEquals(DebianSetup.UnitState.ACTIVE, state.sshSocket);
         String wire = sent.toString(US_ASCII);
         assertTrue(wire.contains("127.0.0.1"));
         assertFalse(wire.contains("systemctl start"));
@@ -80,12 +140,15 @@ public class DebianSetupTest {
 
     @Test public void onlyOfferRecoveryForAnIdlePortAndWorkingPython() throws Exception {
         for (String state : List.of("UP", "OTHER", "UNKNOWN", "CLOSED")) {
-            var report = guest("OE_ENV:TOOLS 100\nOE_ENV:SERVICES " + state + " 01\nOE_ENV:PLAN unknown\n")
+            var report = guest("OE_ENV:TOOLS 100\nOE_ENV:SERVICES " + state + " SFU\nOE_ENV:PLAN unknown\n")
                     .inspect(DebianSetup.Profile.SERVER);
+            assertEquals(DebianSetup.UnitState.STARTING, report.docker);
+            assertEquals(DebianSetup.UnitState.FAILED, report.ssh);
+            assertEquals(DebianSetup.UnitState.UNKNOWN, report.sshSocket);
             assertEquals(state.equals("CLOSED"), report.canStartNotes());
             assertFalse(report.serving("some-other-run"));
         }
-        var missing = guest("OE_ENV:TOOLS 011\nOE_ENV:SERVICES CLOSED 00\nOE_ENV:PLAN unknown\n")
+        var missing = guest("OE_ENV:TOOLS 011\nOE_ENV:SERVICES CLOSED UUU\nOE_ENV:PLAN unknown\n")
                 .inspect(DebianSetup.Profile.SERVER);
         assertFalse(missing.canStartNotes());
         assertFalse(sent.toString(US_ASCII).contains("systemctl start"));
@@ -114,9 +177,9 @@ public class DebianSetupTest {
             assertFalse(sent.toString(US_ASCII).contains("--yes"));
         }
         sent.reset();
-        String wire = "OE_ENV:READY\nOE_ENV:BASE 2048\n" + plan + "OE_ENV:SAFE\nOE_ENV:UPDATED\n";
+        String wire = "OE_ENV:READY\nOE_ENV:BASE ADMIN 2048\n" + plan + "OE_ENV:SAFE\nOE_ENV:UPDATED\n";
         var stale = new DebianSetup(new ByteArrayInputStream(wire.getBytes(US_ASCII)), sent,
-                () -> !sent.toString(US_ASCII).contains("INDEX update"));
+                () -> !sent.toString(US_ASCII).contains("INDEX update"), ServerWorkspacePolicy.DEBIAN);
         assertThrows(DebianSetup.Problem.class, () -> stale.install(approval));
         assertFalse(sent.toString(US_ASCII).contains("--yes"));
     }

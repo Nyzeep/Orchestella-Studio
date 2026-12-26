@@ -30,6 +30,23 @@ public interface PortForwardingEngine {
 
         boolean isApplied(PortForwardingRule rule);
 
+        /** Session-local only. A paused rule must not be reopened by a recovery retry. */
+        enum InactiveReason { NONE, PAUSED, PORT_UNAVAILABLE, RESTORE_FAILED }
+
+        default InactiveReason inactiveReason(PortForwardingRule rule) {
+            return InactiveReason.NONE;
+        }
+
+        /** Explicit pause is distinct from releasing a deleted or temporary endpoint. */
+        default void pauseRule(PortForwardingRule rule) throws IOException {
+            removeRule(rule);
+        }
+
+        /** A host listener may exist before the guest transport has authenticated. */
+        default boolean isTransportReady() {
+            return isRunning();
+        }
+
         /** The address displayed for a live listener. A saved LAN scope is never a dialable address. */
         default String boundAddress(PortForwardingRule rule) {
             return rule.isLanExposed() ? null : rule.bindAddress();

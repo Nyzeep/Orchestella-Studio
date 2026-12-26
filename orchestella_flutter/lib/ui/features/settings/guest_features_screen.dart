@@ -298,7 +298,13 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                     : () => _draft(id),
                                                 child: const Text('在终端填入命令'),
                                               ),
-                                            if (data.instanceId != null)
+                                            if (data.instanceId != null &&
+                                                features.any(
+                                                  (item) =>
+                                                      item.profileId ==
+                                                          'code-server' &&
+                                                      item.available,
+                                                ))
                                               ConstrainedBox(
                                                 constraints:
                                                     const BoxConstraints(

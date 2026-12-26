@@ -19,7 +19,7 @@ final class LocalSshCheck {
     }
 
     static boolean listening(PortForwardingEngine.Live engine, PortForwardingRule rule) {
-        return local(rule) && engine != null && engine.isRunning() && engine.isApplied(rule)
+        return local(rule) && engine != null && engine.isRunning() && engine.isTransportReady() && engine.isApplied(rule)
                 && PortForwardingRule.LOOPBACK_ADDRESS.equals(engine.boundAddress(rule));
     }
 
@@ -27,6 +27,20 @@ final class LocalSshCheck {
         return rules.stream().filter(rule -> listening(engine, rule))
                 .min(Comparator.comparingInt(PortForwardingRule::hostPort).thenComparing(PortForwardingRule::id))
                 .orElse(null);
+    }
+
+    static String unavailable(List<PortForwardingRule> rules, PortForwardingEngine.Live engine) {
+        if (rules.stream().noneMatch(LocalSshCheck::local)) {
+            return "如需连接，请在实例详情添加本机 TCP 转发到实例端口 22。";
+        }
+        if (!engine.isTransportReady()) return "转发通道尚未就绪，请刷新网络后复查。";
+        for (PortForwardingRule rule : rules) {
+            if (!local(rule)) continue;
+            if (engine.inactiveReason(rule) == PortForwardingEngine.Live.InactiveReason.PORT_UNAVAILABLE) {
+                return "本机端口 " + rule.hostPort() + " 绑定失败，请释放端口后重新开启或编辑规则。";
+            }
+        }
+        return "已有转发规则，请在实例详情检查并开启本机监听。";
     }
 
     static boolean openSshBanner(PortForwardingEngine.Live engine, PortForwardingRule rule) {

@@ -17,6 +17,7 @@ import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
 import '../shared/capacity_row.dart';
 import '../shared/lan_port_forward.dart';
+import '../shared/server_access.dart';
 import '../shared/storage_distribution.dart';
 import '../shared/session_commands.dart';
 import '../../core/surfaces/optical_page_bar.dart';
@@ -298,6 +299,39 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     );
     if (res.status == CommandStatus.completed) {
       await _loadAll();
+    }
+  }
+
+  Future<void> _copySshCommand(String displayed) async {
+    final vm = widget.viewModel;
+    final id = widget.instanceId;
+    final epoch = _loadEpoch;
+    try {
+      final (detail, rules) = await (
+        vm.getInstanceDetail(id),
+        vm.listPortForwards(id),
+      ).wait;
+      if (!_isViewing(vm, id) ||
+          _section != _DetailSection.network ||
+          epoch != _loadEpoch) {
+        return;
+      }
+      if (detail == null ||
+          detail.summary.id != id ||
+          localSshAccess(detail, rules).command != displayed) {
+        _setFeedback('SSH 转发已变化，请复查后再复制。', isError: true);
+        await _loadAll(background: true);
+        return;
+      }
+      await Clipboard.setData(ClipboardData(text: displayed));
+      if (_isViewing(vm, id)) _setFeedback('已复制 SSH 命令');
+    } catch (_) {
+      // Record.wait wraps either failed read in ParallelWaitError.
+      if (_isViewing(vm, id) &&
+          _section == _DetailSection.network &&
+          epoch == _loadEpoch) {
+        _setFeedback('未能核对或复制 SSH 命令，请刷新监听状态。', isError: true);
+      }
     }
   }
 
@@ -716,31 +750,32 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     label: Text('备份', style: TextStyle(color: theme.text)),
                   ),
                 ),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  child: TextButton.icon(
-                    key: const ValueKey('detail_local_editor_btn'),
-                    onPressed: () async {
-                      final res = await widget.viewModel.openLocalEditor(
-                        summary.id,
-                      );
-                      _setFeedback(
-                        res.message ?? '已打开本地编辑器',
-                        isError: res.status != CommandStatus.completed,
-                      );
-                    },
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 4),
-                      shape: SessionCommands.shape(theme),
+                if (!summary.usesTerminalEditor)
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: TextButton.icon(
+                      key: const ValueKey('detail_local_editor_btn'),
+                      onPressed: () async {
+                        final res = await widget.viewModel.openLocalEditor(
+                          summary.id,
+                        );
+                        _setFeedback(
+                          res.message ?? '已打开本地编辑器',
+                          isError: res.status != CommandStatus.completed,
+                        );
+                      },
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        shape: SessionCommands.shape(theme),
+                      ),
+                      icon: OrchestellaIcon(
+                        OrchestellaIconAssets.icOeTools,
+                        size: 18,
+                        color: theme.text,
+                      ),
+                      label: Text('编辑器', style: TextStyle(color: theme.text)),
                     ),
-                    icon: OrchestellaIcon(
-                      OrchestellaIconAssets.icOeTools,
-                      size: 18,
-                      color: theme.text,
-                    ),
-                    label: Text('编辑器', style: TextStyle(color: theme.text)),
                   ),
-                ),
               ],
             ),
           ),
@@ -1100,7 +1135,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     InstanceDetailData detail,
     OpticalThemeData theme,
   ) {
-    final sshCmd = detail.sshCommand;
+    final ssh = localSshAccess(detail, _portRules);
+    final sshCmd = ssh.command;
     final instance = detail.summary;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1134,7 +1170,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '本机 SSH 命令（已保存的规则）',
+                      '本机 SSH',
                       style: Theme.of(context).textTheme.titleSmall?.copyWith(
                         color: theme.text,
                         fontWeight: FontWeight.w700,
@@ -1152,7 +1188,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   borderRadius: BorderRadius.circular(12),
                 ),
                 child: SelectableText(
-                  sshCmd ?? '尚未配置本机 SSH 转发。可在下方添加指向实例 22 端口的规则。',
+                  sshCmd ?? ssh.hint,
                   key: const ValueKey('detail_ssh_command_text'),
                   style: TextStyle(
                     fontFamily: 'monospace',
@@ -1161,24 +1197,41 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   ),
                 ),
               ),
+              if (sshCmd != null) ...[
+                const SizedBox(height: 8),
+                Text(ssh.hint, style: Theme.of(context).textTheme.bodySmall),
+              ],
               const SizedBox(height: 10),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: OutlinedButton.icon(
-                  key: const ValueKey('detail_copy_ssh_btn'),
-                  onPressed: sshCmd == null
-                      ? null
-                      : () {
-                          Clipboard.setData(ClipboardData(text: sshCmd));
-                          _setFeedback('已复制 SSH 命令：$sshCmd');
-                        },
-                  icon: OrchestellaIcon(
-                    OrchestellaIconAssets.icSymContentCopy,
-                    size: 16,
-                    color: theme.primary,
+              Wrap(
+                spacing: 8,
+                children: [
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('detail_copy_ssh_btn'),
+                      onPressed: sshCmd == null
+                          ? null
+                          : () => _copySshCommand(sshCmd),
+                      icon: OrchestellaIcon(
+                        OrchestellaIconAssets.icSymContentCopy,
+                        size: 16,
+                        color: theme.primary,
+                      ),
+                      label: Text(
+                        '复制 SSH 命令',
+                        style: TextStyle(color: theme.text),
+                      ),
+                    ),
                   ),
-                  label: Text('复制 SSH 命令', style: TextStyle(color: theme.text)),
-                ),
+                  TextButton(
+                    key: const ValueKey('detail_refresh_ports_btn'),
+                    onPressed: () => _loadAll(background: true),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
+                    child: const Text('刷新监听状态'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -1199,7 +1252,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '本机 TCP 端口转发（${_portRules.length}）',
+                      '端口转发（${_portRules.length}）',
                       style: Theme.of(context).textTheme.titleSmall?.copyWith(
                         color: theme.text,
                         fontWeight: FontWeight.w700,

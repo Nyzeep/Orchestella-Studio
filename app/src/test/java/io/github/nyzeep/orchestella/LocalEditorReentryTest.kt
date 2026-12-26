@@ -1,5 +1,6 @@
 package io.github.nyzeep.orchestella
 
+import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -7,10 +8,29 @@ import org.junit.Test
 
 class LocalEditorReentryTest {
     @Test
+    fun forwardingRequiresTheSameSupportedRuntimeAsTheComponentPicker() {
+        val uml = ExecutionStrategy.USER_MODE_KERNEL
+        val software = ExecutionStrategy.SOFTWARE_VIRTUALIZATION
+        for ((distro, version) in listOf("debian" to "13", "ubuntu" to "24.04")) {
+            assertFalse(LocalEditorReadiness.supportsForwarding(uml, uml, distro, version))
+            assertFalse(LocalEditorReadiness.supportsForwarding(software, uml, distro, version))
+            assertFalse(LocalEditorReadiness.supportsForwarding(software, null, distro, version))
+            assertFalse(LocalEditorReadiness.supportsForwarding(null, software, distro, version))
+            assertTrue(LocalEditorReadiness.supportsForwarding(software, software, distro, version))
+        }
+        assertFalse(LocalEditorReadiness.supportsForwarding(software, software, "ubuntu", "26.04.1"))
+    }
+
+    @Test
     fun aReadyLabelAloneOrAnotherServiceGenerationCannotAuthorizeTheEditor() {
         val generation = "a".repeat(32)
         val json = """{"version":1,"profile":"code-server","state":"ready","installed":true,"generation":"$generation","health":"authenticated-http","authenticationConfigured":true,"exposed":true}"""
         val valid = LocalEditorReadiness.parse(json)
+        assertFalse(LocalEditorReadiness.guidance(valid, false).contains("已通过认证"))
+        val lost = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"failed","reason":"code-server-unhealthy"}""")
+        assertTrue(LocalEditorReadiness.guidance(lost, true).contains("回环"))
+        val restarted = LocalEditorReadiness.parse("""{"version":1,"profile":"code-server","state":"installed","reason":"restart-required"}""")
+        assertTrue(LocalEditorReadiness.guidance(restarted, true).contains("重新验证"))
         assertTrue(LocalEditorReadiness.ready(valid, generation))
         assertFalse(LocalEditorReadiness.ready(valid, "b".repeat(32)))
         assertFalse(LocalEditorReadiness.ready(LocalEditorReadiness.parse(json.replace("authenticated-http", "unverified"))))

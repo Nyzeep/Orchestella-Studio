@@ -5,11 +5,15 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine.Live.InactiveReason;
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule;
 import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlNetworkProfile;
 import io.github.nyzeep.orchestella.runtime.network.FilePortForwardingStore;
+import io.github.nyzeep.orchestella.runtime.network.PortConflictDetector;
+import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager;
+import io.github.nyzeep.orchestella.runtime.network.PortForwardingStore;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -434,6 +438,86 @@ public final class UmlPasstNetworkTest {
             } finally {
                 neverReady.closeAfterGuestExit();
             }
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void recoveryRetryHonorsATemporarilyPausedListenerUntilExplicitResume() throws Exception {
+        Path root = tmp.newFolder("paused").toPath();
+        PortForwardingRule ssh = rule("local", Protocol.TCP, freePort(), 22, false);
+        PortForwardingManager manager = PortForwardingManager.forInstance("inst-1", root);
+        manager.addRule(ssh);
+        UmlPasstNetwork network = new UmlPasstNetwork(
+                tmp.getRoot().toPath(), root, "inst-1", TOKEN, () -> "/fake/libuml_passt.so",
+                10, () -> {}, (argv, pidFile) -> null, new FakeRouteMonitor(null, null));
+        try {
+            network.restoreBeforePublish();
+            assertTrue(network.isApplied(ssh));
+            manager.setListening(ssh.id(), network, false);
+            assertFalse(network.isApplied(ssh));
+            assertEquals(InactiveReason.PAUSED, network.inactiveReason(ssh));
+            manager.applyRule(ssh.id(), network);
+            assertFalse("recovery must respect a manual pause", network.isApplied(ssh));
+            PortForwardingRule edited = PortForwardingRule.builder(ssh).description("new label").build();
+            PortForwardingManager failedSave = new PortForwardingManager("inst-1", new PortForwardingStore() {
+                @Override public List<PortForwardingRule> loadRules(String id) { return List.of(ssh); }
+                @Override public void saveRules(String id, List<PortForwardingRule> rules) throws IOException {
+                    throw new IOException("save failed");
+                }
+                @Override public void clearRules(String id) { throw new AssertionError(); }
+            }, new PortConflictDetector());
+            assertThrows(IOException.class, () -> failedSave.updateRule(edited, network));
+            failedSave.applyRule(ssh.id(), network);
+            assertFalse(network.isApplied(ssh));
+            assertEquals(InactiveReason.PAUSED, network.inactiveReason(ssh));
+            assertTrue(manager.updateRule(edited, network));
+            manager.applyRule(edited.id(), network);
+            assertEquals(InactiveReason.PAUSED, network.inactiveReason(edited));
+            assertFalse(network.isApplied(edited));
+            manager.setListening(ssh.id(), network, true);
+            assertTrue(network.isApplied(edited));
+            assertEquals(InactiveReason.NONE, network.inactiveReason(edited));
+            manager.setListening(ssh.id(), network, false);
+            assertTrue(manager.removeRule(ssh.id(), network));
+            assertEquals(InactiveReason.NONE, network.inactiveReason(edited));
+            manager.applyRule(ssh.id(), network);
+            assertFalse(network.isApplied(edited));
+        } finally {
+            network.closeAfterGuestExit();
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void startupConflictCanRecoverIndependentlyWithoutClaimingSshReadiness() throws Exception {
+        Path root = tmp.newFolder("conflict").toPath();
+        PortForwardingManager manager = PortForwardingManager.forInstance("inst-1", root);
+        UmlPasstNetwork network = new UmlPasstNetwork(
+                tmp.getRoot().toPath(), root, "inst-1", TOKEN, () -> "/fake/libuml_passt.so",
+                10, () -> {}, (argv, pidFile) -> null, new FakeRouteMonitor(null, null));
+        try {
+            PortForwardingRule ssh;
+            PortForwardingRule web;
+            try (ServerSocket blocker = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+                ssh = rule("local", Protocol.TCP, blocker.getLocalPort(), 22, false);
+                web = rule("web", Protocol.TCP, freePort(), 8080, false);
+                manager.addRule(ssh);
+                manager.addRule(web);
+                network.restoreBeforePublish();
+                assertEquals(InactiveReason.PORT_UNAVAILABLE, network.inactiveReason(ssh));
+                assertFalse(network.isApplied(ssh));
+                assertTrue(network.isApplied(web));
+                manager.setListening(web.id(), network, false);
+                assertThrows(IOException.class, () -> manager.applyRule(ssh.id(), network));
+            }
+            manager.applyRule(web.id(), network);
+            manager.applyRule(ssh.id(), network);
+            assertFalse(network.isApplied(web));
+            assertTrue(network.isApplied(ssh));
+            assertEquals(InactiveReason.NONE, network.inactiveReason(ssh));
+            assertFalse(LocalSshCheck.listening(network, ssh));
+            assertTrue(LocalSshCheck.unavailable(List.of(ssh), network).contains("通道尚未就绪"));
+        } finally {
+            network.closeAfterGuestExit();
         }
     }
 

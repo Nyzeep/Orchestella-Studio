@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.runtime.network;
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule;
 import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import java.io.IOException;
+import java.net.BindException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -129,7 +130,7 @@ public final class LoopbackEndpointRegistry {
                         && !existing.isReleased()) {
                     return existing;
                 }
-                throw new IOException("loopback endpoint already owned by another session");
+                throw new BindException("loopback endpoint already owned by another session");
             }
             for (Map.Entry<EndpointKey, EndpointLease> entry : leases.entrySet()) {
                 EndpointKey otherKey = entry.getKey();
@@ -143,7 +144,7 @@ public final class LoopbackEndpointRegistry {
                         && (PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(bindAddress)
                                 || PortForwardingRule.LAN_EXPOSED_ADDRESS.equals(
                                         otherKey.bindAddress()))) {
-                    throw new IOException("loopback endpoint already owned by another session");
+                    throw new BindException("loopback endpoint already owned by another session");
                 }
             }
             EndpointLease lease =
