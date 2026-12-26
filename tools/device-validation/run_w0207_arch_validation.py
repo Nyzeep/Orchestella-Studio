@@ -195,22 +195,88 @@ def verify_restored_boot_evidence(
     }
 
 
-def verify_positive_cache_reuse(receipt: dict) -> dict:
-    """Validate that a real download resume reused >=1 verified package and added >0."""
+def _non_neg_int(receipt: dict, key: str, default: int = 0) -> int:
+    raw = receipt.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Invalid integer for {key}: {raw!r}")
+    value = int(raw)
+    if value < 0:
+        raise ValueError(f"Negative count for {key}: {value}")
+    return value
+
+
+def classify_transfer_breakdown(receipt: dict) -> dict:
+    """Return full package/payload/sig-only/replaced/unknown breakdown with explicit overlaps."""
     if not isinstance(receipt, dict):
         raise ValueError("Missing resume receipt dictionary")
-    reused = int(receipt.get("DOWNLOAD_REUSED_CACHED_PACKAGES", -1))
-    reused_bytes = int(receipt.get("DOWNLOAD_REUSED_BYTES", -1))
-    added = int(receipt.get("DOWNLOAD_ADDED_PACKAGES", -1))
-    added_bytes = int(receipt.get("DOWNLOAD_ADDED_BYTES", -1))
-    planned = int(receipt.get("PLANNED_PACKAGE_COUNT", -1))
+    planned = _non_neg_int(receipt, "PLANNED_PACKAGE_COUNT", -1 if "PLANNED_PACKAGE_COUNT" not in receipt else 0)
+    reused = _non_neg_int(receipt, "DOWNLOAD_REUSED_CACHED_PACKAGES", 0)
+    reused_bytes = _non_neg_int(receipt, "DOWNLOAD_REUSED_BYTES", 0)
+    added = _non_neg_int(receipt, "DOWNLOAD_ADDED_PACKAGES", 0)
+    added_bytes = _non_neg_int(receipt, "DOWNLOAD_ADDED_BYTES", 0)
+    replaced = _non_neg_int(receipt, "DOWNLOAD_REPLACED_PACKAGES", 0)
+    sig_only = _non_neg_int(receipt, "DOWNLOAD_SIGNATURE_ONLY", 0)
+    unconfirmed = _non_neg_int(receipt, "DOWNLOAD_UNCONFIRMED_PACKAGES", 0)
+    unrelated = _non_neg_int(receipt, "UNRELATED_CACHE_PACKAGES", 0)
+    if replaced > added:
+        raise ValueError(f"Replaced packages ({replaced}) exceed added packages ({added})")
+    if "DOWNLOAD_ADDED_NEW_PACKAGES" in receipt:
+        added_new = _non_neg_int(receipt, "DOWNLOAD_ADDED_NEW_PACKAGES", 0)
+        if added_new + replaced != added:
+            raise ValueError(
+                f"Added breakdown mismatch: added_new({added_new}) + replaced({replaced}) != added({added})"
+            )
+    else:
+        added_new = added - replaced
+    total_accounted = reused + added + sig_only + unconfirmed
+    balanced = planned > 0 and total_accounted == planned
+    # Single-file HTTP byte-range resume is never certified by whole-package receipts.
+    return {
+        "planned_packages": planned,
+        "reused_packages": reused,
+        "reused_bytes": reused_bytes,
+        "added_packages": added,
+        "added_new_packages": added_new,
+        "added_bytes": added_bytes,
+        "replaced_packages": replaced,
+        "signature_only_packages": sig_only,
+        "unconfirmed_packages": unconfirmed,
+        "unrelated_cache_packages": unrelated,
+        "total_accounted_packages": total_accounted,
+        "accounting_balanced": balanced,
+        "whole_package_reuse_verified": reused >= 1 and reused_bytes > 0,
+        "byte_range_resume_verified": False,
+        "overlaps": {
+            "replaced_subset_of_added": True,
+            "added_includes_replaced": replaced > 0,
+            "disjoint_buckets": ["reused_packages", "added_packages", "signature_only_packages", "unconfirmed_packages"],
+        },
+    }
+
+
+def verify_positive_cache_reuse(receipt: dict) -> dict:
+    """Validate that a real download resume reused >=1 verified package and added >0."""
+    breakdown = classify_transfer_breakdown(receipt)
+    reused = breakdown["reused_packages"]
+    reused_bytes = breakdown["reused_bytes"]
+    added = breakdown["added_packages"]
+    added_bytes = breakdown["added_bytes"]
+    planned = breakdown["planned_packages"]
+    unconfirmed = breakdown["unconfirmed_packages"]
+    sig_only = breakdown["signature_only_packages"]
     verified = int(receipt.get("VERIFIED_PACKAGES", -1))
     if reused < 1 or reused_bytes <= 0:
         raise ValueError(f"Expected positive verified cache reuse, got reused={reused} bytes={reused_bytes}")
     if added < 1 or added_bytes <= 0:
         raise ValueError(f"Expected positive newly downloaded packages, got added={added} bytes={added_bytes}")
-    if planned <= 0 or reused + added != planned:
-        raise ValueError(f"Reuse accounting mismatch: reused({reused}) + added({added}) != planned({planned})")
+    if unconfirmed > 0:
+        raise ValueError(f"Unconfirmed transfers must not be accepted as verified reuse: unconfirmed={unconfirmed}")
+    if planned <= 0 or reused + added + sig_only != planned:
+        raise ValueError(
+            f"Reuse accounting mismatch: reused({reused}) + added({added}) + sig_only({sig_only}) != planned({planned})"
+        )
     if verified < planned:
         raise ValueError(f"Verified packages ({verified}) < planned ({planned})")
     return {
@@ -218,8 +284,14 @@ def verify_positive_cache_reuse(receipt: dict) -> dict:
         "reused_packages": reused,
         "reused_bytes": reused_bytes,
         "added_packages": added,
+        "added_new_packages": breakdown["added_new_packages"],
         "added_bytes": added_bytes,
+        "replaced_packages": breakdown["replaced_packages"],
+        "signature_only_packages": sig_only,
+        "unconfirmed_packages": 0,
         "planned_packages": planned,
+        "byte_range_resume_verified": False,
+        "overlaps": breakdown["overlaps"],
     }
 
 

@@ -7,26 +7,42 @@ import io.flutter.plugin.common.StandardMethodCodec
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool.StopIntent
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 
 /**
  * Isolated-QA Flutter MethodChannel exposing real read-only inspection and
  * confirmed recovery actions for Arch Linux ARM UML instances.
  *
  * Strictly confined to isolated QA builds with the full UML profile; standard
- * releases never register this channel. Serializes per-instance requests to
- * prevent duplicate submissions across re-entry, rotation, resume, or double-taps.
+ * releases never register this channel. Serializes per-instance mutating
+ * operations to prevent duplicate submissions across re-entry, rotation,
+ * resume, or double-taps, while serving non-blocking last-confirmed/in-flight
+ * progress snapshots to read-only `inspect` calls during long operations.
  */
 internal class ArchRecoveryChannel private constructor(
     messenger: BinaryMessenger,
     private val store: InstanceLifecycle.Store,
 ) {
+    private class InstanceSlot {
+        val operationLock = ReentrantLock()
+        @Volatile var activeAction: String? = null
+        @Volatile var activeGeneration: String? = null
+        @Volatile var activeOperationId: String? = null
+        @Volatile var lastSnapshot: ArchRecoveryProtocol.Snapshot? = null
+        @Volatile var lastProgressAtUtc: String? = null
+        @Volatile var inFlightStage: String? = null
+        @Volatile var inFlightInstallStarted: Boolean = false
+        @Volatile var inFlightVerifiedPackages: Int? = null
+        @Volatile var inFlightCacheKib: Long? = null
+    }
+
     companion object {
         const val CHANNEL_NAME = "orchestella/arch_recovery/v1"
-        private val inFlight = ConcurrentHashMap<String, AtomicBoolean>()
+        private val slots = ConcurrentHashMap<String, InstanceSlot>()
 
         fun attach(messenger: BinaryMessenger, store: InstanceLifecycle.Store): ArchRecoveryChannel? =
             if (BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE) {
@@ -51,19 +67,30 @@ internal class ArchRecoveryChannel private constructor(
                 reply.error("BAD_REQUEST", "缺少实例标识", null)
                 return@setMethodCallHandler
             }
-            val gate = inFlight.computeIfAbsent(instanceId) { AtomicBoolean(false) }
-            if (!gate.compareAndSet(false, true)) {
-                reply.error("BUSY", "该实例已有恢复检查或操作正在执行，请勿重复提交。", null)
+            val slot = slots.computeIfAbsent(instanceId) { InstanceSlot() }
+            if (!slot.operationLock.tryLock()) {
+                if (call.method == "inspect") {
+                    reply.success(buildInFlightReadout(call, instanceId, slot))
+                } else {
+                    reply.error("BUSY", "该实例已有恢复检查或操作正在执行，请勿重复提交。", null)
+                }
                 return@setMethodCallHandler
             }
             try {
-                reply.success(handle(call, instanceId))
+                reply.success(handle(call, instanceId, slot))
             } catch (e: IllegalArgumentException) {
                 reply.error("BAD_REQUEST", e.message ?: "无效的恢复请求参数", null)
             } catch (_: Exception) {
                 reply.error("UNCONFIRMED", "未能确认 Arch 恢复状态，请先刷新只读检查后再决定下一步。", null)
             } finally {
-                gate.set(false)
+                slot.activeAction = null
+                slot.activeGeneration = null
+                slot.activeOperationId = null
+                slot.inFlightStage = null
+                slot.inFlightInstallStarted = false
+                slot.inFlightVerifiedPackages = null
+                slot.inFlightCacheKib = null
+                slot.operationLock.unlock()
             }
         }
     }
@@ -73,7 +100,103 @@ internal class ArchRecoveryChannel private constructor(
         channel.setMethodCallHandler(null)
     }
 
-    private fun handle(call: MethodCall, instanceId: String): Map<String, Any?> {
+    private fun buildInFlightReadout(
+        call: MethodCall,
+        instanceId: String,
+        slot: InstanceSlot,
+    ): Map<String, Any?> {
+        val live = ExecutionSessionRegistry.getLiveSession(instanceId)
+        val liveGen = live?.holder()?.generation() ?: ""
+        val activeAction = slot.activeAction ?: "inspect"
+        val now = Instant.now().toString()
+        val last = slot.lastSnapshot
+        val matched = last != null &&
+            last.instanceId == instanceId &&
+            liveGen.isNotEmpty() &&
+            last.sessionGeneration == liveGen &&
+            (slot.activeOperationId == null || last.operationId == slot.activeOperationId)
+        val installStarted = (matched && last?.installStarted == true) || slot.inFlightInstallStarted
+        val installEverStarted = (matched && last?.installEverStarted == true) || slot.inFlightInstallStarted
+        val stage = slot.inFlightStage ?: if (matched) last!!.stage else "UNKNOWN"
+        val baseNextStep = when {
+            activeAction == "resume" && installStarted ->
+                "已进入安装阶段，不可取消；严禁强杀或强删 db.lck，请等待完成后自动复查。"
+            activeAction == "resume" ->
+                "正在执行同事务续跑（当前数值为上次确认或实时进度，完成后自动复查）。"
+            activeAction == "cleanup" -> "正在清理本事务残片，完成后自动复查。"
+            activeAction == "verify_backup" -> "正在只读校验备份清单，完成后自动复查。"
+            else -> "正在核对最新状态，以下为上次确认快照。"
+        }
+        val requestedGen = call.argument<String>("sessionGeneration")
+        if (!requestedGen.isNullOrBlank() && liveGen.isNotEmpty() && requestedGen != liveGen) {
+            return ArchRecoveryProtocol.unsupportedSnapshot(
+                instanceId,
+                liveGen,
+                "会话已重新启动，请重新核对最新状态。",
+            ).toChannelMap()
+        }
+        val snapshot = if (matched) {
+            last!!.copy(
+                inFlight = true,
+                activeAction = activeAction,
+                staleSnapshot = true,
+                stage = stage,
+                installStarted = installStarted,
+                installEverStarted = installEverStarted,
+                cancellable = !installStarted && !installEverStarted && last.phaseClass == "download",
+                verifiedPackages = slot.inFlightVerifiedPackages ?: last.verifiedPackages,
+                cacheDirKib = slot.inFlightCacheKib ?: last.cacheDirKib,
+                refreshedAtUtc = slot.lastProgressAtUtc ?: now,
+                allowedActions = emptyList(),
+                nextStep = baseNextStep,
+            )
+        } else {
+            ArchRecoveryProtocol.Snapshot(
+                instanceId = instanceId,
+                sessionGeneration = liveGen,
+                qaOnly = true,
+                category = ArchRecoveryProtocol.Category.UNINITIALIZED,
+                stateValid = false,
+                operationId = slot.activeOperationId,
+                stage = stage,
+                phaseClass = if (installStarted) "transaction" else "download",
+                failureReason = "NONE",
+                abruptExitVerified = false,
+                inferredFailureReason = null,
+                retrySafe = false,
+                installStarted = installStarted,
+                installEverStarted = installEverStarted,
+                installCompleted = false,
+                dbLockPresent = false,
+                verifiedPackages = slot.inFlightVerifiedPackages ?: 0,
+                plannedPackages = 0,
+                cachedPackages = 0,
+                plannedCachedPackages = 0,
+                partialFiles = 0,
+                freeSpaceKib = null,
+                requiredSpaceKib = null,
+                cacheDirKib = slot.inFlightCacheKib,
+                backupReady = false,
+                backupKind = "none",
+                recoveryAction = "NONE",
+                remainingWork = "none",
+                refusalReason = null,
+                nextStep = baseNextStep,
+                allowedActions = emptyList(),
+                lastAction = null,
+                lastActionSucceeded = null,
+                lastActionSummary = null,
+                refreshedAtUtc = slot.lastProgressAtUtc ?: now,
+                inFlight = true,
+                activeAction = activeAction,
+                staleSnapshot = true,
+                cancellable = activeAction == "resume" && !installStarted,
+            )
+        }
+        return snapshot.toChannelMap()
+    }
+
+    private fun handle(call: MethodCall, instanceId: String, slot: InstanceSlot): Map<String, Any?> {
         val action = call.method
         val expectedOpId = call.argument<String>("expectedOperationId")
         ArchRecoveryProtocol.validate(action, expectedOpId)
@@ -84,6 +207,7 @@ internal class ArchRecoveryChannel private constructor(
         val generation = live?.holder()?.generation() ?: ""
 
         if (instance.distro().id() != "arch" || strategy != ExecutionStrategy.USER_MODE_KERNEL) {
+            slot.lastSnapshot = null
             return ArchRecoveryProtocol.unsupportedSnapshot(
                 instanceId,
                 generation,
@@ -92,6 +216,7 @@ internal class ArchRecoveryChannel private constructor(
         }
         val requestedGen = call.argument<String>("sessionGeneration")
         if (live == null || !live.isAlive) {
+            slot.lastSnapshot = null
             return ArchRecoveryProtocol.unsupportedSnapshot(
                 instanceId,
                 "",
@@ -100,6 +225,7 @@ internal class ArchRecoveryChannel private constructor(
         }
         val session = live.rawSession()
         if (session !is UmlInstanceLauncher.Session) {
+            slot.lastSnapshot = null
             return ArchRecoveryProtocol.unsupportedSnapshot(
                 instanceId,
                 generation,
@@ -109,6 +235,13 @@ internal class ArchRecoveryChannel private constructor(
         if (action != "inspect" && (requestedGen.isNullOrBlank() || requestedGen != generation)) {
             throw IllegalStateException("stale session generation")
         }
+        if (slot.lastSnapshot?.sessionGeneration != generation) {
+            slot.lastSnapshot = null
+        }
+        slot.activeAction = action
+        slot.activeGeneration = generation
+        slot.activeOperationId = expectedOpId ?: slot.lastSnapshot?.operationId
+        slot.lastProgressAtUtc = Instant.now().toString()
         fun current() = attached && live.isAlive &&
             ExecutionSessionRegistry.generation(instanceId, session) == generation &&
             !InstanceLaunchGuard.isSuperseded(instanceId, generation) &&
@@ -126,7 +259,40 @@ internal class ArchRecoveryChannel private constructor(
                 generation,
                 action,
                 expectedOpId,
-                ::current,
+                onProgress = { progressKv ->
+                    slot.lastProgressAtUtc = Instant.now().toString()
+                    progressKv["OPERATION_ID"]?.let { slot.activeOperationId = it }
+                    progressKv["PACMAN_DOWNLOAD_CACHE_KB"]?.toLongOrNull()?.let {
+                        slot.inFlightCacheKib = it
+                        slot.inFlightStage = "DOWNLOAD"
+                    }
+                    progressKv["VERIFIED_PACKAGES"]?.toIntOrNull()?.let {
+                        slot.inFlightVerifiedPackages = it
+                        if (!slot.inFlightInstallStarted) slot.inFlightStage = "VERIFY"
+                    }
+                    if (progressKv.containsKey("PACMAN_SYNC_ATTEMPT")) {
+                        slot.inFlightStage = "SYNC"
+                    }
+                    if (progressKv.containsKey("PACMAN_DOWNLOAD_ATTEMPT")) {
+                        slot.inFlightStage = "DOWNLOAD"
+                    }
+                    if (action == "resume" && progressKv["BACKUP_READY"] == "1" && !slot.inFlightInstallStarted) {
+                        slot.inFlightStage = "BACKUP"
+                    }
+                    if (action == "resume" &&
+                        (progressKv["INSTALL_STARTED"] == "1" ||
+                            progressKv.containsKey("PACMAN_INSTALL_UPGRADE_ATTEMPT") ||
+                            progressKv.containsKey("PACMAN_INSTALL_ATTEMPT") ||
+                            progressKv.containsKey("UPGRADE_COUNT"))
+                    ) {
+                        slot.inFlightInstallStarted = true
+                        slot.inFlightStage = "INSTALL_UPGRADE"
+                    }
+                    if (progressKv["UPGRADE_FINAL_STAGE"] == "FINALIZED") {
+                        slot.inFlightStage = "FINALIZED"
+                    }
+                },
+                current = ::current,
             )
         }
         val snapshot = try {
@@ -138,6 +304,7 @@ internal class ArchRecoveryChannel private constructor(
         }
         val verified = ArchRecoveryProtocol.checkColdCopy(snapshot, instance.rootVolume())
         check(current())
+        slot.lastSnapshot = verified
         return verified.toChannelMap()
     }
 }

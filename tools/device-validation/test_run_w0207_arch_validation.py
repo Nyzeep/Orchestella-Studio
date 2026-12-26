@@ -537,9 +537,33 @@ pacman-conf() {
             dict(good, DOWNLOAD_ADDED_PACKAGES="0", DOWNLOAD_REUSED_CACHED_PACKAGES="100"),
             dict(good, PLANNED_PACKAGE_COUNT="99"),
             dict(good, VERIFIED_PACKAGES="99"),
+            dict(good, DOWNLOAD_UNCONFIRMED_PACKAGES="1", DOWNLOAD_ADDED_PACKAGES="96"),
+            dict(good, DOWNLOAD_REPLACED_PACKAGES="98"),
         ):
             with self.assertRaises(ValueError):
                 validation.verify_positive_cache_reuse(bad)
+        self.assertFalse(res["byte_range_resume_verified"])
+        self.assertTrue(res["overlaps"]["replaced_subset_of_added"])
+
+        mixed = validation.classify_transfer_breakdown({
+            "PLANNED_PACKAGE_COUNT": "10",
+            "DOWNLOAD_REUSED_CACHED_PACKAGES": "2",
+            "DOWNLOAD_REUSED_BYTES": "4096",
+            "DOWNLOAD_ADDED_PACKAGES": "5",
+            "DOWNLOAD_ADDED_NEW_PACKAGES": "3",
+            "DOWNLOAD_ADDED_BYTES": "10240",
+            "DOWNLOAD_REPLACED_PACKAGES": "2",
+            "DOWNLOAD_SIGNATURE_ONLY": "1",
+            "DOWNLOAD_UNCONFIRMED_PACKAGES": "2",
+            "UNRELATED_CACHE_PACKAGES": "4",
+        })
+        self.assertTrue(mixed["accounting_balanced"])
+        self.assertTrue(mixed["whole_package_reuse_verified"])
+        self.assertFalse(mixed["byte_range_resume_verified"])
+        self.assertEqual(mixed["unconfirmed_packages"], 2)
+        self.assertEqual(mixed["added_new_packages"], 3)
+        self.assertEqual(mixed["replaced_packages"], 2)
+        self.assertTrue(mixed["overlaps"]["added_includes_replaced"])
 
         boot_ev = {
             "RESTORE_INSTANCE_ALIAS": "arch-copy-1",
