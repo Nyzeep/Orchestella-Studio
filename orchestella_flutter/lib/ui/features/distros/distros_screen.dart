@@ -445,7 +445,7 @@ class _DistroCatalogCard extends StatelessWidget {
                         [
                           entry.localAssetSummary,
                           ?versionNotice,
-                          if (candidate != null && entry.supportsQemu)
+                          if (candidate != null && !entry.isolatedUmlSeed)
                             'UML $candidate 仅供隔离测试，需通过向导预检。以下大小和摘要对应 QEMU 目录镜像。',
                           '${entry.architecture}  ·  $sizeLabel\nSHA-256  ${entry.sha256Prefix}…',
                         ].join('\n\n'),
@@ -467,12 +467,14 @@ class _DistroCatalogCard extends StatelessWidget {
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     Text(
-                      '${entry.displayName} ${entry.version}',
+                      entry.imageTitle,
                       style: type.titleMedium?.copyWith(color: theme.text),
                     ),
                     if (entry.localAssetReady)
                       Text(
-                        '镜像已缓存',
+                        candidate != null && !entry.isolatedUmlSeed
+                            ? 'QEMU 镜像已缓存'
+                            : '镜像已缓存',
                         style: type.labelMedium?.copyWith(color: accent),
                       ),
                   ],
@@ -491,7 +493,7 @@ class _DistroCatalogCard extends StatelessWidget {
                 ),
                 if (candidate != null)
                   Text(
-                    'UML $candidate · 仅限测试',
+                    entry.isolatedUmlSeed ? 'UML 完整档 · 仅限测试' : 'UML $candidate · 仅限测试',
                     style: type.labelMedium?.copyWith(color: accent),
                   ),
                 if (versionNotice != null)

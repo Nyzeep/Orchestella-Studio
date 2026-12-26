@@ -36,6 +36,7 @@ public final class DistroCatalogRegistry {
         DistroCatalogRegistry registry = new DistroCatalogRegistry();
         registry.register(OfficialUbuntuCatalog.ubuntu());
         registry.registerVersioned(OfficialUbuntuCatalog.ubuntu2604CloudImg());
+        registry.registerVersioned(OfficialVoidCatalog.musl());
         registry.register(OfficialDebianCatalog.debian());
         registry.register(OfficialFedoraCatalog.fedora());
         registry.register(OfficialArchCatalog.arch());

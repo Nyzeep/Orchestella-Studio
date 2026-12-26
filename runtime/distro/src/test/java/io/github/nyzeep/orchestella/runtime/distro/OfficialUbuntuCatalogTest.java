@@ -53,7 +53,7 @@ public final class OfficialUbuntuCatalogTest {
         assertEquals("aarch64", cloudImg.architecture());
         assertEquals(
                 URI.create(
-                        "https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"),
+                        "https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-arm64-root.tar.xz"),
                 cloudImg.source());
         assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", cloudImg.rootfsFileName());
         assertEquals(
@@ -90,7 +90,7 @@ public final class OfficialUbuntuCatalogTest {
         assertEquals("tar.xz", qa26Id.archiveFormat());
         assertEquals("full-smp-arm64", qa26Id.kernelProfile());
         assertEquals(OfficialUbuntuCatalog.SourceKind.RAW_UPSTREAM_CLOUDIMG, qa26Id.sourceKind());
-        assertEquals(Boolean.TRUE, qa26Id.requiresLocalQaImport());
+        assertEquals(Boolean.FALSE, qa26Id.requiresLocalQaImport());
 
         assertTrue(!baseId.sha256().equals(uml24Id.sha256()), "24.04 base vs derived digest must differ");
         assertTrue(!uml24Id.sha256().equals(qa26Id.sha256()), "24.04 vs 26.04.1 digest must differ");

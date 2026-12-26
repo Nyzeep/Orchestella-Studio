@@ -28,6 +28,46 @@ class WizardDeploymentTest {
     private val progress = DownloadProgressCallback { _, _, _, _, _ -> }
     private val sha = "3bf1e764eb3dc04530ca105b0d8f6c99606367b96a65124154ce7e43d6ba22d4"
 
+    @Test fun isolatedDownloadsStayOnDatedUrlsAndRecheckTheCache() {
+        for (manifest in listOf(
+            io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu2604CloudImg(),
+            io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.musl(),
+        )) {
+            val pinned = manifest.source().toString()
+            assertTrue(pinned.startsWith("https://"))
+            assertFalse(pinned.contains("/release/") || pinned.contains("/current/"))
+            val urls = io.github.nyzeep.orchestella.DistroMirrorCatalog.mirrorsFor(manifest)
+            assertEquals(listOf(pinned), urls)
+            val attempt = WizardDeployment {}
+            val target = temp.root.toPath().resolve(manifest.rootfsFileName())
+            val body = "valid-debian".toByteArray()
+            var requests = 0
+            fun fetch(redirect: Boolean) = attempt.download(urls, target, sha, progress, 12L, pinned) { url ->
+                requests++
+                assertEquals(pinned, url.toExternalForm())
+                object : HttpURLConnection(url) {
+                    override fun connect() = Unit
+                    override fun disconnect() = Unit
+                    override fun usingProxy() = false
+                    override fun getResponseCode() = if (redirect) 302 else 200
+                    override fun getHeaderField(name: String?) =
+                        if (name == "Location") "https://example.invalid/other" else null
+                    override fun getContentLengthLong() = 12L
+                    override fun getInputStream() = ByteArrayInputStream(body)
+                }
+            }
+            assertTrue(runCatching { fetch(true) }.exceptionOrNull() is SecurityException)
+            assertFalse(Files.exists(target))
+            fetch(false)
+            fetch(false)
+            assertEquals(2, requests)
+            Files.write(target, ByteArray(12))
+            fetch(false)
+            assertEquals(3, requests)
+            assertArrayEquals(body, Files.readAllBytes(target))
+        }
+    }
+
     @Test fun disconnectStopsBlockedConnectionWithoutRetryOrFailover() = runBlocking {
         val attempt = WizardDeployment { fail("unexpected commit") }
         val target = temp.root.toPath().resolve("cache")

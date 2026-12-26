@@ -76,6 +76,8 @@ internal class WizardDeployment(
         publisherUrl: String? = null,
         connections: HttpConnectionFactory = HttpConnectionFactory.SYSTEM,
     ) {
+        val fixedPublisher = publisherUrl == io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_CLOUDIMG_URL ||
+            publisherUrl == io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.musl().source().toString()
         val engine = ResilientDownloadEngine(
             ResilientDownloadEngine.DEFAULT_CONNECT_TIMEOUT_MS,
             ResilientDownloadEngine.DEFAULT_READ_TIMEOUT_MS,
@@ -87,6 +89,9 @@ internal class WizardDeployment(
             },
             HttpConnectionFactory { url ->
                 checkpoint()
+                if (fixedPublisher && url.toExternalForm() != publisherUrl) {
+                    throw SecurityException("The pinned publisher URL changed")
+                }
                 connections.open(url).also { connection ->
                     activeConnection.set(connection)
                     if (stopping) {

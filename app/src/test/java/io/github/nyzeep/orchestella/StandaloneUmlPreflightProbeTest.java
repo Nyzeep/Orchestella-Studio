@@ -26,6 +26,22 @@ public final class StandaloneUmlPreflightProbeTest {
     public TemporaryFolder tmp = new TemporaryFolder();
 
     @Test
+    public void voidRequiresAnIsolatedChannelAndThePinnedRunitAgent() throws Exception {
+        String app = "io.github.nyzeep.orchestella.qa.w0211";
+        assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, app, "void", "20250202-musl"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(false, app, "void", "20250202-musl"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, app, "void", "20250202-glibc"));
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(true, app, "ubuntu", "26.04.2"));
+        var root = tmp.newFolder().toPath();
+        assertFalse(StandaloneUmlPreflightProbe.hasVoidAgent(root));
+        Files.write(Files.createDirectory(root.resolve("distro-inputs")).resolve("void-runit-agent"),
+                new byte[663560]);
+        assertFalse(StandaloneUmlPreflightProbe.hasVoidAgent(root));
+        assertEquals("", FirstBootProvisionPipeline.generateScriptForDistro("void"));
+        assertEquals("void", UmlInstanceLauncher.resolveDistroIdOrNull("void-aarch64-musl-ROOTFS-20250202.tar.xz"));
+    }
+
+    @Test
     public void umlApiFloorDoesNotChangeQemuCompatibility() {
         for (int api : new int[] {26, 27, 28, 29}) {
             assertTrue(StandaloneUmlPreflightProbe.hostRestriction(api, true).contains("API 30"));

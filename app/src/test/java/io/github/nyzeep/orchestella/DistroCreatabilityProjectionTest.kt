@@ -609,7 +609,7 @@ class DistroCreatabilityProjectionTest {
         assertEquals(UmlDistroCapabilityCatalog.DistroProfileStatus.QA_CANDIDATE, qa26.status)
         assertEquals("26.04.1", qa26.version)
         assertEquals("resolute", qa26.codename)
-        assertTrue(qa26.requiresLocalQaImport)
+        assertFalse(qa26.requiresLocalQaImport)
         assertEquals("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", qa26.rootfsFileName)
         assertEquals(
             "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",
@@ -754,8 +754,8 @@ class DistroCreatabilityProjectionTest {
         val resoluteCfg = DistroMirrorProvisioner.generateMirrorConfig(
             "ubuntu", "26.04.1", DistroMirrorProvisioner.MirrorSource.MULTI_TIER,
         )
-        assertTrue(resoluteCfg.contains("URIs: http://archive.ubuntu.com/ubuntu/"))
-        assertTrue(resoluteCfg.contains("URIs: http://security.ubuntu.com/ubuntu/"))
+        assertTrue(resoluteCfg.contains("URIs: https://archive.ubuntu.com/ubuntu/"))
+        assertTrue(resoluteCfg.contains("URIs: https://security.ubuntu.com/ubuntu/"))
         assertTrue(resoluteCfg.contains("Suites: resolute resolute-updates resolute-backports"))
         assertTrue(resoluteCfg.contains("Suites: resolute-security"))
         assertTrue(resoluteCfg.contains("Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg"))
@@ -770,7 +770,7 @@ class DistroCreatabilityProjectionTest {
         assertFalse(nobleCfg.contains("resolute"))
 
         assertEquals(
-            listOf("http://archive.ubuntu.com/ubuntu/", "http://security.ubuntu.com/ubuntu/"),
+            listOf("https://archive.ubuntu.com/ubuntu/", "https://security.ubuntu.com/ubuntu/"),
             DistroMirrorProvisioner.resolveMirrorUrls(
                 "ubuntu", "26.04.1", DistroMirrorProvisioner.MirrorSource.MULTI_TIER,
             ),

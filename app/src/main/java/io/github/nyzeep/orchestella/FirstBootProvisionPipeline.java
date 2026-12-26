@@ -67,6 +67,8 @@ public final class FirstBootProvisionPipeline {
     }
 
     public static String generateScriptForDistro(String distroId) {
+        // Void is UML-only. Its signed seed already supplies XBPS and runit starts the services.
+        if ("void".equals(distroId)) return "";
         return GuestRuntimeProvisioner.firstBootScript(distroId, false);
     }
 }

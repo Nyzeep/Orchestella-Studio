@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import struct
 import tarfile
 import tempfile
@@ -18,8 +19,7 @@ LOCK_2404 = HERE / "ubuntu-24.04.5-uml-arm64-rootfs.lock.json"
 LOCK_2604 = HERE / "ubuntu-26.04.1-uml-arm64-rootfs.lock.json"
 REPO_ROOT = HERE.parents[1]
 LOCAL_CLOUDIMG = (
-    REPO_ROOT.parent
-    / "artifacts"
+    Path(os.environ.get("ORCHESTELLA_ARTIFACTS", REPO_ROOT.parent / "artifacts"))
     / "distro-rootfs"
     / "uml-trials-r12"
     / "sources"
@@ -181,11 +181,15 @@ class Ubuntu2604CloudimgTest(unittest.TestCase):
         self.assertEqual("aarch64", lock26["architecture"])
         self.assertEqual("full-smp-arm64", lock26["kernel_profile"])
         self.assertEqual("QA_CANDIDATE", lock26["public_admission"])
-        self.assertEqual("qa-local-import", lock26["delivery_mode"])
+        self.assertEqual("qa-pinned-https-or-local", lock26["delivery_mode"])
+        self.assertEqual("https://archive.ubuntu.com/ubuntu/", lock26["apt_policy"]["primary_uri"])
+        self.assertEqual("https://security.ubuntu.com/ubuntu/", lock26["apt_policy"]["security_uri"])
         self.assertIsNone(lock26["redistributable_release_asset"])
 
         raw = lock26["upstream_cloudimg"]
         self.assertEqual("ubuntu-26.04-server-cloudimg-arm64-root.tar.xz", raw["file_name"])
+        self.assertEqual("https://cloud-images.ubuntu.com/releases/resolute/release-20261212/" + raw["file_name"],
+                         raw["url"])
         self.assertEqual(241_502_076, raw["size_bytes"])
         self.assertEqual(
             "ba571e764a704e8b51ae92fddb5e1d9646884f07a563abda78b90ec5f3e3d335",

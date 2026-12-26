@@ -53,6 +53,7 @@ import io.github.nyzeep.orchestella.runtime.contract.Protocol
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
@@ -1077,54 +1078,53 @@ class AndroidWorkspaceHostPort(
         } else {
             emptyList()
         }
-        val ubuntu2604QaEntry = if (
-            BuildConfig.IS_ISOLATED_QA_BUILD &&
-            umlProfiles.full() &&
-            umlProfiles.hostRestriction() == null &&
-            StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSize.toLong(), false) &&
-            StandaloneUmlPreflightProbe.isDistroValidationBuild(
-                io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS,
-            )
-        ) {
-            val m = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu2604CloudImg()
-            val stagedState = DistroCreatabilityProjection.verifyInputFile(
-                filesPath.resolve("distro-inputs").resolve(m.rootfsFileName()),
-                m.sizeBytes(),
-                m.sha256(),
-            )
-            val ready = stagedState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
-            val summary = when {
-                ready -> "已校验本地 Ubuntu 26.04.1 LTS (resolute) cloudimg tar.xz，仅限隔离 QA 原生向导安装（不影响 24.04）。"
-                stagedState == DistroCreatabilityProjection.VerificationState.CHECKSUM_MISMATCH ||
-                    stagedState == DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH ->
-                    "本地 Ubuntu 26.04.1 归档校验失败，请重新导入匹配的 tar.xz。"
-                else -> "仅供隔离 QA 本地导入（tar.xz，resolute），无公开下载资源。不影响既有 Ubuntu 24.04。"
+        val ordinary = standardEntries + alpineEntry
+        if (!BuildConfig.IS_ISOLATED_QA_BUILD || !umlProfiles.full() || umlProfiles.hostRestriction() != null ||
+            !StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSize.toLong(), false)
+        ) return ordinary
+
+        val candidates = UmlDistroCapabilityCatalog.listQaVersionCandidatesForProfile(
+            UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64,
+        ).mapNotNull { verdict ->
+            val id = verdict.distroId()
+            val version = verdict.version()
+            if (!verdict.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(id, version)) ||
+                !verdict.allowsHostPageSize(hostPageSize)
+            ) return@mapNotNull null
+            val m = UmlDistroCapabilityCatalog.isolatedSeed(id, version) ?: return@mapNotNull null
+            if (id == "void" && !StandaloneUmlPreflightProbe.hasVoidAgent(filesPath)) return@mapNotNull null
+            val ubuntu = id == "ubuntu"
+            val file = filesPath.resolve("distro-inputs").resolve(m.rootfsFileName())
+            val state = DistroCreatabilityProjection.verifyInputFile(file, m.sizeBytes(), m.sha256())
+            val ready = state == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
+            val source = if (ubuntu) "Canonical cloudimg · resolute · systemd" else "Void ROOTFS · musl · runit · XBPS"
+            val cache = when (state) {
+                DistroCreatabilityProjection.VerificationState.VERIFIED_READY -> "本地镜像已校验，可直接复用。"
+                DistroCreatabilityProjection.VerificationState.CHECKSUM_MISMATCH,
+                DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH -> "本地镜像校验失败，须重新下载或导入。"
+                else -> "确认后从官方 HTTPS 地址下载，也可导入同一份归档。"
             }
-            listOf(
-                DistroCatalogEntryData(
-                    id = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS,
-                    displayName = "Ubuntu 26.04.1 LTS (QA)",
-                    version = m.version(),
-                    architecture = m.architecture(),
-                    category = "server_lts",
-                    rootfsFileName = m.rootfsFileName(),
-                    rootfsSizeBytes = m.sizeBytes(),
-                    sha256Prefix = m.sha256().take(8),
-                    supportsUml = false,
-                    supportsQemu = false,
-                    recommendedEngine = "",
-                    localAssetReady = ready,
-                    localAssetPath = if (ready) filesPath.resolve("distro-inputs").resolve(m.rootfsFileName()).toString() else null,
-                    localAssetSummary = summary,
-                    creatable = true,
-                    refusalReason = null,
-                    umlCandidateVersion = m.version(),
-                ),
+            DistroCatalogEntryData(
+                id = if (ubuntu) OfficialUbuntuCatalog.UBUNTU_2604_ALIAS else id,
+                displayName = if (ubuntu) "Ubuntu 26.04.1 LTS (QA)" else "Void Linux (QA)",
+                version = version,
+                architecture = m.architecture(),
+                category = if (ubuntu) "server_lts" else "rolling",
+                rootfsFileName = m.rootfsFileName(),
+                rootfsSizeBytes = m.sizeBytes(),
+                sha256Prefix = m.sha256().take(12),
+                supportsUml = false,
+                supportsQemu = false,
+                recommendedEngine = "",
+                localAssetReady = ready,
+                localAssetPath = if (ready) file.toString() else null,
+                localAssetSummary = "$source。仅限 UML 完整档隔离验证。$cache",
+                creatable = true,
+                refusalReason = null,
+                umlCandidateVersion = version,
             )
-        } else {
-            emptyList()
         }
-        return standardEntries + alpineEntry + ubuntu2604QaEntry
+        return ordinary + candidates
     }
 
 
