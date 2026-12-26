@@ -47,6 +47,8 @@ PRESENTER_DIAG = re.compile(
     + "".join(rf" c_{color}=[0-9]{{1,8}}" for color in
               ("2626ff", "132613", "a626a6", "dc5cdc", "dcefdc", "bf40bf", "36267e", "f5e53e"))
     + r" chroma=[0-9]{1,8} first_xy=-?[0-9]{1,4},-?[0-9]{1,4}")
+RENDER_SUBMIT = re.compile(r"\[uml-vk\] render_submit seq=[1-9][0-9]{0,2} sem=[1-9][0-9]{0,19} "
+                           r"sig=[1-9][0-9]{0,19} cmds=[0-9]{1,10} vr=-?[0-9]{1,11}")
 QUEUE_RECEIPT = re.compile(r"\[uml-vk\] queue seq=[0-9]{1,10} wait=[0-9]{1,20} signal=[0-9]{1,20} "
                            r"same=[01] commands=[0-9]{1,10} result=-?[0-9]{1,11}")
 RECEIPT = re.compile(r"\[uml-vk\] (?:device=(?:integrated|discrete|cpu|other)|"
@@ -178,7 +180,7 @@ def _write_duration_done(folder, rc):
     tmp = folder / "duration-done.tmp"
     try:
         val = int(rc) if rc is not None else 2
-        tmp.write_text(f"{val}\n", encoding="utf-8")
+        tmp.write_bytes(f"{val}\n".encode("ascii"))
         tmp.replace(target)
     except OSError:
         pass
@@ -245,21 +247,43 @@ def _stop_session_if_real(proc, grace=3):
         return stop_session(proc, grace=grace)
 
 
-def wait_for_software_desktop_detail(proc, folder, duration_s=0, grace=3):
+def wait_for_software_desktop_detail(proc, folder, duration_s=0, grace=3, *, quit_env=None):
     """Wait for software desktop exit, or terminate cleanly once --duration completes."""
     marker = folder / "duration-done" if duration_s > 0 else None
+    quit_confirmed = False
     if marker is None:
         proc.wait()
     else:
         deadline = time.monotonic() + duration_s + 10
         while proc.poll() is None:
             if marker.exists():
+                if quit_env is not None and _read_duration_done(marker) == 0:
+                    # The nested helper belongs to the compositor group. Requesting
+                    # quit from it can kill it before it publishes the exit receipt.
+                    requested = _request_desktop_quit(proc, folder, quit_env)
+                    print(f"[session-client] mode={quit_env.get('OE_NIRI_MODE', 'full')} "
+                          f"niri_quit_requested={int(requested)}", flush=True)
+                    if requested:
+                        try:
+                            proc.wait(timeout=grace)
+                        except sp.TimeoutExpired:
+                            requested = False
+                    if requested and proc.poll() is not None:
+                        quit_confirmed = True
+                        break
+                    detail = finish_bounded_session_detail(proc, folder, grace=grace)
+                    if detail["rc"] == 0:
+                        detail.update(rc=2, reason="quit_unconfirmed", cleanup_ok=False)
+                    return detail
                 return finish_bounded_session_detail(proc, folder, grace=grace)
             if time.monotonic() >= deadline:
                 return finish_bounded_session_detail(proc, folder, grace=grace, backstop=True)
             time.sleep(0.2)
     forced = _stop_session_if_real(proc, grace=grace)
-    return _exit_detail(proc.returncode, _group_gone(proc.pid), marker, forced=forced is True)
+    detail = _exit_detail(proc.returncode, _group_gone(proc.pid), marker, forced=forced is True)
+    if quit_env is not None and not quit_confirmed and detail["rc"] == 0:
+        detail.update(rc=2, reason="compositor_exited_before_quit", cleanup_ok=False)
+    return detail
 
 
 def wait_for_software_desktop(proc, folder, duration_s=0, grace=3):
@@ -406,13 +430,16 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None):
             # The bounded startup buffer may already be full. Keep the first
             # terminal failure separately and keep draining the stream.
             if fault is not None and not fault.done():
-                if (((RECEIPT.fullmatch(line) or QUEUE_RECEIPT.fullmatch(line))
+                if (((RECEIPT.fullmatch(line) or QUEUE_RECEIPT.fullmatch(line) or RENDER_SUBMIT.fullmatch(line))
                         and (line.endswith(" result=-4") or line.endswith(" vr=-4")))):
                     fault.set_result("Vulkan device lost (VK_ERROR_DEVICE_LOST)")
                 elif line in {"[uml-vk] wayland=failed", "[uml-vk] presenter=failed"}:
                     fault.set_result("Vulkan frame presentation failed")
                 elif line == "[uml-vk] descriptors=failed":
                     fault.set_result("Vulkan descriptor update failed")
+            if RENDER_SUBMIT.fullmatch(line):
+                print(f"Niri {line}", flush=True)
+                continue
             # Receipts are emitted together for the same device wait. A slow
             # frame alone is never a reason to close the session.
             if line == "[uml-vk] waiting=semaphore":
@@ -707,22 +734,29 @@ def _foreground_bash(parent):
     return False
 
 
-def _request_foot_eof(child):
-    """A failed or misdirected logout must never count as a successful close."""
+def _nested_socket():
     display = os.environ.get("WAYLAND_DISPLAY", "")
     parent = os.environ.get("OE_PARENT", "")
     sock = Path(os.environ.get("NIRI_SOCKET", ""))
     if (not parent or display == parent or not re.fullmatch(r"wayland-\d+", display)
-            or not re.fullmatch(rf"niri\.{re.escape(display)}\.\d+\.sock", sock.name)):
+            or not re.fullmatch(rf"niri\.{re.escape(display)}\.[1-9]\d*\.sock", sock.name)):
+        return None
+    return sock
+
+
+def _request_foot_eof(child):
+    """A failed or misdirected logout must never count as a successful close."""
+    if not _nested_socket():
         return False
     try:
         windows = query("windows")
-        if not isinstance(windows, list) or len(windows) != 1 or not isinstance(windows[0], dict):
+        target, _ = find_close_window_target(windows, child.pid)
+        if target is None or len(windows) != 1 or not _foreground_bash(child.pid):
             return False
-        window = windows[0]
-        if (window.get("app_id") != APP or window.get("pid") != child.pid
-                or window.get("is_focused") is not True or not _foreground_bash(child.pid)
-                or child.poll() is not None):
+        # wtype cannot address an ID. Recheck focus after the /proc scan.
+        windows = query("windows")
+        if (find_close_window_target(windows, child.pid)[0] != target
+                or len(windows) != 1 or child.poll() is not None):
             return False
         sp.run(["wtype", "-M", "ctrl", "-k", "d", "-m", "ctrl"], check=True,
                timeout=2, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
@@ -763,6 +797,8 @@ def find_close_window_target(windows, expected_pid, require_focus=True):
 
 def _request_close_foot_window(child, require_focus=True):
     """Close only an unambiguously confirmed foot window via Niri IPC."""
+    if not _nested_socket():
+        return (False, "invalid_nested_socket")
     try:
         windows = query("windows")
         win_id, reason = find_close_window_target(windows, child.pid, require_focus=require_focus)
@@ -772,6 +808,9 @@ def _request_close_foot_window(child, require_focus=True):
             return (False, "already_exited")
         if not _foreground_bash(child.pid):
             return (False, "shell_not_idle")
+        if (find_close_window_target(query("windows"), child.pid, require_focus)[0] != win_id
+                or child.poll() is not None):
+            return (False, "target_changed")
         sp.run(["niri", "msg", "action", "close-window", "--id", str(win_id)],
                check=True, timeout=2, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         child.wait(timeout=2)
@@ -780,12 +819,20 @@ def _request_close_foot_window(child, require_focus=True):
         return (False, "ipc_close_failed")
 
 
-def _request_desktop_quit():
+def _request_desktop_quit(proc, folder, env):
+    """Only the outer supervisor may quit the private Niri it started."""
     try:
+        name = (folder / "quit-target").read_text(encoding="ascii")
+        match = re.fullmatch(r"niri\.(wayland-\d+)\.([1-9]\d{0,9})\.sock", name)
+        sock = folder.parent / name
+        if (not match or match[1] == env["OE_PARENT"] or not sock.is_socket()
+                or sock.is_symlink() or os.getpgid(int(match[2])) != proc.pid or proc.poll() is not None):
+            return False
         sp.run(["niri", "msg", "action", "quit", "--skip-confirmation"],
+               env=dict(env, NIRI_SOCKET=str(sock), WAYLAND_DISPLAY=match[1]),
                check=True, timeout=3, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
         return True
-    except (sp.SubprocessError, ValueError, OSError):
+    except (sp.SubprocessError, ValueError, OSError, KeyError, OverflowError):
         return False
 
 
@@ -820,10 +867,14 @@ def _finish_clients(folder, mode, rc, **children):
             # Explicitly preserve exit 230 (Debian foot on SIGTERM) and SIGKILL as failure.
             rc = rc or raw or 2
     if quit_ipc and rc == 0:
-        quit_ok = _request_desktop_quit()
-        print(f"[session-client] mode={mode} niri_quit_requested={int(quit_ok)}", flush=True)
-        if not quit_ok:
+        sock = _nested_socket()
+        if not sock or sock.parent != folder.parent:
             rc = 2
+        else:
+            try:
+                (folder / "quit-target").write_text(sock.name, encoding="ascii")
+            except OSError:
+                rc = 2
     print(f"[session-client] mode={mode} exit_rc={rc}", flush=True)
     _write_duration_done(folder, rc)
     return rc
@@ -1334,7 +1385,9 @@ def run_session(parser, args, runtime):
                     print(status, flush=True)
                     effective_dur = duration_s if duration_s > 0 else (10 if mode == "niri-only" else 0)
                     if not args.driver:
-                        detail = wait_for_software_desktop_detail(proc, folder, duration_s=effective_dur)
+                        detail = wait_for_software_desktop_detail(
+                            proc, folder, duration_s=effective_dur,
+                            quit_env=env if getattr(args, "qa_quit", False) else None)
                         reader.join(timeout=1)
                         check_fault(fault)
                         rc = detail["rc"]

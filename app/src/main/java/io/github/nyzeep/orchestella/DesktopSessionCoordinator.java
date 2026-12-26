@@ -119,6 +119,8 @@ public final class DesktopSessionCoordinator {
     private final LongSupplier monotonicClockNs;
     private final DesktopPresentationGate presentationGate = new DesktopPresentationGate();
     private final Object resizeTelemetryLock = new Object();
+    // Worker threads only. A late startup MODE must not overtake a live IME restore.
+    private final Object modeDispatchLock = new Object();
     private final java.util.concurrent.atomic.AtomicLong streamRevision = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicBoolean retryQueued = new java.util.concurrent.atomic.AtomicBoolean();
     private record Presented(long lifecycle, long transportEpoch, long revision,
@@ -464,6 +466,10 @@ public final class DesktopSessionCoordinator {
      * {@code DISPLAY MODE} on the coordinator's background executor.
      */
     public boolean requestLiveResize(int width, int height, double scale) {
+        return requestLiveResize(width, height, scale, 0L);
+    }
+
+    private boolean requestLiveResize(int width, int height, double scale, long retryOf) {
         ExecutionSession target = session;
         DesktopControlClient client = target != null ? controlClientResolver.apply(target) : null;
         long lifecycle = displayGeneration;
@@ -477,6 +483,9 @@ public final class DesktopSessionCoordinator {
                 DisplayViewportBudget.fitWithinBudget(width, height, scale);
         final EnqueuedResize enqueued;
         synchronized (resizeTelemetryLock) {
+            if (!displayForeground || displayGeneration != lifecycle) return false;
+            if (retryOf != 0L && (retryOf != activeResizeGeneration || !activeResizeRejected
+                    || !matchesForegroundViewport(fitted))) return false;
             // Atomically avoid clobbering an identical in-flight startup/negotiation DISPLAY MODE
             // for the exact same viewport, while never swallowing a retry after rejection.
             if (displayForeground
@@ -509,14 +518,22 @@ public final class DesktopSessionCoordinator {
                 long afterQuiesceNs = monotonicClockNs.getAsLong();
                 boolean applied = false;
                 try {
-                    BridgeClient.Result result = client.displayMode(
-                            fitted.width(), fitted.height(), fitted.displayScale());
-                    applied = result.accepted() && isCurrentDisplay(target, client, lifecycle);
+                    synchronized (modeDispatchLock) {
+                        if (isCurrentDisplay(target, client, lifecycle) && isActiveResizeGeneration(resizeGen)
+                                && (retryOf == 0L || matchesForegroundViewport(fitted))) {
+                            BridgeClient.Result result = client.displayMode(
+                                    fitted.width(), fitted.height(), fitted.displayScale());
+                            applied = result.accepted() && isCurrentDisplay(target, client, lifecycle);
+                        }
+                    }
                 } catch (Exception ignored) {
                     applied = false;
                 }
                 long afterDisplayModeNs = monotonicClockNs.getAsLong();
                 onResizeCompositorApplied(resizeGen, applied);
+                if (!applied && retryOf == 0L) {
+                    retryMeasuredResize(target, client, lifecycle, resizeGen, fitted);
+                }
                 boolean needsPostResizeStatus = (target.desktopTransportEpoch() > 0L
                         || target.requiresVerifiedCaptureGeneration())
                         && isActiveResizeGeneration(resizeGen);
@@ -548,6 +565,28 @@ public final class DesktopSessionCoordinator {
         } catch (java.util.concurrent.RejectedExecutionException stopped) {
             onResizeCompositorApplied(resizeGen, false);
             return false;
+        }
+    }
+
+    private boolean matchesForegroundViewport(DisplayViewportBudget.FittedViewport fitted) {
+        var measured = foregroundViewport;
+        return measured != null && measured.width() == fitted.width() && measured.height() == fitted.height()
+                && Double.compare(measured.displayScale(), fitted.displayScale()) == 0;
+    }
+
+    private void retryMeasuredResize(ExecutionSession target, DesktopControlClient client, long lifecycle,
+            long rejected, DisplayViewportBudget.FittedViewport fitted) {
+        // Surface debounce remembers dispatch, even if the asynchronous bridge later
+        // rejects it. Recheck the actual measured viewport after one quiet interval.
+        if (!matchesForegroundViewport(fitted) || !isActiveResizeGeneration(rejected)) return;
+        try {
+            displayEvidence.schedule(() -> {
+                if (isCurrentDisplay(target, client, lifecycle)) {
+                    requestLiveResize(fitted.width(), fitted.height(), fitted.displayScale(), rejected);
+                }
+            }, DisplayResizeDebounce.DEFAULT_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException stopped) {
+            // Activity teardown. Keep the original rejection visible.
         }
     }
 
@@ -1005,11 +1044,17 @@ public final class DesktopSessionCoordinator {
                 }
                 resizeGen = enqueueResizeLocked(fitted).generation();
             }
-            BridgeClient.Result mode = client.displayMode(
-                    fitted.width(), fitted.height(), fitted.displayScale());
+            BridgeClient.Result mode;
+            synchronized (modeDispatchLock) {
+                if (!isCurrentDisplay(target, client, lifecycle) || !isActiveResizeGeneration(resizeGen)) return;
+                mode = client.displayMode(fitted.width(), fitted.height(), fitted.displayScale());
+            }
             boolean modeApplied = mode.accepted() && isCurrentDisplay(target, client, lifecycle);
             onResizeCompositorApplied(resizeGen, modeApplied);
-            if (!mode.accepted()) throw new IOException(mode.responseKind());
+            if (!mode.accepted()) {
+                retryMeasuredResize(target, client, lifecycle, resizeGen, fitted);
+                throw new IOException(mode.responseKind());
+            }
             if (modeApplied && (target.requiresVerifiedCaptureGeneration() || target.desktopTransportEpoch() > 0L)
                     && isActiveResizeGeneration(resizeGen)) {
                 try {
