@@ -50,7 +50,7 @@ if test "$2" = fullscreen; then touch "$OE_SESSION/fitted"
 elif test -f "$OE_SESSION/ready"; then echo "niri: one"; fi
 """)
         for name in ("foot", "dms"):
-            self.tool(name, f'echo {name} >> "$XDG_RUNTIME_DIR/events"; exec sleep 15')
+            self.tool(name, f'pwd > "$XDG_RUNTIME_DIR/{name}-cwd"; echo {name} >> "$XDG_RUNTIME_DIR/events"; exec sleep 15')
         self.tool("niri", """
 case "$1" in
   validate) exit 0 ;;
@@ -96,6 +96,11 @@ if test "$GALLIUM_DRIVER" = zink; then
     exit 1
   fi
 fi
+if test "$SCENE" = sw-duration; then
+  echo 'smithay::backend::winit: Window created window=78' >&2
+  echo 'smithay::backend::renderer::gles: GL Renderer: "llvmpipe (LLVM)"' >&2
+  exec sleep 30
+fi
 for i in $(seq 1 100); do
   kill -0 "$helper" && ! test -e "$OE_SESSION/fitted" || break
   sleep 0.05
@@ -126,6 +131,18 @@ if test "$SCENE" = late; then echo '[uml-vk] wayland=failed' >&2; fi
         self.assertIn("GPU disabled", result.stderr)
         self.assertIn("Software mode", result.stdout)
         self.assertCountEqual(["llvmpipe", "foot", "dms"], events.read_text().splitlines())
+
+    def test_software_full_session_uses_accessible_home_and_reports_both_children(self):
+        result = self.launch("--mode", "full", "--duration", "1", "--run-id", "sw",
+                             SCENE="sw-duration", HOME=str(self.root))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("foot", "dms"):
+            self.assertEqual((self.root / (name + "-cwd")).read_text().strip(), str(self.root))
+            self.assertIn(name + "_rc=-15", result.stdout)
+        self.assertIn("window=78", result.stdout)
+        self.assertIn("request=windows", result.stdout)
+        self.assertIn("namespace=dms:bar", result.stdout)
+        self.assertIn("reason=duration_completed group_gone=1 exit_cleanup_ok=1", result.stdout)
 
     def test_first_present_failure_opens_clients_once_even_with_a_roleless_egl_frame(self):
         library = self.root / "libniri_shm.so"
@@ -187,8 +204,12 @@ if test "$SCENE" = late; then echo '[uml-vk] wayland=failed' >&2; fi
         self.assertIn("[session-exit] mode=niri-only rc=0 run_id=e2e_l3", result.stdout)
         self.assertIn("reason=duration_completed", result.stdout)
         self.assertIn("group_gone=1 exit_cleanup_ok=1", result.stdout)
+        self.assertEqual(harness.parse_layer_log("L3", result.stdout).status, "unverified")
         rep = harness.parse_layer_log(
             "L3", result.stdout, require_hw=True, exit_code=result.returncode, run_id="e2e_l3",
+            interactive_evidence={"run_id": "e2e_l3", "window_id": "77", "screenshots": [
+                {"run_id": "e2e_l3", "window_id": "77", "verified": True, "pixel_sha256": c * 64}
+                for c in "ab"]},
         )
         self.assertEqual(rep.status, "pass", rep.notes)
         self.assertEqual(rep.niri_backend, "gpu_hw")
@@ -277,13 +298,17 @@ class NestedDesktopTest(unittest.TestCase):
                     code = (
                         "import signal, time\n"
                         + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_sigterm else "")
+                        + "print('ready', flush=True)\n"
                         + "time.sleep(30)\n"
                     )
                     proc = subprocess.Popen(
                         [sys.executable, "-c", code],
                         start_new_session=True,
+                        stdout=subprocess.PIPE,
                     )
                     try:
+                        self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.stdout.close()
                         if write_marker:
                             session._write_duration_done(folder, client_rc)
                             t0 = time.monotonic()
@@ -297,8 +322,12 @@ class NestedDesktopTest(unittest.TestCase):
                             )
                         elapsed = time.monotonic() - t0
                         self.assertLess(elapsed, 5.0)
-                        self.assertEqual(rc, client_rc)
-                        self.assertEqual(cleanup_ok, write_marker and client_rc == 0)
+                        if ignore_sigterm:
+                            self.assertEqual(proc.returncode, -signal.SIGKILL)
+                            self.assertNotEqual(rc, 0)
+                        else:
+                            self.assertEqual(rc, client_rc)
+                        self.assertEqual(cleanup_ok, write_marker and client_rc == 0 and not ignore_sigterm)
                         self.assertIsNotNone(proc.poll())
                         self.assertTrue(session._group_gone(proc.pid))
                     finally:
@@ -780,6 +809,29 @@ class NestedDesktopTest(unittest.TestCase):
             nonzero.write_text("13\n", encoding="utf-8")
             self.assertEqual(session._read_duration_done_detail(nonzero), (13, "duration_client_exit_13"))
 
+    def test_bounded_desktop_never_converts_early_exit_or_bad_marker_into_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            marker = folder / "duration-done"
+            for bad in (b"\xff", b"0_0\n", b"0\n0\n", b"256\n", b"-0\n"):
+                marker.write_bytes(bad)
+                self.assertEqual(session._read_duration_done_detail(marker), (2, "duration_marker_invalid"))
+            marker.unlink()
+            self.assertNotEqual(session._wait_bounded_or_exit(lambda: 0, 15), 0)
+            with patch.object(session, "_stop_session_if_real"), patch.object(session, "_group_gone", return_value=True):
+                for rc in (0, -11):
+                    if rc:
+                        session._write_duration_done(folder, 0)
+                    proc = Mock(returncode=rc, pid=1001)
+                    proc.poll.return_value = rc
+                    sw = session.wait_for_software_desktop_detail(proc, folder, duration_s=1)
+                    hw = session.wait_for_desktop_detail(proc, Mock(), session.Future(), None,
+                                                         threading.Event(), None, folder=folder, duration_s=1)
+                    for result in (sw, hw):
+                        self.assertNotEqual(result["rc"], 0)
+                        self.assertEqual(result["proc_rc"], rc)
+                        self.assertFalse(result["cleanup_ok"])
+
     def test_finish_bounded_session_detail_distinguishes_backstop_leftover_and_client_rc(self):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -803,8 +855,14 @@ class NestedDesktopTest(unittest.TestCase):
                 d_left = session.finish_bounded_session_detail(proc, folder, backstop=False)
                 self.assertEqual(d_left["rc"], 2)
                 self.assertEqual(d_left["reason"], "process_group_leftover")
+                self.assertEqual(d_left["client_rc"], 0)
                 self.assertFalse(d_left["group_gone"])
                 self.assertFalse(d_left["cleanup_ok"])
+
+            with patch.object(session, "stop_session"), patch.object(session, "_group_gone", return_value=True):
+                late = session.finish_bounded_session_detail(proc, folder, backstop=True)
+                self.assertEqual((late["rc"], late["client_rc"]), (124, 0))
+                self.assertFalse(late["cleanup_ok"])
 
     @patch.object(session.sp, "check_output")
     def test_never_resize_an_ambiguous_window(self, listing):

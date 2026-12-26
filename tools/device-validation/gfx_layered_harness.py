@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import subprocess as sp
 import sys
@@ -77,7 +78,7 @@ L5_EVENT_RE = re.compile(
     r"^\[l5-check\]\s+dual_terminals=(?P<dual>[01])\s+tiling=(?P<tiling>[01])\s+"
     r"resize=(?P<resize>[01])\s+fullscreen=(?P<fullscreen>[01])\s+"
     r"overview=(?P<overview>[01])\s+ime=(?P<ime>[01])\s+rotate=(?P<rotate>[01])\s+"
-    r"return_term_count=(?P<ret>\d+)"
+    r"return_term_count=(?P<ret>\d+) duration_s=(?P<duration>\d+)$"
 )
 CRASH_RE = re.compile(
     r"(?:segmentation fault|signal:\s*(?:segmentation fault|aborted|bus error|sigsegv|sigabrt|sigbus)|"
@@ -126,7 +127,7 @@ HOST_BINARY_RE = re.compile(
 HOST_DEV_TRACE_RE = re.compile(r"^\[uml-vk-host\] dev_trace (?P<body>.+)$")
 HOST_SUBMIT_CMDS_RE = re.compile(r"^\[uml-vk-host\] submit_cmds (?P<body>.+)$")
 HOST_DRAW_CAP_RE = re.compile(r"^\[uml-vk-host\] draw_cap_applied (?P<body>.+)$")
-HOST_DESTROY_ABANDONED_RE = re.compile(r"^\[uml-vk-host\] destroy_device_abandoned (?P<body>.+)$")
+HOST_DESTROY_ABANDONED_RE = re.compile(r"^\[uml-vk-host\] destroy_device_(?:abandoned|quarantine) (?P<body>.+)$")
 PROBE_DONE_RE = re.compile(r"^probe texture=(?P<count>\d+)$")
 PROBE_ELAPSED_RE = re.compile(r"^probe elapsed_ms=(?P<ms>\d+)$")
 SUBMIT_OK_RE = re.compile(r"^\[uml-vk\] submit=(?:legacy|sync2) timeline=[01] result=(?P<vr>-?\d+)$")
@@ -167,6 +168,18 @@ class PerfMetrics:
     readback_verified_frames: int | None = None
     readback_distinct_frames: int | None = None
     frame_callbacks: int | None = None
+    queue_accepted: int | None = None
+    gpu_completed: int | None = None
+    callback_latency_samples: int | None = None
+    callback_latency_p50_us: int | None = None
+    callback_latency_p95_us: int | None = None
+    callback_latency_max_us: int | None = None
+    scene_queue_present_samples: int | None = None
+    scene_queue_present_p50_us: int | None = None
+    scene_queue_present_p95_us: int | None = None
+    scene_queue_present_max_us: int | None = None
+    scene_acquire_p95_us: int | None = None
+    scene_gpu_p95_us: int | None = None
     display_pixel_samples: int | None = None
     display_distinct_samples: int | None = None
     copies_per_frame: float | None = None
@@ -215,11 +228,19 @@ class LayerReport:
     window_id: str = ""
     window_role: str = ""
     window_mapped: bool | None = None
+    window_output_entered: bool | None = None
     window_visible: bool | None = None
+    dms_frames_verified: int | None = None
+    dms_input_ok: bool | None = None
+    dms_exit_code: int | None = None
     ipc_listening: bool = False
     ipc_response_ok: bool = False
     exit_code: int | None = None
     outer_exit_code: int | None = None
+    compositor_exit_code: int | None = None
+    client_exit_code: int | None = None
+    child_exit_codes: dict[str, int] = field(default_factory=dict)
+    session_exit_reason: str = ""
     session_exit_code: int | None = None
     log_rc_exit_code: int | None = None
     exit_code_sources: dict[str, int] = field(default_factory=dict)
@@ -391,26 +412,30 @@ def parse_host_metrics(host_json: dict | None, perf: PerfMetrics) -> None:
         perf.exit_cleanup_ok = host_json["exit_cleanup_ok"]
 
 
-def _extract_run_slice(text: str, run_id: str) -> tuple[str, bool]:
-    """If run_id is given and === <run_id>_START === exists, slice to that run."""
-    if not run_id:
-        return (text, False)
-    start_marker = f"=== {run_id}_START ==="
-    end_marker = f"=== {run_id}_END ==="
+def _extract_run_slice(text: str, run_id: str) -> tuple[str, str, str]:
+    """Accept a bare stream or one uniquely delimited run, never a stale fallback."""
     lines = text.splitlines()
-    collecting = False
-    captured = []
-    for raw in lines:
-        s = raw.strip()
-        if s == start_marker:
-            collecting = True
-            captured = []
-            continue
-        if s == end_marker and collecting:
-            return ("\n".join(captured), True)
-        if collecting:
-            captured.append(raw)
-    return (text, False)
+    active = None
+    sections = []
+    for i, line in enumerate(lines):
+        if start := SECTION_START_RE.fullmatch(line.strip()):
+            if active is not None:
+                return "", "", "stale_log_mixed_sections"
+            active = (start[1], i + 1)
+        elif end := SECTION_END_RE.fullmatch(line.strip()):
+            if active is None or active[0] != end[1]:
+                return "", "", "section_end_mismatch"
+            if not run_id or active[0] == run_id:
+                sections.append((*active, i))
+            active = None
+    if active is not None:
+        return "", "", "section_incomplete"
+    if not sections and not any(SECTION_START_RE.fullmatch(line.strip()) for line in lines):
+        return text, "", ""
+    if len(sections) != 1:
+        return "", "", "section_not_found" if not sections else "stale_log_mixed_sections"
+    name, begin, end = sections[0]
+    return "\n".join(lines[begin:end]), name, ""
 
 
 def _parse_kv_fields(body: str) -> dict[str, str]:
@@ -432,21 +457,21 @@ def _parse_opt_int(raw: str | None) -> int | None:
         return None
 
 
-def _extract_embedded_l1_json(text: str) -> dict | None:
-    """Safely extract a single embedded L1 JSON object from an archived log."""
+def _extract_embedded_l1_json(text: str) -> tuple[dict | None, str]:
+    """Remove only the decoded object. Bracket-prefixed wrapper lines include errors."""
     decoder = json.JSONDecoder()
     pos = 0
     while True:
         idx = text.find("{", pos)
         if idx < 0:
-            return None
+            return None, text
         try:
             obj, end = decoder.raw_decode(text, idx)
         except json.JSONDecodeError:
             pos = idx + 1
             continue
         if isinstance(obj, dict) and obj.get("layer") == "L1":
-            return obj
+            return obj, text[:idx] + "\n" + text[end:]
         pos = max(idx + 1, end)
 
 
@@ -520,6 +545,30 @@ def _add_fail(report: LayerReport, reason: str) -> None:
         report.failure_reasons.append(reason)
 
 
+def _verified_samples(report: LayerReport, screenshots: object) -> None:
+    """Count distinct crops, not self-reported totals or unrelated screen changes."""
+    if not isinstance(screenshots, list):
+        return
+    hashes = []
+    for index, shot in enumerate(screenshots):
+        if not isinstance(shot, dict):
+            _add_fail(report, f"screenshot_{index}_invalid")
+            continue
+        for field in ("run_id", "window_id"):
+            if not shot.get(field):
+                _add_fail(report, f"screenshot_{index}_missing_{field}")
+            elif shot[field] != getattr(report, field):
+                _add_fail(report, f"screenshot_{field}_mismatch")
+        digest = shot.get("pixel_sha256")
+        if (shot.get("verified") is True and shot.get("run_id") == report.run_id
+                and shot.get("window_id") == report.window_id and isinstance(digest, str)
+                and re.fullmatch(r"[0-9a-f]{64}", digest)):
+            hashes.append(digest)
+    if hashes:
+        report.perf.display_pixel_samples = len(hashes)
+        report.perf.display_distinct_samples = len(set(hashes))
+
+
 def parse_layer_log(
     layer: str,
     text: str,
@@ -536,7 +585,8 @@ def parse_layer_log(
     if layer not in LAYERS:
         raise ValueError(f"Unknown layer: {layer}")
 
-    scoped_text, sliced_by_marker = _extract_run_slice(text, run_id)
+    scoped_text, section_id, section_error = _extract_run_slice(text, run_id)
+    run_id = run_id or section_id
     report = LayerReport(
         layer=layer,
         title=LAYER_TITLES[layer],
@@ -552,10 +602,8 @@ def parse_layer_log(
     if exit_code is not None:
         report.exit_code_sources["outer"] = exit_code
 
-    if prereq_passed is False:
-        report.status = "skipped"
-        report.notes.append("Prerequisite layer did not pass; layer skipped.")
-        return report
+    if section_error:
+        _add_fail(report, section_error)
 
     max_probe = 0
     probe_clear_ok = False
@@ -564,7 +612,9 @@ def parse_layer_log(
     probe_elapsed_ms: int | None = None
     seen_run_ids: set[str] = set()
     seen_windows: set[str] = set()
-    seen_sections: set[str] = set()
+    session_metadata = set()
+    auxiliary_bound = True
+    last_texture = None
     seen_session_modes: set[str] = set()
     overlay_active = report.niri_present_mode == "direct_present"
     wayland_mixed = False
@@ -614,7 +664,7 @@ def parse_layer_log(
                 _add_fail(report, "process_crash")
 
     def _scan_main_lines(lines_iter, *, is_host_stream: bool = False) -> None:
-        nonlocal max_probe, probe_clear_ok, probe_bridge_ok, probe_exit_ok, probe_elapsed_ms
+        nonlocal max_probe, probe_clear_ok, probe_bridge_ok, probe_exit_ok, probe_elapsed_ms, last_texture
         nonlocal overlay_active, wayland_mixed, wayland_flat, presenter_mixed, presenter_flat
         nonlocal presenter_readback, has_single_summary, single_exit_ok, single_frames, single_distinct
         nonlocal scene_window_acked, scene_readback_verified, scene_readback_distinct
@@ -645,18 +695,15 @@ def parse_layer_log(
                     if "dms_alive=0" in body:
                         dms_exit_fail = True
                         _add_fail(report, "dms_exited")
-                continue
+                if not SESSION_CLIENT_RE.fullmatch(line):
+                    continue
             _scan_crash(source_tag if not is_host_stream else "host", line, force_dms=False)
 
-            if (sm := SECTION_START_RE.fullmatch(line)) is not None:
-                sec = sm.group(1)
-                if not sliced_by_marker:
-                    seen_sections.add(sec)
-                continue
-            if SECTION_END_RE.fullmatch(line):
-                continue
+            if line.startswith(("[uml-vk]", "[uml-vk-host]")) and re.search(r"\b(?:result|vr|fail_vr)=-4\b", line):
+                _add_fail(report, "device_lost")
             if (mr := SESSION_META_RE.fullmatch(line)) is not None:
                 if not is_host_stream:
+                    session_metadata.add((mr["run_id"], mr["mode"], mr["driver"], mr["qt_gl"], mr["zink"]))
                     seen_run_ids.add(mr.group("run_id"))
                     if not report.run_id:
                         report.run_id = mr.group("run_id")
@@ -667,8 +714,8 @@ def parse_layer_log(
             if (rcm := RUN_RC_RE.fullmatch(line)) is not None and not is_host_stream:
                 rc_val = int(rcm.group(1))
                 seen_log_rcs.append(rc_val)
-                report.log_rc_exit_code = rc_val
-                report.exit_code_sources["log_rc"] = rc_val
+                report.log_rc_exit_code = report.log_rc_exit_code or rc_val
+                report.exit_code_sources["log_rc"] = report.log_rc_exit_code
                 continue
             if (sem := SESSION_EXIT_RE.fullmatch(line)) is not None and not is_host_stream:
                 kv = _parse_kv_fields(sem.group("body"))
@@ -686,11 +733,23 @@ def parse_layer_log(
                     if not report.session_mode:
                         report.session_mode = kv["mode"]
                 seen_session_rcs.append(rc_val)
-                report.session_exit_code = rc_val
-                report.exit_code_sources["session_exit"] = rc_val
+                report.session_exit_code = report.session_exit_code or rc_val
+                report.exit_code_sources["session_exit"] = report.session_exit_code
                 cleanup_ok = kv.get("exit_cleanup_ok") in ("1", "true")
                 group_gone = kv.get("group_gone")
                 reason = kv.get("reason", "")
+                report.session_exit_reason = reason
+                report.client_exit_code = _parse_opt_int(kv.get("client_rc"))
+                report.compositor_exit_code = _parse_opt_int(kv.get("proc_rc"))
+                if "client_rc" in kv and report.client_exit_code != 0:
+                    _add_fail(report, f"client_exit_{report.client_exit_code}")
+                    cleanup_ok = False
+                if "proc_rc" in kv and report.compositor_exit_code != 0 and not (
+                    report.compositor_exit_code in (-15, 143) and reason == "duration_completed"
+                    and group_gone == "1" and report.client_exit_code == 0
+                ):
+                    _add_fail(report, f"compositor_exit_{report.compositor_exit_code}")
+                    cleanup_ok = False
                 if reason and not report.exit_reason:
                     report.exit_reason = reason
                 if group_gone == "0":
@@ -701,6 +760,8 @@ def parse_layer_log(
                     "duration_marker_missing",
                     "duration_marker_invalid",
                     "duration_marker_unreadable",
+                    "compositor_exited_before_duration",
+                    "forced_group_kill",
                     "process_group_leftover",
                     "session_error",
                     "dms_crash",
@@ -720,29 +781,40 @@ def parse_layer_log(
                 kv = _parse_kv_fields(ipcm.group("body"))
                 out_ok = kv.get("outputs_ok")
                 req_ok = kv.get("ok")
-                if out_ok == "0" or req_ok == "0":
+                count = _parse_opt_int(kv.get("count"))
+                if out_ok == "0" or req_ok == "0" or (count is not None and count <= 0):
                     _add_fail(report, "ipc_failed")
-                elif out_ok == "1" or req_ok == "1":
+                elif not count:
+                    continue
+                elif kv.get("request") == "outputs" and out_ok == "1":
                     has_ipc_response = True
-                if kv.get("app_id") == nds.APP and req_ok == "1":
+                elif kv.get("request") == "windows" and kv.get("app_id") == nds.APP and req_ok == "1":
                     has_app_window = True
-                if kv.get("namespace") == "dms:bar" and req_ok == "1":
+                elif kv.get("request") == "layers" and kv.get("namespace") == "dms:bar" and req_ok == "1":
                     has_dms_bar = True
                 continue
             if (clim := SESSION_CLIENT_RE.fullmatch(line)) is not None and not is_host_stream:
                 kv = _parse_kv_fields(clim.group("body"))
-                if kv.get("mode") and not report.session_mode:
-                    report.session_mode = kv["mode"]
+                if kv.get("mode"):
                     seen_session_modes.add(kv["mode"])
                 if kv.get("dms_alive") == "1":
                     dms_alive_ok = True
                 if kv.get("dms_alive") == "0":
                     dms_exit_fail = True
                     _add_fail(report, "dms_exited")
-                if kv.get("foot_alive") == "1":
-                    has_app_window = True
-                if kv.get("outputs_ok") == "1":
-                    has_ipc_response = True
+                if kv.get("foot_alive") == "0":
+                    _add_fail(report, "foot_exited")
+                for child in ("foot", "dms"):
+                    if child + "_rc" in kv:
+                        raw = _parse_opt_int(kv[child + "_rc"])
+                        if raw is not None:
+                            report.child_exit_codes[child] = raw
+                        if raw not in (0, -15, 143) or kv.get("requested_stop") != "1":
+                            has_session_exit_fail = True
+                            _add_fail(report, child + "_unexpected_exit")
+                if "exit_rc" in kv and _parse_opt_int(kv.get("exit_rc")) != 0:
+                    _add_fail(report, "session_client_exit_failed")
+                    has_session_exit_fail = True
                 continue
             if (wm := SMITHAY_WINDOW_RE.search(line)) is not None and not is_host_stream:
                 seen_windows.add(wm.group(1))
@@ -787,8 +859,11 @@ def parse_layer_log(
             elif not is_host_stream and (pr := PROBE_DONE_RE.fullmatch(line)) is not None:
                 max_probe = max(max_probe, int(pr.group("count")))
                 report.stages.gpu_complete = "ok"
-                if len(report.raw_probe_lines) < 40:
+                if last_texture is None or len(report.raw_probe_lines) < 40:
+                    last_texture = len(report.raw_probe_lines)
                     report.raw_probe_lines.append(line)
+                else:
+                    report.raw_probe_lines[last_texture] = line
             elif not is_host_stream and (gsw := GFX_SCENE_WINDOW_RE.fullmatch(line)) is not None:
                 kv = _parse_kv_fields(gsw.group("body"))
                 if kv.get("role"):
@@ -805,8 +880,8 @@ def parse_layer_log(
                     scene_window_acked = True
                 if kv.get("mapped") in ("0", "1"):
                     report.window_mapped = kv["mapped"] == "1"
-                if kv.get("visible") in ("0", "1"):
-                    report.window_visible = kv["visible"] == "1"
+                if kv.get("output_entered") in ("0", "1"):
+                    report.window_output_entered = kv["output_entered"] == "1"
                 resizes = _parse_opt_int(kv.get("resizes"))
                 if resizes is not None:
                     report.perf.resize_rebuilds = max(report.perf.resize_rebuilds, resizes)
@@ -818,9 +893,10 @@ def parse_layer_log(
                 rm = _parse_opt_int(kv.get("readback_mismatch"))
                 ps = _parse_opt_int(kv.get("present_submitted"))
                 fc = _parse_opt_int(kv.get("frame_callbacks"))
-                ds_n = _parse_opt_int(kv.get("display_samples"))
                 qa = _parse_opt_int(kv.get("queue_accepted"))
                 gc = _parse_opt_int(kv.get("gpu_completed"))
+                report.perf.queue_accepted = qa
+                report.perf.gpu_completed = gc
                 if rv is not None:
                     scene_readback_verified = max(scene_readback_verified or 0, rv)
                     report.perf.readback_verified_frames = scene_readback_verified
@@ -838,8 +914,6 @@ def parse_layer_log(
                 if fc is not None:
                     scene_frame_callbacks = max(scene_frame_callbacks or 0, fc)
                     report.perf.frame_callbacks = scene_frame_callbacks
-                if ds_n is not None:
-                    report.perf.display_pixel_samples = max(report.perf.display_pixel_samples or 0, ds_n)
                 if qa is not None and qa > 0:
                     report.stages.queue_accept = "ok"
                 if gc is not None and gc > 0:
@@ -847,6 +921,13 @@ def parse_layer_log(
             elif not is_host_stream and (gsl := GFX_SCENE_LATENCY_RE.fullmatch(line)) is not None:
                 kv = _parse_kv_fields(gsl.group("body"))
                 qp_n = _parse_opt_int(kv.get("qp_n"))
+                report.perf.scene_acquire_p95_us = _parse_opt_int(kv.get("acq_p95_us"))
+                report.perf.scene_gpu_p95_us = _parse_opt_int(kv.get("gpu_p95_us"))
+                if qp_n is not None and qp_n > 0:
+                    report.perf.scene_queue_present_samples = qp_n
+                    report.perf.scene_queue_present_p50_us = _parse_opt_int(kv.get("qp_p50_us"))
+                    report.perf.scene_queue_present_p95_us = _parse_opt_int(kv.get("qp_p95_us"))
+                    report.perf.scene_queue_present_max_us = _parse_opt_int(kv.get("qp_max_us"))
                 if qp_n is not None and qp_n > 0 and report.perf.queue_present_samples == 0:
                     report.perf.queue_present_samples = qp_n
                     report.perf.queue_present_p50_us = _parse_opt_int(kv.get("qp_p50_us"))
@@ -854,10 +935,10 @@ def parse_layer_log(
                     report.perf.queue_present_max_us = _parse_opt_int(kv.get("qp_max_us"))
                 dc_n = _parse_opt_int(kv.get("disp_cb_n"))
                 if dc_n is not None and dc_n > 0:
-                    report.perf.submit_to_display_samples = dc_n
-                    report.perf.submit_to_display_p50_us = _parse_opt_int(kv.get("disp_cb_p50_us"))
-                    report.perf.submit_to_display_p95_us = _parse_opt_int(kv.get("disp_cb_p95_us"))
-                    report.perf.submit_to_display_max_us = _parse_opt_int(kv.get("disp_cb_max_us"))
+                    report.perf.callback_latency_samples = dc_n
+                    report.perf.callback_latency_p50_us = _parse_opt_int(kv.get("disp_cb_p50_us"))
+                    report.perf.callback_latency_p95_us = _parse_opt_int(kv.get("disp_cb_p95_us"))
+                    report.perf.callback_latency_max_us = _parse_opt_int(kv.get("disp_cb_max_us"))
             elif not is_host_stream and (ds_m := DISPLAY_SAMPLE_RE.fullmatch(line)) is not None:
                 kv = _parse_kv_fields(ds_m.group("body"))
                 ds_rid = kv.get("run_id", "")
@@ -866,7 +947,8 @@ def parse_layer_log(
                 ds_dist = _parse_opt_int(kv.get("distinct")) or 0
                 if kv.get("screenshot_ok") == "0":
                     _add_fail(report, "display_screenshot_failed")
-                display_sample_entries.append((ds_rid, ds_wid, ds_cnt, ds_dist))
+                elif kv.get("screenshot_ok") == "1":
+                    display_sample_entries.append((ds_rid, ds_wid, ds_cnt, ds_dist))
             elif not is_host_stream and (ws_m := WSI_STATS_RE.fullmatch(line)) is not None:
                 kv = _parse_kv_fields(ws_m.group("body"))
                 sub_n = _parse_opt_int(kv.get("submitted"))
@@ -901,6 +983,8 @@ def parse_layer_log(
                 single_exit_ok = True
             elif not is_host_stream and (subm := SUBMIT_OK_RE.fullmatch(line)) is not None:
                 vr = int(subm.group("vr"))
+                if layer == "L1" and report.submit_count < 8:
+                    report.raw_probe_lines.append(line)
                 if vr == 0:
                     report.submit_count += 1
                     report.stages.queue_accept = "ok"
@@ -1021,9 +1105,8 @@ def parse_layer_log(
                         and l5m.group("ime") == "1"
                         and l5m.group("rotate") == "1"
                         and int(l5m.group("ret")) >= 3
+                        and 300 <= int(l5m.group("duration")) <= 600
                     )
-                if APP_WINDOW_RE.search(line):
-                    has_app_window = True
                 if DMS_BAR_RE.search(line):
                     has_dms_bar = True
 
@@ -1031,8 +1114,12 @@ def parse_layer_log(
     # (as emitted by --run-l1, whether legacy R14 format or new format with raw_probe_lines),
     # parse the embedded JSON first so quoted strings inside raw_probe_lines cannot fool
     # line-level substring checks and cause premature skip of structured replay.
-    emb_l1 = _extract_embedded_l1_json(scoped_text) if layer == "L1" else None
+    emb_l1, wrapper = _extract_embedded_l1_json(scoped_text) if layer == "L1" else (None, scoped_text)
     if emb_l1 is not None:
+        if _extract_embedded_l1_json(wrapper)[0] is not None:
+            _add_fail(report, "multiple_l1_reports")
+        if emb_l1.get("status") == "fail":
+            _add_fail(report, "embedded_l1_failure")
         emb_rid = str(emb_l1.get("run_id") or "")
         if emb_rid:
             seen_run_ids.add(emb_rid)
@@ -1041,6 +1128,10 @@ def parse_layer_log(
         emb_rc = emb_l1.get("exit_code")
         if isinstance(emb_rc, int) and not isinstance(emb_rc, bool):
             report.exit_code_sources["embedded_json"] = emb_rc
+        if isinstance(emb_l1.get("exit_code_sources"), dict):
+            for key, value in emb_l1["exit_code_sources"].items():
+                if type(value) is int and value:
+                    report.exit_code_sources["embedded_" + key] = value
         for fr in emb_l1.get("failure_reasons") or []:
             if isinstance(fr, str) and fr:
                 _add_fail(report, fr)
@@ -1054,22 +1145,22 @@ def parse_layer_log(
                 guest_timeline_stall = True
                 _add_fail(report, "embedded_timeline_stall")
         # Also scan any non-JSON wrapper lines (e.g. L1_RC=0 / === RUN_START ===).
-        wrapper_lines = [
-            raw for raw in scoped_text.splitlines()
-            if not raw.lstrip().startswith(("{", "}", "[", "]", '"'))
-        ]
-        if wrapper_lines:
-            _scan_main_lines(wrapper_lines, is_host_stream=False)
+        _scan_main_lines(wrapper.splitlines(), is_host_stream=False)
         raw_lines = emb_l1.get("raw_probe_lines")
+        emb_submits = emb_l1.get("submit_count")
+        if type(emb_submits) is int and emb_submits > 0:
+            report.stages.queue_accept = "ok"
         if isinstance(raw_lines, list) and raw_lines:
             _scan_main_lines([str(x) for x in raw_lines], is_host_stream=False)
+            # Old archives retained probe lines but omitted individual submits.
+            if type(emb_submits) is int:
+                report.submit_count = max(report.submit_count, emb_submits)
         else:
             # Re-validate legacy R14 embedded L1 JSON strictly from structured evidence fields.
             emb_dev = str(emb_l1.get("device_kind") or "unknown")
             if report.device_kind == "unknown" and emb_dev in ("integrated", "discrete", "cpu", "other"):
                 report.device_kind = emb_dev
             emb_frames = emb_l1.get("frames_verified")
-            emb_submits = emb_l1.get("submit_count")
             emb_stages = emb_l1.get("stages") if isinstance(emb_l1.get("stages"), dict) else {}
             if isinstance(emb_submits, int) and not isinstance(emb_submits, bool) and emb_submits > 0:
                 report.submit_count = max(report.submit_count, emb_submits)
@@ -1118,6 +1209,8 @@ def parse_layer_log(
     # Validate host_text identity if host_text carries explicit run_id/window_id metadata.
     if host_text:
         host_rids, host_wids = _extract_channel_identity(host_text)
+        if layer != "L1" and (not host_rids or not host_wids):
+            auxiliary_bound = False
         if len(host_rids) > 1:
             _add_fail(report, "stale_log_mixed_run_ids")
         if expected_run_id and host_rids and any(r != expected_run_id for r in host_rids):
@@ -1147,6 +1240,9 @@ def parse_layer_log(
         if expected_window_id and dms_wids and any(w != expected_window_id for w in dms_wids):
             _add_fail(report, "dms_window_id_mismatch")
             dms_bound_ok = False
+        if expected_window_id and layer in ("L6", "L7") and not dms_wids:
+            dms_bound_ok = False
+            report.notes.append("Separate DMS log missing window identity.")
 
         if not dms_bound_ok:
             # Never trust renderer identity from an unbound or mismatched DMS log.
@@ -1181,114 +1277,70 @@ def parse_layer_log(
     if isinstance(host_metrics, dict):
         hm_rid = host_metrics.get("run_id")
         hm_wid = host_metrics.get("window_id")
+        if layer != "L1" and (not hm_rid or not hm_wid):
+            auxiliary_bound = False
         if isinstance(hm_rid, str) and hm_rid and expected_run_id and hm_rid != expected_run_id:
             _add_fail(report, "host_metrics_run_id_mismatch")
         if isinstance(hm_wid, str) and hm_wid and expected_window_id and hm_wid != expected_window_id:
             _add_fail(report, "host_metrics_window_id_mismatch")
 
-    # Validate interactive_evidence & screenshots/display_samples run_id + window_id binding.
+    # An aggregate count or an unrelated input receipt is not a window sample.
     if isinstance(interactive_evidence, dict):
-        ie_rid = interactive_evidence.get("run_id")
-        ie_wid = interactive_evidence.get("window_id")
-        ie_bound_ok = True
-        if expected_run_id:
-            if isinstance(ie_rid, str) and ie_rid:
-                if ie_rid != expected_run_id:
-                    _add_fail(report, "interactive_run_id_mismatch")
-                    ie_bound_ok = False
-            elif layer in ("L2", "L6", "L7"):
-                ie_bound_ok = False
-                report.notes.append("interactive_evidence missing run_id binding.")
-        if expected_window_id and isinstance(ie_wid, str) and ie_wid and ie_wid != expected_window_id:
-            _add_fail(report, "interactive_window_id_mismatch")
-            ie_bound_ok = False
+        ie = interactive_evidence
+        bound = bool(expected_run_id and expected_window_id)
+        for field in ("run_id", "window_id"):
+            if not ie.get(field) or not getattr(report, field):
+                bound = False
+            elif ie[field] != getattr(report, field):
+                _add_fail(report, f"interactive_{field}_mismatch")
+                bound = False
+        if bound:
+            _verified_samples(report, ie.get("screenshots"))
+            has_keyboard_ok |= ie.get("keyboard_ok") is True
+            has_output_readback_ok |= ie.get("output_readback_ok") is True
+            has_app_window |= ie.get("window_present") is True
+            has_dms_bar |= ie.get("dms_bar_present") is True
+            dms_alive_ok |= ie.get("dms_alive") is True
+            if type(ie.get("dms_frames_verified")) is int:
+                report.dms_frames_verified = ie["dms_frames_verified"]
+            if type(ie.get("dms_input_ok")) is bool:
+                report.dms_input_ok = ie["dms_input_ok"]
+            if type(ie.get("dms_exit_code")) is int:
+                report.dms_exit_code = ie["dms_exit_code"]
+                if report.dms_exit_code != 0:
+                    dms_exit_fail = True
+                    _add_fail(report, f"dms_exit_{report.dms_exit_code}")
+        else:
+            auxiliary_bound = False
+            report.notes.append("Interactive evidence missing a matching run and window.")
 
-        # Validate screenshot entries strictly.
-        screenshots = interactive_evidence.get("screenshots")
-        if isinstance(screenshots, list):
-            for idx, sc_item in enumerate(screenshots):
-                if not isinstance(sc_item, dict):
-                    continue
-                sc_rid = sc_item.get("run_id")
-                sc_wid = sc_item.get("window_id")
-                if expected_run_id:
-                    if isinstance(sc_rid, str) and sc_rid:
-                        if sc_rid != expected_run_id:
-                            _add_fail(report, "screenshot_run_id_mismatch")
-                            ie_bound_ok = False
-                    else:
-                        _add_fail(report, f"screenshot_{idx}_missing_run_id")
-                        ie_bound_ok = False
-                if expected_window_id:
-                    if isinstance(sc_wid, str) and sc_wid:
-                        if sc_wid != expected_window_id:
-                            _add_fail(report, "screenshot_window_id_mismatch")
-                            ie_bound_ok = False
-                    elif layer in ("L2", "L6", "L7"):
-                        _add_fail(report, f"screenshot_{idx}_missing_window_id")
-                        ie_bound_ok = False
-                if ie_bound_ok and sc_item.get("verified") is True:
-                    s_cnt = sc_item.get("pixel_samples")
-                    d_cnt = sc_item.get("distinct_samples")
-                    if isinstance(s_cnt, int) and s_cnt > 0:
-                        report.perf.display_pixel_samples = (report.perf.display_pixel_samples or 0) + s_cnt
-                    if isinstance(d_cnt, int) and d_cnt > 0:
-                        report.perf.display_distinct_samples = max(report.perf.display_distinct_samples or 0, d_cnt)
-
-        if ie_bound_ok:
-            if interactive_evidence.get("keyboard_ok") is True:
-                has_keyboard_ok = True
-            if interactive_evidence.get("output_readback_ok") is True:
-                has_output_readback_ok = True
-            if interactive_evidence.get("window_present") is True:
-                has_app_window = True
-            if interactive_evidence.get("dms_bar_present") is True:
-                has_dms_bar = True
-            if interactive_evidence.get("ipc_response_ok") is True or interactive_evidence.get("ipc_ok") is True:
-                has_ipc_response = True
-            if isinstance(interactive_evidence.get("frames_verified"), int):
-                report.frames_verified = max(report.frames_verified, interactive_evidence["frames_verified"])
-            if isinstance(interactive_evidence.get("distinct_frames"), int):
-                report.distinct_frames = max(report.distinct_frames, interactive_evidence["distinct_frames"])
-            if interactive_evidence.get("l5_checklist_ok") is True:
-                l5_ok = True
-            if interactive_evidence.get("dms_alive") is True:
-                dms_alive_ok = True
-            if isinstance(interactive_evidence.get("display_pixel_samples"), int):
-                report.perf.display_pixel_samples = max(
-                    report.perf.display_pixel_samples or 0,
-                    interactive_evidence["display_pixel_samples"],
-                )
-            if isinstance(interactive_evidence.get("display_distinct_samples"), int):
-                report.perf.display_distinct_samples = max(
-                    report.perf.display_distinct_samples or 0,
-                    interactive_evidence["display_distinct_samples"],
-                )
-
-    # Validate inline [display-sample] entries against run_id & window_id.
     for ds_rid, ds_wid, ds_cnt, ds_dist in display_sample_entries:
-        ds_ok = True
-        if expected_run_id:
-            if not ds_rid:
-                _add_fail(report, "display_sample_missing_run_id")
-                ds_ok = False
-            elif ds_rid != expected_run_id:
-                _add_fail(report, "display_sample_run_id_mismatch")
-                ds_ok = False
-        if expected_window_id and ds_wid and ds_wid != expected_window_id:
+        if not ds_rid or not expected_run_id:
+            _add_fail(report, "display_sample_missing_run_id")
+        elif ds_rid != expected_run_id:
+            _add_fail(report, "display_sample_run_id_mismatch")
+        elif not ds_wid or not expected_window_id:
+            _add_fail(report, "display_sample_missing_window_id")
+        elif ds_wid != expected_window_id:
             _add_fail(report, "display_sample_window_id_mismatch")
-            ds_ok = False
-        if ds_ok and ds_cnt > 0:
+        elif not 0 <= ds_dist <= ds_cnt:
+            _add_fail(report, "display_sample_invalid_count")
+        elif ds_cnt > 0:
             report.perf.display_pixel_samples = max(report.perf.display_pixel_samples or 0, ds_cnt)
             report.perf.display_distinct_samples = max(report.perf.display_distinct_samples or 0, ds_dist)
+    if report.perf.display_pixel_samples:
+        report.window_visible = True
+    display_changes = (report.perf.display_distinct_samples or 0) >= 2
 
     # Bind run & window identity: stale or cross-run mixing MUST fail closed.
     if len(seen_run_ids) > 1:
         _add_fail(report, "stale_log_mixed_run_ids")
-    if len(seen_windows) > 1 and layer in ("L2", "L3", "L4"):
+    if len(seen_windows) > 1:
         _add_fail(report, "stale_log_mixed_windows")
-    if len(seen_sections) > 1:
-        _add_fail(report, "stale_log_mixed_sections")
+    if len(seen_session_modes) > 1:
+        _add_fail(report, "stale_log_mixed_modes")
+    if len(session_metadata) > 1:
+        _add_fail(report, "session_configuration_conflict")
     if run_id and seen_run_ids and run_id not in seen_run_ids:
         _add_fail(report, "run_id_mismatch")
 
@@ -1307,7 +1359,7 @@ def parse_layer_log(
             report.exit_reason = _classify_exit_code_reason(report.outer_exit_code)
     # Effective exit_code: any non-zero source wins (outer > session_exit > log_rc > embedded_json).
     effective_rc: int | None = None
-    for src_name in ("outer", "session_exit", "log_rc", "embedded_json"):
+    for src_name in ("outer", "session_exit", "log_rc", *report.exit_code_sources):
         if src_name in report.exit_code_sources:
             val = report.exit_code_sources[src_name]
             if val != 0:
@@ -1316,6 +1368,8 @@ def parse_layer_log(
             if effective_rc is None:
                 effective_rc = 0
     report.exit_code = effective_rc
+    if report.outer_exit_code:
+        report.exit_reason = _classify_exit_code_reason(report.outer_exit_code)
     for src_name, val in report.exit_code_sources.items():
         if val == 124:
             _add_fail(report, "outer_timeout_124" if src_name == "outer" else "timeout_exit_124")
@@ -1338,15 +1392,6 @@ def parse_layer_log(
             report.distinct_frames = max(report.distinct_frames, scene_readback_distinct)
         if report.perf.readback_frames > 0:
             report.frames_verified = max(report.frames_verified, report.perf.readback_frames)
-            if report.perf.readback_verified_frames is None:
-                report.perf.readback_verified_frames = report.perf.readback_frames
-            if report.perf.frames > 1 and report.perf.unchanged_frames is not None:
-                estimated_distinct = max(0, report.perf.frames - report.perf.unchanged_frames)
-                if report.perf.flat_frames is not None and report.perf.flat_frames >= report.perf.frames:
-                    estimated_distinct = min(estimated_distinct, 1)
-                report.distinct_frames = max(report.distinct_frames, estimated_distinct)
-                if report.perf.readback_distinct_frames is None:
-                    report.perf.readback_distinct_frames = estimated_distinct
     else:
         if single_frames > 0:
             report.frames_verified = max(report.frames_verified, single_frames)
@@ -1402,6 +1447,9 @@ def parse_layer_log(
         l2_readback_ok = (
             (report.perf.readback_verified_frames or 0) >= min_frames
             and (report.perf.readback_distinct_frames or 0) >= 2
+            and (report.perf.queue_accepted or 0) >= min_frames
+            and (report.perf.gpu_completed or 0) >= min_frames
+            and (scene_present_submitted or 0) >= min_frames
             and scene_readback_mismatch == 0
             and (report.perf.flat_frames is None or report.perf.frames == 0 or report.perf.flat_frames < report.perf.frames)
         )
@@ -1411,6 +1459,7 @@ def parse_layer_log(
         )
         l2_window_ok = (
             bool(report.window_id)
+            and scene_window_acked
             and report.window_role == "xdg_toplevel"
             and report.window_mapped is True
             and report.window_visible is True
@@ -1422,7 +1471,7 @@ def parse_layer_log(
         else:
             report.stages.actual_pixels = "unverified"
     else:
-        if report.frames_verified >= 2 and report.distinct_frames >= 2 and (wayland_mixed or presenter_mixed or report.perf.frames >= 2):
+        if display_changes and report.frames_verified >= 2 and report.distinct_frames >= 2 and (wayland_mixed or presenter_mixed or report.perf.frames >= 2):
             report.stages.actual_pixels = "ok"
         elif wayland_flat and not wayland_mixed and report.frames_verified >= 2:
             report.stages.actual_pixels = "fail"
@@ -1447,7 +1496,6 @@ def parse_layer_log(
         (layer == "L1" and probe_exit_ok and (report.exit_code in (None, 0)) and report.perf.exit_cleanup_ok is not False)
         or (layer == "L2" and single_exit_ok and (report.exit_code in (None, 0)) and report.perf.exit_cleanup_ok is not False)
         or (has_session_exit_ok and (report.perf.exit_cleanup_ok is not False))
-        or (report.perf.exit_cleanup_ok is True and report.exit_code == 0 and not sigterm_exit)
     ):
         report.stages.exit_cleanup = "ok"
 
@@ -1458,9 +1506,26 @@ def parse_layer_log(
         _add_fail(report, "niri_software_fallback")
     if require_hw and layer == "L7" and report.dms_backend == "cpu_sw":
         _add_fail(report, "dms_software_fallback")
+    if layer in ("L3", "L4", "L5") and not display_changes:
+        report.notes.append("Missing distinct display samples bound to this compositor window.")
+    dms_verified = (
+        dms_bound_ok and report.session_mode in ("dms-only", "full")
+        and has_dms_bar and dms_alive_ok and report.dms_input_ok is True
+        and (report.dms_frames_verified or 0) >= 2 and report.dms_exit_code == 0
+        and not dms_exit_fail
+    )
+    if layer in ("L6", "L7") and not dms_verified:
+        report.notes.append("Missing independent DMS bar, lifetime, frames, input or exit evidence.")
     if report.failure_reasons:
         report.status = "fail"
         report.notes.append("Fail-closed: " + ", ".join(report.failure_reasons))
+        return report
+    if prereq_passed is False:
+        report.status = "skipped"
+        report.notes.append("Prerequisite layer did not pass; layer skipped.")
+        return report
+    if not auxiliary_bound or (layer not in ("L1", "L2") and not session_metadata):
+        report.notes.append("Missing session metadata or unbound auxiliary evidence.")
         return report
 
     # Strict per-layer pass gates; missing evidence ALWAYS returns unverified.
@@ -1479,6 +1544,7 @@ def parse_layer_log(
         mode_ok = report.niri_present_mode in {"wayland_shm", "direct_present"}
         window_ok = (
             bool(report.window_id)
+            and scene_window_acked
             and report.window_role == "xdg_toplevel"
             and report.window_mapped is True
             and report.window_visible is True
@@ -1500,6 +1566,8 @@ def parse_layer_log(
                 missing.append("xdg_toplevel mapped/visible window_id")
             if not readback_ok:
                 missing.append(f">={min_frames} GPU readback frames (>=2 distinct)")
+            if min(report.perf.queue_accepted or 0, report.perf.gpu_completed or 0, scene_present_submitted or 0) < min_frames:
+                missing.append(f">={min_frames} accepted, completed and presented frames")
             if not display_ok:
                 missing.append(">=2 independent display output pixel samples")
             if not mode_ok:
@@ -1523,7 +1591,7 @@ def parse_layer_log(
             backend_ok
             and solo_mode_ok
             and window_ok
-            and report.niri_present_mode != "headless"
+            and report.niri_present_mode in ("wayland_shm", "direct_present", "copy_readback")
             and frames_ok
             and has_ipc_response
             and report.stages.exit_cleanup == "ok"
@@ -1555,7 +1623,8 @@ def parse_layer_log(
         )
         if (
             backend_ok
-            and report.niri_present_mode != "headless"
+            and report.session_mode == "foot-only"
+            and report.niri_present_mode in ("wayland_shm", "direct_present", "copy_readback")
             and frames_ok
             and has_app_window
             and report.stages.input_response == "ok"
@@ -1579,7 +1648,8 @@ def parse_layer_log(
         )
         if (
             backend_ok
-            and report.niri_present_mode != "headless"
+            and report.session_mode == "foot-only"
+            and report.niri_present_mode in ("wayland_shm", "direct_present", "copy_readback")
             and frames_ok
             and l5_ok
             and report.stages.input_response == "ok"
@@ -1596,8 +1666,8 @@ def parse_layer_log(
         )
         if (
             backend_ok
-            and has_dms_bar
-            and dms_alive_ok
+            and dms_verified
+            and report.dms_backend == "cpu_sw"
             and report.stages.input_response == "ok"
             and report.stages.exit_cleanup == "ok"
             and not dms_exit_fail
@@ -1616,9 +1686,10 @@ def parse_layer_log(
         backend_ok = (report.dms_backend == "gpu_hw") if require_hw else (
             report.dms_backend in {"gpu_hw", "cpu_sw"}
         )
-        frames_ok = report.frames_verified >= 1
+        frames_ok = (report.dms_frames_verified or 0) >= 2
         if (
             backend_ok
+            and dms_verified
             and frames_ok
             and report.stages.input_response == "ok"
             and report.stages.exit_cleanup == "ok"
@@ -1869,7 +1940,7 @@ def run_l1(
     total_timeout_s: float = L1_TOTAL_TIMEOUT_S,
     run_id: str = "",
 ) -> int:
-    effective_run_id = run_id or f"l1-{int(time.time())}-{os.getpid()}"
+    effective_run_id = run_id or f"l1-{secrets.token_hex(12)}"
     probe = Path(__file__).resolve().with_name("niri_gles_probe.py")
     cmd = [sys.executable, "-I", str(probe), f"--frames={frames}"]
     if require_hw:
