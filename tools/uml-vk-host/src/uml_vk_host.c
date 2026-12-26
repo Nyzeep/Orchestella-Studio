@@ -641,9 +641,13 @@ static bool host_diag_force_linear_images_env(void) {
     return env && strcmp(env, "1") == 0;
 }
 
-static bool host_color_boundary_enabled(void) {
+typedef enum { COLOR_KEEP, COLOR_BACKGROUND, COLOR_EACH_OVER } HostColorMode;
+
+static HostColorMode host_color_mode(void) {
     const char *env = host_isolated_env("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY");
-    return env && strcmp(env, "1") == 0;
+    if (env && strcmp(env, "1") == 0) return COLOR_BACKGROUND;
+    if (env && strcmp(env, "each") == 0) return COLOR_EACH_OVER;
+    return COLOR_KEEP;
 }
 
 static bool host_diag_force_load_clear_env(void) {

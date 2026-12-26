@@ -1930,7 +1930,7 @@ static void test_host_bounded_destroy_device_and_quarantine(void) {
 static unsigned boundary_step;
 static void check_color_begin(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     (void)cb;
-    CHECK(boundary_step == 0 || boundary_step == 4);
+    CHECK(boundary_step % 4 == 0);
     CHECK(ri->renderArea.extent.width == 1278 && ri->renderArea.extent.height == 692);
     CHECK(ri->colorAttachmentCount == 1 && ri->pColorAttachments->imageView == (VkImageView)0x102u);
     CHECK(ri->pColorAttachments->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
@@ -1940,7 +1940,7 @@ static void check_color_begin(VkCommandBuffer cb, const VkRenderingInfo *ri) {
 
 static void check_color_end(VkCommandBuffer cb) {
     (void)cb;
-    CHECK(boundary_step == 2 || boundary_step == 8 || boundary_step == 11);
+    CHECK(boundary_step % 4 == 2 || boundary_step == 8 || boundary_step == 11 || boundary_step == 23);
     ++boundary_step;
 }
 
@@ -1954,7 +1954,7 @@ static void check_color_barrier(VkCommandBuffer cb, VkPipelineStageFlags src, Vk
         VkDependencyFlags flags, uint32_t mc, const VkMemoryBarrier *mb, uint32_t bc,
         const VkBufferMemoryBarrier *bb, uint32_t ic, const VkImageMemoryBarrier *ib) {
     (void)cb;
-    CHECK(boundary_step == 3 && !flags && !bc && !bb && !ic && !ib);
+    CHECK(boundary_step % 4 == 3 && !flags && !bc && !bb && !ic && !ib);
     CHECK(src == VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT && src == dst);
     CHECK(mc == 1 && mb->srcAccessMask == VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT &&
           mb->dstAccessMask == (VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
@@ -1966,7 +1966,7 @@ static void check_color_rp(VkCommandBuffer cb, const VkRenderPassBeginInfo *rp, 
     const VkRenderPassAttachmentBeginInfo *views = rp->pNext;
     CHECK(c == VK_SUBPASS_CONTENTS_INLINE && rp->framebuffer == (VkFramebuffer)0x104u);
     CHECK(views && views->attachmentCount == 1 && views->pAttachments[0] == (VkImageView)0x102u);
-    CHECK(!rp->clearValueCount && !rp->pClearValues && (boundary_step == 0 || boundary_step == 4));
+    CHECK(!rp->clearValueCount && !rp->pClearValues && boundary_step % 4 == 0);
     ++boundary_step;
 }
 
@@ -1999,15 +1999,16 @@ static void check_overview_boundary(HostSession *s, HostDevice *hd, uint64_t vie
         rb_u32(&stream, 0); rb_u32(&stream, 0);
     }
     rb_u32(&stream, CMD_END_RENDERING);
-    for (unsigned on = 0; on < 2; ++on) {
+    for (unsigned on = 0; on < 3; ++on) {
         boundary_step = 0;
         HostCmdStats st = {0};
         g_isolated_diagnostics = on;
-        setenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY", "1", 1);
+        setenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY", on == 2 ? "each" : "1", 1);
         CHECK(host_replay_cmd_stream(s, hd, (VkCommandBuffer)0x1, stream.data, stream.len,
                                      NULL, NULL, &st) == VK_SUCCESS);
         CHECK(st.draws == 7 && !st.detail.draws_skipped && st.detail.draw_over_mask == 0x5eu);
-        CHECK(boundary_step == (on ? 12u : 9u) && st.detail.color_restarts == on);
+        unsigned count = on == 2 ? 5 : on;
+        CHECK(boundary_step == 9 + count * 3 && st.detail.color_restarts == count);
         unsetenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY");
         g_isolated_diagnostics = false;
     }
@@ -2025,7 +2026,7 @@ static void check_overview_boundary(HostSession *s, HostDevice *hd, uint64_t vie
     rb_write(&legacy, stream.data + draw_start, stream.len - draw_start - sizeof(uint32_t));
     rb_u32(&legacy, CMD_END_RENDER_PASS);
     g_isolated_diagnostics = true;
-    setenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY", "1", 1);
+    setenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY", "each", 1);
     for (unsigned i = 0; i < 2; ++i) {
         uint64_t pass = i ? session_ht_insert(s, UML_VK_HT_RENDER_PASS, hd->id, 0x1032u, NULL) : rp;
         memcpy(legacy.data + 4, &pass, sizeof(pass));
@@ -2036,7 +2037,7 @@ static void check_overview_boundary(HostSession *s, HostDevice *hd, uint64_t vie
         HostCmdStats st = {0};
         CHECK(host_replay_cmd_stream(s, hd, (VkCommandBuffer)0x1, legacy.data, legacy.len,
                                      NULL, NULL, &st) == VK_SUCCESS);
-        CHECK(boundary_step == (i ? 12u : 9u) && st.detail.color_restarts == i);
+        CHECK(boundary_step == (i ? 24u : 9u) && st.detail.color_restarts == i * 5);
     }
     unsetenv("ORCHESTELLA_VK_DIAG_COLOR_BOUNDARY");
     g_isolated_diagnostics = false;

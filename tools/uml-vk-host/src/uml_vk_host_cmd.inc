@@ -279,15 +279,21 @@ static void host_save_color_rendering(HostColorResume *saved, const VkRenderingI
     saved->dynamic.pColorAttachments = &saved->color;
 }
 
-static void host_color_boundary(const HostDevFns *df, VkCommandBuffer cmd,
+static void host_color_boundary(const HostDevFns *df, VkCommandBuffer cmd, HostColorMode mode,
                                 const HostColorResume *saved, HostCmdStats *stats) {
     HostCmdDetail *d = &stats->detail;
-    if (stats->draws != 2 || stats->rps + stats->dyn_rend != 1 || stats->queries ||
-        stats->exec_sec || stats->clears || d->draw_detail_count != 2 || d->draw_indexed_mask ||
-        d->draw_depth_mask || d->draw_blend_mask != 2 || d->draw_over_mask != 2 ||
+    if (stats->draws < 2 || stats->rps + stats->dyn_rend != 1 || stats->queries ||
+        stats->exec_sec || stats->clears || d->draw_detail_count != stats->draws || d->draw_indexed_mask ||
+        d->draw_depth_mask || (d->draw_blend_mask & 3u) != 2 || (d->draw_over_mask & 3u) != 2 ||
         !d->draw_pipe_id[0] || d->draw_cnt[0] != 4 || d->draw_inst[0] <= 1 ||
         d->draw_cnt[1] != 4 || d->draw_inst[1] != 1 ||
         (d->rp_fmt != VK_FORMAT_B8G8R8A8_UNORM && d->rp_fmt != VK_FORMAT_R8G8B8A8_UNORM)) return;
+    /* Second control: also store each draw in the contiguous source-over
+     * run, including its last draw before the next opaque primitive. */
+    uint32_t i = stats->draws - 1u;
+    if (i > 1 && (mode != COLOR_EACH_OVER || d->color_restarts != i - 1u ||
+        !(d->draw_over_mask & (1u << (i - 1u))) || d->draw_pipe_id[i - 1] != d->draw_pipe_id[1] ||
+        d->draw_inst[i - 1] != 1 || d->draw_cnt[i - 1] != 4)) return;
     if (saved->dynamic.sType) df->vkCmdEndRenderingKHR(cmd);
     else if (saved->pass.sType) df->vkCmdEndRenderPass(cmd);
     else return;
@@ -317,9 +323,9 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
     uint32_t bound_desc_ver = 0u;
     uint64_t last_bind = 0u;
     HostColorResume resume = {0};
-    const bool boundary = out_stats && hd->trace_sync && df->vkCmdPipelineBarrier &&
-        !hd->diag_force_load_clear && !hd->diag_max_draws && !hd->diag_skip_fs_hash &&
-        host_color_boundary_enabled();
+    const HostColorMode boundary = out_stats && hd->trace_sync && df->vkCmdPipelineBarrier &&
+        !hd->diag_force_load_clear && !hd->diag_max_draws && !hd->diag_skip_fs_hash ?
+        host_color_mode() : COLOR_KEEP;
     HostPipeMeta bound_pipe;
     memset(&bound_pipe, 0, sizeof(bound_pipe));
     if (out_fail_op) *out_fail_op = 0u;
@@ -967,7 +973,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             if (skip_draw) {
                 if (out_stats) out_stats->detail.draws_skipped++;
             } else if (!r.err && df->vkCmdDraw) {
-                if (boundary) host_color_boundary(df, cmd, &resume, out_stats);
+                if (boundary) host_color_boundary(df, cmd, boundary, &resume, out_stats);
                 df->vkCmdDraw(cmd, vc, ic, fv, fi);
             }
             break;
