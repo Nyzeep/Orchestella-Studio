@@ -185,19 +185,32 @@ class CompatSession(context: Context) : Closeable {
         if (line == "apps" || line == "apps --help") return result(0, LinuxApp.help)
         if (line == "apps --manifest") return result(0, CompatAppManifest.formatManifest())
         if (line == "apps --sample") return result(0, CompatAppManifest.sampleProjectGuide())
+        if (line == "apps --sessions") {
+            val active = CompatWayland.activeGeneration()
+                ?: return result(1, "wlclient session=unknown")
+            return result(0, "wlclient session=${if (active == 0L) 0 else 1} gen=$active")
+        }
         if (line.startsWith("apps --info ")) {
             val target = line.removePrefix("apps --info ").trim()
             return result(if (CompatAppManifest.byCommand(target) != null || CompatAppManifest.entry(target) != null) 0 else 2,
                 CompatAppManifest.formatInfo(target))
         }
+        val check = CompatCheckRequest.parse(line, cwd)
+        fun checkResult(code: Int, text: String): CompatResult {
+            val path = check?.output ?: return result(code, text)
+            val bytes = text.toByteArray()
+            if (bytes.size > CompatFiles.LIMIT) return result(1, "自检结果过大，未新建文件。")
+            val saved = file(path, bytes)
+            if (saved.exitCode != 0) return result(saved.exitCode, "未新建文件 · ${saved.text().output}")
+            return result(code, "自检退出码 $code · 已保存 $path · ${bytes.size} 字节")
+        }
         val directory = CompatLaunchPolicy.shell(app)?.parentFile
-            ?: return if (line == "apps --check --json") {
-                result(122, "{\"schema\":\"orchestella.compat.check/v1\",\"exit_code\":122,\"error\":\"无法确认随包应用的安装目录\"}")
+            ?: return if (check?.json == true) {
+                checkResult(122, "{\"schema\":\"orchestella.compat.check/v1\",\"exit_code\":122,\"error\":\"无法确认随包应用的安装目录\"}")
             } else {
-                result(122, "无法确认随包应用的安装目录。")
+                checkResult(122, "无法确认随包应用的安装目录。")
             }
-        if (line == "apps --check" || line == "apps --check --json") {
-            val jsonMode = line.endsWith("--json")
+        if (check != null) {
             val entries = mutableListOf<CompatCheckEntry>()
             for (tool in LinuxApp.entries) {
                 if (closed.get()) throw IOException("Session closed")
@@ -238,25 +251,25 @@ class CompatSession(context: Context) : Closeable {
                     continue
                 }
                 val ldCheck = runLoaderCheck(install.loader, cli.manifestId)
-                var allReaped = ldCheck.reaped
+                // Only processes that actually started can contribute a wait result.
+                val reaps = mutableListOf<Boolean>()
+                fun recordReap(reply: CompatProtocol.Reply) {
+                    reply.reaped?.let { reaps.add(it) }
+                }
+                recordReap(ldCheck)
                 val (args, input, expected) = cli.probe()
                 val run = if (ldCheck.exitCode == 0) {
-                    runCliTool(install.loader, cli.manifestId, args, input).also { allReaped = allReaped && it.reaped }
+                    runCliTool(install.loader, cli.manifestId, args, input).also(::recordReap)
                 } else {
                     CompatProtocol.Reply(-1, ByteArray(0), 0, cwd)
                 }
-                val (denyArgs, denyExpected) = cli.securityDenialProbe()
                 val deny = if (ldCheck.exitCode == 0 && run.exitCode == 0 && run.data.contentEquals(expected)) {
-                    runCliTool(install.loader, cli.manifestId, denyArgs, ByteArray(0))
-                        .also { allReaped = allReaped && it.reaped }
+                    runCliTool(install.loader, cli.manifestId, cli.securityDenialProbe(), ByteArray(0))
+                        .also(::recordReap)
                 } else {
                     null
                 }
-                val deniedOk = if (deny == null) false else if (cli == UpstreamCliApp.LUA54) {
-                    deny.exitCode == 0 && deny.data.contentEquals(denyExpected.toByteArray())
-                } else {
-                    deny.exitCode != 0
-                }
+                val deniedOk = deny != null && cli.matchesDenial(deny.exitCode, deny.data)
                 val roundtripRequired = cli == UpstreamCliApp.MINIGZIP
                 var compressCode: Int? = null
                 var compressValidGzip = false
@@ -266,13 +279,13 @@ class CompatSession(context: Context) : Closeable {
                     run.data.contentEquals(expected) && deniedOk
                 ) {
                     val enc = runCliTool(install.loader, cli.manifestId, emptyList(), expected)
-                    allReaped = allReaped && enc.reaped
+                    recordReap(enc)
                     compressCode = enc.exitCode
                     compressValidGzip = enc.exitCode == 0 && enc.data.size >= 2 &&
                         enc.data[0] == 0x1f.toByte() && enc.data[1] == 0x8b.toByte()
                     if (compressValidGzip) {
                         val dec = runCliTool(install.loader, cli.manifestId, listOf("-d"), enc.data)
-                        allReaped = allReaped && dec.reaped
+                        recordReap(dec)
                         decompressCode = dec.exitCode
                         decompressMatched = dec.exitCode == 0 && dec.data.contentEquals(expected)
                     }
@@ -291,7 +304,7 @@ class CompatSession(context: Context) : Closeable {
                     compressValidGzip = compressValidGzip,
                     decompressCode = decompressCode,
                     decompressMatched = decompressMatched,
-                    allReaped = allReaped,
+                    allReaped = reaps.takeIf { it.isNotEmpty() }?.all { it },
                 ))
             }
             for (wl in CompatAppManifest.wlEntries) {
@@ -317,7 +330,7 @@ class CompatSession(context: Context) : Closeable {
                 ))
             }
             val report = CompatCheckReport(entries)
-            return result(report.exitCode, if (jsonMode) report.formatJson() else report.formatText())
+            return checkResult(report.exitCode, if (check.json) report.formatJson() else report.formatText())
         }
         if (request == null) return result(2, LinuxApp.help)
         val installs = try {
@@ -398,17 +411,18 @@ class CompatSession(context: Context) : Closeable {
 
     private fun runLoaderCheck(loader: File, manifestId: String): CompatProtocol.Reply {
         val started = System.nanoTime()
-        fun reply(code: Int, bytes: ByteArray, reaped: Boolean = true) =
+        fun reply(code: Int, bytes: ByteArray, reaped: Boolean? = null) =
             CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd, reaped)
         val child = try {
             ProcessBuilder(loader.absolutePath, "--check-elf", manifestId)
+                .redirectErrorStream(true)
                 .directory(loader.parentFile)
                 .apply { environment().clear() }
                 .start()
         } catch (_: IOException) {
-            return reply(122, "无法启动随包加载器".toByteArray(), reaped = true)
+            return reply(122, "无法启动随包加载器".toByteArray())
         } catch (_: SecurityException) {
-            return reply(122, "系统拒绝启动加载器".toByteArray(), reaped = true)
+            return reply(122, "系统拒绝启动加载器".toByteArray())
         }
         toolProcess.set(child)
         val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
@@ -452,9 +466,9 @@ class CompatSession(context: Context) : Closeable {
         inputData: ByteArray,
     ): CompatProtocol.Reply {
         val started = System.nanoTime()
-        fun result(code: Int, bytes: ByteArray, reaped: Boolean = true) =
+        fun result(code: Int, bytes: ByteArray, reaped: Boolean? = null) =
             CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd, reaped)
-        fun error(code: Int, text: String, reaped: Boolean = true) = result(code, "$manifestId · $text".toByteArray(), reaped)
+        fun error(code: Int, text: String) = result(code, "$manifestId · $text".toByteArray())
         val cmd = listOf(loader.absolutePath, "--elf-run", manifestId, "--") + args
         val child = try {
             ProcessBuilder(cmd).directory(loader.parentFile)
@@ -469,7 +483,11 @@ class CompatSession(context: Context) : Closeable {
         val timeout = watchdog.schedule({ child.destroyForcibly() }, 5, TimeUnit.SECONDS)
         var stderrBytes = ByteArray(0)
         val stderrReader = Thread {
-            stderrBytes = readBounded(child.errorStream, 16384) ?: "stderr exceeds 16 KiB".toByteArray()
+            stderrBytes = try {
+                readBounded(child.errorStream, 16384) ?: "stderr exceeds 16 KiB".toByteArray()
+            } catch (_: IOException) {
+                ByteArray(0) // The process may have been closed by the watchdog.
+            }
         }.apply { isDaemon = true; start() }
         var exitCode = 1
         var payload = ByteArray(0)
@@ -542,9 +560,9 @@ class CompatSession(context: Context) : Closeable {
     // workspace handle, user path, environment or arbitrary argv.
     private fun runTool(loader: File, tool: LinuxApp, data: ByteArray): CompatProtocol.Reply {
         val started = System.nanoTime()
-        fun result(code: Int, bytes: ByteArray, reaped: Boolean = true) =
+        fun result(code: Int, bytes: ByteArray, reaped: Boolean? = null) =
             CompatProtocol.Reply(code, bytes, (System.nanoTime() - started) / 1000, cwd, reaped)
-        fun error(code: Int, text: String, reaped: Boolean = true) = result(code, "${tool.command} · $text".toByteArray(), reaped)
+        fun error(code: Int, text: String) = result(code, "${tool.command} · $text".toByteArray())
         val unavailable = "加载失败或无法确认运行限制，未发送数据。"
         val child = try {
             ProcessBuilder(loader.absolutePath, tool.command).directory(loader.parentFile)
@@ -697,7 +715,7 @@ internal object CompatProtocol {
         val data: ByteArray,
         val elapsedUs: Long,
         val cwd: String,
-        val reaped: Boolean = true,
+        val reaped: Boolean? = null,
     ) {
         fun text(preserveOutput: Boolean = false): CompatResult {
             val output = data.toString(Charsets.UTF_8)

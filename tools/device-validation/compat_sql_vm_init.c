@@ -303,6 +303,8 @@ static int exercise_cli(const char *cmd, char *const cli_args[], unsigned argc,
     if (waitpid(child, &status, 0) != child) return 0;
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     if (out_n > 65536) return 0;
+    printf("CLI id=%s exit=%d reaped=yes stdout=%zu stderr=%zu\n", manifest_id, code, out_n, err_n);
+    if (code != 0 && err_n) printf("CLI error: %.*s\n", (int)err_n, err_buf);
     const char *reply = out_buf;
     size_t reply_n = out_n;
     if (code != 0 && err_n > 0) {
@@ -330,6 +332,7 @@ static int command(FILE *in, FILE *out, const char *line, int status, const char
         if (tag == 0x4f435331) {
             if (size > 65536 || arg != 5 || !fread(name, 5, 1, out) || strcmp(name, "/home") ||
                 fread(payload, 1, size, out) != size) return 0;
+            printf("Command exit=%u bytes=%u %s\n", id, size, line);
             if (id == (unsigned)status &&
                 (!expect || (size == strlen(expect) && !memcmp(payload, expect, size)))) return 1;
             printf("Command failed: %s, status=%u (want %d), size=%u\n", line, id, status, size);
@@ -364,6 +367,48 @@ static int command(FILE *in, FILE *out, const char *line, int status, const char
             !exercise(NORMAL, name, deps, payload, arg + size, -1, "", 0, in)) return 0;
     }
     return 0;
+}
+
+// Replay the guide even if the user continued past "directory already exists".
+// An unrelated note, CSV, HTML or archive must survive every attempted write.
+static int check_guide(FILE *in, FILE *out) {
+    const char *names[] = {"notes.md", "sales.csv", "notes.html", "notes.html.gz"};
+    char line[4098], expected[32];
+    if (!command(in, out, "mkdir mdproj", 0, "")) return 0;
+    for (int i = 0; i < 4; ++i) {
+        snprintf(line, sizeof line, "echo keep-%d > mdproj/%s", i, names[i]);
+        if (!command(in, out, line, 0, "")) return 0;
+    }
+    FILE *guide = fopen("/sample", "r");
+    if (!guide) return 0;
+    int refused = 0;
+    while (fgets(line, sizeof line, guide)) {
+        line[strcspn(line, "\n")] = 0;
+        if (!strncmp(line, "mkdir ", 6) || strstr(line, " > ")) {
+            if (!command(in, out, line, 1, "File exists")) return 0;
+            ++refused;
+        }
+    }
+    if (refused != 5 || !feof(guide)) return 0;
+    for (int i = 0; i < 4; ++i) {
+        snprintf(line, sizeof line, "cat mdproj/%s", names[i]);
+        snprintf(expected, sizeof expected, "keep-%d\n", i);
+        if (!command(in, out, line, 0, expected)) return 0;
+        snprintf(line, sizeof line, "rm mdproj/%s", names[i]);
+        if (!command(in, out, line, 0, "")) return 0;
+    }
+    if (!command(in, out, "rmdir mdproj", 0, "")) return 0;
+    printf("GUIDE_EXISTING_OK files=4 refused=%d\n", refused);
+    rewind(guide);
+    int count = 0;
+    while (fgets(line, sizeof line, guide)) {
+        line[strcspn(line, "\n")] = 0;
+        if (!command(in, out, line, 0, NULL)) return 0;
+        ++count;
+    }
+    if (!feof(guide) || fclose(guide)) return 0;
+    printf("GUIDE_CLI_OK commands=%d\n", count);
+    return 1;
 }
 
 // Use the actual restricted broker with a private, non-root workspace.
@@ -439,24 +484,24 @@ static int check_files(void) {
         !command(in, out, "cat missing", 1, "No such file or directory") ||
         !command(in, out, "base64 < /etc/os-release", 1, "Path refused") ||
         // R15 C1: built-in text output pipes to trusted external CLI tools + full repeatable Markdown workflow.
-        !command(in, out, "mkdir -p mdproj", 0, "") ||
-        !command(in, out, "printf '# Release Notes\\n\\n- [x] md4c 0.5.2 ready\\n- [x] seccomp active\\n' > mdproj/notes.md", 0, "") ||
-        !command(in, out, "printf 'item,qty\\n\"tea,hot\",14\\n\"tea,hot\",28\\n' > mdproj/sales.csv", 0, "") ||
+        !check_guide(in, out) ||
         !command(in, out, "echo '# Quick Preview' | md2html --github", 0, "<h1>Quick Preview</h1>\n") ||
         !command(in, out, "echo hello | minigzip | minigzip -d", 0, "hello\n") ||
         !command(in, out, "echo 'print(6*7)' | lua54 -", 0, "42\n") ||
-        !command(in, out, "md2html --github < mdproj/notes.md > mdproj/notes.html", 0, "") ||
         !command(in, out, "md2html --github < mdproj/notes.md > mdproj/notes.html", 1, "File exists") ||
         !command(in, out, "echo '# Dup' | md2html --github > mdproj/notes.html", 1, "File exists") ||
         !command(in, out, "echo '# App' | md2html --github >> mdproj/notes.html", 2, "Invalid arguments. Try help.") ||
         !command(in, out, "echo hello | minigzip", 2, "Invalid arguments. Try help.") ||
-        !command(in, out, "minigzip < mdproj/notes.html > mdproj/notes.html.gz", 0, "") ||
         !command(in, out, "minigzip -d < mdproj/notes.html.gz | wc -c", 0, "274\n") ||
         !command(in, out, "csvsql 'select item, sum(qty) from data group by item' < mdproj/sales.csv", 0, "tea,hot|42\n") ||
         !command(in, out, "lua54 -e 'print(\"sum=\" .. (14+28))'", 0, "sum=42\n") ||
         !command(in, out, "echo '# Hi' | md2html --nope > mdproj/never.html", 1, NULL) ||
         !command(in, out, "cat mdproj/never.html", 1, "No such file or directory") ||
-        !command(in, out, "echo '# Hi' | md2html /etc/passwd", 1, NULL) ||
+        !command(in, out, "echo '# Hi' | md2html /etc/passwd", 1, "Cannot open /etc/passwd.\n") ||
+        !command(in, out, "minigzip /etc/passwd > mdproj/never.gz", 1, "/etc/passwd: Operation not permitted\n") ||
+        !command(in, out, "cat mdproj/never.gz", 1, "No such file or directory") ||
+        !command(in, out, "lua54 -e 'local f,e,n=io.open(\"/etc/passwd\"); print(f,n)'", 0, "nil\t1\n") ||
+        !command(in, out, "lua54 -e 'local f,e,n=io.open(\"/etc/passwd\"); if f or n~=1 then os.exit(9) end; print(\"DENIED\")'", 0, "DENIED\n") ||
         !command(in, out, "md2html --github < /etc/os-release", 1, "Path refused") ||
         !command(in, out, "echo '# Recovered' | md2html --github | wc -c", 0, "19\n") ||
         !command(in, out, "echo 'echo \"# Script\" | md2html --github' > mdproj/build.sh", 0, "") ||
