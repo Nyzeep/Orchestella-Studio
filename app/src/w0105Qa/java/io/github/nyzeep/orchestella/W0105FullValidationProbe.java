@@ -3441,29 +3441,34 @@ public final class W0105FullValidationProbe extends Instrumentation {
             long start = SystemClock.elapsedRealtime();
             UmlInstanceLauncher.Session session = w0207OpenDetailAndStartUi(
                     target, ui, store, instance.id(), stage + variant);
-            evidence.put("ready_ms", SystemClock.elapsedRealtime() - start);
-            evidence.put("root_allocated_bytes", android.system.Os.stat(instance.rootVolume().toString()).st_blocks * 512L);
-            evidence.put("boot", session.launchTimeline().credentialsOnlyOutcome().name());
-            require(evidence.getString("boot").equals(first ? "FIRST_PROVISION" : "HIT")
-                            && store.load(instance.id()).isProvisionedFor(manifest.sha256()), "wrong provisioning path");
-            ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(instance.id());
-            String guestDir = "/var/tmp/orchestella-w0211-" + token;
-            stageGuestFile(live, fixture, guestDir, "W0211", distro);
-            String suite = "ubuntu".equals(distro) ? (resolute ? "resolute" : "noble") : distro;
-            if ("void".equals(distro) && "online".equals(variant) && w0211UpdateXbps) {
-                suite += " update-xbps";
-            }
-            org.json.JSONObject fields = runGuestCheck(live, guestDir,
-                    "check.sh " + token + " " + suite, "W0211", distro,
-                    variant, "ORC_W0211_" + distro.toUpperCase(java.util.Locale.ROOT) + "_OK", 900_000L, evidence, null);
-            require(token.equals(fields.getString("RUN_TOKEN")), "wrong sample token");
-            stopViaDetailUi(target, ui, store, instance.id(), stage + "stop");
-            assertZeroState(instance.id(), instance.rootVolume());
-            var stop = session.supervisor().lastEvidence();
-            require(stop != null && !stop.forced() && stop.exitCode() == 0 && stop.reaped()
-                            && stop.rootReleased() && stop.resourcesReleased() && stop.channelsReleased()
-                            && stop.result() != UmlRuntimeSupervisor.StopResult.UNCONFIRMED, "unclean QA shutdown");
-            evidence.put("shutdown", stop.result().name()).put("exit_code", stop.exitCode()).put("verified", true);
+            var guest = instance;
+            W0211Sample.run(() -> {
+                evidence.put("ready_ms", SystemClock.elapsedRealtime() - start);
+                evidence.put("root_allocated_bytes", android.system.Os.stat(guest.rootVolume().toString()).st_blocks * 512L);
+                evidence.put("boot", session.launchTimeline().credentialsOnlyOutcome().name());
+                require(evidence.getString("boot").equals(first ? "FIRST_PROVISION" : "HIT")
+                                && store.load(guest.id()).isProvisionedFor(manifest.sha256()), "wrong provisioning path");
+                ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(guest.id());
+                String guestDir = "/var/tmp/orchestella-w0211-" + token;
+                stageGuestFile(live, fixture, guestDir, "W0211", distro);
+                String suite = "ubuntu".equals(distro) ? (resolute ? "resolute" : "noble") : distro;
+                if ("void".equals(distro) && "online".equals(variant) && w0211UpdateXbps) {
+                    suite += " update-xbps";
+                }
+                org.json.JSONObject fields = runGuestCheck(live, guestDir,
+                        "check.sh " + token + " " + suite, "W0211", distro,
+                        variant, "ORC_W0211_" + distro.toUpperCase(java.util.Locale.ROOT) + "_OK", 900_000L, evidence, null);
+                require(token.equals(fields.getString("RUN_TOKEN")), "wrong sample token");
+            }, () -> {
+                stopViaDetailUi(target, ui, store, guest.id(), stage + "stop");
+                assertZeroState(guest.id(), guest.rootVolume());
+                var stop = session.supervisor().lastEvidence();
+                require(stop != null && !stop.forced() && stop.exitCode() == 0 && stop.reaped()
+                                && stop.rootReleased() && stop.resourcesReleased() && stop.channelsReleased()
+                                && stop.result() != UmlRuntimeSupervisor.StopResult.UNCONFIRMED, "unclean QA shutdown");
+                evidence.put("shutdown", stop.result().name()).put("exit_code", stop.exitCode());
+            });
+            evidence.put("verified", true);
             out.putString("w0105_summary", stage + variant + "_ok");
         } finally {
             w0204BestEffortStopAndReconcile(target, store, instance.id());
