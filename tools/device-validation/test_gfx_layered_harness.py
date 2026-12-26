@@ -932,6 +932,40 @@ class GfxLayeredHarnessTest(unittest.TestCase):
             self.assertEqual(payload["status"], "pass")
             self.assertIn("L1", out_md.read_text(encoding="utf-8"))
 
+    def test_visual_oracle_counts_gray_and_shadow_union_once_across_rows(self):
+        # Row widths in the union are 4, 6, 5, 2. The last two rows have gaps.
+        gray = [(2, 1, 6, 3), (0, 0, 4, 2), (0, 0, 4, 2)]
+        shadows = [(1, 1, 4, 2), (0, 2, 1, 4), (5, 3, 6, 4)]
+        for pixels in ([(30, 31, 30)] * 24, bytes((30, 31, 30)) * 24):
+            result = harness.evaluate_visual_oracle(6, 4, pixels, gray_regions=gray, shadow_regions=shadows)
+            self.assertEqual(result.chroma_pixels, 17)
+            self.assertEqual(result.first_anomaly_xy, (0, 0))
+            self.assertIn("unexpected_chroma", result.failures)
+            self.assertIn("flat_shadow_missing_gradient", result.failures)
+
+    def test_visual_oracle_overlapping_shadow_histogram_preserves_failure(self):
+        # Duplicating the rare level must not reduce a flat shadow below the 90% cutoff.
+        pixels = [(32, 32, 32)] * 9 + [(33, 33, 33), (38, 38, 255)]
+        result = harness.evaluate_visual_oracle(
+            11, 1, pixels, gray_regions=[(0, 0, 11, 1)],
+            shadow_regions=[(8, 0, 11, 1), (0, 0, 10, 1), (9, 0, 11, 1), (9, 0, 11, 1)])
+        self.assertEqual(result.distinct_shadow_levels, 2)
+        self.assertEqual(result.flat_shadow_ratio, 0.9)
+        self.assertEqual(result.chroma_pixels, 1)
+        self.assertEqual(result.r15_color_hits, {"2626ff": 1})
+        self.assertIn("flat_shadow_missing_gradient", result.failures)
+        self.assertIn("unexpected_chroma", result.failures)
+
+    def test_visual_oracle_rejects_bad_regions_even_when_covered(self):
+        for bad in ((-1, 0, 2, 1), (0, 0, 3, 1), (0, 0, 2, 2), (1, 0, 1, 1),
+                    (2, 0, 1, 1), (0, 1, 1, 0), (0, 0, 1), (0, 0, 1.5, 1), (False, 0, 1, 1)):
+            for key in ("gray_regions", "shadow_regions"):
+                with self.subTest(region=bad, key=key):
+                    result = harness.evaluate_visual_oracle(
+                        2, 1, [(32, 32, 32), (33, 33, 33)], **{key: [(0, 0, 2, 1), bad]})
+                    self.assertFalse(result.passed)
+                    self.assertIn("invalid_gray_region", result.failures)
+
     def test_visual_oracle_detects_r15_anomalies_and_accepts_smooth_shadow(self):
         # Smooth gray shadow gradient (passes fixed pre-run thresholds)
         w, h = 32, 8
