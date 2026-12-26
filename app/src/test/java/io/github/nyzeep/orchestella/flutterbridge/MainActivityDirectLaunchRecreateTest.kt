@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.flutterbridge
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -95,6 +96,29 @@ class MainActivityDirectLaunchRecreateTest {
             assertNoNativeUi(activity)
         } finally {
             runCatching { controller.pause().stop().destroy() }
+        }
+    }
+
+    @Test
+    fun taskHistoryDoesNotReplayExplicitOrSavedLaunchOrForwardGrants() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        for (legacy in listOf(false, true)) {
+            val entry = Intent(context, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                .putExtra("action_launch_instance_id", "old-guest")
+            val state = Bundle().apply {
+                if (legacy) putString("pending_direct_launch_instance_id_v1", "old-guest")
+                else putBundle("prism_handoff_v1", FlutterShellConfig.save(
+                    FlutterShellConfig.Launch(FlutterShellConfig.Kind.INSTANCE, "old-guest"),
+                ))
+            }
+            val controller = Robolectric.buildActivity(MainActivity::class.java, entry)
+            try {
+                assertPrism(controller.create(state).get())
+                assertNull(FlutterShellConfig.consume(entry))
+            } finally {
+                controller.destroy()
+            }
         }
     }
 
