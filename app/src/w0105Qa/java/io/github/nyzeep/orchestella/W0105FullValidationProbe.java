@@ -230,7 +230,8 @@ public final class W0105FullValidationProbe extends Instrumentation {
                         target, result, UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, 2,
                         "w0206_alpine_full_e2e");
                 case "w0206_alpine_fault_and_compat" -> runW0206AlpineFaultAndCompat(target, result);
-                case "w0207_arch_lifecycle_v2" -> runW0207ArchLifecycle(target, result);
+                case "w0207_arch_lifecycle_v2", "w0211_arch_recovery_seed" -> runW0207ArchLifecycle(target, result);
+                case "w0211_arch_recovery_sample" -> runArchRecoverySample(target, result);
                 case "w0208_rpm_lifecycle" -> runRpmLifecycle(target, result, w0208Profile(w0208Distro), w0208Distro);
                 case "w0209_fedora_lifecycle" -> {
                     require("fedora".equals(w0208Distro),
@@ -3160,6 +3161,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
 
     private void runW0207ArchLifecycle(Context target, Bundle out) throws Exception {
         String targetPkg = target.getPackageName();
+        boolean recoverySeed = "w0211_arch_recovery_seed".equals(action);
+        if (recoverySeed) require(W0211_QA_PACKAGE.equals(targetPkg) && "https".equals(w0207CacheMode),
+                "recovery requires a new W0211 online guest");
         require("io.github.nyzeep.orchestella.qa.w0207".equals(targetPkg)
                         || W0211_QA_PACKAGE.equals(targetPkg),
                 "W02.07 is restricted to the dedicated QA package");
@@ -3240,6 +3244,13 @@ public final class W0105FullValidationProbe extends Instrumentation {
                             && kernel.getInt("SECCOMP_DENY_ERRNO") == 1,
                     "Arch guest did not enforce the Landlock or seccomp test policy");
 
+            if (recoverySeed) {
+                // A stopped disposable guest, never a passing upgrade receipt.
+                evidence.put("recovery_instance", created);
+                w0207Stop(target, ui, store, original, session, "seed_stop", evidence);
+                out.putString("w0105_summary", "w0211_recovery_seed_stopped");
+                return;
+            }
             reportStage("w0207_pacman_full_upgrade");
             if (!"https".equals(w0207CacheMode)) {
                 Path cache = inputs.resolve("cache");
@@ -3347,6 +3358,64 @@ public final class W0105FullValidationProbe extends Instrumentation {
         evidence.put("verified", true);
         Files.write(evidenceFile, (evidence.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
         out.putString("w0105_summary", "w0207_arch_lifecycle_ok");
+    }
+
+    /** Separate bounded boots of only the new, instrumented W0211 disposable copy. */
+    private void runArchRecoverySample(Context target, Bundle out) throws Exception {
+        require(W0211_QA_PACKAGE.equals(target.getPackageName()) && w0207RunToken.matches("[0-9a-f]{32}")
+                        && List.of("interrupt", "abrupt", "fault", "restored", "audit", "workstation", "inspect",
+                                "resume", "diagnose").contains(variant),
+                "invalid W0211 recovery sample");
+        Path files = target.getFilesDir().toPath();
+        Path inputs = files.resolve("w0207-inputs").resolve(w0207RunToken);
+        Path dir = files.resolve("w0207-evidence");
+        org.json.JSONObject seed = new org.json.JSONObject(new String(
+                Files.readAllBytes(dir.resolve(w0207RunToken + ".json")), StandardCharsets.UTF_8));
+        require("CONFIRMED".equals(seed.getString("seed_stop")) && !seed.getBoolean("verified")
+                        && w0207RunToken.equals(seed.getString("run_token"))
+                        && W0211_QA_PACKAGE.equals(seed.getString("qa_package")),
+                "requires a stopped W0211 recovery seed");
+        InstanceLifecycle.FileStore store = new InstanceLifecycle.FileStore(files.resolve("instances"));
+        String id = seed.getString("recovery_instance");
+        InstanceLifecycle.Instance instance = store.load(id);
+        require("arch".equals(instance.distro().id()) && w0207Hostname().equals(instance.hostname())
+                        && instance.state() == InstanceLifecycle.State.STOPPED && ExecutionSessionRegistry.get(id) == null
+                        && instance.isProvisionedFor(seed.getString("seed_sha256"))
+                        && !instance.hasSudo() && "full-smp-arm64".equals(instance.kernelProfile())
+                        && instance.executionIdentity().strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL,
+                "not the stopped Arch recovery seed");
+        Path fixture = inputs.resolve("recovery-check.sh");
+        String originalSha = seed.getString("guest_script_sha256");
+        require(originalSha.equals(sha256File(inputs.resolve("arch-guest.sh"))), "Arch guest script changed");
+        Path receipt = dir.resolve(w0207RunToken + "-" + variant + "-" + iteration + ".json");
+        require(Files.notExists(receipt), "duplicate recovery run");
+        org.json.JSONObject evidence = new org.json.JSONObject().put("sample", variant)
+                .put("run_token", w0207RunToken).put("guest_script_sha256", originalSha)
+                .put("fixture_sha256", sha256File(fixture)).put("verified", false);
+        UiDeviceRef ui = new UiDeviceRef(this);
+        try {
+            UmlInstanceLauncher.Session session = w0207OpenDetailAndStartUi(target, ui, store, id, "w0207_" + variant);
+            require(session.launchTimeline().credentialsOnlyOutcome() == LaunchTimeline.CredentialsOnlyOutcome.HIT,
+                    "expected reuse of disposable root");
+            ExecutionSessionRegistry.LiveSession live = ExecutionSessionRegistry.getLiveSession(id);
+            w0207StageGuestFile(live, fixture);
+            reportStage("w0211_arch_" + variant);
+            org.json.JSONObject fields = runGuestCheck(live, W0207_PROBE_DIR,
+                    "recovery-check.sh " + w0207RunToken + " " + originalSha, "W0207", "Arch recovery",
+                    variant, "ORC_R15_SAMPLE_OK", 1_800_000L, evidence, null);
+            require("0".equals(fields.getString("W0207_RC")) && w0207RunToken.equals(fields.getString("RUN_TOKEN")),
+                    "guest sample failed");
+            w0207Stop(target, ui, store, instance, session, "sample_stop", evidence);
+            evidence.put("verified", true);
+            out.putString("w0105_summary", "w0211_recovery_sample_ok");
+        } finally {
+            try {
+                w0204BestEffortStopAndReconcile(target, store, id);
+            } finally {
+                Files.write(receipt, (evidence.toString(2) + "\n").getBytes(StandardCharsets.UTF_8),
+                        StandardOpenOption.CREATE_NEW);
+            }
+        }
     }
 
     private String w0207Hostname() {
