@@ -44,6 +44,11 @@ BRIDGE = "Orchestella Virtual Vulkan GPU (Host NDK)"
 PRESENTER_COMMIT = re.compile(r"\[uml-vk\] presenter_commit surface=([1-9][0-9]{0,9}) seq=([1-9][0-9]?) "
                               r"width=[1-9][0-9]{0,3} height=[1-9][0-9]{0,3} hash=([a-f0-9]{16})")
 PRESENTER_DONE = re.compile(r"\[uml-vk\] presenter_done surface=([1-9][0-9]{0,9}) seq=([1-9][0-9]?)")
+PRESENTER_READS = re.compile(
+    r"\[uml-vk\] presenter_reads seq=(?:[1-9]|[1-5][0-9]|6[0-4]) "
+    r"(?:unsupported=[0-9a-f]{1,8},[0-9a-f]{1,8}|"
+    r"blue=[0-9]{1,8}(?:,[0-9]{1,8}){2} diff=[0-9]{1,8} repeat_diff=[0-9]{1,8}"
+    r" first_blue=(?:-1,-1|[0-9]{1,4},[0-9]{1,4}) first_diff=(?:-1,-1|[0-9]{1,4},[0-9]{1,4}))")
 PRESENTER_DIAG = re.compile(
     r"\[uml-vk\] presenter_diag seq=[1-9][0-9]? w=[1-9][0-9]{0,3} h=[1-9][0-9]{0,3} hash=[0-9a-f]{16}"
     + "".join(rf" c_{color}=[0-9]{{1,8}}" for color in
@@ -450,6 +455,7 @@ def monitor(stream, evidence, delayed=None, fault=None, diag_tail=None, quit_log
                 quit_log.set()
                 continue
             if (PRESENTER_COMMIT.fullmatch(line) or PRESENTER_DONE.fullmatch(line) or PRESENTER_DIAG.fullmatch(line)
+                    or PRESENTER_READS.fullmatch(line)
                     or re.fullmatch(r"\[uml-vk\] presenter_config rgba=\d{1,2}(?:,\d{1,2}){3}", line)):
                 print(f"Niri {line}", flush=True)
                 continue

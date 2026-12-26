@@ -1060,6 +1060,20 @@ class NestedDesktopTest(unittest.TestCase):
             self.assertEqual(requests[0], b"")
             self.assertEqual(json.loads(requests[2]), {"Action": {"Quit": {"skip_confirmation": True}}})
 
+    def test_presenter_reads_survive_full_monitor_only_as_bounded_receipts(self):
+        reads = ("[uml-vk] presenter_reads seq=3 blue=8611,0,8611 diff=8611 repeat_diff=0 "
+                 "first_blue=976,173 first_diff=976,173")
+        empty = ("[uml-vk] presenter_reads seq=64 blue=0,0,0 diff=0 repeat_diff=0 "
+                 "first_blue=-1,-1 first_diff=-1,-1")
+        unsupported = "[uml-vk] presenter_reads seq=1 unsupported=1908,1401"
+        valid = [reads, empty, unsupported]
+        invalid = [reads + " private", empty.replace("seq=64", "seq=65"),
+                   reads.replace("8611", "123456789"), unsupported + " private",
+                   unsupported.replace("1908", "fffffffff"), empty.replace("-1", "-2")]
+        with patch("sys.stdout", new_callable=io.StringIO) as captured:
+            session.monitor(io.BytesIO("\n".join(invalid + valid).encode()), ["full"] * 48)
+        self.assertEqual(captured.getvalue().splitlines(), ["Niri " + line for line in valid])
+
     def test_presenter_diagnostics_survive_monitor_without_arbitrary_text(self):
         messages = [
             "[uml-vk] render_submit seq=3 sem=91 sig=10 cmds=2 dev=3@g2 vr=0",
