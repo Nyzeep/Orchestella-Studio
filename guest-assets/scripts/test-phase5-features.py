@@ -265,6 +265,48 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("unverified", value["container_run"])
         self.assertNotEqual("ready", value["state"])
 
+    def test_code_same_boot_restart_requires_fresh_authentication(self):
+        self.code_archive()
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            self.fixture(http_port=available.getsockname()[1])
+        try:
+            self.ctl("install", "code-server")
+            self.wait("code-server", {"installed"})
+            self.ctl("start", "code-server")
+            first = self.wait("code-server", {"ready"})
+            self.ctl("expose", "code-server")
+            self.assertTrue(self.wait("code-server", {"ready"})["exposed"])
+            # Same boot, active unit and reachable port, different systemd invocation.
+            self.fixture(code_invocation="b" * 32)
+            _, stale = self.ctl("status", "code-server")
+            self.assertEqual("installed", stale["state"])
+            self.assertEqual("restart-required", stale["reason"])
+            self.assertEqual("unverified", stale["health"])
+            self.assertFalse(stale["authenticationConfigured"])
+            self.assertFalse(stale["exposed"])
+            self.assertEqual("none", stale["generation"])
+            self.ctl("start", "code-server")
+            fresh = self.wait("code-server", {"ready"})
+            self.assertNotEqual(first["generation"], fresh["generation"])
+            self.assertFalse(fresh["exposed"])
+            self.fixture(code_invocation="c" * 32)
+            self.ctl("start", "code-server")
+            restarted = self.wait("code-server", {"ready"}, require_inactive=True)
+            self.assertNotEqual(fresh["generation"], restarted["generation"])
+            services = json.loads((self.root / "fixture.json").read_text())["services"]
+            services["orchestella-code-server.service"] = False
+            self.fixture(services=services)
+            _, stopped = self.ctl("status", "code-server")
+            self.assertEqual("service-not-active", stopped["reason"])
+            self.assertFalse(stopped["authenticationConfigured"])
+            self.ctl("start", "code-server")
+            conflict = self.wait("code-server", {"failed"}, require_inactive=True)
+            self.assertEqual("port-conflict", conflict["reason"])
+        finally:
+            self.ctl("stop", "code-server")
+            self.wait("code-server", {"installed", "failed"})
+
     def test_code_authenticated_http_listener_lifecycle_and_tamper(self):
         self.code_archive()
         with socket.socket() as available:

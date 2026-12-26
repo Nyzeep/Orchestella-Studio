@@ -103,6 +103,10 @@ def systemctl_fixture(service_args):
             except OSError:
                 pass
             fixture.pop("http_pid", None)
+    elif operation == "show" and name == "orchestella-code-server.service":
+        print("ActiveState=" + ("active" if services.get(name) else "inactive"))
+        print("InvocationID=" + fixture.get("code_invocation", "a" * 32))
+        sys.exit(0)
     elif operation == "is-active":
         if fixture.get("stop_during_probe") == name:
             fixture.pop("stop_during_probe")
