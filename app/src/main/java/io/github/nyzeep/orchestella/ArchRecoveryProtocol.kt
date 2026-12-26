@@ -26,6 +26,7 @@ internal object ArchRecoveryProtocol {
     private val hex64 = Regex("[0-9a-f]{64}")
     private val validModes = setOf("https", "packages", "offline")
     private val validActions = setOf("inspect", "cleanup", "resume", "verify_backup")
+    private val preInstallStages = setOf("PREFLIGHT", "KEYRING", "SYNC", "PLAN", "DOWNLOAD", "VERIFY", "BACKUP", "FAILED")
 
     /** Five user-facing categories required by R15 A2 plus diagnostic-only states. */
     enum class Category {
@@ -80,6 +81,23 @@ internal object ArchRecoveryProtocol {
         val staleSnapshot: Boolean = false,
         val cancellable: Boolean = false,
     ) {
+        // A live refresh may change disk usage and timestamps. Bind the user's
+        // confirmation to the inspected transaction and its actionable contents.
+        fun stillAuthorizes(current: Snapshot, action: String): Boolean =
+            !inFlight && !staleSnapshot && stateValid && current.stateValid &&
+                !current.inFlight && !current.staleSnapshot &&
+                action in allowedActions && action in current.allowedActions &&
+                instanceId == current.instanceId && sessionGeneration == current.sessionGeneration &&
+                operationId != null && operationId == current.operationId &&
+                stage == current.stage && phaseClass == current.phaseClass &&
+                stateUpdatedAtUtc == current.stateUpdatedAtUtc && failureReason == current.failureReason &&
+                recoveryAction == current.recoveryAction && abruptExitVerified == current.abruptExitVerified &&
+                plannedPackages == current.plannedPackages && verifiedPackages == current.verifiedPackages &&
+                plannedCachedPackages == current.plannedCachedPackages && partialFiles == current.partialFiles &&
+                backupReady == current.backupReady && backupKind == current.backupKind &&
+                installStarted == current.installStarted && installEverStarted == current.installEverStarted &&
+                installCompleted == current.installCompleted && !dbLockPresent && !current.dbLockPresent
+
         fun toChannelMap(): Map<String, Any?> = mapOf(
             "instanceId" to instanceId,
             "sessionGeneration" to sessionGeneration,
@@ -273,6 +291,7 @@ internal object ArchRecoveryProtocol {
         action: String,
         expectedOpId: String?,
         onProgress: ((Map<String, String>) -> Unit)? = null,
+        confirmedSnapshot: Snapshot? = null,
         current: () -> Boolean,
     ): Snapshot {
         validate(action, expectedOpId)
@@ -329,6 +348,14 @@ internal object ArchRecoveryProtocol {
         }
 
         // Fail-closed revalidation before mutating: never blindly execute on stale UI state.
+        if (confirmedSnapshot != null && !confirmedSnapshot.stillAuthorizes(preSnapshot, action)) {
+            return preSnapshot.copy(
+                lastAction = action,
+                lastActionSucceeded = false,
+                lastActionSummary = "确认已过期，事务状态或缓存已变化。请重新只读检查后再确认。",
+                allowedActions = emptyList(),
+            )
+        }
         if (action !in preSnapshot.allowedActions) {
             return preSnapshot.copy(
                 lastAction = action,
@@ -422,10 +449,9 @@ internal object ArchRecoveryProtocol {
             "残片清理失败（${kv["FAILURE_REASON"] ?: "PART_CLEANUP_FAILED"}），未改动系统。"
         }
         "resume" -> if (rc == 0) {
-            val reused = kv["DOWNLOAD_REUSED_CACHED_PACKAGES"] ?: "0"
-            val added = kv["DOWNLOAD_ADDED_PACKAGES"] ?: "0"
-            val verified = kv["VERIFIED_PACKAGES"] ?: "0"
-            "同事务续跑完成：复用完整包 $reused 个、新下载 $added 个、验签 $verified 个，已进入终态。"
+            fun count(key: String) = kv[key]?.toIntOrNull()?.takeIf { it >= 0 }?.toString() ?: "待核实"
+            "复用完整包 ${count("DOWNLOAD_REUSED_CACHED_PACKAGES")} 个，新下载 ${count("DOWNLOAD_ADDED_PACKAGES")} 个，" +
+                "仅补签名 ${count("DOWNLOAD_SIGNATURE_ONLY")} 个，未确认 ${count("DOWNLOAD_UNCONFIRMED_PACKAGES")} 个。"
         } else {
             "续跑未完成（${kv["FAILURE_REASON"] ?: "rc=$rc"}），请查看最新状态与恢复建议。"
         }
@@ -571,15 +597,24 @@ internal object ArchRecoveryProtocol {
                 }
                 if (backupReady) actions += "verify_backup"
             }
-            retrySafe && phaseClass == "download" && kv["INSTALL_STARTED"] == "0" &&
+            retrySafe && phaseClass == "download" && stage in preInstallStages &&
+                !(freeKib != null && reqKib != null && freeKib < reqKib) &&
+                when (failure) {
+                    "MIRROR_UNREACHABLE" -> recoveryAction == "CHECK_MIRROR_OR_TLS"
+                    "REPOSITORY_DRIFT" -> recoveryAction == "REFRESH_AND_REPLAN"
+                    "NONE" -> abruptVerified && recoveryAction == "RETRY_DOWNLOAD"
+                    "PROCESS_KILLED", "USER_CANCELLED", "DOWNLOAD_INTERRUPTED", "TRUNCATED_DOWNLOAD" ->
+                        kv["RECOVERY_ACTION"] == null || recoveryAction == "RETRY_DOWNLOAD"
+                    else -> false
+                } && kv["INSTALL_STARTED"] == "0" &&
                 kv["INSTALL_EVER_STARTED"] == "0" && kv["INSTALL_COMPLETED"] == "0" &&
                 kv["DB_LOCK_PRESENT"] == "0" && (failure != "NONE" || abruptVerified) -> {
                 category = Category.DOWNLOAD_RESUMABLE
                 refusal = null
-                nextStep = if (abruptVerified) {
-                    "已只读核验异常消失前未修改系统（$inferred）；可先清理残片或直接按同事务继续下载与升级。"
-                } else {
-                    "已验证未触及安装阶段；可清理 $partialFiles 个残片或按同一事务标识继续下载并完成升级。"
+                nextStep = when (failure) {
+                    "MIRROR_UNREACHABLE" -> "请先检查网络、DNS 和镜像证书，切勿跳过签名校验。"
+                    "REPOSITORY_DRIFT" -> "仓库已变化，继续时将刷新同步库并重新规划。"
+                    else -> "已核对本次升级尚未进入安装阶段。"
                 }
                 if (partialFiles > 0) actions += "cleanup"
                 actions += "resume"

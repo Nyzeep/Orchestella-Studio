@@ -8,6 +8,7 @@ import io.github.nyzeep.orchestella.PersistentTerminalSessionPool.StopIntent
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
@@ -29,6 +30,8 @@ internal class ArchRecoveryChannel private constructor(
 ) {
     private class InstanceSlot {
         val operationLock = ReentrantLock()
+        // Issued and consumed only while holding operationLock.
+        var inspectionId: String? = null
         @Volatile var activeAction: String? = null
         @Volatile var activeGeneration: String? = null
         @Volatile var activeOperationId: String? = null
@@ -246,6 +249,16 @@ internal class ArchRecoveryChannel private constructor(
         if (slot.lastSnapshot?.sessionGeneration != generation) {
             slot.lastSnapshot = null
         }
+        val confirmation = if (action == "inspect") null else {
+            val previous = slot.lastSnapshot
+            if (slot.inspectionId == null || slot.inspectionId != call.argument<String>("inspectionId") ||
+                previous == null || previous.operationId != expectedOpId || action !in previous.allowedActions) {
+                throw IllegalArgumentException("确认已过期，请重新只读检查后再确认。")
+            }
+            previous
+        }
+        // Never replay an old confirmation after a second read, PTY timeout or error.
+        slot.inspectionId = null
         slot.activeAction = action
         slot.activeGeneration = generation
         slot.activeOperationId = expectedOpId ?: slot.lastSnapshot?.operationId
@@ -267,12 +280,13 @@ internal class ArchRecoveryChannel private constructor(
                 generation,
                 action,
                 expectedOpId,
+                confirmedSnapshot = confirmation,
                 onProgress = { progressKv ->
                     slot.lastProgressAtUtc = Instant.now().toString()
                     progressKv["OPERATION_ID"]?.let { check(it == expectedOpId) }
                     progressKv["PACMAN_DOWNLOAD_CACHE_KB"]?.toLongOrNull()?.let {
                         slot.inFlightCacheKib = it
-                        slot.inFlightStage = "DOWNLOAD"
+                        if (!slot.inFlightInstallStarted) slot.inFlightStage = "DOWNLOAD"
                     }
                     progressKv["VERIFIED_PACKAGES"]?.toIntOrNull()?.let {
                         slot.inFlightVerifiedPackages = it
@@ -281,10 +295,10 @@ internal class ArchRecoveryChannel private constructor(
                     if (progressKv["UPGRADE_STATE_STAGE"] == "VERIFY" && !slot.inFlightInstallStarted) {
                         slot.inFlightStage = "VERIFY"
                     }
-                    if (progressKv.containsKey("PACMAN_SYNC_ATTEMPT")) {
+                    if (progressKv.containsKey("PACMAN_SYNC_ATTEMPT") && !slot.inFlightInstallStarted) {
                         slot.inFlightStage = "SYNC"
                     }
-                    if (progressKv.containsKey("PACMAN_DOWNLOAD_ATTEMPT")) {
+                    if (progressKv.containsKey("PACMAN_DOWNLOAD_ATTEMPT") && !slot.inFlightInstallStarted) {
                         slot.inFlightStage = "DOWNLOAD"
                     }
                     if (action == "resume" && progressKv["BACKUP_READY"] == "1" && !slot.inFlightInstallStarted) {
@@ -316,6 +330,7 @@ internal class ArchRecoveryChannel private constructor(
         val verified = ArchRecoveryProtocol.checkColdCopy(snapshot, instance.rootVolume())
         check(current())
         slot.lastSnapshot = verified
-        return verified.toChannelMap()
+        slot.inspectionId = if (verified.allowedActions.isEmpty()) null else UUID.randomUUID().toString()
+        return verified.toChannelMap() + ("inspectionId" to slot.inspectionId)
     }
 }

@@ -42,6 +42,10 @@ class _CreateInstanceWizardScreenState
 
   String _installHint(DistroCatalogEntryData entry) {
     if (entry.umlCandidateVersion != null) {
+      if (!entry.supportsQemu) {
+        return 'UML ${entry.umlCandidateVersion} 仅供隔离测试，需通过设备检查。'
+            '请选用本地 ${entry.rootfsFileName}，核对 SHA-256 前缀 ${entry.sha256Prefix}。';
+      }
       return 'UML ${entry.umlCandidateVersion} 仅供隔离测试，需在下一步通过设备检查。'
           '目录中的版本和缓存信息对应 QEMU 镜像。';
     }

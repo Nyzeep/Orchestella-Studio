@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
+import io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFactProvider
@@ -300,6 +301,9 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION,
                 FullLinuxContract.ExecutionStrategy.HARDWARE_VIRTUALIZATION,
             ).apply {
+                if (OfficialUbuntuCatalog.isUbuntu2604(instance.distro().id(), instance.distro().version())) {
+                    clear()
+                }
                 if (explicitUmlLaunchAllowed.asBoolean && standaloneUmlLaunch != null) {
                     add(FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL)
                 }
@@ -365,7 +369,11 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                 }
                 resolvedUmlRuntimeProfile = runtimeProfile
             }
-            if (preflight.resolvedStrategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+            if (OfficialUbuntuCatalog.isUbuntu2604(instance.distro().id(), instance.distro().version())) {
+                DistroResourceRequirements.requireBootRam(
+                    OfficialUbuntuCatalog.ubuntu2604CloudImg().sizeBytes(), instance.hardwareConfig().ramMegabytes(),
+                )
+            } else if (preflight.resolvedStrategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 && DistroCatalogRegistry.getInstance().get(instance.distro().id()) == null
             ) {
                 require(instance.hardwareConfig().ramMegabytes() >= 512) {
@@ -753,7 +761,7 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                     val volumeFormatCompatible = UmlDiskWriteProbe.isVolumeFormatCompatibleForQemuFallback(
                         instance.rootVolume(),
                         instance.executionIdentity().volumeFormat(),
-                        !io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604(
+                        !OfficialUbuntuCatalog.isUbuntu2604(
                             instance.distro().id(), instance.distro().version(),
                         ) && qemuFallbackDistroSupport.supportsDistro(instance.distro().id()),
                     )

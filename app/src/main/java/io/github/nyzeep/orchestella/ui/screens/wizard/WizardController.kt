@@ -806,7 +806,10 @@ class WizardController internal constructor(
                     return@launch
                 }
                 liveCreationPhase = CreationPhase.Failed
-                val detail = ErrorCopy.detailMessage(context, failure)
+                val detail = if (failure is WizardRootfsImport.IncompatibleArchive && manifest.id() == "ubuntu") {
+                    "所选镜像与 Ubuntu ${manifest.version()} 不匹配。请选择 ${manifest.rootfsFileName()}，" +
+                        "SHA-256 应以 ${manifest.sha256().take(12)} 开头。原缓存未替换。"
+                } else ErrorCopy.detailMessage(context, failure)
                 liveCreationStatus = CreationStatusFacts(
                     statusLine = context.getString(R.string.wizard_init_failed_human, detail),
                     progressPercent = null,

@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
+import java.util.function.BiPredicate;
 import java.util.zip.Inflater;
 import java.util.zip.InflaterInputStream;
 import java.util.zip.ZipEntry;
@@ -64,12 +65,19 @@ public final class InstanceStorageManager {
         private final boolean migrateUmlFullToQemu;
         private final BooleanSupplier cancelled;
         private final long minimumFreeMarginBytes;
+        private final BiPredicate<String, String> migrationCheck;
 
         private ImportOptions(
                 String targetInstanceId,
                 boolean migrateUmlFullToQemu,
                 BooleanSupplier cancelled,
                 long minimumFreeMarginBytes) {
+            this(targetInstanceId, migrateUmlFullToQemu, cancelled, minimumFreeMarginBytes, (id, version) -> true);
+        }
+
+        private ImportOptions(String targetInstanceId, boolean migrateUmlFullToQemu,
+                BooleanSupplier cancelled, long minimumFreeMarginBytes, BiPredicate<String, String> migrationCheck) {
+            this.migrationCheck = migrationCheck;
             this.targetInstanceId = targetInstanceId;
             this.migrateUmlFullToQemu = migrateUmlFullToQemu;
             this.cancelled = cancelled != null ? cancelled : () -> false;
@@ -91,6 +99,10 @@ public final class InstanceStorageManager {
 
         public String targetInstanceId() { return targetInstanceId; }
         public boolean migrateUmlFullToQemu() { return migrateUmlFullToQemu; }
+        public ImportOptions withMigrationCheck(BiPredicate<String, String> check) {
+            return new ImportOptions(targetInstanceId, migrateUmlFullToQemu, cancelled,
+                    minimumFreeMarginBytes, migrationCheck.and(check));
+        }
         public BooleanSupplier cancelled() { return cancelled; }
         public long minimumFreeMarginBytes() { return minimumFreeMarginBytes; }
     }
@@ -600,6 +612,11 @@ public final class InstanceStorageManager {
             // Build and validate the full instance before touching the final path, so malformed
             // metadata or unrecognized/conflicting execution & volume formats cannot leave a stray
             // root volume behind.
+            // SAF may return different bytes when reopened after the confirmation.
+            if (effectiveOptions.migrateUmlFullToQemu()
+                    && !effectiveOptions.migrationCheck.test(metadata.distroId(), metadata.distroVersion())) {
+                throw new IOException("此发行版版本没有匹配的 QEMU 镜像，请保留原 UML 策略。");
+            }
             validateImportContract(tempVolume, metadata.executionIdentity());
             InstanceLifecycle.Instance instance = restoredInstance(
                     instanceId, targetRootVolume, tempVolume, metadata,
@@ -686,7 +703,10 @@ public final class InstanceStorageManager {
             if (srcId != null && srcId.equals(extra.get(META_IMPORT_SOURCE_INSTANCE_ID))) {
                 return existing;
             }
-            if (srcSha != null && srcSha.equalsIgnoreCase(extra.get(META_IMPORT_SOURCE_VOLUME_SHA256))) {
+            // Fresh sparse roots of different releases can be byte-identical.
+            if (srcSha != null && srcSha.equalsIgnoreCase(extra.get(META_IMPORT_SOURCE_VOLUME_SHA256))
+                    && existing.distro().id().equals(metadata.distroId())
+                    && existing.distro().version().equals(metadata.distroVersion())) {
                 return existing;
             }
         }

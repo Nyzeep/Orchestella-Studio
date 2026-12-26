@@ -4,6 +4,7 @@ import android.content.Context;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
+import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager;
 import java.io.FileInputStream;
@@ -94,7 +95,8 @@ public final class AndroidSafImportAdapter {
                 instanceId,
                 base.migrateUmlFullToQemu(),
                 base.cancelled(),
-                base.minimumFreeMarginBytes());
+                base.minimumFreeMarginBytes())
+                .withMigrationCheck(DistroCatalogRegistry.getInstance()::supportsQemuMigration);
         try (InputStream in = streamReader.openInputStream(documentUri)) {
             if (in == null) {
                 throw new IOException("Cannot open input stream for SAF URI: " + documentUri);

@@ -14,6 +14,7 @@ internal object WizardRootfsImport {
     class IncompatibleArchive : IOException("Local rootfs size or SHA-256 differs from the catalog")
 
     fun stage(manifest: DistroManifest, destination: Path, checkpoint: () -> Unit, open: () -> InputStream) {
+        if (destination.fileName.toString() != manifest.rootfsFileName()) throw IncompatibleArchive()
         val parent = destination.parent
         Files.createDirectories(parent)
         val temporary = Files.createTempFile(parent, ".rootfs-import-", ".part")
