@@ -57,6 +57,9 @@ static char              g_hostfs_dir[512] = {0};
 static char              g_ready_file[512] = {0};
 static atomic_uint       g_hostfs_seq = 1u;
 static volatile sig_atomic_t g_shutdown_requested = 0;
+/* A detached driver wait may outlive its client thread. Retire only this
+ * dedicated helper process; never dlclose the driver under that wait. */
+static atomic_bool g_quarantine_seen = false;
 
 #define UML_VK_MAX_TRACKED_CLIENTS 64u
 typedef struct {
@@ -287,7 +290,7 @@ typedef struct HostQueue {
     uint32_t        family;
 } HostQueue;
 
-#define HOST_BAR_DETAIL_CAP 8u
+#define HOST_BAR_DETAIL_CAP 16u
 
 typedef struct HostBarrierDetail {
     uint8_t  version;   /* 1=CMD_PIPELINE_BARRIER, 2=CMD_PIPELINE_BARRIER2 */
@@ -1305,8 +1308,14 @@ static uint32_t host_record_submit(HostDevice *hd, uint8_t kind, uint64_t wait_v
 }
 #endif
 
+static bool host_matches_wait(const HostSubmitTrace *st, uint64_t sem_id) {
+    /* A maximum across several signals has no unambiguous semaphore. */
+    return sem_id && st->result == VK_SUCCESS && st->signal_value &&
+           st->meta.sig_sem_count == 1u && st->meta.sig_sem_id == sem_id;
+}
+
 static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkResult vr,
-                                         uint64_t target_sig, uint64_t current_sig) {
+                                         uint64_t target_sig, uint64_t current_sig, uint64_t sem_id) {
     if (!hd) return;
     HostSubmitTrace ring[HOST_SUBMIT_HISTORY];
     uint32_t total = 0u, last_ok = 0u, last_ok_cmds = 0u;
@@ -1325,17 +1334,17 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
             reason ? reason : "error", (int)vr, spirv_rw);
     uint32_t start = total > 8u ? total - 8u : 0u;
     uint32_t last_done_seq = 0u, first_pend_seq = 0u;
-    if (target_sig > 0u) {
+    if (target_sig > 0u && sem_id && current_sig < target_sig) {
         for (uint32_t i = start; i < total; ++i) {
             const HostSubmitTrace *st = &ring[i % HOST_SUBMIT_HISTORY];
-            if (st->seq != i + 1u || st->signal_value == 0u) continue;
+            if (st->seq != i + 1u || !host_matches_wait(st, sem_id)) continue;
             if (st->signal_value <= current_sig) last_done_seq = st->seq;
             else if (first_pend_seq == 0u) first_pend_seq = st->seq;
         }
         fprintf(stderr,
-                "[uml-vk-host] timeline_pair target=%llu current=%llu last_completed_seq=%u first_incomplete_seq=%u\n",
+                "[uml-vk-host] timeline_pair target=%llu current=%llu last_completed_seq=%u first_incomplete_seq=%u sem=%llu\n",
                 (unsigned long long)target_sig, (unsigned long long)current_sig,
-                last_done_seq, first_pend_seq);
+                last_done_seq, first_pend_seq, (unsigned long long)sem_id);
     }
     for (uint32_t i = start; i < total; ++i) {
         const HostSubmitTrace *st = &ring[i % HOST_SUBMIT_HISTORY];
@@ -1361,6 +1370,10 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
             const HostCmdDetail *dt = &cs->detail;
             if (hd->trace_sync && (st->seq == last_done_seq || st->seq == first_pend_seq ||
                                    (target_sig == 0u && i + 1u == total))) {
+                for (uint32_t k = 0; k < st->meta.cb_id_count && k < 4u; ++k) {
+                    fprintf(stderr, "[uml-vk-host] submit_cb seq=%u idx=%u id=%llu\n",
+                            st->seq, k, (unsigned long long)st->meta.cb_ids[k]);
+                }
                 fprintf(stderr,
                         "[uml-vk-host] submit_sig seq=%u rp_att=%u rp_fmt=%u load=%u store=%u lay=%u->%u "
                         "fb=%ux%u bar=%u bar_stage=0x%x->0x%x bar_acc=0x%x->0x%x bar_lay=%u->%u skipped=%u "
@@ -1406,7 +1419,7 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
 }
 
 static void host_dump_recent_submits(HostDevice *hd, const char *reason, VkResult vr) {
-    host_dump_recent_submits_sig(hd, reason, vr, 0u, 0u);
+    host_dump_recent_submits_sig(hd, reason, vr, 0u, 0u, 0u);
 }
 
 typedef struct HostMem {
@@ -2129,6 +2142,7 @@ static bool host_device_wait_idle_bounded(VkDevice dev, PFN_vkDeviceWaitIdle fn,
 static void host_quarantine_device_locked(HostSession *s, HostDevice *hd, const char *reason,
                                           uint32_t timeout_ms) {
     hd->quarantined = true;
+    atomic_store(&g_quarantine_seen, true);
     fprintf(stderr,
             "[uml-vk-host] destroy_device_quarantine dev=%llu reason=%s timeout_ms=%u in_flight=%u\n",
             (unsigned long long)hd->id, reason ? reason : "timeout", timeout_ms, hd->in_flight_ops);
@@ -2179,6 +2193,10 @@ static VkResult destroy_host_device_locked(HostSession *s, HostDevice *hd) {
             /* Vendor vkDeviceWaitIdle wedged past timeout: quarantine without destroying
              * GPU-referenced child objects or VkDevice. */
             host_quarantine_device_locked(s, hd, "wait_idle_timeout", wait_idle_ms);
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (wait_vr != VK_SUCCESS && wait_vr != VK_ERROR_DEVICE_LOST) {
+            host_quarantine_device_locked(s, hd, "wait_idle_error", wait_idle_ms);
             return VK_ERROR_DEVICE_LOST;
         }
     }
@@ -2266,6 +2284,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
     rr_init(&r, req_data, req_len);
     *resp_flags = 0u;
     if (retired_mask_out) *retired_mask_out = 0u;
+    if (s->quarantined_devs) return VK_ERROR_DEVICE_LOST;
 
     switch (opcode) {
     case OP_BATCH_RPC: {
@@ -2414,6 +2433,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             while (s->devs) {
                 destroy_host_device_locked(s, s->devs);
             }
+            if (s->quarantined_devs) return VK_ERROR_DEVICE_LOST;
             /* Evict physical device handles parented by this instance */
             session_ht_evict_by_pool(s, id, id);
             VkInstance inst = (VkInstance)(uintptr_t)raw;
@@ -5542,9 +5562,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         }
         VkSemaphore sems[VKREM_MAX_SEMAPHORES];
         uint64_t vals[VKREM_MAX_SEMAPHORES];
+        uint64_t waited_id = 0;
         for (uint32_t i = 0u; i < cnt; ++i) {
             uint64_t raw = 0u;
-            if (!uml_vk_ht_lookup_owned(&s->ht, rr_u64(&r), UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+            uint64_t sid = rr_u64(&r);
+            if (!uml_vk_ht_lookup_owned(&s->ht, sid, UML_VK_HT_SEMAPHORE, hd->id, &raw, NULL)) return VK_ERROR_UNKNOWN;
+            if (cnt == 1u) waited_id = sid;
             sems[i] = (VkSemaphore)raw;
             vals[i] = rr_u64(&r);
         }
@@ -5588,7 +5611,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                                 (unsigned long long)waited_ms);
                     }
                     host_dump_recent_submits_sig(hd, "timeline_timeout", VK_TIMEOUT,
-                                                 vals[0], cvr == VK_SUCCESS ? cur : 0u);
+                                                 vals[0], cur, cvr == VK_SUCCESS ? waited_id : 0u);
                 }
             }
         }
@@ -6117,6 +6140,7 @@ static void *client_thread(void *arg) {
         };
         if (!sock_send_all(cfd, &rhdr, sizeof(rhdr))) break;
         if (resp.len > 0u && !sock_send_all(cfd, resp.data, resp.len)) break;
+        if (session.quarantined_devs) break;
     }
 
     free(req_buf);
@@ -6293,7 +6317,12 @@ int main(int argc, char **argv) {
     }
 
     while (!g_shutdown_requested) {
-        (void)reap_exited_clients();
+        uint32_t active = reap_exited_clients();
+        if (atomic_load(&g_quarantine_seen)) {
+            if (!active) break;
+            usleep(50000);
+            continue;
+        }
         struct pollfd pfd = { .fd = lfd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1u, 250);
         if (pr < 0) {
@@ -6364,8 +6393,10 @@ int main(int argc, char **argv) {
 
     /* If a worker thread is irreversibly stuck inside a vendor Vulkan blocking wait,
      * NEVER destroy shared mutexes/tables or dlclose(libvulkan.so) underneath it! */
-    if (remaining > 0u) {
-        _exit(0);
+    if (remaining > 0u || atomic_load(&g_quarantine_seen)) {
+        fprintf(stderr, "[uml-vk-host] isolated_exit remaining=%u quarantine=%u\n",
+                remaining, (unsigned)atomic_load(&g_quarantine_seen));
+        _exit(2);
     }
 
     pthread_mutex_lock(&g_comp_table.lock);

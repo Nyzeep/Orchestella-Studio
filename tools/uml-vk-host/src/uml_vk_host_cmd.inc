@@ -145,7 +145,8 @@ static void host_cmd_emit_full_barrier(const HostDevFns *df, VkCommandBuffer cmd
 }
 
 static void host_cmd_record_rp_fb(HostDevice *hd, HostCmdStats *out_stats,
-                                  uint8_t rp_kind, uint64_t rp_id, uint64_t fb_id) {
+                                  uint8_t rp_kind, uint64_t rp_id, uint64_t fb_id,
+                                  uint32_t view_count, const uint64_t *view_ids) {
     if (!out_stats || !hd || !hd->trace_sync || out_stats->detail.rp_att_count != 0u) return;
     HostRpMeta rpm;
     HostFbMeta fbm;
@@ -166,6 +167,18 @@ static void host_cmd_record_rp_fb(HostDevice *hd, HostCmdStats *out_stats,
         out_stats->detail.fb_att_count = fbm.att_count;
         memcpy(out_stats->detail.att_img_id, fbm.att_img_id, sizeof(out_stats->detail.att_img_id));
         memcpy(out_stats->detail.att_img_gen, fbm.att_img_gen, sizeof(out_stats->detail.att_img_gen));
+    }
+    /* For imageless framebuffers the attachment belongs to this begin,
+     * not to the cached framebuffer. Keep only protocol IDs and generations. */
+    if (view_count) {
+        HostCmdDetail *d = &out_stats->detail;
+        d->fb_att_count = view_count < 4u ? view_count : 4u;
+        for (uint32_t i = 0; i < d->fb_att_count; ++i) {
+            HostViewMeta vm = {0};
+            host_meta_lookup_view(hd, view_ids[i], &vm);
+            d->att_img_id[i] = vm.img_id;
+            d->att_img_gen[i] = vm.img_gen;
+        }
     }
 }
 
@@ -214,11 +227,14 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO,
             };
             VkImageView att_views[VKREM_MAX_ATTACHMENTS * 2u];
+            uint64_t view_ids[4] = {0};
             if (has_imageless) {
                 uint32_t vc = rr_u32(&r);
                 if (vc > VKREM_MAX_ATTACHMENTS * 2u) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 for (uint32_t i = 0u; i < vc; ++i) {
-                    if (!cmd_lookup_img_view(s, hd->id, rr_u64(&r), &att_views[i])) return VK_ERROR_UNKNOWN;
+                    uint64_t vid = rr_u64(&r);
+                    if (i < 4u) view_ids[i] = vid;
+                    if (!cmd_lookup_img_view(s, hd->id, vid, &att_views[i])) return VK_ERROR_UNKNOWN;
                 }
                 att_bi.attachmentCount = vc;
                 att_bi.pAttachments = vc ? att_views : NULL;
@@ -233,7 +249,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .pClearValues = cv_cnt ? cvs : NULL,
             };
             if (!r.err && df->vkCmdBeginRenderPass) {
-                host_cmd_record_rp_fb(hd, out_stats, 1u, rp_id, fb_id);
+                host_cmd_record_rp_fb(hd, out_stats, 1u, rp_id, fb_id, att_bi.attachmentCount, view_ids);
                 if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
                 df->vkCmdBeginRenderPass(cmd, &rpbi, (VkSubpassContents)contents);
             }
@@ -262,11 +278,14 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO,
             };
             VkImageView att_views[VKREM_MAX_ATTACHMENTS * 2u];
+            uint64_t view_ids[4] = {0};
             if (has_imageless) {
                 uint32_t vc = rr_u32(&r);
                 if (vc > VKREM_MAX_ATTACHMENTS * 2u) return VK_ERROR_OUT_OF_HOST_MEMORY;
                 for (uint32_t i = 0u; i < vc; ++i) {
-                    if (!cmd_lookup_img_view(s, hd->id, rr_u64(&r), &att_views[i])) return VK_ERROR_UNKNOWN;
+                    uint64_t vid = rr_u64(&r);
+                    if (i < 4u) view_ids[i] = vid;
+                    if (!cmd_lookup_img_view(s, hd->id, vid, &att_views[i])) return VK_ERROR_UNKNOWN;
                 }
                 att_bi.attachmentCount = vc;
                 att_bi.pAttachments = vc ? att_views : NULL;
@@ -285,7 +304,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 .contents = (VkSubpassContents)contents,
             };
             if (!r.err) {
-                host_cmd_record_rp_fb(hd, out_stats, 2u, rp_id, fb_id);
+                host_cmd_record_rp_fb(hd, out_stats, 2u, rp_id, fb_id, att_bi.attachmentCount, view_ids);
                 if (hd->diag_force_full_barrier) host_cmd_emit_full_barrier(df, cmd);
                 if (df->vkCmdBeginRenderPass2KHR) {
                     df->vkCmdBeginRenderPass2KHR(cmd, &rpbi, &sbi);
@@ -600,9 +619,10 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                     out_stats->detail.desc_push_count++;
                     bound_desc_ver++;
                     out_stats->detail.desc_last_ver = bound_desc_ver;
+                    /* Wire fields carry typed IDs, bindings, layouts, offsets
+                     * and ranges. No native pointers or buffer contents. */
                     out_stats->detail.desc_ver_hash = host_fnv1a64_mix_u64(
-                        out_stats->detail.desc_ver_hash,
-                        ((uint64_t)set_idx << 32) | ((uint64_t)wcnt << 16) | img_used | (buf_used << 8));
+                        out_stats->detail.desc_ver_hash, host_fnv1a64(stream + op_off, r.pos - op_off));
                 }
                 df->vkCmdPushDescriptorSetKHR(cmd, (VkPipelineBindPoint)bp,
                                               (VkPipelineLayout)layout_raw,
