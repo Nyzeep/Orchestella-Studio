@@ -1631,9 +1631,17 @@ static void test_host_diag_push_desc_draw_cap_and_sha256(void) {
     CHECK(host_meta_lookup_rp(&hd, 30u, &rpm) && rpm.fmt0 == VK_FORMAT_B8G8R8A8_UNORM);
     CHECK(host_meta_lookup_fb(&hd, 40u, &fbm) && fbm.width == 512u && fbm.height == 384u);
     CHECK(host_meta_lookup_pipe(&hd, 20u, &pm) && pm.vs_hash == 0x1111ull && pm.blend_enable == 1u);
-    (void)host_record_submit(&hd, 1u, 0u, 16u, 1u, VK_SUCCESS, NULL);
-    (void)host_record_submit(&hd, 1u, 0u, 17u, 1u, VK_SUCCESS, &st);
-    host_dump_recent_submits_sig(&hd, "unit_sig", VK_TIMEOUT, 17u, 16u);
+    HostSubmitMeta signal = {.sig_sem_id = 9u, .sig_sem_count = 1u};
+    (void)host_record_submit_ex(&hd, 1u, 0u, 16u, 1u, VK_SUCCESS, NULL, &signal);
+    (void)host_record_submit_ex(&hd, 1u, 0u, 17u, 1u, VK_SUCCESS, &st, &signal);
+    HostSubmitTrace candidate = hd.recent_submits[1];
+    CHECK(host_matches_wait(&candidate, 9u) && !host_matches_wait(&candidate, 10u));
+    candidate.meta.sig_sem_count = 2u;
+    CHECK(!host_matches_wait(&candidate, 9u));
+    candidate.meta = signal;
+    candidate.result = VK_ERROR_DEVICE_LOST;
+    CHECK(!host_matches_wait(&candidate, 9u));
+    host_dump_recent_submits_sig(&hd, "unit_sig", VK_TIMEOUT, 17u, 16u, 9u);
 
     rb_free(&stream);
     pthread_mutex_destroy(&hd.diag_lock);
@@ -1699,6 +1707,17 @@ static VKAPI_ATTR void VKAPI_CALL mock_cmd_begin_rp(
 
 static VKAPI_ATTR void VKAPI_CALL mock_cmd_end_rp(VkCommandBuffer cb) {
     (void)cb;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_push_desc(VkCommandBuffer cb, VkPipelineBindPoint bp,
+        VkPipelineLayout layout, uint32_t index, uint32_t count, const VkWriteDescriptorSet *writes) {
+    (void)cb; (void)bp; (void)layout; (void)index;
+    CHECK(count == 1 && writes[0].pImageInfo != NULL);
+}
+
+static VKAPI_ATTR void VKAPI_CALL unexpected_instance_destroy(VkInstance inst, const VkAllocationCallbacks *alloc) {
+    (void)inst; (void)alloc;
+    CHECK(false);
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_cmd_begin_rendering(
@@ -1833,6 +1852,25 @@ static void test_host_bounded_destroy_device_and_quarantine(void) {
     CHECK(g_test_destroy_buf_calls == 0u && g_test_destroy_dev_calls == 0u);
     CHECK(s.devs == NULL && s.quarantined_devs == hd4 && hd4->quarantined);
 
+    /* A guest may send OP_DESTROY_INSTANCE while the detached driver wait
+     * is still in progress. The parent of a quarantined device must survive. */
+    s.inst = (VkInstance)(uintptr_t)0x1u;
+    s.ifn.vkDestroyInstance = unexpected_instance_destroy;
+    uint64_t iid = session_ht_insert(&s, UML_VK_HT_INSTANCE, 0u, (uint64_t)(uintptr_t)s.inst, NULL);
+    uint32_t flags = 0u;
+    RemBuf resp;
+    rb_init(&resp, 32);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_DESTROY_INSTANCE, 0u, (const uint8_t *)&iid, sizeof(iid), &resp, &flags)
+          == VK_ERROR_DEVICE_LOST);
+    CHECK(s.inst != VK_NULL_HANDLE);
+    g_test_wait_idle_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+    HostDevice *oom = alloc_test_host_device(&s, mock_dev_wait_idle_immediate);
+    CHECK(destroy_host_device_locked(&s, oom) != VK_SUCCESS);
+    CHECK(s.quarantined_devs == oom && g_test_destroy_dev_calls == 0 && g_test_destroy_buf_calls == 0);
+    pthread_mutex_unlock(&s.lock);
+    rb_free(&resp);
+
     /* Unblock detached wait-idle thread before process exit so ASan/LSan reports 0 leaks. */
     pthread_mutex_lock(&g_test_wait_idle_lock);
     g_test_wait_idle_release = true;
@@ -1966,6 +2004,41 @@ static void test_host_b2_diagnostics_aggregate_barriers_and_switches(void) {
     rb_u32(&s2, CMD_BEGIN_RENDER_PASS);
     rb_u64(&s2, rp_id); rb_u64(&s2, fb_id);
     VkRect2D area = { {0, 0}, {630u, 674u} };
+    /* Reuse one imageless framebuffer and replace the render-time attachment.
+     * A push descriptor with the same shape must reflect its changed image. */
+    hd->fn.vkCmdPushDescriptorSetKHR = mock_push_desc;
+    uint64_t img2 = session_ht_insert(&s, UML_VK_HT_IMAGE, hd->id, 0x121u, NULL);
+    uint64_t view2 = session_ht_insert(&s, UML_VK_HT_IMAGE_VIEW, hd->id, 0x122u, NULL);
+    uint64_t empty_fb = session_ht_insert(&s, UML_VK_HT_FRAMEBUFFER, hd->id, 0x123u, NULL);
+    host_meta_record_img(hd, img2, VK_FORMAT_R8G8B8A8_UNORM, 630u, 674u, 0x10u);
+    host_meta_record_view(hd, view2, img2, VK_FORMAT_R8G8B8A8_UNORM);
+    host_meta_record_fb(hd, empty_fb, 630u, 674u, 1u, 0u, NULL);
+    for (unsigned rp2 = 0; rp2 < 2; ++rp2) {
+        HostCmdStats pair[2] = {0};
+        for (unsigned i = 0; i < 2; ++i) {
+            uint64_t view = i ? view2 : view_id;
+            RemBuf cmds;
+            rb_init(&cmds, 256);
+            rb_u32(&cmds, rp2 ? CMD_BEGIN_RENDER_PASS2 : CMD_BEGIN_RENDER_PASS);
+            rb_u64(&cmds, rp_id); rb_u64(&cmds, empty_fb); rb_write(&cmds, &area, sizeof(area));
+            rb_u32(&cmds, 0u); rb_u32(&cmds, 0u); rb_u32(&cmds, 1u);
+            rb_u32(&cmds, 1u); rb_u64(&cmds, view);
+            rb_u32(&cmds, CMD_PUSH_DESC_SET); rb_u32(&cmds, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            rb_u64(&cmds, pl_id); rb_u32(&cmds, 0u); rb_u32(&cmds, 1u);
+            rb_u32(&cmds, 0u); rb_u32(&cmds, 0u); rb_u32(&cmds, 1u);
+            rb_u32(&cmds, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); rb_u32(&cmds, 1u);
+            rb_u64(&cmds, 0u); rb_u64(&cmds, i ? view_id : view2);
+            rb_u32(&cmds, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            rb_u32(&cmds, rp2 ? CMD_END_RENDER_PASS2 : CMD_END_RENDER_PASS);
+            CHECK(host_replay_cmd_stream(&s, hd, (VkCommandBuffer)0x2, cmds.data, cmds.len,
+                                         NULL, NULL, &pair[i]) == VK_SUCCESS);
+            CHECK(pair[i].detail.att_img_id[0] == (i ? img2 : img_id));
+            CHECK(pair[i].detail.att_img_gen[0] != 0);
+            rb_free(&cmds);
+        }
+        CHECK(pair[0].detail.att_img_gen[0] != pair[1].detail.att_img_gen[0]);
+        CHECK(pair[0].detail.desc_ver_hash != pair[1].detail.desc_ver_hash);
+    }
     rb_write(&s2, &area, sizeof(area));
     rb_u32(&s2, 0u); rb_u32(&s2, 0u); rb_u32(&s2, 0u);
     rb_u32(&s2, CMD_BIND_DESC_SETS);
@@ -2028,7 +2101,7 @@ static void test_host_b2_diagnostics_aggregate_barriers_and_switches(void) {
     CHECK(hd->submit_seq == 1u && hd->recent_submits[0].meta.queue_id == q_id);
     CHECK(hd->recent_submits[0].meta.batch_count == 1u && hd->recent_submits[0].meta.submit_tid_sig != 0u);
     CHECK(hd->recent_submits[0].cmd_stats.detail.bar_detail_count == 2u);
-    host_dump_recent_submits_sig(hd, "b2_unit_check", VK_TIMEOUT, 0u, 0u);
+    host_dump_recent_submits_sig(hd, "b2_unit_check", VK_TIMEOUT, 0u, 0u, 0u);
 
     /* Anonymous SPIR-V dump env validation & atomic non-overwriting write. */
     char dir_tmpl[] = "/tmp/uml-vk-spv-XXXXXX";
