@@ -306,6 +306,37 @@ class ProfileContracts(unittest.TestCase):
             self.ctl("stop", "code-server")
             self.wait("code-server", {"installed", "failed"})
 
+    def test_code_active_unit_without_loopback_loses_readiness(self):
+        self.code_archive()
+        with socket.socket() as available:
+            available.bind(("127.0.0.1", 0))
+            port = available.getsockname()[1]
+        self.fixture(http_port=port)
+        try:
+            self.ctl("install", "code-server")
+            self.wait("code-server", {"installed"})
+            self.ctl("start", "code-server")
+            self.wait("code-server", {"ready"})
+            self.ctl("expose", "code-server")
+            self.assertTrue(self.wait("code-server", {"ready"}, require_inactive=True)["exposed"])
+            # Keep the same active invocation but simulate a refused backend connection.
+            with socket.socket() as closed:
+                closed.bind(("127.0.0.1", 0))
+                self.fixture(http_port=closed.getsockname()[1])
+                _, stale = self.ctl("status", "code-server")
+                self.assertEqual("failed", stale["state"])
+                self.assertEqual("code-server-unhealthy", stale["reason"])
+                self.assertEqual("unverified", stale["health"])
+                self.assertEqual("none", stale["generation"])
+                self.assertFalse(stale["authenticationConfigured"])
+                self.assertFalse(stale["exposed"])
+                services = json.loads((self.root / "fixture.json").read_text())["services"]
+                self.assertFalse(services["orchestella-code-server-relay.service"])
+        finally:
+            self.fixture(http_port=port)
+            self.ctl("stop", "code-server")
+            self.wait("code-server", {"installed", "failed"})
+
     def test_code_authenticated_http_listener_lifecycle_and_tamper(self):
         self.code_archive()
         with socket.socket() as available:

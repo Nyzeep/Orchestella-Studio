@@ -1705,7 +1705,8 @@ class Controller:
     def code_current(self, state):
         return (state.get("verified_boot") == self.boot_id()
                 and bool(state.get("code_invocation"))
-                and self.code_invocation() == state["code_invocation"])
+                and self.code_invocation() == state["code_invocation"]
+                and self.port_open(self.code_port()))
 
     def start_code(self):
         import hashlib
@@ -2721,6 +2722,12 @@ class Controller:
                             phase="restart-required" if invocation else "stopped",
                             reason="restart-required" if invocation else "service-not-active",
                             generation="none", authenticationConfigured=False, health="unverified")
+                    elif not self.port_open(self.code_port()):
+                        # The unit can remain active after its HTTP listener disappears.
+                        state = self._reconcile_if_unchanged(
+                            ready_probe, state="failed", phase="restart-required",
+                            reason="code-server-unhealthy", generation="none",
+                            authenticationConfigured=False, health="unverified")
             if state["state"] in ("awaiting-frame", "ready") and self.profile in ("desktop-labwc", "docker-engine"):
                 ready_probe = self._reconcile_token(state)
                 if not all(self.units_active(self.profile, timeout=0.7)):
