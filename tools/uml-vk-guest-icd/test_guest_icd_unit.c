@@ -76,6 +76,9 @@ typedef struct MockHostState {
     bool            fail_next_fence_wait;
     atomic_bool     fence_wait_timeout;
     atomic_bool     fence_wait_device_lost;
+    atomic_bool     hang_all_rpcs;
+    atomic_bool     hang_destroy_device;
+    atomic_uint     seen_destroy_device;
     atomic_uint     seen_destroy_fence;
     atomic_uint     seen_free_cmd_bufs;
     atomic_uint     seen_destroy_cmd_pool;
@@ -1014,6 +1017,26 @@ static void *mock_host_thread(void *arg) {
                 req_cap = hdr.payload_len;
             }
             if (hdr.payload_len > 0u && !sock_recv_all(cfd, req_buf, hdr.payload_len)) break;
+            if (hdr.opcode == OP_DESTROY_DEVICE) {
+                atomic_fetch_add(&m->seen_destroy_device, 1u);
+            }
+            if (atomic_load(&m->hang_all_rpcs) ||
+                (hdr.opcode == OP_DESTROY_DEVICE && atomic_load(&m->hang_destroy_device))) {
+                while (!atomic_load(&m->stop) &&
+                       (atomic_load(&m->hang_all_rpcs) ||
+                        (hdr.opcode == OP_DESTROY_DEVICE && atomic_load(&m->hang_destroy_device)))) {
+                    struct pollfd pfd = { .fd = cfd, .events = POLLIN, .revents = 0 };
+                    int pr = poll(&pfd, 1u, 10);
+                    if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR))) break;
+                    if (pr > 0 && (pfd.revents & POLLIN)) {
+                        char peek = 0;
+                        if (recv(cfd, &peek, 1u, MSG_PEEK | MSG_DONTWAIT) == 0) break;
+                    }
+                }
+                close(cfd);
+                cfd = -1;
+                break;
+            }
             rb_reset(&resp);
             uint32_t rflags = 0u;
             bool drop_conn = false;

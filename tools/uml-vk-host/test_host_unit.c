@@ -588,7 +588,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL test_instance_proc(VkInstance in
     return strcmp(name, "vkDestroyInstance") == 0 ? (PFN_vkVoidFunction)free_test_instance : NULL;
 }
 
-static void test_concurrent_icd_connections(void) {
+static void test_concurrent_icd_connections(bool isolate) {
     /* Exercise the actual authentication and dispatch loop, with only the
      * platform Vulkan loader replaced. Simulate Niri and its Qt shell. */
     CHECK(uml_vk_quota_init(&g_quota, &g_quota_cfg));
@@ -618,8 +618,30 @@ static void test_concurrent_icd_connections(void) {
             CHECK(sock_recv_all(clients[i], &instance, sizeof(instance)) && instance);
         CHECK(uml_vk_quota_handle_count(&g_quota) == i + 1u);
     }
-    /* A disconnected client releases only its own instance and handle. */
-    for (unsigned i = 0; i < 2; ++i) {
+    if (isolate) {
+        /* Neither idle client will send another request. The service must
+         * stop accepting, wake its own streams and leave other FDs alone. */
+        int unrelated[2];
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, unrelated) == 0);
+        CHECK(host_accepting());
+        atomic_store(&g_quarantine_seen, true);
+        CHECK(!host_accepting());
+        uint64_t start = host_monotonic_ns();
+        CHECK(drain_owned_clients() == 0);
+        CHECK(host_monotonic_ns() - start < 2500000000ull);
+        char byte;
+        for (unsigned i = 0; i < 2; ++i) {
+            CHECK(recv(clients[i], &byte, 1, MSG_DONTWAIT) == 0);
+            close(clients[i]);
+        }
+        CHECK(send(unrelated[0], "x", 1, MSG_NOSIGNAL) == 1);
+        CHECK(recv(unrelated[1], &byte, 1, MSG_DONTWAIT) == 1 && byte == 'x');
+        close(unrelated[0]);
+        close(unrelated[1]);
+        CHECK(uml_vk_quota_handle_count(&g_quota) == 0);
+        atomic_store(&g_quarantine_seen, false);
+        puts("PASS quarantine_with_idle_clients");
+    } else for (unsigned i = 0; i < 2; ++i) {
         close(clients[i]);
         CHECK(pthread_join(g_clients[i].tid, NULL) == 0);
         g_clients[i] = (ClientSlot){.fd = -1};
@@ -1626,18 +1648,525 @@ static void test_host_diag_push_desc_draw_cap_and_sha256(void) {
     host_meta_record_sm(&hd, 11u, 256u, 0x2222ull);
     host_meta_record_pipe(&hd, 20u, 0x1111ull, 0x2222ull, true, false);
     host_meta_record_rp(&hd, 30u, 1u, VK_FORMAT_B8G8R8A8_UNORM, 1u, 0u, 0u, 2u);
-    host_meta_record_fb(&hd, 40u, 512u, 384u, 1u);
+    host_meta_record_fb(&hd, 40u, 512u, 384u, 1u, 0u, NULL);
     HostRpMeta rpm; HostFbMeta fbm; HostPipeMeta pm;
     CHECK(host_meta_lookup_rp(&hd, 30u, &rpm) && rpm.fmt0 == VK_FORMAT_B8G8R8A8_UNORM);
     CHECK(host_meta_lookup_fb(&hd, 40u, &fbm) && fbm.width == 512u && fbm.height == 384u);
     CHECK(host_meta_lookup_pipe(&hd, 20u, &pm) && pm.vs_hash == 0x1111ull && pm.blend_enable == 1u);
-    (void)host_record_submit(&hd, 1u, 0u, 16u, 1u, VK_SUCCESS, NULL);
-    (void)host_record_submit(&hd, 1u, 0u, 17u, 1u, VK_SUCCESS, &st);
-    host_dump_recent_submits_sig(&hd, "unit_sig", VK_TIMEOUT, 17u, 16u);
+    HostSubmitMeta signal = {.sig_sem_id = 9u, .sig_sem_count = 1u};
+    (void)host_record_submit_ex(&hd, 1u, 0u, 16u, 1u, VK_SUCCESS, NULL, &signal);
+    (void)host_record_submit_ex(&hd, 1u, 0u, 17u, 1u, VK_SUCCESS, &st, &signal);
+    HostSubmitTrace candidate = hd.recent_submits[1];
+    CHECK(host_matches_wait(&candidate, 9u) && !host_matches_wait(&candidate, 10u));
+    candidate.meta.sig_sem_count = 2u;
+    CHECK(!host_matches_wait(&candidate, 9u));
+    candidate.meta = signal;
+    candidate.result = VK_ERROR_DEVICE_LOST;
+    CHECK(!host_matches_wait(&candidate, 9u));
+    host_dump_recent_submits_sig(&hd, "unit_sig", VK_TIMEOUT, 17u, 16u, 9u);
 
     rb_free(&stream);
     pthread_mutex_destroy(&hd.diag_lock);
     printf("PASS test_host_diag_push_desc_draw_cap_and_sha256\n");
+}
+
+static pthread_mutex_t g_test_wait_idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_test_wait_idle_cond = PTHREAD_COND_INITIALIZER;
+static bool            g_test_wait_idle_release = false;
+static bool            g_test_wait_idle_exited = false;
+static uint32_t        g_test_destroy_dev_calls = 0u;
+static uint32_t        g_test_destroy_buf_calls = 0u;
+static uint32_t        g_test_queue_wait_idle_calls = 0u;
+static uint32_t        g_test_barrier_calls = 0u;
+static uint32_t        g_test_barrier2_calls = 0u;
+static VkResult        g_test_wait_idle_return = VK_SUCCESS;
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_dev_wait_idle_immediate(VkDevice d) {
+    (void)d;
+    return g_test_wait_idle_return;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_dev_wait_idle_hung(VkDevice d) {
+    (void)d;
+    pthread_mutex_lock(&g_test_wait_idle_lock);
+    while (!g_test_wait_idle_release) {
+        pthread_cond_wait(&g_test_wait_idle_cond, &g_test_wait_idle_lock);
+    }
+    g_test_wait_idle_exited = true;
+    pthread_cond_broadcast(&g_test_wait_idle_cond);
+    pthread_mutex_unlock(&g_test_wait_idle_lock);
+    return VK_ERROR_DEVICE_LOST;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_destroy_device_count(
+        VkDevice d, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    g_test_destroy_dev_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_destroy_buffer_count(
+        VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) {
+    (void)d; (void)b; (void)a;
+    g_test_destroy_buf_calls++;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_queue_wait_idle_count(VkQueue q) {
+    (void)q;
+    g_test_queue_wait_idle_calls++;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL mock_queue_submit_ok(
+        VkQueue q, uint32_t cnt, const VkSubmitInfo *si, VkFence f) {
+    (void)q; (void)cnt; (void)si; (void)f;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_begin_rp(
+        VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c) {
+    (void)cb; (void)bi; (void)c;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_end_rp(VkCommandBuffer cb) {
+    (void)cb;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_push_desc(VkCommandBuffer cb, VkPipelineBindPoint bp,
+        VkPipelineLayout layout, uint32_t index, uint32_t count, const VkWriteDescriptorSet *writes) {
+    (void)cb; (void)bp; (void)layout; (void)index;
+    CHECK(count == 1 && writes[0].pImageInfo != NULL);
+}
+
+static VKAPI_ATTR void VKAPI_CALL unexpected_instance_destroy(VkInstance inst, const VkAllocationCallbacks *alloc) {
+    (void)inst; (void)alloc;
+    CHECK(false);
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_begin_rendering(
+        VkCommandBuffer cb, const VkRenderingInfo *ri) {
+    (void)cb; (void)ri;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_end_rendering(VkCommandBuffer cb) {
+    (void)cb;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_bind_pipe(
+        VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    (void)cb; (void)bp; (void)p;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_bind_desc(
+        VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout pl,
+        uint32_t first, uint32_t cnt, const VkDescriptorSet *sets,
+        uint32_t dcnt, const uint32_t *dyns) {
+    (void)cb; (void)bp; (void)pl; (void)first; (void)cnt; (void)sets; (void)dcnt; (void)dyns;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_barrier_count(
+        VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d,
+        VkDependencyFlags dep, uint32_t mc, const VkMemoryBarrier *mb,
+        uint32_t bc, const VkBufferMemoryBarrier *bb,
+        uint32_t ic, const VkImageMemoryBarrier *ib) {
+    (void)cb; (void)s; (void)d; (void)dep; (void)mc; (void)mb; (void)bc; (void)bb; (void)ic; (void)ib;
+    g_test_barrier_calls++;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_cmd_barrier2_count(
+        VkCommandBuffer cb, const VkDependencyInfo *di) {
+    (void)cb; (void)di;
+    g_test_barrier2_calls++;
+}
+
+static HostDevice *alloc_test_host_device(HostSession *s, PFN_vkDeviceWaitIdle wait_fn) {
+    HostDevice *hd = (HostDevice *)calloc(1u, sizeof(HostDevice));
+    CHECK(hd != NULL);
+    hd->dev = (VkDevice)(uintptr_t)0xCAFEu;
+    hd->fn.vkDeviceWaitIdle = wait_fn;
+    hd->fn.vkDestroyDevice = mock_destroy_device_count;
+    hd->fn.vkDestroyBuffer = mock_destroy_buffer_count;
+    hd->destroy_drain_timeout_ms = 60u;
+    hd->destroy_wait_idle_timeout_ms = 60u;
+    pthread_mutex_init(&hd->diag_lock, NULL);
+    host_init_monotonic_cond(&hd->drain_cond);
+    hd->id = session_ht_insert(s, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd->dev, hd);
+    CHECK(hd->id != 0u);
+    CHECK(session_ht_insert(s, UML_VK_HT_BUFFER, hd->id, (uint64_t)(uintptr_t)0xBEEFu, NULL) != 0u);
+    hd->next = s->devs;
+    s->devs = hd;
+    return hd;
+}
+
+static void free_test_quarantined_devs(HostSession *s) {
+    while (s->quarantined_devs) {
+        HostDevice *q = s->quarantined_devs;
+        s->quarantined_devs = q->next;
+        pthread_cond_destroy(&q->drain_cond);
+        pthread_mutex_destroy(&q->diag_lock);
+        free(q);
+    }
+}
+
+static void test_host_bounded_destroy_device_and_quarantine(void) {
+    UmlVkQuotaConfig cfg = {
+        .quota_bytes = 64u * 1024u * 1024u,
+        .max_single_alloc_bytes = 16u * 1024u * 1024u,
+        .max_alloc_count = 1024u,
+        .max_handles = 1024u,
+    };
+    CHECK(uml_vk_quota_init(&g_quota, &cfg));
+    HostSession s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.lock, NULL);
+    CHECK(uml_vk_ht_init(&s.ht, 1024u));
+
+    /* 1. Normal VK_SUCCESS teardown destroys child buffer & VkDevice cleanly. */
+    g_test_wait_idle_return = VK_SUCCESS;
+    g_test_destroy_dev_calls = 0u;
+    g_test_destroy_buf_calls = 0u;
+    HostDevice *hd1 = alloc_test_host_device(&s, mock_dev_wait_idle_immediate);
+    pthread_mutex_lock(&s.lock);
+    CHECK(destroy_host_device_locked(&s, hd1) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_test_destroy_buf_calls == 1u && g_test_destroy_dev_calls == 1u);
+    CHECK(s.devs == NULL && s.quarantined_devs == NULL);
+
+    /* 2. VK_ERROR_DEVICE_LOST from vkDeviceWaitIdle still destroys children & device cleanly. */
+    g_test_wait_idle_return = VK_ERROR_DEVICE_LOST;
+    g_test_destroy_dev_calls = 0u;
+    g_test_destroy_buf_calls = 0u;
+    HostDevice *hd2 = alloc_test_host_device(&s, mock_dev_wait_idle_immediate);
+    pthread_mutex_lock(&s.lock);
+    CHECK(destroy_host_device_locked(&s, hd2) == VK_ERROR_DEVICE_LOST);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_test_destroy_buf_calls == 1u && g_test_destroy_dev_calls == 1u);
+    CHECK(s.devs == NULL && s.quarantined_devs == NULL);
+
+    /* 3. Stuck in_flight_ops times out within budget & quarantines without destroying resources. */
+    g_test_destroy_dev_calls = 0u;
+    g_test_destroy_buf_calls = 0u;
+    HostDevice *hd3 = alloc_test_host_device(&s, mock_dev_wait_idle_immediate);
+    hd3->in_flight_ops = 1u;
+    uint64_t t0 = host_monotonic_ns();
+    pthread_mutex_lock(&s.lock);
+    CHECK(destroy_host_device_locked(&s, hd3) == VK_ERROR_DEVICE_LOST);
+    pthread_mutex_unlock(&s.lock);
+    uint64_t dt_ms = (host_monotonic_ns() - t0) / 1000000ull;
+    CHECK(dt_ms >= 40u && dt_ms < 1000u);
+    CHECK(g_test_destroy_buf_calls == 0u && g_test_destroy_dev_calls == 0u);
+    CHECK(s.devs == NULL && s.quarantined_devs == hd3 && hd3->quarantined);
+    CHECK(lookup_dev(&s, hd3->id) == NULL);
+
+    /* 4. Hung vkDeviceWaitIdle times out within budget & quarantines without destroying resources. */
+    g_test_destroy_dev_calls = 0u;
+    g_test_destroy_buf_calls = 0u;
+    pthread_mutex_lock(&g_test_wait_idle_lock);
+    g_test_wait_idle_release = false;
+    g_test_wait_idle_exited = false;
+    pthread_mutex_unlock(&g_test_wait_idle_lock);
+    HostDevice *hd4 = alloc_test_host_device(&s, mock_dev_wait_idle_hung);
+    t0 = host_monotonic_ns();
+    pthread_mutex_lock(&s.lock);
+    CHECK(destroy_host_device_locked(&s, hd4) == VK_ERROR_DEVICE_LOST);
+    pthread_mutex_unlock(&s.lock);
+    dt_ms = (host_monotonic_ns() - t0) / 1000000ull;
+    CHECK(dt_ms >= 40u && dt_ms < 1000u);
+    CHECK(g_test_destroy_buf_calls == 0u && g_test_destroy_dev_calls == 0u);
+    CHECK(s.devs == NULL && s.quarantined_devs == hd4 && hd4->quarantined);
+
+    /* A guest may send OP_DESTROY_INSTANCE while the detached driver wait
+     * is still in progress. The parent of a quarantined device must survive. */
+    s.inst = (VkInstance)(uintptr_t)0x1u;
+    s.ifn.vkDestroyInstance = unexpected_instance_destroy;
+    uint64_t iid = session_ht_insert(&s, UML_VK_HT_INSTANCE, 0u, (uint64_t)(uintptr_t)s.inst, NULL);
+    uint32_t flags = 0u;
+    RemBuf resp;
+    rb_init(&resp, 32);
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_DESTROY_INSTANCE, 0u, (const uint8_t *)&iid, sizeof(iid), &resp, &flags)
+          == VK_ERROR_DEVICE_LOST);
+    CHECK(s.inst != VK_NULL_HANDLE);
+    g_test_wait_idle_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+    HostDevice *oom = alloc_test_host_device(&s, mock_dev_wait_idle_immediate);
+    CHECK(destroy_host_device_locked(&s, oom) != VK_SUCCESS);
+    CHECK(s.quarantined_devs == oom && g_test_destroy_dev_calls == 0 && g_test_destroy_buf_calls == 0);
+    pthread_mutex_unlock(&s.lock);
+    rb_free(&resp);
+
+    /* Unblock detached wait-idle thread before process exit so ASan/LSan reports 0 leaks. */
+    pthread_mutex_lock(&g_test_wait_idle_lock);
+    g_test_wait_idle_release = true;
+    pthread_cond_broadcast(&g_test_wait_idle_cond);
+    while (!g_test_wait_idle_exited) {
+        pthread_cond_wait(&g_test_wait_idle_cond, &g_test_wait_idle_lock);
+    }
+    pthread_mutex_unlock(&g_test_wait_idle_lock);
+    usleep(10000);
+
+    pthread_mutex_lock(&s.lock);
+    destroy_session_locked(&s);
+    free_test_quarantined_devs(&s);
+    pthread_mutex_unlock(&s.lock);
+    pthread_mutex_destroy(&s.lock);
+    uml_vk_quota_destroy(&g_quota);
+    printf("PASS test_host_bounded_destroy_device_and_quarantine\n");
+}
+
+static void test_host_b2_diagnostics_aggregate_barriers_and_switches(void) {
+    UmlVkQuotaConfig cfg = {
+        .quota_bytes = 64u * 1024u * 1024u,
+        .max_single_alloc_bytes = 16u * 1024u * 1024u,
+        .max_alloc_count = 1024u,
+        .max_handles = 1024u,
+    };
+    CHECK(uml_vk_quota_init(&g_quota, &cfg));
+    HostSession s;
+    memset(&s, 0, sizeof(s));
+    pthread_mutex_init(&s.lock, NULL);
+    CHECK(uml_vk_ht_init(&s.ht, 1024u));
+
+    HostDevice *hd = (HostDevice *)calloc(1u, sizeof(HostDevice));
+    CHECK(hd != NULL);
+    hd->dev = (VkDevice)(uintptr_t)0xD00Du;
+    hd->trace_sync = true;
+    hd->fn.vkCmdBeginRenderPass = mock_cmd_begin_rp;
+    hd->fn.vkCmdEndRenderPass = mock_cmd_end_rp;
+    hd->fn.vkCmdBeginRenderingKHR = mock_cmd_begin_rendering;
+    hd->fn.vkCmdEndRenderingKHR = mock_cmd_end_rendering;
+    hd->fn.vkCmdBindPipeline = mock_cmd_bind_pipe;
+    hd->fn.vkCmdBindDescriptorSets = mock_cmd_bind_desc;
+    hd->fn.vkCmdDraw = mock_cmd_draw;
+    hd->fn.vkCmdPipelineBarrier = mock_cmd_barrier_count;
+    hd->fn.vkCmdPipelineBarrier2KHR = mock_cmd_barrier2_count;
+    hd->fn.vkQueueSubmit = mock_queue_submit_ok;
+    hd->fn.vkQueueWaitIdle = mock_queue_wait_idle_count;
+    pthread_mutex_init(&hd->diag_lock, NULL);
+    host_init_monotonic_cond(&hd->drain_cond);
+    hd->id = session_ht_insert(&s, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd->dev, hd);
+    CHECK(hd->id != 0u);
+    hd->next = s.devs;
+    s.devs = hd;
+
+    /* Populate image -> image_view -> framebuffer -> renderpass -> descriptor -> pipelines. */
+    uint64_t img_id = session_ht_insert(&s, UML_VK_HT_IMAGE, hd->id, 0x101u, NULL);
+    uint64_t view_id = session_ht_insert(&s, UML_VK_HT_IMAGE_VIEW, hd->id, 0x102u, NULL);
+    uint64_t rp_id = session_ht_insert(&s, UML_VK_HT_RENDER_PASS, hd->id, 0x103u, NULL);
+    uint64_t fb_id = session_ht_insert(&s, UML_VK_HT_FRAMEBUFFER, hd->id, 0x104u, NULL);
+    uint64_t pl_id = session_ht_insert(&s, UML_VK_HT_PIPELINE_LAYOUT, hd->id, 0x105u, NULL);
+    uint64_t ds_id = session_ht_insert(&s, UML_VK_HT_DESCRIPTOR_SET, hd->id, 0x106u, NULL);
+    uint64_t pipe1_id = session_ht_insert(&s, UML_VK_HT_PIPELINE, hd->id, 0x107u, NULL);
+    uint64_t pipe2_id = session_ht_insert(&s, UML_VK_HT_PIPELINE, hd->id, 0x108u, NULL);
+    uint64_t cb1_id = session_ht_insert(&s, UML_VK_HT_COMMAND_BUFFER, hd->id, 0x109u, NULL);
+    uint64_t cb2_id = session_ht_insert(&s, UML_VK_HT_COMMAND_BUFFER, hd->id, 0x10Au, NULL);
+    HostQueue *hq = (HostQueue *)calloc(1u, sizeof(HostQueue));
+    pthread_mutex_init(&hq->queue_lock, NULL);
+    hq->queue = (VkQueue)(uintptr_t)0x10Bu;
+    uint64_t q_id = session_ht_insert(&s, UML_VK_HT_QUEUE, hd->id, (uint64_t)(uintptr_t)hq->queue, hq);
+    CHECK(img_id && view_id && rp_id && fb_id && pl_id && ds_id && pipe1_id && pipe2_id && cb1_id && cb2_id && q_id);
+
+    host_meta_record_img(hd, img_id, VK_FORMAT_R8G8B8A8_UNORM, 630u, 674u, 0x10u);
+    host_meta_record_view(hd, view_id, img_id, VK_FORMAT_R8G8B8A8_UNORM);
+    host_meta_record_rp(hd, rp_id, 1u, VK_FORMAT_R8G8B8A8_UNORM, 1u, 0u, 0u, 2u);
+    uint64_t fb_views[1] = { view_id };
+    host_meta_record_fb(hd, fb_id, 630u, 674u, 1u, 1u, fb_views);
+    host_meta_record_desc_alloc(hd, ds_id);
+    host_meta_record_desc_update(hd, ds_id, 0xABCD1234ull);
+    const uint64_t fs_hash_target = (0x11223344ull << 32) | 0x55667788ull;
+    const uint64_t fs_hash_other  = (0x88776655ull << 32) | 0x44332211ull;
+    host_meta_record_pipe(hd, pipe1_id, 0xAAAA0001ull, fs_hash_target, true, false);
+    host_meta_record_pipe(hd, pipe2_id, 0xAAAA0002ull, fs_hash_other, false, true);
+
+    /* CB1: CMD_PIPELINE_BARRIER + CMD_PIPELINE_BARRIER2 (image transitions). */
+    RemBuf s1;
+    rb_init(&s1, 512u);
+    rb_u32(&s1, CMD_PIPELINE_BARRIER);
+    rb_u32(&s1, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    rb_u32(&s1, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    rb_u32(&s1, 0u);
+    rb_u32(&s1, 0u); rb_u32(&s1, 0u); rb_u32(&s1, 1u);
+    rb_u32(&s1, VK_ACCESS_TRANSFER_WRITE_BIT);
+    rb_u32(&s1, VK_ACCESS_SHADER_READ_BIT);
+    rb_u32(&s1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    rb_u32(&s1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    rb_u32(&s1, VK_QUEUE_FAMILY_IGNORED);
+    rb_u32(&s1, VK_QUEUE_FAMILY_IGNORED);
+    rb_u64(&s1, img_id);
+    VkImageSubresourceRange rng = { VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u };
+    rb_write(&s1, &rng, sizeof(rng));
+
+    rb_u32(&s1, CMD_PIPELINE_BARRIER2);
+    rb_u32(&s1, 0u);
+    rb_u32(&s1, 0u); rb_u32(&s1, 0u); rb_u32(&s1, 1u);
+    rb_u64(&s1, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+    rb_u64(&s1, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    rb_u64(&s1, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+    rb_u64(&s1, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    rb_u32(&s1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    rb_u32(&s1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    rb_u32(&s1, VK_QUEUE_FAMILY_IGNORED);
+    rb_u32(&s1, VK_QUEUE_FAMILY_IGNORED);
+    rb_u64(&s1, img_id);
+    rb_write(&s1, &rng, sizeof(rng));
+
+    HostCmdStats st1;
+    memset(&st1, 0, sizeof(st1));
+    st1.cb_id = cb1_id;
+    g_test_barrier_calls = 0u;
+    g_test_barrier2_calls = 0u;
+    CHECK(host_replay_cmd_stream(&s, hd, (VkCommandBuffer)0x1, s1.data, s1.len, NULL, NULL, &st1) == VK_SUCCESS);
+    CHECK(g_test_barrier_calls == 1u && g_test_barrier2_calls == 1u);
+    CHECK(st1.detail.bar_detail_count == 2u);
+    CHECK(st1.detail.bars[0].version == 1u && st1.detail.bars[0].res_gen > 0u);
+    CHECK(st1.detail.bars[1].version == 2u && st1.detail.bars[1].old_lay == (uint32_t)VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    host_cmd_stats_store(hd, &st1);
+
+    /* CB2: RenderPass + BindDescriptorSets + BindPipeline(target) + Draw + BindPipeline(other) + Draw + EndRP. */
+    RemBuf s2;
+    rb_init(&s2, 512u);
+    rb_u32(&s2, CMD_BEGIN_RENDER_PASS);
+    rb_u64(&s2, rp_id); rb_u64(&s2, fb_id);
+    VkRect2D area = { {0, 0}, {630u, 674u} };
+    /* Reuse one imageless framebuffer and replace the render-time attachment.
+     * A push descriptor with the same shape must reflect its changed image. */
+    hd->fn.vkCmdPushDescriptorSetKHR = mock_push_desc;
+    uint64_t img2 = session_ht_insert(&s, UML_VK_HT_IMAGE, hd->id, 0x121u, NULL);
+    uint64_t view2 = session_ht_insert(&s, UML_VK_HT_IMAGE_VIEW, hd->id, 0x122u, NULL);
+    uint64_t empty_fb = session_ht_insert(&s, UML_VK_HT_FRAMEBUFFER, hd->id, 0x123u, NULL);
+    host_meta_record_img(hd, img2, VK_FORMAT_R8G8B8A8_UNORM, 630u, 674u, 0x10u);
+    host_meta_record_view(hd, view2, img2, VK_FORMAT_R8G8B8A8_UNORM);
+    host_meta_record_fb(hd, empty_fb, 630u, 674u, 1u, 0u, NULL);
+    for (unsigned rp2 = 0; rp2 < 2; ++rp2) {
+        HostCmdStats pair[2] = {0};
+        for (unsigned i = 0; i < 2; ++i) {
+            uint64_t view = i ? view2 : view_id;
+            RemBuf cmds;
+            rb_init(&cmds, 256);
+            rb_u32(&cmds, rp2 ? CMD_BEGIN_RENDER_PASS2 : CMD_BEGIN_RENDER_PASS);
+            rb_u64(&cmds, rp_id); rb_u64(&cmds, empty_fb); rb_write(&cmds, &area, sizeof(area));
+            rb_u32(&cmds, 0u); rb_u32(&cmds, 0u); rb_u32(&cmds, 1u);
+            rb_u32(&cmds, 1u); rb_u64(&cmds, view);
+            rb_u32(&cmds, CMD_PUSH_DESC_SET); rb_u32(&cmds, VK_PIPELINE_BIND_POINT_GRAPHICS);
+            rb_u64(&cmds, pl_id); rb_u32(&cmds, 0u); rb_u32(&cmds, 1u);
+            rb_u32(&cmds, 0u); rb_u32(&cmds, 0u); rb_u32(&cmds, 1u);
+            rb_u32(&cmds, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE); rb_u32(&cmds, 1u);
+            rb_u64(&cmds, 0u); rb_u64(&cmds, i ? view_id : view2);
+            rb_u32(&cmds, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            rb_u32(&cmds, rp2 ? CMD_END_RENDER_PASS2 : CMD_END_RENDER_PASS);
+            CHECK(host_replay_cmd_stream(&s, hd, (VkCommandBuffer)0x2, cmds.data, cmds.len,
+                                         NULL, NULL, &pair[i]) == VK_SUCCESS);
+            CHECK(pair[i].detail.att_img_id[0] == (i ? img2 : img_id));
+            CHECK(pair[i].detail.att_img_gen[0] != 0);
+            rb_free(&cmds);
+        }
+        CHECK(pair[0].detail.att_img_gen[0] != pair[1].detail.att_img_gen[0]);
+        CHECK(pair[0].detail.desc_ver_hash != pair[1].detail.desc_ver_hash);
+    }
+    rb_write(&s2, &area, sizeof(area));
+    rb_u32(&s2, 0u); rb_u32(&s2, 0u); rb_u32(&s2, 0u);
+    rb_u32(&s2, CMD_BIND_DESC_SETS);
+    rb_u32(&s2, VK_PIPELINE_BIND_POINT_GRAPHICS);
+    rb_u64(&s2, pl_id);
+    rb_u32(&s2, 0u); rb_u32(&s2, 1u); rb_u32(&s2, 0u);
+    rb_u64(&s2, ds_id);
+    rb_u32(&s2, CMD_BIND_PIPELINE);
+    rb_u32(&s2, VK_PIPELINE_BIND_POINT_GRAPHICS); rb_u64(&s2, pipe1_id);
+    rb_u32(&s2, CMD_DRAW); rb_u32(&s2, 4u); rb_u32(&s2, 1u); rb_u32(&s2, 0u); rb_u32(&s2, 0u);
+    rb_u32(&s2, CMD_BIND_PIPELINE);
+    rb_u32(&s2, VK_PIPELINE_BIND_POINT_GRAPHICS); rb_u64(&s2, pipe2_id);
+    rb_u32(&s2, CMD_DRAW); rb_u32(&s2, 6u); rb_u32(&s2, 1u); rb_u32(&s2, 0u); rb_u32(&s2, 0u);
+    rb_u32(&s2, CMD_END_RENDER_PASS);
+
+    /* Test SKIP_FS + FORCE_FULL_BARRIER on CB2. */
+    hd->diag_skip_fs_hash = fs_hash_target;
+    hd->diag_force_full_barrier = true;
+    g_mock_draw_calls = 0u;
+    g_test_barrier_calls = 0u;
+    HostCmdStats st2;
+    memset(&st2, 0, sizeof(st2));
+    st2.cb_id = cb2_id;
+    CHECK(host_replay_cmd_stream(&s, hd, (VkCommandBuffer)0x2, s2.data, s2.len, NULL, NULL, &st2) == VK_SUCCESS);
+    CHECK(g_mock_draw_calls == 1u); /* target FS skipped, other FS executed */
+    CHECK(st2.detail.draws_skipped == 1u && st2.detail.draw_detail_count == 2u);
+    CHECK(g_test_barrier_calls == 2u); /* full barrier emitted before BeginRP and after EndRP */
+    CHECK(st2.detail.desc_bind_count == 1u && st2.detail.desc_last_ver == 1u && st2.detail.desc_ver_hash != 0u);
+    CHECK(st2.detail.att_img_id[0] == img_id && st2.detail.att_img_gen[0] > 0u);
+    host_cmd_stats_store(hd, &st2);
+
+    /* Multi-CB aggregation MUST preserve CB1 barriers alongside CB2 renderpass/draws. */
+    uint64_t pair_ids[2] = { cb1_id, cb2_id };
+    HostCmdStats agg;
+    host_cmd_stats_aggregate(hd, pair_ids, 2u, &agg);
+    CHECK(agg.barriers == 2u && agg.rps == 1u && agg.draws == 2u);
+    CHECK(agg.detail.has_bar == 1u && agg.detail.bar_detail_count == 2u);
+    CHECK(agg.detail.bars[0].version == 1u && agg.detail.bars[1].version == 2u);
+    CHECK(agg.detail.rp_att_count == 1u && agg.detail.fb_width == 630u && agg.detail.fb_height == 674u);
+    CHECK(agg.detail.att_img_id[0] == img_id && agg.detail.att_img_gen[0] > 0u);
+    CHECK(agg.detail.draw_detail_count == 2u && agg.detail.draws_skipped == 1u);
+
+    /* SERIALIZE_SUBMIT invokes vkQueueWaitIdle after vkQueueSubmit. */
+    hd->diag_serialize_submit = true;
+    g_test_queue_wait_idle_calls = 0u;
+    RemBuf sub_req, sub_resp;
+    rb_init(&sub_req, 256u);
+    rb_init(&sub_resp, 64u);
+    rb_u64(&sub_req, hd->id);
+    rb_u64(&sub_req, q_id);
+    rb_u32(&sub_req, 1u); /* scnt */
+    rb_u64(&sub_req, 0u); /* fence */
+    rb_u32(&sub_req, 0u); rb_u32(&sub_req, 2u); rb_u32(&sub_req, 0u); rb_u32(&sub_req, 0u);
+    rb_u64(&sub_req, cb1_id); rb_u64(&sub_req, cb2_id);
+    uint32_t rflags = 0u;
+    pthread_mutex_lock(&s.lock);
+    CHECK(handle_rpc(&s, OP_QUEUE_SUBMIT, 0u, sub_req.data, sub_req.len, &sub_resp, &rflags) == VK_SUCCESS);
+    pthread_mutex_unlock(&s.lock);
+    CHECK(g_test_queue_wait_idle_calls == 1u);
+    CHECK(hd->submit_seq == 1u && hd->recent_submits[0].meta.queue_id == q_id);
+    CHECK(hd->recent_submits[0].meta.batch_count == 1u && hd->recent_submits[0].meta.submit_tid_sig != 0u);
+    CHECK(hd->recent_submits[0].cmd_stats.detail.bar_detail_count == 2u);
+    host_dump_recent_submits_sig(hd, "b2_unit_check", VK_TIMEOUT, 0u, 0u, 0u);
+
+    /* Anonymous SPIR-V dump env validation & atomic non-overwriting write. */
+    char dir_tmpl[] = "/tmp/uml-vk-spv-XXXXXX";
+    char *tmp_dir = mkdtemp(dir_tmpl);
+    CHECK(tmp_dir != NULL);
+    setenv("ORCHESTELLA_VK_DIAG_DUMP_SPV_DIR", "../bad", 1);
+    char parsed_dir[256];
+    CHECK(!host_diag_dump_spv_dir_env(parsed_dir));
+    setenv("ORCHESTELLA_VK_DIAG_DUMP_SPV_DIR", tmp_dir, 1);
+    CHECK(host_diag_dump_spv_dir_env(parsed_dir));
+    snprintf(hd->diag_dump_spv_dir, sizeof(hd->diag_dump_spv_dir), "%s", parsed_dir);
+    uint32_t sample_spv[6] = { SPV_MAGIC_NUMBER, 0x00010000u, 0u, 8u, 0u, (1u << 16) | 56u };
+    uint64_t spv_hash = host_fnv1a64(sample_spv, sizeof(sample_spv));
+    host_dump_spv_module(hd, sample_spv, sizeof(sample_spv), spv_hash, false);
+    CHECK(hd->spv_dump_count == 1u);
+    /* Duplicate hash is skipped cleanly without incrementing count or overwriting. */
+    host_dump_spv_module(hd, sample_spv, sizeof(sample_spv), spv_hash, false);
+    CHECK(hd->spv_dump_count == 1u);
+    char expected_file[320];
+    snprintf(expected_file, sizeof(expected_file), "%s/spv_%016llx_orig.spv",
+             tmp_dir, (unsigned long long)spv_hash);
+    struct stat fst;
+    CHECK(stat(expected_file, &fst) == 0 && (size_t)fst.st_size == sizeof(sample_spv));
+    unlink(expected_file);
+    rmdir(tmp_dir);
+    unsetenv("ORCHESTELLA_VK_DIAG_DUMP_SPV_DIR");
+
+    /* Verify SKIP_FS env parser (accepts exact 16-hex, rejects short/invalid). */
+    char valid_skip_fs_hex[17];
+    snprintf(valid_skip_fs_hex, sizeof(valid_skip_fs_hex), "%016llx", (unsigned long long)fs_hash_target);
+    setenv("ORCHESTELLA_VK_DIAG_SKIP_FS", valid_skip_fs_hex, 1);
+    CHECK(host_diag_skip_fs_hash_env() == fs_hash_target);
+    setenv("ORCHESTELLA_VK_DIAG_SKIP_FS", "short", 1);
+    CHECK(host_diag_skip_fs_hash_env() == 0u);
+    unsetenv("ORCHESTELLA_VK_DIAG_SKIP_FS");
+
+    rb_free(&s1); rb_free(&s2); rb_free(&sub_req); rb_free(&sub_resp);
+    pthread_mutex_lock(&s.lock);
+    destroy_session_locked(&s);
+    pthread_mutex_unlock(&s.lock);
+    pthread_mutex_destroy(&s.lock);
+    uml_vk_quota_destroy(&g_quota);
+    printf("PASS test_host_b2_diagnostics_aggregate_barriers_and_switches\n");
 }
 
 int main(void) {
@@ -1650,7 +2179,11 @@ int main(void) {
     test_spirv_pack_fragment_inputs();
     test_host_wait_stall_and_cmd_stats();
     test_host_diag_push_desc_draw_cap_and_sha256();
-    test_concurrent_icd_connections();
+    test_host_bounded_destroy_device_and_quarantine();
+    test_host_b2_diagnostics_aggregate_barriers_and_switches();
+    atomic_store(&g_quarantine_seen, false);
+    test_concurrent_icd_connections(false);
+    test_concurrent_icd_connections(true);
     test_host_batch_rpc_dispatch();
     test_host_composite_table_and_retire_state_machine();
     test_host_composite_barriers_timeout_fence_errors_and_lockfree_poll();

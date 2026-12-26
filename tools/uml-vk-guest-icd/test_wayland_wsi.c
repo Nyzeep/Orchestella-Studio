@@ -20,6 +20,7 @@ static void release_buffer(int fd, const IcdSwapchainImage *image) {
 }
 
 static void reset_mock_destroy_counters(MockHostState *mock) {
+    atomic_store(&mock->seen_destroy_device, 0u);
     atomic_store(&mock->seen_destroy_fence, 0u);
     atomic_store(&mock->seen_free_cmd_bufs, 0u);
     atomic_store(&mock->seen_destroy_cmd_pool, 0u);
@@ -182,7 +183,7 @@ static void test_wsi_fence_busy_lifecycle_and_perf2(void) {
     fflush(stderr);
     assert(dup2(saved_stderr, STDERR_FILENO) >= 0);
     close(saved_stderr);
-    char perf_buf[512];
+    char perf_buf[1024];
     ssize_t pn = read(cap_pipe[0], perf_buf, sizeof(perf_buf) - 1u);
     close(cap_pipe[0]);
     assert(pn > 0);
@@ -190,6 +191,7 @@ static void test_wsi_fence_busy_lifecycle_and_perf2(void) {
     assert(strstr(perf_buf, "[uml-vk] perf2 win_frames=2 win_rpcs=6 win_bytes=4096 cum_rpcs=506 cum_bytes=154096 direct_sampled=0 ") != NULL);
     assert(strstr(perf_buf, "qp_n=2 ") != NULL);
     assert(strstr(perf_buf, "disp_n=0 ") != NULL);
+    assert(strstr(perf_buf, "[uml-vk] wsi_stats submitted=2 wl_released=0 readback=2 slow_presents=0 ") != NULL);
 
     /* 5. Device-lost during wait: mark lost, skip illegal destroy RPCs, free local memory. */
     reset_mock_destroy_counters(&mock);
@@ -219,6 +221,190 @@ static void test_wsi_fence_busy_lifecycle_and_perf2(void) {
     pthread_mutex_destroy(&inst.lock);
     mock_host_stop(&mock);
     puts("PASS test_wsi_fence_busy_lifecycle_and_perf2");
+}
+
+static void test_full_chain_unresponsive_host_resize_exit_and_device_lost(void) {
+    MockHostState mock;
+    mock_host_start(&mock, false, NULL);
+    mock.enable_batch_rpc = true;
+    char port[16];
+    snprintf(port, sizeof(port), "%d", mock.port);
+    clear_vk_env();
+    setenv("ORCHESTELLA_VK_HOST", "127.0.0.1", 1);
+    setenv("ORCHESTELLA_VK_PORT", port, 1);
+    setenv("ORCHESTELLA_VK_TOKEN", TEST_TOKEN, 1);
+
+    /* A missing FIRST fence reply blocks before device teardown starts. Exercise
+     * both a lone tail operation and a real queued mutation + wait batch. */
+    for (unsigned batched = 0; batched < 2; ++batched) {
+        IcdInstance inst = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+        assert(icd_connect(&inst));
+        inst.rpc_timeout_ms = 120u;
+        IcdDevice *dev = calloc(1, sizeof(*dev));
+        assert(dev);
+        dev->inst = &inst;
+        dev->remote_id = 10u;
+        dev->batch_rpc_enabled = true;
+        pthread_mutex_init(&dev->batch_lock, NULL);
+        pthread_mutex_init(&dev->mem_lock, NULL);
+        pthread_mutex_init(&dev->diag_lock, NULL);
+        rb_init(&dev->batch_buf, 256u);
+        reset_mock_destroy_counters(&mock);
+        IcdSwapchain sc;
+        init_busy_swapchain(&sc, dev, 650u);
+        if (batched) {
+            VkFence other = (VkFence)9u;
+            assert(icd_ResetFences((VkDevice)dev, 1u, &other) == VK_SUCCESS);
+            assert(dev->batch_count == 1u);
+        }
+        atomic_store(&mock.hang_all_rpcs, true);
+        uint64_t t0 = wait_now_ns();
+        assert(wsi_wait_readback_fence_bounded(&sc, 8000000ull) == VK_ERROR_DEVICE_LOST);
+        assert(inst.lost && inst.fd == -1 && !dev->in_teardown);
+        assert(!pthread_mutex_trylock(&dev->batch_lock));
+        pthread_mutex_unlock(&dev->batch_lock);
+        wsi_destroy_swapchain_resources(&sc);
+        pthread_mutex_destroy(&sc.lock);
+        icd_DestroyDevice((VkDevice)dev, NULL);
+        uint64_t elapsed_ms = (wait_now_ns() - t0) / 1000000ull;
+        assert(elapsed_ms >= 80u && elapsed_ms < 800u);
+        assert(!atomic_load(&mock.seen_destroy_device) && !atomic_load(&mock.seen_destroy_fence));
+        assert(!atomic_load(&mock.seen_destroy_img) && !atomic_load(&mock.seen_free_cmd_bufs));
+        atomic_store(&mock.hang_all_rpcs, false);
+        pthread_mutex_destroy(&inst.lock);
+        printf("PASS first_fence_no_reply batch=%u elapsed_ms=%llu\n", batched, (unsigned long long)elapsed_ms);
+    }
+
+    /* Case A: Unresponsive host during icd_DestroyDevice (with retired busy swapchain).
+     * Must return within bounded teardown timeout, mark inst.lost=true, never send
+     * illegal destroy RPCs, and free all local guest memory with zero leaks. */
+    {
+        IcdInstance inst = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+        assert(icd_connect(&inst));
+        inst.rpc_timeout_ms = 120u;
+        inst.teardown_rpc_timeout_ms = 100u;
+
+        IcdDevice *dev = (IcdDevice *)calloc(1u, sizeof(IcdDevice));
+        assert(dev);
+        dev->inst = &inst;
+        dev->remote_id = 11u;
+        dev->batch_rpc_enabled = true;
+        dev->trace_wayland = true;
+        dev->wsi_destroy_wait_ns = 15000000ull;
+        dev->wsi_teardown_budget_ns = 30000000ull;
+        pthread_mutex_init(&dev->batch_lock, NULL);
+        pthread_mutex_init(&dev->mem_lock, NULL);
+        pthread_mutex_init(&dev->diag_lock, NULL);
+        rb_init(&dev->batch_buf, 256u);
+
+        reset_mock_destroy_counters(&mock);
+        atomic_store(&mock.fence_wait_timeout, true);
+        IcdSwapchain sc;
+        init_busy_swapchain(&sc, dev, 700u);
+        wsi_destroy_swapchain_resources(&sc);
+        pthread_mutex_destroy(&sc.lock);
+        assert(dev->retired_wsi_count == 1u);
+
+        /* Host stops responding completely before icd_DestroyDevice runs. */
+        atomic_store(&mock.hang_all_rpcs, true);
+        uint64_t t0 = wait_now_ns();
+        icd_DestroyDevice((VkDevice)dev, NULL);
+        uint64_t elapsed_ms = (wait_now_ns() - t0) / 1000000ull;
+        assert(elapsed_ms < 800u);
+        assert(inst.lost);
+        assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+        assert(atomic_load(&mock.seen_free_cmd_bufs) == 0u);
+        assert(atomic_load(&mock.seen_destroy_img) == 0u);
+        atomic_store(&mock.hang_all_rpcs, false);
+        if (inst.fd >= 0) close(inst.fd);
+        pthread_mutex_destroy(&inst.lock);
+    }
+
+    /* Case B: Exit during resize (3 busy swapchains + hung OP_DESTROY_DEVICE).
+     * Must discard queued batch, bound OP_DESTROY_DEVICE, mark inst.lost=true,
+     * and issue zero premature destroy RPCs. */
+    {
+        IcdInstance inst = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+        assert(icd_connect(&inst));
+        inst.rpc_timeout_ms = 200u;
+        inst.teardown_rpc_timeout_ms = 100u;
+
+        IcdDevice *dev = (IcdDevice *)calloc(1u, sizeof(IcdDevice));
+        assert(dev);
+        dev->inst = &inst;
+        dev->remote_id = 12u;
+        dev->batch_rpc_enabled = true;
+        dev->trace_wayland = true;
+        dev->wsi_destroy_wait_ns = 10000000ull;
+        dev->wsi_teardown_budget_ns = 25000000ull;
+        pthread_mutex_init(&dev->batch_lock, NULL);
+        pthread_mutex_init(&dev->mem_lock, NULL);
+        pthread_mutex_init(&dev->diag_lock, NULL);
+        rb_init(&dev->batch_buf, 256u);
+
+        reset_mock_destroy_counters(&mock);
+        atomic_store(&mock.fence_wait_timeout, true);
+        atomic_store(&mock.hang_destroy_device, true);
+        for (uint64_t r = 0u; r < 3u; ++r) {
+            IcdSwapchain sc;
+            init_busy_swapchain(&sc, dev, 800u + r * 20u);
+            wsi_destroy_swapchain_resources(&sc);
+            pthread_mutex_destroy(&sc.lock);
+        }
+        assert(dev->retired_wsi_count == 3u);
+
+        uint64_t t0 = wait_now_ns();
+        icd_DestroyDevice((VkDevice)dev, NULL);
+        uint64_t elapsed_ms = (wait_now_ns() - t0) / 1000000ull;
+        assert(elapsed_ms < 800u);
+        assert(inst.lost);
+        assert(atomic_load(&mock.seen_destroy_device) == 1u);
+        assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+        assert(atomic_load(&mock.seen_free_cmd_bufs) == 0u);
+        assert(atomic_load(&mock.seen_destroy_img) == 0u);
+        atomic_store(&mock.hang_destroy_device, false);
+        if (inst.fd >= 0) close(inst.fd);
+        pthread_mutex_destroy(&inst.lock);
+    }
+
+    /* Case C: Device lost full-chain teardown via icd_DestroyDevice -> zero illegal destroy RPCs. */
+    {
+        IcdInstance inst = {.fd = -1, .lock = PTHREAD_MUTEX_INITIALIZER};
+        assert(icd_connect(&inst));
+        inst.rpc_timeout_ms = 200u;
+        inst.teardown_rpc_timeout_ms = 100u;
+
+        IcdDevice *dev = (IcdDevice *)calloc(1u, sizeof(IcdDevice));
+        assert(dev);
+        dev->inst = &inst;
+        dev->remote_id = 13u;
+        dev->batch_rpc_enabled = true;
+        dev->wsi_destroy_wait_ns = 10000000ull;
+        dev->wsi_teardown_budget_ns = 25000000ull;
+        pthread_mutex_init(&dev->batch_lock, NULL);
+        pthread_mutex_init(&dev->mem_lock, NULL);
+        pthread_mutex_init(&dev->diag_lock, NULL);
+        rb_init(&dev->batch_buf, 256u);
+
+        reset_mock_destroy_counters(&mock);
+        atomic_store(&mock.fence_wait_timeout, false);
+        atomic_store(&mock.fence_wait_device_lost, true);
+        IcdSwapchain sc;
+        init_busy_swapchain(&sc, dev, 900u);
+        wsi_destroy_swapchain_resources(&sc);
+        pthread_mutex_destroy(&sc.lock);
+        assert(inst.lost);
+        icd_DestroyDevice((VkDevice)dev, NULL);
+        assert(atomic_load(&mock.seen_destroy_fence) == 0u);
+        assert(atomic_load(&mock.seen_free_cmd_bufs) == 0u);
+        assert(atomic_load(&mock.seen_destroy_device) == 0u);
+        atomic_store(&mock.fence_wait_device_lost, false);
+        if (inst.fd >= 0) close(inst.fd);
+        pthread_mutex_destroy(&inst.lock);
+    }
+
+    mock_host_stop(&mock);
+    puts("PASS test_full_chain_unresponsive_host_resize_exit_and_device_lost");
 }
 
 int main(void) {
@@ -274,6 +460,8 @@ int main(void) {
     IcdSwapchainImage app = {.wl_buffer = (struct wl_buffer *)other, .wl_busy = true};
     assert(g_wl.proxy_add_listener(other, (void (**)(void))&g_wsi_buffer_listener, &app) == 0);
     release_buffer(pair[1], &app);
+    chain.images[1].trace_seq = 42u;
+    chain.images[1].trace_commit_ns = wait_now_ns();
     release_buffer(pair[1], &chain.images[1]);
     info.timeout = 0;
     mock.reject_signal_submit = true;
@@ -282,6 +470,7 @@ int main(void) {
     mock.reject_signal_submit = false;
     assert(icd_AcquireNextImage2KHR((VkDevice)&dev, &info, &idx) == VK_SUCCESS);
     assert(idx == 1 && mock.seen_empty_signal_submit == 1 && chain.images[0].wl_busy);
+    assert(chain.images[1].trace_seq == 0u);
     assert(app.wl_busy && wl_display_dispatch_pending(display) > 0 && !app.wl_busy);
     g_wl.proxy_destroy(other);
     info.semaphore = (VkSemaphore)2;
@@ -290,6 +479,7 @@ int main(void) {
     info.timeout = UINT64_MAX;
     assert(icd_AcquireNextImage2KHR((VkDevice)&dev, &info, &idx) == VK_SUCCESS);
     assert(idx == 0 && mock.seen_empty_signal_submit == 2);
+    assert(chain.images[0].wl_release_count == 1u && chain.images[1].wl_release_count == 1u);
 
     /* Simulate the next two commits, then lose the compositor during acquire. */
     for (uint32_t i = 0; i < chain.image_count; ++i) {
@@ -315,6 +505,7 @@ int main(void) {
     pthread_mutex_destroy(&inst.lock);
     mock_host_stop(&mock);
     test_wsi_fence_busy_lifecycle_and_perf2();
+    test_full_chain_unresponsive_host_resize_exit_and_device_lost();
     puts("PASS test_wayland_wsi");
     return 0;
 }

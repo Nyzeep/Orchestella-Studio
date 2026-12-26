@@ -98,6 +98,8 @@ struct IcdInstance {
     bool            enable_host_composite;
     atomic_bool     hostfs_read_ok;
     uint32_t        negotiated_version;
+    uint32_t        rpc_timeout_ms;
+    uint32_t        teardown_rpc_timeout_ms;
     char            hostfs_dir[512];
     pthread_mutex_t lock;
     pthread_mutex_t phys_lock;
@@ -143,6 +145,7 @@ struct IcdDevice {
     bool             async_present_enabled;
     bool             trace_wayland;
     bool             perf_trace;
+    bool             scene_trace;
     atomic_bool      descriptor_failed;
     atomic_uint      traced_submits;
     atomic_ullong    submit_epoch;
@@ -154,6 +157,9 @@ struct IcdDevice {
     atomic_ullong    perf_mem_read_calls;
     atomic_uint      perf_resize_rebuilds;
     uint64_t         wsi_destroy_wait_ns;
+    uint64_t         wsi_teardown_budget_ns;
+    uint64_t         wsi_present_wait_ns;
+    bool             in_teardown;
     uint32_t         retired_wsi_count;
     IcdRetiredWsi   *retired_wsi;
     pthread_mutex_t  diag_lock;
@@ -298,19 +304,29 @@ static bool icd_connect(IcdInstance *inst) {
     areq.magic = VKREM_MAGIC;
     areq.version = VKREM_PROTO_VERSION;
     memcpy(areq.token, cfg.token, VKREM_TOKEN_HEX_LEN);
-    if (!sock_send_all(fd, &areq, sizeof(areq))) {
+    uint64_t auth_deadline = proto_monotonic_ms() + 5000u;
+    if (!sock_send_until(fd, &areq, sizeof(areq), auth_deadline)) {
         close(fd);
         return false;
     }
 
     VkRemAuthResp aresp;
     memset(&aresp, 0, sizeof(aresp));
-    if (!sock_recv_all(fd, &aresp, sizeof(aresp)) ||
+    if (!sock_recv_until(fd, &aresp, sizeof(aresp), auth_deadline) ||
         aresp.magic != VKREM_MAGIC || aresp.status != VKREM_AUTH_OK) {
         close(fd);
         return false;
     }
     inst->fd = fd;
+    inst->rpc_timeout_ms = 15000u;
+    inst->teardown_rpc_timeout_ms = 2000u;
+    {
+        const char *rt = getenv("ORCHESTELLA_VK_RPC_TIMEOUT_MS");
+        if (rt && rt[0] != '\0') {
+            unsigned long v = strtoul(rt, NULL, 10);
+            if (v >= 100ul && v <= 60000ul) inst->rpc_timeout_ms = (uint32_t)v;
+        }
+    }
     inst->host_supports_hostfs = (aresp.flags & VKREM_FLAG_HOSTFS) != 0u;
     inst->host_supports_pipeline_rendering = (aresp.flags & VKREM_FLAG_PIPELINE_RENDERING) != 0u;
     inst->host_supports_host_composite = (aresp.flags & VKREM_FLAG_HOST_COMPOSITE) != 0u;
@@ -339,9 +355,10 @@ static bool icd_connect(IcdInstance *inst) {
     return true;
 }
 
-static VkResult icd_rpc_receive(IcdInstance *inst, uint32_t opcode, uint32_t flags,
-                                const RemBuf *req, RemBuf *resp, uint32_t *out_flags,
-                                void *read_dst, size_t read_size, uint32_t *out_reserved) {
+static VkResult icd_rpc_receive_timeout(IcdInstance *inst, uint32_t opcode, uint32_t flags,
+                                        const RemBuf *req, RemBuf *resp, uint32_t *out_flags,
+                                        void *read_dst, size_t read_size, uint32_t *out_reserved,
+                                        uint32_t timeout_ms) {
     if (!inst) return VK_ERROR_DEVICE_LOST;
     if (req && req->oom) return VK_ERROR_OUT_OF_HOST_MEMORY;
     pthread_mutex_lock(&inst->lock);
@@ -355,18 +372,22 @@ static VkResult icd_rpc_receive(IcdInstance *inst, uint32_t opcode, uint32_t fla
         .payload_len = req ? (uint32_t)req->len : 0u,
         .reserved = 0u,
     };
-    bool ok = sock_send_all(inst->fd, &hdr, sizeof(hdr));
-    if (ok && req && req->len > 0u) ok = sock_send_all(inst->fd, req->data, req->len);
+    /* The Vulkan wait quantum only limits the peer's GPU wait. Give this
+     * entire transaction one transport deadline, including partial replies. */
+    if (!timeout_ms) timeout_ms = inst->rpc_timeout_ms ? inst->rpc_timeout_ms : 15000u;
+    uint64_t deadline = proto_monotonic_ms() + timeout_ms;
+    bool ok = sock_send_until(inst->fd, &hdr, sizeof(hdr), deadline);
+    if (ok && req && req->len > 0u) ok = sock_send_until(inst->fd, req->data, req->len, deadline);
 
     VkRemRespHdr rhdr;
     memset(&rhdr, 0, sizeof(rhdr));
-    if (ok) ok = sock_recv_all(inst->fd, &rhdr, sizeof(rhdr));
+    if (ok) ok = sock_recv_until(inst->fd, &rhdr, sizeof(rhdr), deadline);
     if (ok && rhdr.payload_len > VKREM_MAX_PAYLOAD_BYTES) ok = false;
     if (ok && read_dst) {
         /* Never grow or free the caller's mapping on length mismatch. */
         if (rhdr.vk_result == VK_SUCCESS) {
             ok = (rhdr.payload_len == read_size) &&
-                 (read_size == 0u || sock_recv_all(inst->fd, read_dst, read_size));
+                 (read_size == 0u || sock_recv_until(inst->fd, read_dst, read_size, deadline));
         } else {
             ok = (rhdr.payload_len == 0u);
         }
@@ -378,7 +399,7 @@ static VkResult icd_rpc_receive(IcdInstance *inst, uint32_t opcode, uint32_t fla
             if (!rb_reserve(resp, rhdr.payload_len)) {
                 ok = false;
             } else {
-                ok = sock_recv_all(inst->fd, resp->data, rhdr.payload_len);
+                ok = sock_recv_until(inst->fd, resp->data, rhdr.payload_len, deadline);
                 if (ok) resp->len = rhdr.payload_len;
             }
         }
@@ -399,6 +420,13 @@ static VkResult icd_rpc_receive(IcdInstance *inst, uint32_t opcode, uint32_t fla
     if (out_reserved) *out_reserved = rhdr.reserved;
     pthread_mutex_unlock(&inst->lock);
     return (VkResult)rhdr.vk_result;
+}
+
+static VkResult icd_rpc_receive(IcdInstance *inst, uint32_t opcode, uint32_t flags,
+                                const RemBuf *req, RemBuf *resp, uint32_t *out_flags,
+                                void *read_dst, size_t read_size, uint32_t *out_reserved) {
+    return icd_rpc_receive_timeout(inst, opcode, flags, req, resp, out_flags,
+                                   read_dst, read_size, out_reserved, 0u);
 }
 
 static VkResult icd_rpc(IcdInstance *inst, uint32_t opcode, uint32_t flags,
@@ -458,12 +486,16 @@ static VkResult dev_batch_flush_locked(IcdDevice *dev, uint32_t tail_op, uint32_
         VkResult pvr = dev_append_pending_acq_sem_locked(dev);
         if (pvr != VK_SUCCESS) return pvr;
     }
+    uint32_t rpc_tms = dev->inst ? dev->inst->rpc_timeout_ms : 0u;
+    if (dev->in_teardown && dev->inst) {
+        rpc_tms = dev->inst->teardown_rpc_timeout_ms ? dev->inst->teardown_rpc_timeout_ms : 2000u;
+    }
     if (!dev->batch_rpc_enabled || dev->batch_count == 0u) {
         if (tail_op == 0u) return VK_SUCCESS;
         atomic_fetch_add(&dev->perf_rpc_count, 1u);
         atomic_fetch_add(&dev->perf_batch_ops, 1u);
-        return icd_rpc_receive(dev->inst, tail_op, tail_flags, tail_req,
-                               tail_resp, tail_out_flags, NULL, 0u, out_reserved);
+        return icd_rpc_receive_timeout(dev->inst, tail_op, tail_flags, tail_req,
+                                       tail_resp, tail_out_flags, NULL, 0u, out_reserved, rpc_tms);
     }
 
     uint32_t tail_len = (tail_op && tail_req) ? (uint32_t)tail_req->len : 0u;
@@ -475,8 +507,8 @@ static VkResult dev_batch_flush_locked(IcdDevice *dev, uint32_t tail_op, uint32_
         if (pre_vr != VK_SUCCESS) return pre_vr;
         atomic_fetch_add(&dev->perf_rpc_count, 1u);
         atomic_fetch_add(&dev->perf_batch_ops, 1u);
-        return icd_rpc_receive(dev->inst, tail_op, tail_flags, tail_req,
-                               tail_resp, tail_out_flags, NULL, 0u, out_reserved);
+        return icd_rpc_receive_timeout(dev->inst, tail_op, tail_flags, tail_req,
+                                       tail_resp, tail_out_flags, NULL, 0u, out_reserved, rpc_tms);
     }
     RemBuf batch_req;
     rb_init(&batch_req, 16u + dev->batch_buf.len + tail_len + 16u);
@@ -499,8 +531,8 @@ static VkResult dev_batch_flush_locked(IcdDevice *dev, uint32_t tail_op, uint32_
     rb_init(&batch_resp, 256u);
     atomic_fetch_add(&dev->perf_rpc_count, 1u);
     atomic_fetch_add(&dev->perf_batch_ops, total);
-    VkResult outer_vr = icd_rpc_receive(dev->inst, OP_BATCH_RPC, 0u, &batch_req, &batch_resp,
-                                        NULL, NULL, 0u, out_reserved);
+    VkResult outer_vr = icd_rpc_receive_timeout(dev->inst, OP_BATCH_RPC, 0u, &batch_req, &batch_resp,
+                                                NULL, NULL, 0u, out_reserved, rpc_tms);
     rb_free(&batch_req);
 
     if (batch_resp.len >= 8u) {
@@ -981,7 +1013,9 @@ static VKAPI_ATTR void VKAPI_CALL icd_DestroyInstance(
         rb_u64(&req, inst->remote_id);
         RemBuf resp;
         rb_init(&resp, 32u);
-        (void)icd_rpc(inst, OP_DESTROY_INSTANCE, 0u, &req, &resp, NULL);
+        uint32_t tms = inst->teardown_rpc_timeout_ms ? inst->teardown_rpc_timeout_ms : 2000u;
+        (void)icd_rpc_receive_timeout(inst, OP_DESTROY_INSTANCE, 0u, &req, &resp,
+                                      NULL, NULL, 0u, NULL, tms);
         rb_free(&req);
         rb_free(&resp);
     }
@@ -1726,6 +1760,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             const char *perf_env = getenv("ORCHESTELLA_VK_PERF_TRACE");
             dev->trace_wayland = trace && !strcmp(trace, "1");
             dev->perf_trace = perf_env && !strcmp(perf_env, "1");
+            const char *scene = getenv("ORCHESTELLA_VK_SCENE_TRACE");
+            dev->scene_trace = dev->trace_wayland && scene && !strcmp(scene, "1");
             atomic_init(&dev->traced_submits, 0u);
             atomic_init(&dev->submit_epoch, 1u);
             atomic_init(&dev->perf_rpc_count, 0u);
@@ -1753,23 +1789,47 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     return vr;
 }
 
-static void wsi_teardown_device_retired_wsi(IcdDevice *dev);
+static bool wsi_teardown_device_retired_wsi(IcdDevice *dev);
 
 static VKAPI_ATTR void VKAPI_CALL icd_DestroyDevice(
         VkDevice device, const VkAllocationCallbacks *pAllocator) {
     (void)pAllocator;
     IcdDevice *dev = (IcdDevice *)device;
     if (!dev) return;
-    wsi_teardown_device_retired_wsi(dev);
+    dev->in_teardown = true;
+    bool had_busy_retired = wsi_teardown_device_retired_wsi(dev);
     if (dev->inst && !dev->inst->lost && dev->inst->fd >= 0) {
-        RemBuf req;
-        rb_init(&req, 32u);
-        rb_u64(&req, dev->remote_id);
-        RemBuf resp;
-        rb_init(&resp, 32u);
-        (void)icd_dev_rpc(dev, OP_DESTROY_DEVICE, 0u, &req, &resp, NULL);
-        rb_free(&req);
-        rb_free(&resp);
+        uint32_t tms = dev->inst->teardown_rpc_timeout_ms
+                           ? dev->inst->teardown_rpc_timeout_ms : 2000u;
+        if (had_busy_retired) {
+            /* Retired WSI work was still active when the bounded teardown cap expired.
+             * Discard any queued client-side destroy mutations so we never send premature
+             * vkDestroyFence/vkFreeCommandBuffers RPCs ahead of OP_DESTROY_DEVICE, and
+             * bound OP_DESTROY_DEVICE itself so a wedged host cannot freeze UI teardown. */
+            pthread_mutex_lock(&dev->batch_lock);
+            rb_reset(&dev->batch_buf);
+            dev->batch_count = 0u;
+            dev->pending_acq_sem = 0u;
+            dev->pending_acq_queue_id = 0u;
+            pthread_mutex_unlock(&dev->batch_lock);
+        } else {
+            (void)dev_batch_flush_and_call(dev, 0u, 0u, NULL, NULL, NULL, NULL);
+        }
+        if (!dev->inst->lost && dev->inst->fd >= 0) {
+            RemBuf req;
+            rb_init(&req, 32u);
+            rb_u64(&req, dev->remote_id);
+            RemBuf resp;
+            rb_init(&resp, 32u);
+            VkResult dvr = icd_rpc_receive_timeout(
+                dev->inst, OP_DESTROY_DEVICE, 0u, &req, &resp,
+                NULL, NULL, 0u, NULL, tms);
+            if (dvr != VK_SUCCESS) {
+                icd_record_first_fail(dev, "destroy_device", "rpc_timeout", 0u, dvr);
+            }
+            rb_free(&req);
+            rb_free(&resp);
+        }
     }
     pthread_mutex_destroy(&dev->batch_lock);
     pthread_mutex_destroy(&dev->diag_lock);
