@@ -185,7 +185,8 @@ class AndroidWorkspaceHostPort(
         if (!strategy.isKnown || strategy.strategy() != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL) {
             return null
         }
-        return umlProfileBlocker(instance.kernelProfile(), instance.distro().id(), umlProfiles, hostPageSizeBytes())
+        return umlProfileBlocker(instance.kernelProfile(), instance.distro().id(), umlProfiles,
+            hostPageSizeBytes(), instance.distro().version())
             ?.let { "$it。实例与原盘已保留，可导出冷备份并在兼容设备上恢复。" }
     }
 
@@ -1076,7 +1077,54 @@ class AndroidWorkspaceHostPort(
         } else {
             emptyList()
         }
-        return standardEntries + alpineEntry
+        val ubuntu2604QaEntry = if (
+            BuildConfig.IS_ISOLATED_QA_BUILD &&
+            umlProfiles.full() &&
+            umlProfiles.hostRestriction() == null &&
+            StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSize.toLong(), false) &&
+            StandaloneUmlPreflightProbe.isDistroValidationBuild(
+                io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS,
+            )
+        ) {
+            val m = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.ubuntu2604CloudImg()
+            val stagedState = DistroCreatabilityProjection.verifyInputFile(
+                filesPath.resolve("distro-inputs").resolve(m.rootfsFileName()),
+                m.sizeBytes(),
+                m.sha256(),
+            )
+            val ready = stagedState == DistroCreatabilityProjection.VerificationState.VERIFIED_READY
+            val summary = when {
+                ready -> "已校验本地 Ubuntu 26.04.1 LTS (resolute) cloudimg tar.xz，仅限隔离 QA 原生向导安装（不影响 24.04）。"
+                stagedState == DistroCreatabilityProjection.VerificationState.CHECKSUM_MISMATCH ||
+                    stagedState == DistroCreatabilityProjection.VerificationState.SIZE_MISMATCH ->
+                    "本地 Ubuntu 26.04.1 归档校验失败，请重新导入匹配的 tar.xz。"
+                else -> "仅供隔离 QA 本地导入（tar.xz，resolute），无公开下载资源。不影响既有 Ubuntu 24.04。"
+            }
+            listOf(
+                DistroCatalogEntryData(
+                    id = io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.UBUNTU_2604_ALIAS,
+                    displayName = "Ubuntu 26.04.1 LTS (QA)",
+                    version = m.version(),
+                    architecture = m.architecture(),
+                    category = "server_lts",
+                    rootfsFileName = m.rootfsFileName(),
+                    rootfsSizeBytes = m.sizeBytes(),
+                    sha256Prefix = m.sha256().take(8),
+                    supportsUml = false,
+                    supportsQemu = false,
+                    recommendedEngine = "",
+                    localAssetReady = ready,
+                    localAssetPath = if (ready) filesPath.resolve("distro-inputs").resolve(m.rootfsFileName()).toString() else null,
+                    localAssetSummary = summary,
+                    creatable = true,
+                    refusalReason = null,
+                    umlCandidateVersion = m.version(),
+                ),
+            )
+        } else {
+            emptyList()
+        }
+        return standardEntries + alpineEntry + ubuntu2604QaEntry
     }
 
 
@@ -1606,6 +1654,7 @@ class AndroidWorkspaceHostPort(
             distroId: String,
             profiles: StandaloneUmlPreflightProbe.InstalledProfiles,
             hostPageSizeBytes: Long,
+            distroVersion: String? = null,
         ): String? {
             profiles.hostRestriction()?.let { return it }
             if (!StandaloneUmlPreflightProbe.allowsHostPageSize(hostPageSizeBytes, false)) {
@@ -1623,8 +1672,8 @@ class AndroidWorkspaceHostPort(
                 }
                 else -> return "当前版本无法识别此 UML 内核档位"
             }
-            val distro = UmlDistroCapabilityCatalog.evaluate(distroId, profile)
-            if (!distro.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(distroId))) {
+            val distro = UmlDistroCapabilityCatalog.evaluate(distroId, distroVersion, profile)
+            if (!distro.canRunInQa(StandaloneUmlPreflightProbe.isDistroValidationBuild(distroId, distroVersion))) {
                 return "当前内核档位尚不支持此发行版"
             }
             return null

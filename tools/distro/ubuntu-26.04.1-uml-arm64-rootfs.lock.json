@@ -24,7 +24,9 @@
     "local_sha256sums_sig_file": "verification/ubsig",
     "local_sha256sums_sig_sha256": "e7467e4ecc766a503f5712d1d200a4ae20b597cceb70ecbfa78be7ee8e2416d5",
     "local_sha256sums_lists_exact_digest": true,
-    "gpg_reverified_this_run": false,
+    "gpg_reverified_this_run": true,
+    "gpg_verified_env": "WSL2 Ubuntu-24.04 gpgv",
+    "gpg_key_ring": "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg",
     "trust_fingerprint": "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
   },
   "inspection": {

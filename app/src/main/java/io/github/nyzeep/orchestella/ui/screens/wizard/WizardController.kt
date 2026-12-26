@@ -274,6 +274,7 @@ class WizardController internal constructor(
     override fun selectDistro(distroId: String) {
         if (model.isCreating) return
         val normalized = distroId.trim().lowercase(Locale.ROOT)
+        if (!isKnownWizardDistro(normalized)) return
         val manifest = baseManifestFor(normalized)
         val targetId = manifest?.id() ?: normalized
         val version = manifest?.version() ?: "latest"
@@ -598,22 +599,32 @@ class WizardController internal constructor(
         val strategyUi = hardwareUi.executionStrategy
         val umlSelected = strategyUi?.selectedStrategy ==
             FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
+        if (OfficialUbuntuCatalog.isUbuntu2604(manifest.id(), manifest.version()) &&
+            (!isolatedQaFullProfileEnabled || !StandaloneUmlPreflightProbe.isDistroValidationBuild(
+                manifest.id(), manifest.version(),
+            ) || !umlSelected || strategyUi?.umlSelectable != true ||
+                strategyUi.resolvedUmlKernelProfile != UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64)
+        ) {
+            toast("Ubuntu 26.04.1 仅支持通过预检的隔离 QA UML 完整档。")
+            return
+        }
         val umlRootMinimum = if (umlSelected) {
-            WizardUmlRootVolumePolicy.minimumBytes(manifest.id())
+            WizardUmlRootVolumePolicy.minimumBytes(manifest.id(), manifest.version())
         } else {
             null
         }
         // 容量受限的 UML 种子装配时直接读取已校验的暂存文件。
-        val stagedUml = umlSelected && WizardUmlRootVolumePolicy.defaultBytes(manifest.id()) != null
+        val stagedUml = umlSelected && WizardUmlRootVolumePolicy.defaultBytes(manifest.id(), manifest.version()) != null
         if (umlRootMinimum != null && model.requestedDiskBytes < umlRootMinimum) {
             model.goToStep(InstanceCreationWizardModel.CreationStep.STEP_NETWORK_MIRROR)
             render()
             toast(
                 context.getString(
-                    if (manifest.id() == "arch") {
-                        R.string.wizard_disk_min_arch_uml
-                    } else {
-                        R.string.wizard_disk_min_rpm_uml
+                    when {
+                        manifest.id() == "arch" -> R.string.wizard_disk_min_arch_uml
+                        OfficialUbuntuCatalog.isUbuntu2604(manifest.id(), manifest.version()) ->
+                            R.string.wizard_disk_min_ubuntu2604_uml
+                        else -> R.string.wizard_disk_min_rpm_uml
                     },
                 ),
             )
@@ -723,6 +734,11 @@ class WizardController internal constructor(
                         }
                     }
                 } else if (!alreadyStagedVerified && !bundledAlpineStaged) {
+                    if (OfficialUbuntuCatalog.isUbuntu2604(manifest.id(), manifest.version())) {
+                        throw IllegalStateException(
+                            "Ubuntu 26.04.1 LTS (resolute) 仅支持 QA 本地导入（tar.xz），请点击「选用本地镜像并部署」导入已校验归档。",
+                        )
+                    }
                     liveCreationPhase = CreationPhase.Fetching
                     liveCreationStatus = CreationStatusFacts(
                         statusLine = context.getString(
@@ -963,7 +979,7 @@ class WizardController internal constructor(
             }
         }
         GuestFeatureSelections.save(context, createdInstance.id(), selectedProfiles)
-        if (stagedUml) return createdInstance
+        if (stagedUml && !OfficialUbuntuCatalog.isUbuntu2604(manifest.id(), manifest.version())) return createdInstance
         val payload = FirstBootProvisionPipeline.create(
             model.distroId,
             manifest.version(),
@@ -1331,8 +1347,10 @@ class WizardController internal constructor(
                     targetManifest?.version(),
                 )
             ) {
-                WizardUmlRootVolumePolicy.defaultBytes(targetManifest?.id() ?: normalized)
-                    ?.let { setCustomDiskSizeGb((it ushr 30).toInt()) }
+                WizardUmlRootVolumePolicy.defaultBytes(
+                    targetManifest?.id() ?: normalized,
+                    targetManifest?.version(),
+                )?.let { setCustomDiskSizeGb((it ushr 30).toInt()) }
             }
         }
     }
@@ -1364,12 +1382,25 @@ class WizardController internal constructor(
         try {
             val versions = WizardDistroCatalog.all.mapNotNull { item ->
                 baseManifestFor(item.id)?.let { item.id to it.version() }
-            }.toMap()
+            }.toMap().toMutableMap()
+            val draftUbuntu2604 = draft["distro"] == "ubuntu" &&
+                OfficialUbuntuCatalog.isUbuntu2604Version(draft["version"]) &&
+                isolatedQaFullProfileEnabled &&
+                StandaloneUmlPreflightProbe.isDistroValidationBuild(
+                    "ubuntu",
+                    OfficialUbuntuCatalog.UBUNTU_2604_VERSION,
+                )
+            if (draftUbuntu2604) {
+                versions["ubuntu"] = OfficialUbuntuCatalog.UBUNTU_2604_VERSION
+            }
             val modelDraft = draft - DRAFT_CPU_CORES_EDITED - DRAFT_RAM_EDITED - DRAFT_ID - DRAFT_DISK_TEXT
             model = InstanceCreationWizardModel.restoreDraft(modelDraft, hostProfile, versions) { id ->
-                DistroResourceRequirements.minimumBootRamMb(
-                    requireNotNull(baseManifestFor(id)).sizeBytes(),
-                )
+                val manifest = if (draftUbuntu2604 && id == "ubuntu") {
+                    OfficialUbuntuCatalog.ubuntu2604CloudImg()
+                } else {
+                    requireNotNull(baseManifestFor(id))
+                }
+                DistroResourceRequirements.minimumBootRamMb(manifest.sizeBytes())
             }
             // Older drafts already contain a hardware allocation. Preserve it as an edit.
             cpuCoresEdited = draft[DRAFT_CPU_CORES_EDITED]?.toBooleanStrictOrNull() ?: true
@@ -1435,7 +1466,7 @@ class WizardController internal constructor(
         private fun baseManifestFor(distroId: String): DistroManifest? {
             val normalized = distroId.trim().lowercase(Locale.ROOT)
             if (OfficialUbuntuCatalog.isUbuntu2604Selector(normalized)) {
-                return OfficialUbuntuCatalog.ubuntu2604CloudImg()
+                return OfficialUbuntuCatalog.ubuntu2604CloudImg().takeIf { isKnownWizardDistro(normalized) }
             }
             return DistroCatalogRegistry.getInstance().get(normalized)
                 ?: if (normalized == "alpine") OfficialAlpineCatalog.alpineUmlFast() else null

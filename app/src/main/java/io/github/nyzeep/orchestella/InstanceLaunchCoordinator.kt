@@ -753,7 +753,9 @@ class InstanceLaunchCoordinator @JvmOverloads constructor(
                     val volumeFormatCompatible = UmlDiskWriteProbe.isVolumeFormatCompatibleForQemuFallback(
                         instance.rootVolume(),
                         instance.executionIdentity().volumeFormat(),
-                        qemuFallbackDistroSupport.supportsDistro(instance.distro().id()),
+                        !io.github.nyzeep.orchestella.runtime.distro.OfficialUbuntuCatalog.isUbuntu2604(
+                            instance.distro().id(), instance.distro().version(),
+                        ) && qemuFallbackDistroSupport.supportsDistro(instance.distro().id()),
                     )
                     val failureDetail = umlFailure.message?.takeIf { it.isNotBlank() }
                         ?: umlFailure.javaClass.simpleName

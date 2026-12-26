@@ -1461,7 +1461,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     channelsCloseTimeoutMs,
                                     kernelProfile,
                                     guestProvisionSpec,
-                                    StandaloneUmlPreflightProbe.isDistroValidationBuild(binaries.runtimeProfile().distroId()));
+                                    StandaloneUmlPreflightProbe.isDistroValidationBuild(
+                                            binaries.runtimeProfile().distroId(), binaries.runtimeProfile().version()));
                     try {
                         instanceProvisioner.provisionWithHeldReservation(
                                 provRequest,
