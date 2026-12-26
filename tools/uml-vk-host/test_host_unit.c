@@ -1927,6 +1927,19 @@ static void test_host_bounded_destroy_device_and_quarantine(void) {
     printf("PASS test_host_bounded_destroy_device_and_quarantine\n");
 }
 
+static void test_uniform_window(void) {
+    CHECK(host_uniform_window(4096, 256, 384, 256, 512) == 384);
+    CHECK(host_uniform_window(4096, 3840, VK_WHOLE_SIZE, 256, 512) == 256);
+    CHECK(!host_uniform_window(4096, 128, 256, 256, 512));
+    CHECK(!host_uniform_window(4096, 4096, VK_WHOLE_SIZE, 256, 512));
+    CHECK(!host_uniform_window(4096, 3840, 257, 256, 512));
+    CHECK(!host_uniform_window(4096, 0, VK_WHOLE_SIZE, 256, 512));
+    CHECK(!host_uniform_window(UINT64_MAX, UINT64_MAX - 255, 256, 256, 512));
+    CHECK(!host_uniform_window(4096, 0, 256, 0, 512));
+    CHECK(!host_uniform_window(4096, 0, 0, 256, 512));
+    printf("PASS test_uniform_window\n");
+}
+
 static unsigned boundary_step;
 static void check_color_begin(VkCommandBuffer cb, const VkRenderingInfo *ri) {
     (void)cb;
@@ -2621,6 +2634,7 @@ int main(void) {
     test_host_diag_push_desc_draw_cap_and_sha256();
     test_host_bounded_destroy_device_and_quarantine();
     test_host_b2_diagnostics_aggregate_barriers_and_switches();
+    test_uniform_window();
     test_host_r16_diag_switches_and_unforwarded_exts();
     atomic_store(&g_quarantine_seen, false);
     test_concurrent_icd_connections(false);

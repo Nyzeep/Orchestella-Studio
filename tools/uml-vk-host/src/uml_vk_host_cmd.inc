@@ -322,6 +322,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
     uint32_t draws_seen = 0u;
     uint32_t bound_desc_ver = 0u;
     uint64_t last_bind = 0u;
+    uint64_t set_zero = 0u;
     HostColorResume resume = {0};
     const HostColorMode boundary = out_stats && hd->trace_sync && df->vkCmdPipelineBarrier &&
         !hd->diag_force_load_clear && !hd->diag_max_draws && !hd->diag_skip_fs_hash ?
@@ -697,6 +698,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
             uint32_t dyns[128];
             for (uint32_t i = 0u; i < set_cnt; ++i) {
                 uint64_t ds_id = rr_u64(&r);
+                if (!first && !i && bp == VK_PIPELINE_BIND_POINT_GRAPHICS) set_zero = ds_id;
                 uint64_t ds_raw = 0u;
                 if (!cmd_lookup_handle(s, hd->id, ds_id, UML_VK_HT_DESCRIPTOR_SET, &ds_raw)) {
                     return VK_ERROR_UNKNOWN;
@@ -778,9 +780,13 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 } else if (kind == 2u && dc <= 256u - buf_used) {
                     writes[i].pBufferInfo = &buf_infos[buf_used];
                     for (uint32_t j = 0u; j < dc; ++j) {
-                        if (!cmd_lookup_buf(s, hd->id, rr_u64(&r), &buf_infos[buf_used].buffer)) return VK_ERROR_UNKNOWN;
+                        uint64_t bid = rr_u64(&r);
+                        if (!cmd_lookup_buf(s, hd->id, bid, &buf_infos[buf_used].buffer)) return VK_ERROR_UNKNOWN;
                         buf_infos[buf_used].offset = rr_u64(&r);
                         buf_infos[buf_used].range = rr_u64(&r);
+                        if (!host_check_uniform(s, hd, writes[i].descriptorType, 0, writes[i].dstBinding,
+                                                bid, buf_infos[buf_used].offset, buf_infos[buf_used].range))
+                            return VK_ERROR_UNKNOWN;
                         buf_used++;
                     }
                 } else if (kind == 3u && dc <= 256u - tex_used) {
@@ -794,6 +800,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 }
             }
             if (!r.err && df->vkCmdPushDescriptorSetKHR) {
+                if (!set_idx && bp == VK_PIPELINE_BIND_POINT_GRAPHICS) set_zero = 0;
                 if (out_stats && hd->trace_sync) {
                     out_stats->detail.desc_push_count++;
                     bound_desc_ver++;
@@ -963,6 +970,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 out_stats->detail.draw_pipe_gen[di] = bound_pipe.gen;
                 out_stats->detail.draw_desc_ver[di] = bound_desc_ver;
                 out_stats->detail.draw_bind_hash[di] = last_bind;
+                out_stats->detail.draw_set_zero[di] = set_zero;
                 if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
                 if (bound_pipe.source_over) out_stats->detail.draw_over_mask |= (1u << di);
                 if (bound_pipe.depth_test) out_stats->detail.draw_depth_mask |= (1u << di);
@@ -992,6 +1000,7 @@ static VkResult host_replay_cmd_stream(HostSession *s, HostDevice *hd, VkCommand
                 out_stats->detail.draw_pipe_gen[di] = bound_pipe.gen;
                 out_stats->detail.draw_desc_ver[di] = bound_desc_ver;
                 out_stats->detail.draw_bind_hash[di] = last_bind;
+                out_stats->detail.draw_set_zero[di] = set_zero;
                 out_stats->detail.draw_indexed_mask |= (1u << di);
                 if (bound_pipe.blend_enable) out_stats->detail.draw_blend_mask |= (1u << di);
                 if (bound_pipe.source_over) out_stats->detail.draw_over_mask |= (1u << di);

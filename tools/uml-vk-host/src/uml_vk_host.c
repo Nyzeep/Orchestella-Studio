@@ -347,6 +347,7 @@ typedef struct HostCmdDetail {
     uint32_t draw_depth_mask;
     uint32_t draw_over_mask; /* static premultiplied source-over, RGBA */
     uint64_t draw_bind_hash[16];
+    uint64_t draw_set_zero[16];
     uint32_t color_restarts;
 } HostCmdDetail;
 
@@ -517,6 +518,9 @@ typedef struct HostDevice {
     VkPhysicalDevice                 phys;
     VkPhysicalDeviceMemoryProperties mem_props;
     uint64_t                         non_coherent_atom_size;
+    VkDeviceSize                     uniform_alignment;
+    uint32_t                         max_uniform_range;
+    uint32_t                         uniform_receipts;
     bool                             pack_fragment_split_inputs;
     bool                             push_desc_disabled;
     bool                             composite_enabled;
@@ -1349,6 +1353,7 @@ static void host_cmd_stats_aggregate(HostDevice *hd, const uint64_t *cb_ids,
                 od->draw_pipe_gen[dst_i] = sd->draw_pipe_gen[d];
                 od->draw_desc_ver[dst_i] = sd->draw_desc_ver[d];
                 od->draw_bind_hash[dst_i] = sd->draw_bind_hash[d];
+                od->draw_set_zero[dst_i] = sd->draw_set_zero[d];
                 if (sd->draw_indexed_mask & (1u << d)) od->draw_indexed_mask |= (1u << dst_i);
                 if (sd->draw_blend_mask & (1u << d)) od->draw_blend_mask |= (1u << dst_i);
                 if (sd->draw_over_mask & (1u << d)) od->draw_over_mask |= (1u << dst_i);
@@ -1539,18 +1544,19 @@ static uint32_t host_record_submit_ex(HostDevice *hd, uint8_t kind, uint64_t wai
                 (unsigned long long)hd->id, hd->trace_generation);
         if (cmd_stats->draws >= 3u && dt->rp_att_count == 1u) {
             fprintf(stderr, "[uml-vk-host] color_pass dev=%llu@g%u seq=%u att=%llu@g%u kind=%u "
-                    "layout=%u,%u restarts=%u over=%x indexed=%x depth=%x\n",
+                    "layout=%u,%u restarts=%u over=%x indexed=%x depth=%x pushes=%u sets=%u\n",
                     (unsigned long long)hd->id, hd->trace_generation, seq,
                     (unsigned long long)dt->att_img_id[0], dt->att_img_gen[0], dt->rp_kind,
                     dt->rp_init_lay, dt->rp_final_lay, dt->color_restarts, dt->draw_over_mask,
-                    dt->draw_indexed_mask, dt->draw_depth_mask);
+                    dt->draw_indexed_mask, dt->draw_depth_mask, dt->desc_push_count, dt->desc_bind_count);
             for (uint32_t i = 0; i < dt->draw_detail_count && i < 16u; ++i)
                 fprintf(stderr, "[uml-vk-host] color_draw dev=%llu@g%u seq=%u i=%u count=%u,%u "
-                        "vs=%016llx fs=%016llx pipe=%llu@g%u desc_v=%u bind=%016llx\n",
+                        "vs=%016llx fs=%016llx pipe=%llu@g%u desc_v=%u bind=%016llx set0=%llu\n",
                         (unsigned long long)hd->id, hd->trace_generation, seq, i,
                         dt->draw_cnt[i], dt->draw_inst[i], (unsigned long long)dt->draw_vs_hash[i],
                         (unsigned long long)dt->draw_fs_hash[i], (unsigned long long)dt->draw_pipe_id[i],
-                        dt->draw_pipe_gen[i], dt->draw_desc_ver[i], (unsigned long long)dt->draw_bind_hash[i]);
+                        dt->draw_pipe_gen[i], dt->draw_desc_ver[i], (unsigned long long)dt->draw_bind_hash[i],
+                        (unsigned long long)dt->draw_set_zero[i]);
         }
     }
     return seq;
@@ -2149,6 +2155,37 @@ static void load_dev_fns(HostInstFns *ifn, VkDevice dev, HostDevFns *f) {
     LD(vkCmdEndQueryIndexedEXT); LD(vkCmdDrawIndirectByteCountEXT);
 #undef LD
 #undef LD2
+}
+
+/* Only non-dynamic uniform descriptors have a complete offset at write
+ * time. VK_WHOLE_SIZE is relative to the buffer, not the memory allocation. */
+static VkDeviceSize host_uniform_window(VkDeviceSize size, VkDeviceSize offset,
+        VkDeviceSize range, VkDeviceSize alignment, uint32_t limit) {
+    if (!alignment || offset % alignment || offset >= size) return 0;
+    VkDeviceSize left = size - offset;
+    if (range == VK_WHOLE_SIZE) range = left;
+    return range <= left && range <= limit ? range : 0;
+}
+
+/* Compare push vs pooled descriptors without reading any application data.
+ * The session lock protects the typed handle and the per-device log cap. */
+static bool host_check_uniform(HostSession *s, HostDevice *hd, VkDescriptorType type,
+        uint64_t set, uint32_t binding, uint64_t buf, VkDeviceSize off, VkDeviceSize range) {
+    if (!g_isolated_diagnostics || !hd->trace_sync || type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+        !buf) return true;
+    void *size_tag = NULL;
+    if (!uml_vk_ht_lookup_owned(&s->ht, buf, UML_VK_HT_BUFFER, hd->id, NULL, &size_tag)) return false;
+    VkDeviceSize size = (uintptr_t)size_tag;
+    VkDeviceSize bytes = host_uniform_window(size, off, range, hd->uniform_alignment, hd->max_uniform_range);
+    if (hd->uniform_receipts < 256u) {
+        hd->uniform_receipts++;
+        fprintf(stderr, "[uml-vk-host] uniform_write dev=%llu@g%u set=%llu binding=%u buf=%llu "
+                "size=%llu offset=%llu bytes=%llu alignment=%llu limit=%u\n",
+                (unsigned long long)hd->id, hd->trace_generation, (unsigned long long)set, binding,
+                (unsigned long long)buf, (unsigned long long)size, (unsigned long long)off,
+                (unsigned long long)bytes, (unsigned long long)hd->uniform_alignment, hd->max_uniform_range);
+    }
+    return bytes != 0;
 }
 
 #include "uml_vk_host_cmd.inc"
@@ -3311,6 +3348,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 VkPhysicalDeviceProperties props;
                 memset(&props, 0, sizeof(props));
                 s->ifn.vkGetPhysicalDeviceProperties(pd, &props);
+                hd->uniform_alignment = props.limits.minUniformBufferOffsetAlignment;
+                hd->max_uniform_range = props.limits.maxUniformBufferRange;
                 if (props.limits.nonCoherentAtomSize > 0u) {
                     hd->non_coherent_atom_size = props.limits.nonCoherentAtomSize;
                 }
@@ -3692,7 +3731,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         VkBuffer buf = VK_NULL_HANDLE;
         VkResult vr = hd->fn.vkCreateBuffer(hd->dev, &bci, NULL, &buf);
         if (vr == VK_SUCCESS) {
-            uint64_t id = session_ht_insert(s, UML_VK_HT_BUFFER, hd->id, (uint64_t)buf, NULL);
+            /* Opaque size tag on isolated hosts only. Never dereference it. */
+            void *size_tag = g_isolated_diagnostics && hd->trace_sync && bci.size <= UINTPTR_MAX
+                ? (void *)(uintptr_t)bci.size : NULL;
+            uint64_t id = session_ht_insert(s, UML_VK_HT_BUFFER, hd->id, (uint64_t)buf, size_tag);
             if (id == 0u) {
                 if (hd->fn.vkDestroyBuffer) hd->fn.vkDestroyBuffer(hd->dev, buf, NULL);
                 return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -4608,6 +4650,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     bufs[bu].buffer = (VkBuffer)braw;
                     bufs[bu].offset = rr_u64(&r);
                     bufs[bu].range = rr_u64(&r);
+                    if (!host_check_uniform(s, hd, writes[i].descriptorType, ds_id, writes[i].dstBinding,
+                                            bid, bufs[bu].offset, bufs[bu].range)) { bad = true; break; }
                     wh = host_fnv1a64_mix_u64(wh, bid ^ bufs[bu].offset ^ bufs[bu].range);
                     bu++;
                 }
@@ -4818,6 +4862,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     if (!lookup_typed_raw(s, hd->id, (uint64_t)bi.buffer, UML_VK_HT_BUFFER, &braw)) {
                         bad = true; break;
                     }
+                    if (!host_check_uniform(s, hd, e->descriptorType, ds_id, e->dstBinding,
+                                            (uint64_t)bi.buffer, bi.offset, bi.range)) { bad = true; break; }
                     bi.buffer = (VkBuffer)braw;
                     memcpy(local + off, &bi, sizeof(bi));
                     break;
