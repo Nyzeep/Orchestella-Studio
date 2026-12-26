@@ -664,11 +664,15 @@ void main() {
         view.viewInsets = const FakeViewPadding(bottom: 694);
         await tester.pumpAndSettle();
 
-        void checkSearch() {
+        void checkFocus() {
           expect(tester.takeException(), isNull);
-          expect(find.text('UML'), findsOneWidget);
           final input = tester.widget<EditableText>(find.byType(EditableText));
           expect(input.focusNode.hasFocus, isTrue);
+        }
+
+        void checkSearch() {
+          checkFocus();
+          expect(find.text('UML'), findsOneWidget);
           final bars = tester.widgetList<CatalogFilterBar>(
             find.byType(CatalogFilterBar),
           );
@@ -693,6 +697,28 @@ void main() {
           for (final y in [-.98, .98]) {
             expect(target.hitTestable(at: Alignment(0, y)), findsOneWidget);
           }
+        }
+        // Leave just one touch target between the status bar and keyboard.
+        view.viewInsets = const FakeViewPadding(bottom: 846);
+        await tester.pumpAndSettle();
+        checkFocus();
+        expect(tester.getRect(field).bottom, lessThanOrEqualTo(78));
+        expect(tester.getSize(field).height, 48);
+        await tester.tap(find.byTooltip('清空搜索'));
+        await tester.pumpAndSettle();
+        checkFocus();
+        expect(find.text('UML'), findsNothing);
+        expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+        await tester.enterText(field, 'UML');
+        await tester.pumpAndSettle();
+        expect(tester.getSemantics(field).label, contains('inst-ubuntu'));
+        checkFocus();
+        if (left) {
+          await tester.tap(workspaceTarget('log_viewer_back_btn'));
+          view.resetViewInsets();
+          await tester.pumpAndSettle();
+          expect(workspaceTarget('settings_hub_scroll_view'), findsOneWidget);
+          return;
         }
         view.resetViewInsets();
         await tester.pumpAndSettle();
