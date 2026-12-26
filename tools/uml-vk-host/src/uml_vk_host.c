@@ -6027,6 +6027,29 @@ static uint32_t reap_exited_clients(void) {
     return still_running;
 }
 
+static bool host_accepting(void) {
+    return !g_shutdown_requested && !atomic_load(&g_quarantine_seen);
+}
+
+static uint32_t drain_owned_clients(void) {
+    /* Wake all worker threads blocked on recv() by shutting down active client sockets */
+    pthread_mutex_lock(&g_clients_lock);
+    for (uint32_t i = 0u; i < UML_VK_MAX_TRACKED_CLIENTS; ++i) {
+        if (g_clients[i].active && !g_clients[i].exited && g_clients[i].fd >= 0) {
+            (void)shutdown(g_clients[i].fd, SHUT_RDWR);
+        }
+    }
+    pthread_mutex_unlock(&g_clients_lock);
+
+    /* Join all worker threads cleanly within bounded 2s grace window */
+    uint32_t remaining = reap_exited_clients();
+    for (int i = 0; i < 40 && remaining > 0u; ++i) {
+        usleep(50000);
+        remaining = reap_exited_clients();
+    }
+    return remaining;
+}
+
 static void *client_thread(void *arg) {
     uint32_t slot_idx = (uint32_t)(uintptr_t)arg;
     pthread_mutex_lock(&g_clients_lock);
@@ -6049,8 +6072,8 @@ static void *client_thread(void *arg) {
 
     VkRemAuthReq areq;
     if (!sock_recv_all(cfd, &areq, sizeof(areq))) {
-        close(cfd);
         mark_client_slot_exited(slot_idx);
+        close(cfd);
         return NULL;
     }
 
@@ -6065,8 +6088,8 @@ static void *client_thread(void *arg) {
         !ct_eq(areq.token, g_auth_token, VKREM_TOKEN_HEX_LEN)) {
         fprintf(stderr, "uml_vk_host: AUTH_REJECTED\n");
         (void)sock_send_all(cfd, &aresp, sizeof(aresp));
-        close(cfd);
         mark_client_slot_exited(slot_idx);
+        close(cfd);
         return NULL;
     }
     aresp.status = VKREM_AUTH_OK;
@@ -6079,8 +6102,8 @@ static void *client_thread(void *arg) {
         pthread_mutex_unlock(&g_comp_table.lock);
     }
     if (!sock_send_all(cfd, &aresp, sizeof(aresp))) {
-        close(cfd);
         mark_client_slot_exited(slot_idx);
+        close(cfd);
         return NULL;
     }
 
@@ -6095,8 +6118,8 @@ static void *client_thread(void *arg) {
     if (!uml_vk_ht_init(&session.ht, g_quota_cfg.max_handles) ||
         pthread_mutex_init(&session.lock, NULL) != 0) {
         uml_vk_ht_destroy(&session.ht);
-        close(cfd);
         mark_client_slot_exited(slot_idx);
+        close(cfd);
         return NULL;
     }
     pthread_mutex_lock(&g_clients_lock);
@@ -6316,13 +6339,8 @@ int main(int argc, char **argv) {
                 host_diag_max_draws_env());
     }
 
-    while (!g_shutdown_requested) {
-        uint32_t active = reap_exited_clients();
-        if (atomic_load(&g_quarantine_seen)) {
-            if (!active) break;
-            usleep(50000);
-            continue;
-        }
+    while (host_accepting()) {
+        (void)reap_exited_clients();
         struct pollfd pfd = { .fd = lfd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1u, 250);
         if (pr < 0) {
@@ -6338,7 +6356,7 @@ int main(int argc, char **argv) {
         }
 
         uint32_t active_cnt = reap_exited_clients();
-        if (active_cnt >= g_max_clients) {
+        if (!host_accepting() || active_cnt >= g_max_clients) {
             close(cfd);
             continue;
         }
@@ -6373,22 +6391,7 @@ int main(int argc, char **argv) {
     close(lfd);
     if (g_ready_file[0] != '\0') unlink(g_ready_file);
 
-    /* Wake all worker threads blocked on recv() by shutting down active client sockets */
-    pthread_mutex_lock(&g_clients_lock);
-    for (uint32_t i = 0u; i < UML_VK_MAX_TRACKED_CLIENTS; ++i) {
-        if (g_clients[i].active && !g_clients[i].exited && g_clients[i].fd >= 0) {
-            (void)shutdown(g_clients[i].fd, SHUT_RDWR);
-        }
-    }
-    pthread_mutex_unlock(&g_clients_lock);
-
-    /* Join all worker threads cleanly within bounded 2s grace window */
-    uint32_t remaining = reap_exited_clients();
-    for (int i = 0; i < 40 && remaining > 0u; ++i) {
-        usleep(50000);
-        remaining = reap_exited_clients();
-    }
-
+    uint32_t remaining = drain_owned_clients();
     hostfs_cleanup_xfer_files(g_hostfs_dir);
 
     /* If a worker thread is irreversibly stuck inside a vendor Vulkan blocking wait,
