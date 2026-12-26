@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.io.IOException
+import java.security.MessageDigest
 
 /** Never convert a tree URI into a filesystem path. All child identifiers remain
  * scoped to the selected grant. Provider metadata and directory order are untrusted. */
@@ -81,34 +82,75 @@ internal class AndroidProjectTree(
     private fun scan(directory: Uri): Scan {
         folderName()
         val files = linkedMapOf<String, ByteArray?>()
+        var remaining = ProjectRules.TOTAL
+        val nodes = walk(directory) { key, entry ->
+            files[key] = if (entry.directory) null else {
+                val bytes = read(entry, minOf(remaining.coerceAtLeast(1), ProjectRules.EACH))
+                if (bytes.size > remaining) throw PhoneDocuments.TooLarge()
+                remaining -= bytes.size
+                bytes
+            }
+        }
+        ProjectRules.check(files)
+        return Scan(files, nodes)
+    }
+
+    /** Only for interrupted writes. The union of two valid versions fits in twice
+     * the import budget. Keep only SHA-256 bytes, with an empty list for directories. */
+    fun progressIndex(): Map<String, List<Byte>> {
+        folderName()
+        val result = mutableMapOf<String, List<Byte>>()
+        var remaining = 2 * ProjectRules.TOTAL
+        val buffer = ByteArray(CHUNK)
+        val digest = MessageDigest.getInstance("SHA-256")
+        walk(root) { key, entry ->
+            if (entry.directory) {
+                result[key] = emptyList()
+                return@walk
+            }
+            val limit = minOf(remaining, ProjectRules.EACH)
+            if (entry.length != null && entry.length > limit) throw PhoneDocuments.TooLarge()
+            valid()
+            (resolver.openInputStream(entry.uri) ?: throw IOException()).use { input ->
+                var size = 0
+                while (true) {
+                    valid()
+                    val n = input.read(buffer, 0, minOf(CHUNK, limit - size + 1))
+                    if (n == -1) break
+                    if (n == 0) throw PhoneDocuments.Incomplete()
+                    size += n
+                    if (size > limit) throw PhoneDocuments.TooLarge()
+                    digest.update(buffer, 0, n)
+                }
+                if (entry.length != null && entry.length != size.toLong()) throw PhoneDocuments.Incomplete()
+                remaining -= size
+                result[key] = digest.digest().toList()
+            }
+        }
+        return result
+    }
+
+    private fun walk(directory: Uri, accept: (String, Node) -> Unit): Map<String, Uri> {
         val nodes = mutableMapOf("" to directory)
         val seen = mutableSetOf(directory)
-        var remaining = ProjectRules.TOTAL
+        val names = mutableSetOf<String>()
         fun visit(parent: Uri, prefix: String, level: Int) {
             for (entry in rows(parent, true)) {
                 if (entry.name.lowercase() in setOf(".git", ".ssh", ".env") ||
                     entry.name.startsWith(".env.", ignoreCase = true)) continue
-                if (level > ProjectRules.DEPTH || files.size >= ProjectRules.COUNT) {
+                if (level > ProjectRules.DEPTH || nodes.size > ProjectRules.COUNT) {
                     throw ProjectProblem("请选择最多 6 层、192 项的项目目录。")
                 }
                 ProjectRules.checkName(entry.name)
                 val key = prefix + entry.name
-                if (key in nodes || !seen.add(entry.uri)) throw ProjectProblem("检测到重名项或循环引用。")
+                if (!names.add(key.lowercase()) || !seen.add(entry.uri)) throw ProjectProblem("检测到重名项或循环引用。")
                 nodes[key] = entry.uri
-                if (entry.directory) {
-                    files[key] = null
-                    visit(entry.uri, "$key/", level + 1)
-                } else {
-                    val bytes = read(entry, minOf(remaining.coerceAtLeast(1), ProjectRules.EACH))
-                    if (bytes.size > remaining) throw PhoneDocuments.TooLarge()
-                    remaining -= bytes.size
-                    files[key] = bytes
-                }
+                accept(key, entry)
+                if (entry.directory) visit(entry.uri, "$key/", level + 1)
             }
         }
         visit(directory, "", 1)
-        ProjectRules.check(files)
-        return Scan(files, nodes)
+        return nodes
     }
 
     private fun create(parent: Uri, leaf: String, directory: Boolean, known: Collection<Uri>): Uri {
@@ -133,7 +175,8 @@ internal class AndroidProjectTree(
     private fun populate(directory: Uri, old: Scan, entries: ProjectFiles, beforeFile: () -> Unit = {}) {
         val changes = ProjectRules.changes(old.files, entries)
         val paths = old.nodes.toMutableMap()
-        for (path in changes) {
+        // Stable sort keeps parents before children. Only existing files can shrink.
+        for (path in changes.sortedBy { (entries[it]?.size ?: 0) >= (old.files[it]?.size ?: 0) }) {
             valid()
             beforeFile()
             val bytes = entries[path]

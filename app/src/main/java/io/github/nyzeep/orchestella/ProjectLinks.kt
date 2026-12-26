@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import org.json.JSONObject
 import java.io.IOException
+import java.security.MessageDigest
 
 internal data class ProjectLink(
     val uri: Uri, val name: String, val digest: String,
@@ -101,18 +102,22 @@ internal class ProjectLinks(context: Context) {
             ?: throw ProjectProblem("无法安全合并，请分别另存两份。")
     }
 
-    fun inspect(target: ProjectTarget, record: PendingWrite, phone: ProjectFiles): String {
+    fun inspect(target: ProjectTarget, record: PendingWrite, phone: AndroidProjectTree): String {
+        checkAccess(target, record.link)
+        val now = phone.progressIndex()
         checkAccess(target, record.link)
         val original = recoveryFiles(target, record, record.backup)
-        val actual = ProjectRules.digest(phone)
-        if (actual == record.expected) return "手机内容与待写版本一致。请核对后再清除提醒。"
-        if (actual == record.link.digest) return "手机内容与写回前一致。可另存待写版本。"
-        val staged = record.staged ?: return "手机内容与两个版本均不一致。请另存写回前备份。"
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun index(files: ProjectFiles) = files.mapValues { (_, bytes) ->
+            if (bytes == null) emptyList() else digest.digest(bytes).toList()
+        }
+        val before = index(original)
+        if (now == before) return "手机内容与写回前一致。可另存待写版本。"
+        val staged = record.staged ?: return "手机内容与写回前不同。请另存写回前备份。"
         val desired = recoveryFiles(target, record, staged)
         val changed = ProjectRules.changes(original, desired)
-        val now = ProjectDiff.index(phone)
-        val before = ProjectDiff.index(original)
-        val after = ProjectDiff.index(desired)
+        val after = index(desired)
+        if (now == after) return "手机内容与待写版本一致。请核对后再清除提醒。"
         val written = changed.count { now[it] == after[it] }
         val unknown = (now.keys + after.keys).filter { now[it] != after[it] && now[it] != before[it] }
         return buildString {
