@@ -517,4 +517,65 @@ public final class WaylandSurfaceViewLifecycleTest {
         assertFalse(view.onCheckIsTextEditor());
         view.onDestroy();
     }
+
+    @Test
+    public void sameSurfaceWakeReplacesStaleModeAndFollowsImeWithoutSurfaceChanged() {
+        TestScheduler scheduler = new TestScheduler();
+        WaylandSurfaceController controller = new WaylandSurfaceController(
+                new DoubleBufferedRenderer(new TestPresenter(), Runnable::run), scheduler);
+        FakeDisplayControl display = new FakeDisplayControl();
+        controller.bind(display, new FakeDisplayChannel());
+        FakeSurfaceHolder holder = new FakeSurfaceHolder();
+        controller.onSurfaceCreated(holder);
+        controller.reconcileViewport(2200, 1080);
+        scheduler.fire();
+        for (int i = 0; i < 3; ++i) {
+            controller.onPause();
+            display.mode = display.mode.withDimensions(1080, 2200);
+            controller.onSurfaceChanged(holder, 0, 1080, 2200);
+            assertFalse(controller.getResizeDebounce().hasPendingResize());
+            controller.onResume();
+            controller.reconcileViewport(2200, 1080);
+            scheduler.fire();
+            assertEquals(2200, display.mode.width());
+            assertEquals(1080, display.mode.height());
+            controller.reconcileViewport(2200, 620);
+            scheduler.fire();
+            assertEquals(620, display.mode.height());
+            assertEquals(620, controller.getRenderer().getViewportHeight());
+            controller.reconcileViewport(2200, 1080);
+            scheduler.fire();
+            controller.reconcileViewport(2200, 1080);
+            assertFalse(controller.getResizeDebounce().hasPendingResize());
+        }
+        assertEquals(10, display.resizeCallCount);
+        controller.onDestroy();
+    }
+
+    @Test
+    public void resumeReDispatchesCancelledPendingResizeWithoutWaitingForRotation() {
+        TestPresenter presenter = new TestPresenter();
+        DoubleBufferedRenderer renderer = new DoubleBufferedRenderer(presenter, Runnable::run);
+        TestScheduler scheduler = new TestScheduler();
+        WaylandSurfaceController controller = new WaylandSurfaceController(renderer, scheduler);
+        FakeDisplayControl displayControl = new FakeDisplayControl(); // starts at 1280x720
+        FakeDisplayChannel channel = new FakeDisplayChannel();
+        controller.bind(displayControl, channel);
+        FakeSurfaceHolder holder = new FakeSurfaceHolder();
+
+        // Surface resized to landscape 2200x1080, then screen turned off before debounce fired.
+        controller.onSurfaceCreated(holder);
+        controller.onSurfaceChanged(holder, 0, 2200, 1080);
+        assertTrue(controller.getResizeDebounce().hasPendingResize());
+        controller.onPause();
+        assertFalse(controller.getResizeDebounce().hasPendingResize());
+
+        // Screen wakes up with the same 2200x1080 surface (Android does NOT re-emit surfaceChanged).
+        controller.onResume();
+        scheduler.fire();
+        assertTrue("Wake resume must re-dispatch cancelled resize so guest exits stale mode",
+                displayControl.lastResizeWidth > displayControl.lastResizeHeight
+                        && displayControl.lastResizeWidth != 1280);
+        controller.onDestroy();
+    }
 }

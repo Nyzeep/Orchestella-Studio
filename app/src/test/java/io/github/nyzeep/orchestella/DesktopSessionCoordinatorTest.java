@@ -1986,6 +1986,38 @@ public final class DesktopSessionCoordinatorTest {
         assertEquals(GENERATION_B, coordinator.observedGenerationForTest());
     }
 
+    @Test
+    public void wakeFromScreenOffReconcilesLiveViewportInsteadOfLockingStalePortraitMetrics() throws Exception {
+        FakeSession session = registeredSession();
+        FakeChannel channel = new FakeChannel();
+        channel.connected = true;
+        session.channel = channel;
+
+        ScriptedClient client = new ScriptedClient(
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/OK display",
+                "ORCHESTELLA/OK display");
+        session.client = client.client;
+        assertTrue(client.client.handshake(TOKEN).accepted());
+
+        DesktopSessionCoordinator coordinator = new DesktopSessionCoordinator(
+                session, instanceId, channel, 2400, 1080, 2.0,
+                new FakeHost(), new RecordingFailureSink(), new DirectExecutor(),
+                target -> DesktopControlClient.of(target.bridgeClient()));
+
+        // Simulate 3x landscape screen-off/wake where DisplayMetrics briefly reports stale portrait 1080x2400
+        // while the laid-out safe surface is 2200x1080 (landscape).
+        for (int i = 0; i < 3; i++) {
+            coordinator.onBackground();
+            coordinator.onForeground(1080, 2400);
+            coordinator.reconcileForegroundViewport(2200, 1080);
+            coordinator.negotiateOnce(session, coordinator.generationForTest());
+            DesktopSessionCoordinator.ResizeTelemetrySnapshot snap = coordinator.latestResizeTelemetry();
+            assertTrue("Expected landscape width after wake reconciliation, got " + snap.width() + "x" + snap.height(),
+                    snap.width() > snap.height());
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private static DisplayChannel.FrameData frameOf(int width, int height) {

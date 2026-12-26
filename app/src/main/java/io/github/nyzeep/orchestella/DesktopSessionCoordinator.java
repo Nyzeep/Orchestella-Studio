@@ -349,9 +349,22 @@ public final class DesktopSessionCoordinator {
         displayForeground = true;
     }
 
+    /**
+     * Replaces a stale pre-layout wake snapshot (e.g. portrait DisplayMetrics during landscape
+     * screen-off/wake) with the laid-out safe surface size, re-negotiating if needed.
+     */
+    void reconcileForegroundViewport(int width, int height) {
+        if (width < DisplayViewportBudget.MIN_EDGE || height < DisplayViewportBudget.MIN_EDGE || !displayForeground) {
+            return;
+        }
+        // Keep a single live resize producer. The surface debounces IME animation and relayout.
+        foregroundViewport = DesktopSurfaceController.negotiateViewport(width, height, targetScale);
+    }
+
     /** Background exit: disarms the guard and invalidates every in-flight presentation ticket. */
     public void onBackground() {
         displayForeground = false;
+        foregroundViewport = null;
         forgetPresentation();
         displayGeneration++;
         rfbQuiescedForResize = false;
