@@ -37,12 +37,12 @@ class CompatChunkedStreamTest {
     }.toByteArray()
 
     @Test fun streamRequestAllowsOnlyMinigzipAndMd2htmlWithExplicitCreateOnlyFiles() {
-        val okGz = CompatStreamRequest.parse("apps --stream minigzip < big.md > big.md.gz", "/home/p")
+        val okGz = CompatStreamRequest.parse("apps --stream minigzip < big.md > big.md.gz", "${CompatFiles.HOME}/p")
         assertTrue(okGz is CompatStreamRequest.ParseResult.Valid)
         val gzReq = (okGz as CompatStreamRequest.ParseResult.Valid).request
         assertEquals(UpstreamCliApp.MINIGZIP, gzReq.app)
-        assertEquals("/home/p/big.md", gzReq.input)
-        assertEquals("/home/p/big.md.gz", gzReq.output)
+        assertEquals("${CompatFiles.HOME}/p/big.md", gzReq.input)
+        assertEquals("${CompatFiles.HOME}/p/big.md.gz", gzReq.output)
 
         val okGunz = CompatStreamRequest.parse("apps --stream minigzip -d < big.md.gz > big.md", "/home")
         assertTrue(okGunz is CompatStreamRequest.ParseResult.Valid)
@@ -152,7 +152,7 @@ class CompatChunkedStreamTest {
             val readRes = CompatChunkedStream.readTo(
                 DataInputStream(readWire.inputStream()),
                 DataOutputStream(reqOut),
-                "/home/p/blob",
+                "${CompatFiles.HOME}/p/blob",
             ) { buf, off, len -> collected.write(buf, off, len) }
             assertEquals("size=$size", 0, readRes.exitCode)
             assertEquals("size=$size", size.toLong(), readRes.bytes)
@@ -166,7 +166,7 @@ class CompatChunkedStreamTest {
             val writeRes = CompatChunkedStream.writeFrom(
                 DataInputStream(writeWire.inputStream()),
                 DataOutputStream(writeOut),
-                "/home/p/out",
+                "${CompatFiles.HOME}/p/out",
                 size.toLong(),
                 ByteArrayInputStream(payload),
             )
@@ -174,9 +174,9 @@ class CompatChunkedStreamTest {
             assertEquals("size=$size", size.toLong(), writeRes.bytes)
             val wIn = DataInputStream(writeOut.toByteArray().inputStream())
             assertEquals(CompatChunkedStream.MAGIC_WRITE, wIn.readInt())
-            assertEquals("/home/p/out".length, wIn.readInt())
+            assertEquals("${CompatFiles.HOME}/p/out".length, wIn.readInt())
             assertEquals(size, wIn.readInt())
-            assertEquals("/home/p/out", ByteArray("/home/p/out".length).also(wIn::readFully).decodeToString())
+            assertEquals("${CompatFiles.HOME}/p/out", ByteArray("${CompatFiles.HOME}/p/out".length).also(wIn::readFully).decodeToString())
             val reassembled = ByteArrayOutputStream()
             while (reassembled.size() < size) {
                 val cLen = wIn.readInt()
@@ -192,7 +192,7 @@ class CompatChunkedStreamTest {
         val overRes = CompatChunkedStream.writeFrom(
             DataInputStream(byteArrayOf().inputStream()),
             DataOutputStream(overOut),
-            "/home/p/too-big",
+            "${CompatFiles.HOME}/p/too-big",
             ProjectRules.EACH.toLong() + 1L,
             ByteArrayInputStream(byteArrayOf()),
         )
@@ -206,7 +206,7 @@ class CompatChunkedStreamTest {
         val cancelRes = CompatChunkedStream.writeFrom(
             DataInputStream(cancelWire.inputStream()),
             DataOutputStream(cancelOut),
-            "/home/p/cancel",
+            "${CompatFiles.HOME}/p/cancel",
             128 * 1024L,
             ByteArrayInputStream(ByteArray(128 * 1024)),
             cancelled = { reads++ >= 1 },
@@ -215,7 +215,7 @@ class CompatChunkedStreamTest {
         assertEquals(1, cancelRes.chunks)
         assertTrue(cancelRes.message.contains("cancelled", ignoreCase = true))
         val cIn = DataInputStream(cancelOut.toByteArray().inputStream())
-        cIn.readInt(); cIn.readInt(); cIn.readInt(); cIn.skipBytes("/home/p/cancel".length)
+        cIn.readInt(); cIn.readInt(); cIn.readInt(); cIn.skipBytes("${CompatFiles.HOME}/p/cancel".length)
         val firstChunk = cIn.readInt()
         assertEquals(CompatChunkedStream.CHUNK_BYTES, firstChunk)
         cIn.skipBytes(firstChunk)
@@ -228,13 +228,13 @@ class CompatChunkedStreamTest {
         val bad = object : java.io.InputStream() {
             override fun read(): Int = throw IOException("cache read failure")
         }
-        val result = CompatChunkedStream.writeFrom(ack, DataOutputStream(wire), "/home/x", 128, bad)
+        val result = CompatChunkedStream.writeFrom(ack, DataOutputStream(wire), "${CompatFiles.HOME}/x", 128, bad)
         assertEquals(1, result.exitCode)
         assertEquals("ok", CompatProtocol.readReply(ack, 0).text().output)
         assertArrayEquals(intBytes(0), wire.toByteArray().takeLast(4).toByteArray())
         wire.reset()
         assertEquals(1, CompatChunkedStream.writeFrom(
-            ack, DataOutputStream(wire), "/home/empty", 0, byteArrayOf().inputStream(), { true },
+            ack, DataOutputStream(wire), "${CompatFiles.HOME}/empty", 0, byteArrayOf().inputStream(), { true },
         ).exitCode)
         assertEquals(0, wire.size())
     }
@@ -244,11 +244,11 @@ class CompatChunkedStreamTest {
         assertThrows(IOException::class.java) {
             CompatChunkedStream.writeFrom(
                 DataInputStream((ocs1(0, byteArrayOf(1)) + ocs1(0)).inputStream()),
-                DataOutputStream(wire), "/home/x", 0, byteArrayOf().inputStream(),
+                DataOutputStream(wire), "${CompatFiles.HOME}/x", 0, byteArrayOf().inputStream(),
             )
         }
         val temp = Files.createTempDirectory("compat-truncated").toFile()
-        val request = CompatStreamRequest(UpstreamCliApp.MD2HTML, listOf("--nope"), "/home/x", "/home/y")
+        val request = CompatStreamRequest(UpstreamCliApp.MD2HTML, listOf("--nope"), "${CompatFiles.HOME}/x", "${CompatFiles.HOME}/y")
         try {
             val truncated = ocs1(0, intBytes(65537)) + ocs1(0, ByteArray(65536))
             assertThrows(IOException::class.java) {

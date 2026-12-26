@@ -45,6 +45,7 @@ class ProjectRoundTripTest {
     private var nextDocId = 1
     private val idToFile = mutableMapOf<String, File>()
     private val fileToId = mutableMapOf<File, String>()
+    private val guestHome = "/home"
     private var rootName = "synth-proj"
     private var extraCaseConflict = false
     private var racedName: String? = null
@@ -182,7 +183,7 @@ class ProjectRoundTripTest {
         // 3. Default diff preview for writeback (LINUX state).
         val writebackReport = ProjectDiff.compare(
             sourceLabel = "SAF:root",
-            copyPath = "/home/synth-proj",
+            copyPath = "$guestHome/synth-proj",
             baseDigest = baseDigest,
             phone = imported,
             linux = linuxCopy,
@@ -191,7 +192,7 @@ class ProjectRoundTripTest {
         assertFalse(writebackReport.hasStructuralChange)
         val previewText = writebackReport.formatPreview()
         assertTrue(previewText.contains("原件位置: SAF:root"))
-        assertTrue(previewText.contains("Linux 副本: /home/synth-proj"))
+        assertTrue(previewText.contains("Linux 副本: $guestHome/synth-proj"))
         assertTrue(previewText.contains("非读写挂载"))
         assertFalse(previewText.contains("可读写挂载"))
         assertTrue(previewText.contains("有未写回修改"))
@@ -203,7 +204,7 @@ class ProjectRoundTripTest {
         val phoneEdited = imported + ("notes.md" to "# Phone Revision\n".toByteArray())
         val conflictReport = ProjectDiff.compare(
             sourceLabel = "SAF:root",
-            copyPath = "/home/synth-proj",
+            copyPath = "$guestHome/synth-proj",
             baseDigest = baseDigest,
             phone = phoneEdited,
             linux = linuxCopy,
@@ -234,7 +235,7 @@ class ProjectRoundTripTest {
         val dense = ByteArray(ProjectRules.EACH) { 10 }
         val phone = mapOf("dense.md" to dense)
         val linux = mapOf("dense.md" to dense.copyOf().also { it[it.lastIndex] = 65 })
-        val report = ProjectDiff.compare("source", "/home/copy", ProjectRules.digest(phone), phone, linux)
+        val report = ProjectDiff.compare("source", "$guestHome/copy", ProjectRules.digest(phone), phone, linux)
         assertTrue(report.entries.single().linePreview.isEmpty())
         assertTrue(report.formatPreview().contains("4194304"))
         assertTrue(report.formatPreview().contains("仅显示字节差异"))
