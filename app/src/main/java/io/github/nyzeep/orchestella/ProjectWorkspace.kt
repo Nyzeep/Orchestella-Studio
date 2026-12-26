@@ -92,7 +92,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             if (link == recovery.link) actions.add("检查手机写入进度" to {
                 work(target, "核对手机和恢复副本") {
                     store.checkAccess(target, link)
-                    val detail = store.inspect(target, recovery, tree(target, link.uri).snapshot())
+                    val detail = store.inspect(target, recovery, tree(target, link.uri))
                     val done: () -> Unit = { message("检查结果", detail) }
                     done
                 }

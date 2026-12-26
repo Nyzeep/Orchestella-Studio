@@ -363,6 +363,56 @@ class ProjectRoundTripTest {
         assertEquals("later", phone.readText())
     }
 
+    @Test fun shrinkFirstStillRechecksGrowingFileImmediatelyBeforeOverwrite() {
+        val growing = File(backingRoot, "a").apply { writeText("old") }
+        val shrinking = File(backingRoot, "z").apply { writeText("long") }
+        val expected = ProjectRules.digest(safTree().snapshot())
+        val desired = mapOf("a" to "longer".toByteArray(), "z" to "s".toByteArray())
+        assertThrows(ProjectProblem::class.java) {
+            safTree().update(expected, desired, beforeFile = {
+                if (shrinking.readText() == "s") growing.writeText("new")
+            })
+        }
+        assertEquals("new", growing.readText())
+        assertEquals("s", shrinking.readText())
+    }
+
+    @Test fun interruptedFullProjectCanBeInspectedAt111BytesOverImportLimit() {
+        val full = ByteArray(ProjectRules.EACH)
+        val last = File(backingRoot, "z")
+        last.writeBytes(full)
+        File(backingRoot, "y").writeBytes(full)
+        File(backingRoot, "x").createNewFile()
+        val old = safTree().snapshot()
+        val desired = old.toMutableMap()
+        desired["z"] = full.copyOf(full.size - 111)
+        repeat(189) { desired["a$it"] = ByteArray(if (it == 0) 111 else 0) }
+        val target = Copy("full", desired)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(old), true, ProjectDiff.index(old))
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read or write) { store.set(target, link) }
+        failWriteOnName = "a0"
+        assertThrows(IOException::class.java) {
+            store.writeBack(target, link, "backup-full", old, desired, safTree())
+        }
+        val firstLength = last.length()
+        // Reconstruct the old writer's interrupted state, even after ordering changes.
+        last.writeBytes(full)
+        repeat(29) { File(backingRoot, "a$it").writeBytes(desired["a$it"]!!) }
+        assertThrows(PhoneDocuments.TooLarge::class.java) { safTree().snapshot() }
+        val reopened = ProjectLinks(app)
+        val pending = requireNotNull(reopened.pending(target))
+        assertTrue(reopened.inspect(target, pending, safTree()).contains("已有 29 项"))
+        unknownLength = true
+        assertTrue(reopened.inspect(target, pending, safTree()).contains("已有 29 项"))
+        File(backingRoot, "a1").writeBytes(full)
+        File(backingRoot, "a2").writeBytes(full)
+        assertThrows(PhoneDocuments.TooLarge::class.java) { reopened.inspect(target, pending, safTree()) }
+        assertEquals(3, reopened.recoveryFiles(target, pending, pending.backup).size)
+        assertEquals(192, reopened.recoveryFiles(target, pending, pending.staged!!).size)
+        assertEquals(full.size - 111L, firstLength)
+    }
+
     @Test fun partialWriteReopensBothVersionsAndRechecksPickerSourceBeforeExport() {
         val phone = File(backingRoot, "notes.md").apply { writeText("original") }
         val old = safTree().snapshot()
@@ -376,7 +426,7 @@ class ProjectRoundTripTest {
         interruptWriteAfterBytes = null
         val reopened = ProjectLinks(app)
         val pending = requireNotNull(reopened.pending(target))
-        assertTrue(reopened.inspect(target, pending, safTree().snapshot()).contains("notes.md"))
+        assertTrue(reopened.inspect(target, pending, safTree()).contains("notes.md"))
         val plan = ProjectExport(pending.backup, "out", link.digest, pending)
         val save = ProjectExport(requireNotNull(pending.staged), "result", pending.expected, pending)
         app.contentResolver.releasePersistableUriPermission(tree, read or write)
@@ -457,7 +507,7 @@ class ProjectRoundTripTest {
         val record = requireNotNull(reopened.pending(target))
         assertArrayEquals("old".toByteArray(), reopened.recoveryFiles(target, record, record.backup)["notes.md"])
         assertArrayEquals(replacement, reopened.recoveryFiles(target, record, record.staged!!)["notes.md"])
-        assertTrue(reopened.inspect(target, record, safTree().snapshot()).contains("notes.md"))
+        assertTrue(reopened.inspect(target, record, safTree()).contains("notes.md"))
     }
 
     @Test fun unknownLengthDoesNotAuthorizeOverwritingNewContent() {
