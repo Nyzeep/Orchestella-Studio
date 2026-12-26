@@ -143,6 +143,7 @@ typedef struct {
 struct IcdDevice {
     VK_LOADER_DATA   loader_data;
     uint64_t         remote_id;
+    uint32_t         trace_generation;
     IcdInstance     *inst;
     IcdPhysDev      *phys;
     uint32_t         primary_qf;
@@ -1794,12 +1795,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     if (pd->inst->host_supports_async_present) {
         want |= VKREM_FLAG_ASYNC_PRESENT;
     }
+    const char *trace = getenv("ORCHESTELLA_VK_WAYLAND_TRACE");
+    if (trace && !strcmp(trace, "1")) want |= VKREM_FLAG_TRACE_DEVICE;
     uint32_t accepted = 0u;
     VkResult vr = icd_rpc(pd->inst, OP_CREATE_DEVICE, want, &req, &resp, &accepted);
     if (vr == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         uint64_t dev_id = rr_u64(&rr);
+        uint32_t generation = (want & accepted & VKREM_FLAG_TRACE_DEVICE) ? rr_u32(&rr) : 0u;
         IcdDevice *dev = (IcdDevice *)calloc(1u, sizeof(IcdDevice));
         if (!dev || rr.err) {
             free(dev);
@@ -1816,6 +1820,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
         } else {
             set_loader_magic_value(dev);
             dev->remote_id = dev_id;
+            dev->trace_generation = generation;
             dev->inst = pd->inst;
             dev->phys = pd;
             dev->primary_qf = primary_qf;
@@ -1827,7 +1832,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
             rb_init(&dev->batch_buf, 4096u);
             dev->next_local_tpl_id = 1u;
             pthread_mutex_init(&dev->mem_lock, NULL);
-            const char *trace = getenv("ORCHESTELLA_VK_WAYLAND_TRACE");
             const char *perf_env = getenv("ORCHESTELLA_VK_PERF_TRACE");
             dev->trace_wayland = trace && !strcmp(trace, "1");
             const char *regions = getenv("OE_PRESENT_TRACE_REGIONS");
@@ -4310,10 +4314,11 @@ static void trace_timeline_wait(IcdDevice *dev, const VkSemaphoreWaitInfo *info)
         fprintf(stderr, "[uml-vk] queue seq=%u wait=%llu signal=%llu same=%u commands=%u result=%d\n",
                 s->seq, (unsigned long long)s->wait_value, (unsigned long long)s->signal_value,
                 (unsigned)(s->signal_sem == info->pSemaphores[0]), s->commands, (int)s->result);
-        fprintf(stderr, "[uml-vk] qdetail seq=%u kind=%s tl=%u wait=%llu sig=%llu same=%u cmds=%u vr=%d\n",
+        fprintf(stderr, "[uml-vk] qdetail seq=%u kind=%s tl=%u wait=%llu sig=%llu same=%u cmds=%u dev=%llu@g%u vr=%d\n",
                 s->seq, submit_kind_name(s->op_kind), (unsigned)s->timeline,
                 (unsigned long long)s->wait_value, (unsigned long long)s->signal_value,
-                (unsigned)(s->signal_sem == info->pSemaphores[0]), s->commands, (int)s->result);
+                (unsigned)(s->signal_sem == info->pSemaphores[0]), s->commands,
+                (unsigned long long)dev->remote_id, dev->trace_generation, (int)s->result);
     }
     /* Observe the counter for diagnosis only. It never satisfies the wait. */
     RemBuf req, resp;
@@ -4325,8 +4330,9 @@ static void trace_timeline_wait(IcdDevice *dev, const VkSemaphoreWaitInfo *info)
     if (vr == VK_SUCCESS && resp.len == 8u) {
         RemReader reader;
         rr_init(&reader, resp.data, resp.len);
-        fprintf(stderr, "[uml-vk] timeline target=%llu current=%llu count=%u\n",
+        fprintf(stderr, "[uml-vk] timeline target=%llu current=%llu sem=%llu dev=%llu@g%u count=%u\n",
                 (unsigned long long)info->pValues[0], (unsigned long long)rr_u64(&reader),
+                (unsigned long long)info->pSemaphores[0], (unsigned long long)dev->remote_id, dev->trace_generation,
                 info->semaphoreCount);
     }
     rb_free(&req);
@@ -4741,9 +4747,9 @@ static VkResult submit_commands(IcdDevice *dev, uint32_t op, RemBuf *req,
     dev->recent[n % SUBMIT_HISTORY] = trace;
     pthread_mutex_unlock(&dev->batch_lock);
     if (dev->trace_regions && timeline && trace.seq <= 128u && trace.signal_value) {
-        fprintf(stderr, "[uml-vk] render_submit seq=%u sem=%llu sig=%llu cmds=%u vr=%d\n",
+        fprintf(stderr, "[uml-vk] render_submit seq=%u sem=%llu sig=%llu cmds=%u dev=%llu@g%u vr=%d\n",
                 trace.seq, (unsigned long long)trace.signal_sem, (unsigned long long)trace.signal_value,
-                trace.commands, (int)vr);
+                trace.commands, (unsigned long long)dev->remote_id, dev->trace_generation, (int)vr);
     }
     if (vr == VK_SUCCESS) {
         icd_record_last_ok(dev, trace.op_kind, trace.seq, trace.signal_value, trace.commands);

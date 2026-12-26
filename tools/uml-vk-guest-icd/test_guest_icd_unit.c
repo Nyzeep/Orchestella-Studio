@@ -650,6 +650,10 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         *resp_flags = req_flags & (
             (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
             (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u));
+        if (req_flags & VKREM_FLAG_TRACE_DEVICE) {
+            *resp_flags |= VKREM_FLAG_TRACE_DEVICE;
+            rb_u32(resp, 73u);
+        }
         return VK_SUCCESS;
     }
     case OP_GET_DEVICE_QUEUE:
@@ -1924,7 +1928,9 @@ static void test_mapped_readback(MockHostState *mock, VkDevice dev, VkQueue queu
     close(logs[0]);
     assert(pending == VK_TIMEOUT);
     assert(strstr(receipt, "signal=5 same=1 commands=0 result=0"));
-    assert(strstr(receipt, "timeline target=5 current=4 count=1"));
+    assert(strstr(receipt, "timeline target=5 current=4 sem="));
+    assert(strstr(receipt, "@g73 count=1"));
+    assert(strstr(receipt, "@g73 vr=0"));
     mock->timeline_value = value;
     assert(wait(dev, &wi, 0) == VK_SUCCESS);
 

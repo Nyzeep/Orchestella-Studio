@@ -198,6 +198,48 @@ static bool env_flag_on(const char *name) {
     return v && v[0] == '1' && v[1] == '\0';
 }
 
+/* The private Winit adapter publishes WL_SHM_FORMAT_ARGB8888. A compositor
+ * advertising ARGB2101010 makes Smithay prefer RGB10_A2, where alpha 0.5
+ * is already 2/3 before GL_UNSIGNED_BYTE readback. Offer matching configs
+ * at negotiation time, so Smithay retries its own 8-bit request. Do not
+ * replace a requested config or reinterpret pixels after rendering. */
+EGLBoolean eglChooseConfig(EGLDisplay d, const EGLint *attrs, EGLConfig *out,
+                           EGLint capacity, EGLint *count) {
+    if (!init()) return EGL_FALSE;
+    PFNEGLCHOOSECONFIGPROC choose = dlsym(egl, "eglChooseConfig");
+    PFNEGLGETCONFIGATTRIBPROC query = dlsym(egl, "eglGetConfigAttrib");
+    if (!choose || !query) return EGL_FALSE;
+    if (!win.display || !count || capacity < 0 || env_flag_on("OE_PRESENT_NATIVE_CONFIG"))
+        return choose(d, attrs, out, capacity, count);
+    EGLint available = 0;
+    if (!choose(d, attrs, NULL, 0, &available)) return EGL_FALSE;
+    *count = 0;
+    if (!available) return EGL_TRUE;
+    if (available < 0 || available > 4096) return EGL_FALSE;
+    EGLConfig *configs = calloc((size_t)available, sizeof(*configs));
+    if (!configs) return EGL_FALSE;
+    EGLint n = 0;
+    EGLBoolean ok = choose(d, attrs, configs, available, &n);
+    const EGLint bits[] = {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE};
+    for (int i = 0; ok && i < n && (!out || *count < capacity); ++i) {
+        bool compatible = true;
+        for (unsigned k = 0; k < 4; ++k) {
+            EGLint size = 0;
+            ok = query(d, configs[i], bits[k], &size);
+            if (!ok || size != 8) {
+                compatible = false;
+                break;
+            }
+        }
+        if (compatible) {
+            if (out) out[*count] = configs[i];
+            ++*count;
+        }
+    }
+    free(configs);
+    return ok;
+}
+
 static bool read_pixels(uint8_t *data, int w, int h) {
 #define GL(name) __typeof__(&name) name = (void *)get_proc(#name)
     GL(glGetIntegerv); GL(glBindFramebuffer); GL(glPixelStorei); GL(glBindBuffer);
@@ -213,6 +255,15 @@ static bool read_pixels(uint8_t *data, int w, int h) {
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &previous[1]);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    if (win.seq == 0 && env_flag_on("OE_PRESENT_TRACE_REGIONS")) {
+        GLint bits[4] = {0};
+        glGetIntegerv(GL_RED_BITS, &bits[0]);
+        glGetIntegerv(GL_GREEN_BITS, &bits[1]);
+        glGetIntegerv(GL_BLUE_BITS, &bits[2]);
+        glGetIntegerv(GL_ALPHA_BITS, &bits[3]);
+        fprintf(stderr, "[uml-vk] presenter_config rgba=%d,%d,%d,%d\n",
+                bits[0], bits[1], bits[2], bits[3]);
+    }
     for (unsigned i = 0; i < 4; ++i) {
         glGetIntegerv(params[i], &previous[i + 2]);
         glPixelStorei(params[i], i ? 0 : 4);
@@ -376,6 +427,7 @@ static EGLBoolean damage_khr(EGLDisplay d, EGLSurface s, const EGLint *r, EGLint
 Proc eglGetProcAddress(const char *name) {
     if (!init() || !name) return NULL;
     if (!strcmp(name, "eglGetProcAddress")) return (Proc)eglGetProcAddress;
+    if (!strcmp(name, "eglChooseConfig")) return (Proc)eglChooseConfig;
     Proc real = get_proc(name);
     if (!real) return NULL;
     if (!strcmp(name, "eglGetPlatformDisplay")) return (Proc)eglGetPlatformDisplay;

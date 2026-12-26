@@ -27,6 +27,9 @@
 #define VKREM_FLAG_BATCH_RPC (1u << 4)
 /* Async present with piggybacked retired_slot_mask in VkRemRespHdr.reserved. */
 #define VKREM_FLAG_ASYNC_PRESENT (1u << 5)
+/* CREATE_DEVICE only. When echoed, a u32 host-lifetime diagnostic
+ * generation follows the device handle. Never used to address an object. */
+#define VKREM_FLAG_TRACE_DEVICE (1u << 6)
 
 #define VKREM_AUTH_OK        0u
 #define VKREM_AUTH_FAILED    1u

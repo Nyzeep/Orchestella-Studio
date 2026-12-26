@@ -128,6 +128,27 @@ public class TerminalWorkspaceRailTest {
         }
     }
 
+    @Test public void openDrawerTracksMeasuredViewportAcrossImeAndRotation() {
+        Context ctx = ApplicationProvider.getApplicationContext();
+        TerminalActivity.WorkspaceDrawer drawer = new TerminalActivity.WorkspaceDrawer(ctx);
+        View panel = new View(ctx);
+        drawer.addView(new View(ctx), new androidx.drawerlayout.widget.DrawerLayout.LayoutParams(-1, -1));
+        drawer.addView(panel, new androidx.drawerlayout.widget.DrawerLayout.LayoutParams(
+                900, -1, android.view.Gravity.END));
+        drawer.openDrawer(panel, false);
+        for (int[] size : new int[][]{{2166, 386}, {1080, 1439}, {1080, 2310}, {320, 360}, {2166, 1080}}) {
+            drawer.measure(View.MeasureSpec.makeMeasureSpec(size[0], View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(size[1], View.MeasureSpec.EXACTLY));
+            drawer.layout(0, 0, size[0], size[1]);
+            assertTrue(drawer.isDrawerOpen(panel));
+            assertEquals(size[0], panel.getRight());
+            assertEquals(0, panel.getTop());
+            assertEquals(size[1], panel.getBottom());
+            assertEquals(Math.min(Math.round(300 * ctx.getResources().getDisplayMetrics().density),
+                    (int) (size[0] * 0.82f)), panel.getWidth());
+        }
+    }
+
     @Test public void newlyRevealedWorkspaceOwnsTheEntirePointerStreamDuringClose() {
         Context ctx = ApplicationProvider.getApplicationContext();
         TerminalActivity.WorkspaceDrawer drawer = new TerminalActivity.WorkspaceDrawer(ctx);

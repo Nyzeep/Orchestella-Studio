@@ -135,7 +135,8 @@ PROBE_DONE_RE = re.compile(r"^probe texture=(?P<count>\d+)$")
 PROBE_ELAPSED_RE = re.compile(r"^probe elapsed_ms=(?P<ms>\d+)$")
 SUBMIT_OK_RE = re.compile(r"^\[uml-vk\] submit=(?:legacy|sync2) timeline=[01] result=(?P<vr>-?\d+)$")
 TIMELINE_RE = re.compile(
-    r"^\[uml-vk\] timeline target=(?P<target>\d+) current=(?P<current>\d+) count=(?P<count>\d+)$"
+    r"^\[uml-vk\] timeline target=(?P<target>\d+) current=(?P<current>\d+) "
+    r"(?:sem=\d+ dev=\d+@g\d+ )?count=(?P<count>\d+)$"
 )
 DMS_BAR_RE = re.compile(r"(?:namespace[=:]\s*[\"']?dms:bar[\"']?|\bdms:bar\b)")
 DMS_DIAG_RE = re.compile(

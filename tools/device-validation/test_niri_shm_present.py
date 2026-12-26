@@ -48,8 +48,13 @@ def draw(scene=None):
     egl = proc("eglGetPlatformDisplayEXT", ptr, uint, ptr, ptr)(0x31D8, display, None)
     assert egl and proc("eglInitialize", uint, ptr, ptr, ptr)(egl, None, None)
     config, count = ptr(), integer()
+    # Smithay probes RGB10_A2 first. The ARGB8888 adapter must let it
+    # retry RGBA8, never substitute a different config for this request.
+    deep = (integer * 13)(0x3033, 4, 0x3024, 10, 0x3023, 10, 0x3022, 10, 0x3021, 2, 0x3040, 64, 0x3038)
+    choose = proc("eglChooseConfig", uint, ptr, ptr, ptr, integer, ptr)
+    assert choose(egl, deep, None, 0, c.byref(count))
     attrs = (integer * 13)(0x3033, 4, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3040, 64, 0x3038)
-    assert proc("eglChooseConfig", uint, ptr, ptr, ptr, integer, ptr)(egl, attrs, c.byref(config), 1, c.byref(count))
+    assert choose(egl, deep if count.value else attrs, c.byref(config), 1, c.byref(count))
     assert count.value == 1
     ctx = proc("eglCreateContext", ptr, ptr, ptr, ptr, ptr)(egl, config, None, (integer * 3)(0x3098, 3, 0x3038))
     wegl = c.CDLL("libwayland-egl.so.1")
@@ -65,6 +70,14 @@ def draw(scene=None):
     assert ctx, "no GLES 3 context"
     assert window, "no Wayland EGL window"
     assert target, "no EGL surface"
+    assert current(egl, target, target, ctx)
+    # Half alpha must survive the actual attachment and readback.
+    clear_color(0.125, 0.25, 0.375, 0.5)
+    clear(0x4000)
+    rgba = (c.c_ubyte * 4)()
+    proc("glReadPixels", None, integer, integer, integer, integer, uint, uint, ptr)(
+        0, 0, 1, 1, 0x1908, 0x1401, rgba)
+    assert all(abs(a - b) <= 1 for a, b in zip(rgba, (32, 64, 96, 128))), list(rgba)
     if scene is not None:
         assert current(egl, target, target, ctx)
         scene(proc, lambda rect: swap(egl, target, (integer * 4)(*rect), 1))
@@ -133,7 +146,8 @@ def receive_frames(peer, *, full=False):
                     new_id = struct.unpack_from("=I", body, len(body) - 4)[0]
                     objects[new_id] = {1: "wl_compositor", 2: "wl_shm"}[arg]
                     if arg == 2:
-                        for fmt in (0, 1):
+                        # Include ARGB/XRGB2101010 as real wlroots compositors do.
+                        for fmt in (0, 1, 0x30335241, 0x30335258):
                             event(new_id, 0, struct.pack("=I", fmt))
                 elif name == "wl_compositor" and op == 0:
                     objects[arg] = "wl_surface"

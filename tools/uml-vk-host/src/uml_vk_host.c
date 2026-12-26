@@ -465,6 +465,8 @@ typedef struct HostSubmitMeta {
     uint32_t batch_count;
     uint32_t wait_sem_count;
     uint32_t sig_sem_count;
+    uint32_t valued_signals;
+    uint64_t valued_sem_id;
     uint64_t wait_sem_id;
     uint64_t sig_sem_id;
     uint32_t submit_tid_sig;
@@ -474,6 +476,16 @@ typedef struct HostSubmitMeta {
     uint32_t batch_trace_count;
     HostBatchTrace batches[HOST_BATCH_TRACE_CAP];
 } HostSubmitMeta;
+
+/* A WSI submit may signal the binary present semaphore alongside Zink's
+ * timeline. Match the value to its own slot. Never guess between nonzero
+ * signals, and keep the strict single-signal rule for wait attribution. */
+static void trace_signal_slot(HostSubmitMeta *meta, uint64_t id, uint64_t value) {
+    if (value) {
+        ++meta->valued_signals;
+        meta->valued_sem_id = id;
+    }
+}
 
 typedef struct HostSubmitTrace {
     uint64_t       wait_value;
@@ -495,6 +507,7 @@ typedef struct HostSubmitTrace {
 
 typedef struct HostDevice {
     uint64_t                         id;
+    uint32_t                         trace_generation;
     VkDevice                         dev;
     VkPhysicalDevice                 phys;
     VkPhysicalDeviceMemoryProperties mem_props;
@@ -611,6 +624,9 @@ static bool host_diag_force_full_barrier_env(void) {
 
 /* Explicit CLI opt-in on a standalone loopback host, never inherited by an app host. */
 static bool g_isolated_diagnostics;
+/* Handles are connection-local. Preflight, the GLES probe and Niri can
+ * each create the same handle and semaphore numbers in a single run. */
+static atomic_uint g_trace_generation;
 static const char *host_isolated_env(const char *name) {
     return g_isolated_diagnostics ? getenv(name) : NULL;
 }
@@ -1474,17 +1490,19 @@ static uint32_t host_record_submit_ex(HostDevice *hd, uint8_t kind, uint64_t wai
     /* A visual fault can occur without a wait timeout. Use the caller's
      * immutable snapshots, never a ring slot after dropping the lock. */
     if (g_isolated_diagnostics && hd->trace_sync && seq <= 128u && sig_val && cmd_stats &&
-            submit_meta && submit_meta->sig_sem_count == 1u) {
+            submit_meta && submit_meta->valued_signals == 1u) {
         const HostCmdDetail *dt = &cmd_stats->detail;
         fprintf(stderr, "[uml-vk-host] render_submit seq=%u sem=%llu sig=%llu cmds=%u vr=%d "
                 "cb0=%llu@r%u cb1=%llu@r%u passes=%u first_att=%llu@g%u fb=%ux%u "
-                "load=%u store=%u draw=%u blend_mask=%x desc_v=%u skipped=%u\n",
-                seq, (unsigned long long)submit_meta->sig_sem_id, (unsigned long long)sig_val, cmds, (int)vr,
+                "load=%u store=%u draw=%u blend_mask=%x desc_v=%u skipped=%u rp_fmt=%u signals=%u dev=%llu@g%u\n",
+                seq, (unsigned long long)submit_meta->valued_sem_id, (unsigned long long)sig_val, cmds, (int)vr,
                 (unsigned long long)submit_meta->cb_ids[0], submit_meta->cb_recordings[0],
                 (unsigned long long)submit_meta->cb_ids[1], submit_meta->cb_recordings[1],
                 cmd_stats->rps + cmd_stats->dyn_rend, (unsigned long long)dt->att_img_id[0],
                 dt->att_img_gen[0], dt->fb_width, dt->fb_height, dt->rp_load_op, dt->rp_store_op,
-                cmd_stats->draws, dt->draw_blend_mask, dt->desc_last_ver, dt->draws_skipped);
+                cmd_stats->draws, dt->draw_blend_mask, dt->desc_last_ver, dt->draws_skipped,
+                dt->rp_fmt, submit_meta->sig_sem_count,
+                (unsigned long long)hd->id, hd->trace_generation);
     }
     return seq;
 }
@@ -1534,41 +1552,45 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
             else if (first_pend_seq == 0u) first_pend_seq = st->seq;
         }
         fprintf(stderr,
-                "[uml-vk-host] timeline_pair target=%llu current=%llu last_completed_seq=%u first_incomplete_seq=%u sem=%llu\n",
+                "[uml-vk-host] timeline_pair target=%llu current=%llu last_completed_seq=%u first_incomplete_seq=%u sem=%llu dev=%llu@g%u\n",
                 (unsigned long long)target_sig, (unsigned long long)current_sig,
-                last_done_seq, first_pend_seq, (unsigned long long)sem_id);
+                last_done_seq, first_pend_seq, (unsigned long long)sem_id,
+                (unsigned long long)hd->id, hd->trace_generation);
     }
     for (uint32_t i = start; i < total; ++i) {
         const HostSubmitTrace *st = &ring[i % HOST_SUBMIT_HISTORY];
         if (st->seq != i + 1u) continue;
         fprintf(stderr,
                 "[uml-vk-host] submit seq=%u kind=%s wait=%llu sig=%llu cmds=%u vr=%d "
-                "q=%llu batches=%u wsem=%llu:%u ssem=%llu:%u tid=%08x\n",
+                "q=%llu batches=%u wsem=%llu:%u ssem=%llu:%u tid=%08x dev=%llu@g%u\n",
                 st->seq, st->kind == 2u ? "sync2" : "legacy",
                 (unsigned long long)st->wait_value, (unsigned long long)st->signal_value,
                 st->cmds, (int)st->result,
                 (unsigned long long)st->meta.queue_id, st->meta.batch_count,
                 (unsigned long long)st->meta.wait_sem_id, st->meta.wait_sem_count,
                 (unsigned long long)st->meta.sig_sem_id, st->meta.sig_sem_count,
-                st->meta.submit_tid_sig);
+                st->meta.submit_tid_sig,
+                (unsigned long long)hd->id, hd->trace_generation);
         for (uint32_t b = 0u; b < st->meta.batch_trace_count && b < HOST_BATCH_TRACE_CAP; ++b) {
             const HostBatchTrace *bt = &st->meta.batches[b];
             fprintf(stderr,
                     "[uml-vk-host] submit_batch seq=%u idx=%u wc=%u cc=%u sc=%u "
-                    "wsem=%llu:%llu ssem=%llu:%llu cb0=%llu cb1=%llu\n",
+                    "wsem=%llu:%llu ssem=%llu:%llu cb0=%llu cb1=%llu dev=%llu@g%u\n",
                     st->seq, b, bt->wc, bt->cc, bt->sc,
                     (unsigned long long)bt->wsem_id, (unsigned long long)bt->wval,
                     (unsigned long long)bt->ssem_id, (unsigned long long)bt->sval,
-                    (unsigned long long)bt->cb0, (unsigned long long)bt->cb1);
+                    (unsigned long long)bt->cb0, (unsigned long long)bt->cb1,
+                    (unsigned long long)hd->id, hd->trace_generation);
         }
         const HostCmdStats *cs = &st->cmd_stats;
         if (cs->ops > 0u) {
             fprintf(stderr,
                     "[uml-vk-host] submit_cmds seq=%u len=%u ops=%u draw=%u disp=%u copy=%u blit=%u "
-                    "clr=%u bar=%u ev=%u qry=%u rp=%u dr=%u pd=%u sec=%u last_op=%u\n",
+                    "clr=%u bar=%u ev=%u qry=%u rp=%u dr=%u pd=%u sec=%u last_op=%u dev=%llu@g%u\n",
                     st->seq, cs->stream_len, cs->ops, cs->draws, cs->dispatches, cs->copies,
                     cs->blits, cs->clears, cs->barriers, cs->events, cs->queries, cs->rps,
-                    cs->dyn_rend, cs->push_desc, cs->exec_sec, cs->last_op);
+                    cs->dyn_rend, cs->push_desc, cs->exec_sec, cs->last_op,
+                    (unsigned long long)hd->id, hd->trace_generation);
             const HostCmdDetail *dt = &cs->detail;
             bool emit_detail = hd->trace_sync && (
                 st->seq == last_done_seq || st->seq == first_pend_seq ||
@@ -1576,13 +1598,14 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                 (last_done_seq > 0u && st->seq + 2u >= last_done_seq && st->seq <= first_pend_seq + 1u));
             if (emit_detail) {
                 for (uint32_t k = 0; k < st->meta.cb_id_count && k < 4u; ++k) {
-                    fprintf(stderr, "[uml-vk-host] submit_cb seq=%u idx=%u id=%llu recording=%u\n",
-                            st->seq, k, (unsigned long long)st->meta.cb_ids[k], st->meta.cb_recordings[k]);
+                    fprintf(stderr, "[uml-vk-host] submit_cb seq=%u idx=%u id=%llu recording=%u dev=%llu@g%u\n",
+                            st->seq, k, (unsigned long long)st->meta.cb_ids[k], st->meta.cb_recordings[k],
+                            (unsigned long long)hd->id, hd->trace_generation);
                 }
                 fprintf(stderr,
                         "[uml-vk-host] submit_sig seq=%u rp_att=%u rp_fmt=%u load=%u store=%u lay=%u->%u "
                         "fb=%ux%u bar=%u bar_stage=0x%x->0x%x bar_acc=0x%x->0x%x bar_lay=%u->%u skipped=%u "
-                        "rp_kind=%u rp_id=%llu fb_id=%llu att0=%llu@g%u desc_b=%u desc_p=%u desc_v=%u desc_h=%016llx\n",
+                        "rp_kind=%u rp_id=%llu fb_id=%llu att0=%llu@g%u desc_b=%u desc_p=%u desc_v=%u desc_h=%016llx dev=%llu@g%u\n",
                         st->seq, dt->rp_att_count, dt->rp_fmt, dt->rp_load_op, dt->rp_store_op,
                         dt->rp_init_lay, dt->rp_final_lay, dt->fb_width, dt->fb_height,
                         dt->bar_detail_count ? dt->bar_detail_count : dt->has_bar,
@@ -1593,22 +1616,24 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                         (unsigned long long)dt->rp_id, (unsigned long long)dt->fb_id,
                         (unsigned long long)dt->att_img_id[0], dt->att_img_gen[0],
                         dt->desc_bind_count, dt->desc_push_count, dt->desc_last_ver,
-                        (unsigned long long)dt->desc_ver_hash);
+                        (unsigned long long)dt->desc_ver_hash,
+                        (unsigned long long)hd->id, hd->trace_generation);
                 for (uint32_t b = 0u; b < dt->bar_detail_count && b < HOST_BAR_DETAIL_CAP; ++b) {
                     const HostBarrierDetail *bd = &dt->bars[b];
                     fprintf(stderr,
                             "[uml-vk-host] submit_bar seq=%u idx=%u v=%u kind=%u res=%u@g%u "
-                            "stage=0x%llx->0x%llx acc=0x%llx->0x%llx lay=%u->%u\n",
+                            "stage=0x%llx->0x%llx acc=0x%llx->0x%llx lay=%u->%u dev=%llu@g%u\n",
                             st->seq, b, (unsigned)bd->version, (unsigned)bd->kind,
                             bd->res_id, (unsigned)bd->res_gen,
                             (unsigned long long)bd->src_stage, (unsigned long long)bd->dst_stage,
                             (unsigned long long)bd->src_acc, (unsigned long long)bd->dst_acc,
-                            bd->old_lay, bd->new_lay);
+                            bd->old_lay, bd->new_lay,
+                            (unsigned long long)hd->id, hd->trace_generation);
                 }
                 for (uint32_t d = 0u; d < dt->draw_detail_count && d < 16u; ++d) {
                     fprintf(stderr,
                             "[uml-vk-host] submit_draw seq=%u idx=%u kind=%s cnt=%u inst=%u blend=%u depth=%u "
-                            "pipe=%llu@g%u dv=%u vs=%016llx fs=%016llx\n",
+                            "pipe=%llu@g%u dv=%u vs=%016llx fs=%016llx dev=%llu@g%u\n",
                             st->seq, d, (dt->draw_indexed_mask & (1u << d)) ? "draw_idx" : "draw",
                             dt->draw_cnt[d], dt->draw_inst[d],
                             (dt->draw_blend_mask & (1u << d)) ? 1u : 0u,
@@ -1616,7 +1641,8 @@ static void host_dump_recent_submits_sig(HostDevice *hd, const char *reason, VkR
                             (unsigned long long)dt->draw_pipe_id[d], dt->draw_pipe_gen[d],
                             dt->draw_desc_ver[d],
                             (unsigned long long)dt->draw_vs_hash[d],
-                            (unsigned long long)dt->draw_fs_hash[d]);
+                            (unsigned long long)dt->draw_fs_hash[d],
+                            (unsigned long long)hd->id, hd->trace_generation);
                 }
             }
         }
@@ -3273,6 +3299,11 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             }
             *resp_flags |= (req_flags & (VKREM_FLAG_BATCH_RPC | VKREM_FLAG_ASYNC_PRESENT));
             rb_u64(resp, hd->id);
+            if (g_isolated_diagnostics && hd->trace_sync && (req_flags & VKREM_FLAG_TRACE_DEVICE)) {
+                hd->trace_generation = atomic_fetch_add(&g_trace_generation, 1u) + 1u;
+                *resp_flags |= VKREM_FLAG_TRACE_DEVICE;
+                rb_u32(resp, hd->trace_generation);
+            }
         }
         return vr;
     }
@@ -5904,14 +5935,16 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                                        : VK_ERROR_EXTENSION_NOT_PRESENT;
                     if (cvr == VK_SUCCESS) {
                         fprintf(stderr,
-                                "[uml-vk-host] timeline_timeout target=%llu current=%llu count=%u waited_ms=%llu sem=%llu\n",
+                                "[uml-vk-host] timeline_timeout target=%llu current=%llu count=%u waited_ms=%llu sem=%llu dev=%llu@g%u\n",
                                 (unsigned long long)vals[0], (unsigned long long)cur,
-                                cnt, (unsigned long long)waited_ms, (unsigned long long)waited_id);
+                                cnt, (unsigned long long)waited_ms, (unsigned long long)waited_id,
+                                (unsigned long long)hd->id, hd->trace_generation);
                     } else {
                         fprintf(stderr,
-                                "[uml-vk-host] timeline_timeout target=%llu current=err:%d count=%u waited_ms=%llu\n",
+                                "[uml-vk-host] timeline_timeout target=%llu current=err:%d count=%u waited_ms=%llu dev=%llu@g%u\n",
                                 (unsigned long long)vals[0], (int)cvr, cnt,
-                                (unsigned long long)waited_ms);
+                                (unsigned long long)waited_ms,
+                                (unsigned long long)hd->id, hd->trace_generation);
                     }
                     host_dump_recent_submits_sig(hd, "timeline_timeout", VK_TIMEOUT,
                                                  vals[0], cur, cvr == VK_SUCCESS && cnt == 1u ? waited_id : 0u);
@@ -6139,6 +6172,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         {
             uint32_t wo = 0u, co = 0u, so = 0u, wvo = 0u, svo = 0u;
             for (uint32_t i = 0u; i < scnt; ++i) {
+                if (sis[i].pNext && tsis[i].signalSemaphoreValueCount == sis[i].signalSemaphoreCount) {
+                    for (uint32_t j = 0u; j < sis[i].signalSemaphoreCount; ++j)
+                        trace_signal_slot(&smeta, ssem_ids[so + j], svals[svo + j]);
+                }
                 if (i < HOST_BATCH_TRACE_CAP) {
                     HostBatchTrace *bt = &batch_traces[bt_count++];
                     memset(bt, 0, sizeof(*bt));
@@ -6304,6 +6341,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         {
             uint32_t wo = 0u, co = 0u, so = 0u;
             for (uint32_t i = 0u; i < scnt; ++i) {
+                for (uint32_t j = 0u; j < sis[i].signalSemaphoreInfoCount; ++j)
+                    trace_signal_slot(&smeta, ssem_ids[so + j], ssems[so + j].value);
                 if (i < HOST_BATCH_TRACE_CAP) {
                     HostBatchTrace *bt = &batch_traces[bt_count++];
                     memset(bt, 0, sizeof(*bt));
