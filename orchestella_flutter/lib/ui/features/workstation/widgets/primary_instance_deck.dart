@@ -92,6 +92,12 @@ class PrimaryInstanceDeck extends StatelessWidget {
     final showDesktop =
         hostConnected && desktopEntryAllowed && current.canOpenDesktop;
     final inspect = !resume && !launch && !transitioning;
+    // The bridge also sends failures and transient states in this field.
+    // Fold only known readiness messages. Unknown text stays visible.
+    final note = current.statusDetail;
+    final routine =
+        current.status == InstanceStatus.running &&
+        (note == '终端已就绪，可输入命令' || (note?.startsWith('UML 联网就绪（') ?? false));
     final desktopStatus = !hostConnected
         ? '等待主机连接'
         : !desktopEntryAllowed
@@ -149,7 +155,8 @@ class PrimaryInstanceDeck extends StatelessWidget {
         final room = constraints.maxWidth - 2 * inset;
 
         final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-        final narrow = room < 274 * scale;
+        final compactHeader = compact && scale > 1.45;
+        final narrow = room < 274 * scale && !compactHeader;
         final showMark = room >= 228 * scale;
         final type = Theme.of(context).textTheme;
         final title = Text(
@@ -162,23 +169,15 @@ class PrimaryInstanceDeck extends StatelessWidget {
             height: 1.25,
           ),
         );
-        final detail = Text.rich(
-          TextSpan(
-            children: [
-              TextSpan(
-                text: current.engineLabel,
-                style: TextStyle(
-                  color: theme.text,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-              TextSpan(
-                text: '  ·  $desktopStatus',
-                style: TextStyle(color: supportingInk),
-              ),
-            ],
-          ),
-          style: type.bodySmall,
+        final detail = Text(
+          hostConnected
+              ? current.engineLabel
+              : '${current.engineLabel} · 等待主机连接',
+          key: const ValueKey('primary_engine'),
+          semanticsLabel:
+              '${current.hostname}，${current.engineLabel}，$desktopStatus，'
+              '${current.cpuCores} vCPU，内存 ${current.ramMb} MiB，磁盘 ${current.diskGb} GiB',
+          style: type.bodySmall?.copyWith(color: supportingInk),
         );
         return OpticalSurfaceCard(
           emphasized: true,
@@ -206,7 +205,7 @@ class PrimaryInstanceDeck extends StatelessWidget {
               Row(
                 spacing: 12,
                 children: [
-                  if (showMark)
+                  if (showMark && !compactHeader)
                     DistroEmblemBadge(
                       key: const ValueKey('primary_distro_badge'),
                       distroId: current.distroId,
@@ -215,43 +214,36 @@ class PrimaryInstanceDeck extends StatelessWidget {
                       emphasized: true,
                     ),
                   Expanded(
+                    flex: compactHeader ? 3 : 1,
                     child: Column(
                       spacing: 3,
                       crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        title,
-                        Text(
-                          current.hostname,
-                          style: type.bodySmall?.copyWith(color: supportingInk),
-                        ),
-                      ],
+                      children: [title, if (!compactHeader) detail],
                     ),
                   ),
-                  if (!narrow) status,
+                  if (compactHeader)
+                    Flexible(
+                      flex: 2,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [status, detail],
+                      ),
+                    )
+                  else if (!narrow)
+                    status,
                 ],
               ),
-              SizedBox(height: tightVertical ? 4 : 7),
-              if (narrow)
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [status, detail],
-                )
-              else
-                detail,
-              const SizedBox(height: 8),
-              _InstanceResources(
-                cores: current.cpuCores,
-                memory: _formatRamMb(current.ramMb),
-                disk: '${current.diskGb}\u00A0GB',
-                color: supportingInk,
-              ),
-              if (current.statusDetail != null &&
-                  current.statusDetail!.isNotEmpty) ...[
+              if (narrow) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: status,
+                ),
+              ],
+              if (!routine && note != null && note.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 Text(
-                  current.statusDetail!,
+                  note,
                   key: const ValueKey('primary_status_detail'),
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color:
@@ -430,75 +422,6 @@ class PrimaryInstanceDeck extends StatelessWidget {
           ),
         ),
       ],
-    );
-  }
-
-  String _formatRamMb(int ramMb) {
-    if (ramMb >= 1024) {
-      final gb = ramMb / 1024.0;
-      return '${gb.toStringAsFixed(gb == gb.roundToDouble() ? 0 : 1)}\u00A0GB';
-    }
-    return '$ramMb\u00A0MB';
-  }
-}
-
-class _InstanceResources extends StatelessWidget {
-  const _InstanceResources({
-    required this.cores,
-    required this.memory,
-    required this.disk,
-    required this.color,
-  });
-  final int cores;
-  final String memory;
-  final String disk;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    final values = [
-      ('CPU', '$cores\u00A0vCPU', OrchestellaIconAssets.icSymBolt),
-      ('内存', memory, OrchestellaIconAssets.icSymMemory),
-      ('磁盘', disk, OrchestellaIconAssets.icSymHardDisk),
-    ];
-    final style = Theme.of(context).textTheme.bodySmall?.copyWith(
-      color: color,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    return LayoutBuilder(
-      builder: (context, box) {
-        final large =
-            box.maxWidth <
-            226 * MediaQuery.textScalerOf(context).scale(12) / 12;
-        if (large) {
-          return Wrap(
-            spacing: 12,
-            runSpacing: 4,
-            children: [
-              for (final item in values)
-                Text('${item.$1} ${item.$2}', style: style),
-            ],
-          );
-        }
-        return Row(
-          children: [
-            for (final item in values)
-              Expanded(
-                child: Semantics(
-                  label: '${item.$1} ${item.$2}',
-                  excludeSemantics: true,
-                  child: Row(
-                    spacing: 6,
-                    children: [
-                      OrchestellaIcon(item.$3, size: 16, color: color),
-                      Flexible(child: Text(item.$2, style: style)),
-                    ],
-                  ),
-                ),
-              ),
-          ],
-        );
-      },
     );
   }
 }

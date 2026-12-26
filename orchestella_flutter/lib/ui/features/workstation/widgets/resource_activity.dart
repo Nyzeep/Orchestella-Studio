@@ -60,7 +60,6 @@ class _ResourceActivityState extends State<ResourceActivity> {
     final name = memory ? '内存' : '存储';
     final current = resourceUsage(t, memory: memory);
     final total = memory ? t.ramTotalBytes : t.storageTotalBytes;
-    final used = memory ? t.ramUsedBytes : t.storageUsedBytes;
     final samples = widget.history
         .map((s) => resourceUsage(s, memory: memory))
         .toList();
@@ -70,12 +69,11 @@ class _ResourceActivityState extends State<ResourceActivity> {
     final low = read.isEmpty ? null : read.reduce(math.min);
     final ink = theme.canvasInk(theme.textDim);
     final accent = theme.utilization(current ?? 0);
-    final active = current == null ? '—' : capacityText(used);
-    final free = current == null ? '—' : capacityText(total - used);
+    final used = current == null ? null : (current * 100).round();
+    final active = used == null ? '—' : '$used%';
+    final free = used == null ? '—' : '${100 - used}%';
     String rate(double value) => '${(value * 100).toStringAsFixed(1)}%';
     final most = peak == null ? '—' : rate(peak);
-    final range = low != null && peak != null && peak - low >= .001;
-    final scale = range ? '${rate(low)} – $most' : '峰值 $most';
     final count = samples.whereType<double>().length;
     final tileText = _timeline
         ? '每格 3 秒 · $count 次采样'
@@ -157,16 +155,10 @@ class _ResourceActivityState extends State<ResourceActivity> {
           const SizedBox(height: 10),
           OpticalMeter(label: '$name已用比例', fraction: current, color: accent),
         ],
-        const SizedBox(height: 6),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            Text('近 72 秒 · 每 3 秒采样', style: label),
-            Text(detail ? '${read.length} 次采样' : scale, style: label),
-          ],
-        ),
+        if (detail) ...[
+          const SizedBox(height: 6),
+          Text('近 72 秒 · 每 3 秒采样 · ${read.length} 次采样', style: label),
+        ],
         const SizedBox(height: _sectionGap),
         _ChartHeader(
           title: '$name点阵',
@@ -197,16 +189,11 @@ class _ResourceActivityState extends State<ResourceActivity> {
             ),
           ),
         ),
-        const SizedBox(height: 6),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          spacing: 8,
-          runSpacing: 4,
-          children: [
-            Text(tileText, style: label),
-            Text(meaning, style: label),
-          ],
-        ),
+        if (detail) ...[
+          const SizedBox(height: 6),
+          Text(tileText, style: label),
+          Text(_timeline ? '$meaning，从左到右逐列向下，空格表示缺测' : meaning, style: label),
+        ],
       ],
     );
   }
@@ -236,7 +223,7 @@ class _ChartHeader extends StatelessWidget {
       children: [
         Semantics(header: true, child: Text(title, style: text.titleMedium)),
         SizedBox(
-          width: (MediaQuery.textScalerOf(context).scale(13) * 4 + 62).clamp(
+          width: (MediaQuery.textScalerOf(context).scale(15) * 4 + 62).clamp(
             114,
             190,
           ),
@@ -249,7 +236,6 @@ class _ChartHeader extends StatelessWidget {
             labels: options,
             selectedIndex: index,
             onSelected: select,
-            compact: true,
           ),
         ),
       ],
@@ -257,8 +243,42 @@ class _ChartHeader extends StatelessWidget {
   }
 }
 
-/// Draw the data in a single layer. Empty buckets never acquire a value
-/// between readings, including when the app has just returned from pause.
+/// Select a complete column-major grid without stretching historical samples.
+@visibleForTesting
+class MemoryDotGrid {
+  MemoryDotGrid(Size size) {
+    var best = 0.0;
+    for (final count in const [7, 8, 4, 14, 2, 16]) {
+      if (ResourceHistory.limit % count != 0) continue;
+      final step = math.min(
+        size.width / (ResourceHistory.limit ~/ count),
+        size.height / count,
+      );
+      if (step > best) {
+        rows = count;
+        best = step;
+      }
+    }
+    pitch = best;
+    origin = Offset(
+      (size.width - columns * pitch) / 2,
+      (size.height - rows * pitch) / 2,
+    );
+  }
+  late final Offset origin;
+  late final double pitch;
+  int rows = 7;
+  int get columns => ResourceHistory.limit ~/ rows;
+
+  Rect cell(int i) => Rect.fromLTWH(
+    origin.dx + (i ~/ rows + .105) * pitch,
+    origin.dy + (i % rows + .105) * pitch,
+    pitch * .79,
+    pitch * .79,
+  );
+}
+
+/// An unsampled interval stays empty after backgrounding the app.
 class _ActivityPainter extends CustomPainter {
   const _ActivityPainter({
     required this.samples,
@@ -330,10 +350,9 @@ class _ActivityPainter extends CustomPainter {
       );
       return;
     }
-    final stepX = size.width / 32;
-    final stepY = size.height / 7;
-    final gap = math.min(stepX, stepY) * .21;
-    final cellRect = Offset.zero & size;
+    final grid = MemoryDotGrid(size);
+    final cellRect =
+        grid.origin & Size(grid.pitch * grid.columns, grid.pitch * grid.rows);
     if (capacity != null) {
       final filled = capacity! * ResourceHistory.limit;
       final filledPath = Path();
@@ -342,14 +361,8 @@ class _ActivityPainter extends CustomPainter {
       Color? partialColor;
       for (var i = 0; i < ResourceHistory.limit; i++) {
         final v = (filled - i).clamp(0.0, 1.0);
-        final x = i ~/ 7;
-        final y = i % 7;
-        final cell = Rect.fromLTWH(
-          x * stepX,
-          y * stepY,
-          stepX,
-          stepY,
-        ).deflate(gap / 2);
+        final x = i ~/ grid.rows;
+        final cell = grid.cell(i);
         final rrect = RRect.fromRectAndRadius(
           cell,
           Radius.circular(cell.shortestSide * .19),
@@ -363,7 +376,7 @@ class _ActivityPainter extends CustomPainter {
           partialColor = Color.lerp(
             tint,
             ink,
-            .5 + .5 * x / 31,
+            .5 + .5 * x / (grid.columns - 1),
           )!.withValues(alpha: .15 + .78 * v);
         }
       }
@@ -371,19 +384,13 @@ class _ActivityPainter extends CustomPainter {
       final emptyGradient = LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
-        colors: [
-          gradStart.withValues(alpha: .15),
-          ink.withValues(alpha: .15),
-        ],
+        colors: [gradStart.withValues(alpha: .15), ink.withValues(alpha: .15)],
       ).createShader(cellRect);
       canvas.drawPath(emptyPath, paint..shader = emptyGradient);
       final filledGradient = LinearGradient(
         begin: Alignment.centerLeft,
         end: Alignment.centerRight,
-        colors: [
-          gradStart.withValues(alpha: .93),
-          ink.withValues(alpha: .93),
-        ],
+        colors: [gradStart.withValues(alpha: .93), ink.withValues(alpha: .93)],
       ).createShader(cellRect);
       canvas.drawPath(filledPath, paint..shader = filledGradient);
       if (partialRRect != null && partialColor != null) {
@@ -403,14 +410,8 @@ class _ActivityPainter extends CustomPainter {
     for (var i = 0; i < ResourceHistory.limit; i++) {
       final pos = i - ResourceHistory.limit + samples.length;
       final v = pos < 0 ? null : samples[pos];
-      final x = i ~/ 7;
-      final y = i % 7;
-      final cell = Rect.fromLTWH(
-        x * stepX,
-        y * stepY,
-        stepX,
-        stepY,
-      ).deflate(gap / 2);
+      final x = i ~/ grid.rows;
+      final cell = grid.cell(i);
       final rrect = RRect.fromRectAndRadius(
         cell,
         Radius.circular(cell.shortestSide * .19),
@@ -423,7 +424,7 @@ class _ActivityPainter extends CustomPainter {
       paint.color = Color.lerp(
         tint,
         ink,
-        .5 + .5 * x / 31,
+        .5 + .5 * x / (grid.columns - 1),
       )!.withValues(alpha: .15 + .78 * intensity);
       canvas.drawRRect(rrect, paint);
     }

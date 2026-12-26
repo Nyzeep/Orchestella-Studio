@@ -436,6 +436,9 @@ void main() {
         await tester.pumpAndSettle();
 
         final storage = find.byKey(const ValueKey('host_storage_distribution'));
+        expect(storage, findsNothing);
+        await tester.tap(find.byKey(const ValueKey('telemetry_storage_slot')));
+        await tester.pumpAndSettle();
         expect(storage, findsOneWidget);
         final groups = tester
             .widgetList<prism.LiquidGlassGroup>(

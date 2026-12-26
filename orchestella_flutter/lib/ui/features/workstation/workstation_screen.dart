@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -61,6 +60,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       widget.glassHostController;
   final ScrollController _scrollController = ScrollController();
   final _resource = ValueNotifier<ResourceKind?>(null);
+  String? _cpuInstance;
   final GlobalKey _viewportKey = GlobalKey(debugLabel: 'workstation_viewport');
   final GlobalKey _primaryDeckKey = GlobalKey(debugLabel: 'primary_deck_box');
   final GlobalKey _dockKey = GlobalKey(debugLabel: 'workstation_dock_bounds');
@@ -256,8 +256,12 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         }
       });
     }
-    if (!widget.viewModel.dashboardLayout.isVisible('Metrics') &&
-        _resource.value != null) {
+    final layout = widget.viewModel.dashboardLayout;
+    if ((_resource.value == ResourceKind.storage
+            ? !layout.isVisible('Storage') && !layout.isVisible('Metrics')
+            : !layout.isVisible('Metrics')) ||
+        (_resource.value == ResourceKind.cpu &&
+            widget.viewModel.activeInstance?.id != _cpuInstance)) {
       _resource.value = null;
     }
     if (widget.viewModel.isActiveInstanceTrulyRunning) {
@@ -397,15 +401,19 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                       widget.previewWallpaperAsset,
                                 )
                               : vm.wizardOpen
-                              ? CreateInstanceWizardScreen(
-                                  key: const ValueKey(
-                                    'create_instance_wizard_screen',
+                              // Keep the existing creation flow's separate sizing contract.
+                              ? MediaQuery.withClampedTextScaling(
+                                  maxScaleFactor: 1.3,
+                                  child: CreateInstanceWizardScreen(
+                                    key: const ValueKey(
+                                      'create_instance_wizard_screen',
+                                    ),
+                                    viewModel: vm,
+                                    initialDistroId: vm.wizardInitialDistroId,
+                                    previewWallpaperAsset:
+                                        widget.previewWallpaperAsset,
+                                    onClose: vm.closeWizard,
                                   ),
-                                  viewModel: vm,
-                                  initialDistroId: vm.wizardInitialDistroId,
-                                  previewWallpaperAsset:
-                                      widget.previewWallpaperAsset,
-                                  onClose: vm.closeWizard,
                                 )
                               : vm.settingsSubpage != null
                               ? switch (vm.settingsSubpage) {
@@ -475,16 +483,17 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     key: _viewportKey,
     builder: (context, constraints) {
       final safePadding = MediaQuery.paddingOf(context);
-      final isShortLandscape =
-          constraints.maxHeight <= 440 && constraints.maxWidth >= 520;
-      final textScale = MediaQuery.textScalerOf(context).scale(1.0);
+      final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
       final availableWidth = constraints.maxWidth - safePadding.horizontal;
-      final rail =
-          availableWidth >= 780 &&
-          constraints.maxHeight - safePadding.vertical >= 408;
+      final availableHeight = constraints.maxHeight - safePadding.vertical;
+      final isShortLandscape =
+          availableHeight <= 440 && availableWidth > availableHeight;
+      final rail = availableWidth >= 780 && availableHeight >= 408;
       final railInset = rail ? 92.0 : 0.0;
-      final isWide =
-          availableWidth - railInset >= 600 * textScale.clamp(1, 1.2);
+      final compactDock =
+          isShortLandscape ||
+          (rail ? textScale > 1.6 : availableWidth - 32 < 5 * 34 * textScale);
+      final isWide = availableWidth - railInset >= 600 * textScale;
       final dockHeightReserve =
           safePadding.bottom +
           (rail
@@ -532,7 +541,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
             SliverPadding(
               padding: EdgeInsets.fromLTRB(
                 16,
-                isShortLandscape ? 6 : 8,
+                isShortLandscape ? 0 : 8,
                 16,
                 dockHeightReserve + 16,
               ),
@@ -674,7 +683,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                             key: const ValueKey('workstation_floating_dock'),
                             activeKey: vm.activeTab,
                             vertical: rail,
-                            compact: isShortLandscape,
+                            compact: compactDock,
                             reduceMotion: vm.reduceMotion,
                             gpuRefractionEnabled: vm.gpuRefractionEnabled,
                             onResolvedTier: widget.onResolvedDockGlassTier,
@@ -707,12 +716,13 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
             reduceMotion: vm.reduceMotion,
             onDismiss: vm.closeDetailSheet,
             child: _InstanceDetailOverlayCard(
-              key: ValueKey((active?.id, vm.detailSheetOpen)),
-              instance: active,
+              key: ValueKey((vm.sheetInstance?.id, vm.detailSheetOpen)),
+              instance: vm.sheetInstance,
+              desktopEntryAllowed:
+                  vm.snapshot?.capabilities.supportsDesktopPublicEntry ?? false,
+              connected: !vm.bridgeDisconnected,
               onClose: vm.closeDetailSheet,
-              onOpenFullDetail: active == null
-                  ? null
-                  : () => vm.openInstanceDetail(active.id),
+              onOpenFullDetail: vm.openSheetInstanceDetail,
             ),
           ),
         ],
@@ -828,19 +838,27 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       onInspectDetails: vm.openDetailSheet,
       onCreateInstance: vm.openWizard,
     );
-    final storageCard = _WorkstationStorageSection(
-      telemetryChanges: vm.telemetryChanges,
-      resourceSelection: _resource,
-      showPendingPlaceholder: !layout.isVisible('Metrics'),
-    );
-    final meters = ValueListenableBuilder(
+    // Keep the user's ordering when another card separates the two readings.
+    // Adjacent readings share the same strip and a single storage dial.
+    final storage = layout.isVisible('Storage');
+    final combined =
+        storage &&
+        layout.isVisible('Metrics') &&
+        (layout.order.indexOf('Storage') - layout.order.indexOf('Metrics'))
+                .abs() ==
+            1;
+    Widget meters({bool storageOnly = false}) => ValueListenableBuilder(
       valueListenable: vm.telemetryChanges,
       builder: (context, reading, _) => ValueListenableBuilder(
         valueListenable: _resource,
         builder: (context, selection, _) {
+          final ownSelection = selection == ResourceKind.storage
+              ? storageOnly || combined || !storage
+              : !storageOnly;
           // PopScopes stay registered offstage. Only the visible layer should
           // consume Back, even if an outer handler already closed a subpage.
           final handlesBack =
+              ownSelection &&
               selection != null &&
               !vm.detailSheetOpen &&
               TickerMode.valuesOf(context).enabled;
@@ -851,9 +869,17 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
             },
             child: TelemetryMeterStrip(
               telemetry: reading ?? _unknownTelemetry(),
-              selection: selection,
-              onSelect: (next) => _resource.value = next,
-              showStorageDistribution: false,
+              instanceName: vm.activeInstance?.name,
+              selection: ownSelection ? selection : null,
+              storageOnly: storageOnly,
+              showStorageDial: combined || storageOnly,
+              onSelect: (next) {
+                if (next == ResourceKind.cpu) {
+                  _cpuInstance = vm.activeInstance?.id;
+                }
+                _resource.value = next;
+              },
+              showStorageDistribution: storage,
             ),
           );
         },
@@ -927,8 +953,8 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
     Widget? buildCardWidget(String id) => switch (id) {
       'Primary' => deck,
-      'Storage' => storageCard,
-      'Metrics' => meters,
+      'Storage' => meters(storageOnly: true),
+      'Metrics' => meters(),
       'Recent' =>
         switcher == null
             ? null
@@ -941,7 +967,9 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
 
     final visibleCards = <String>[
       for (final id in layout.visibleOrder)
-        if (id != 'Recent' || switcher != null) id,
+        if ((id != 'Recent' || switcher != null) &&
+            !(combined && id == 'Storage'))
+          id,
     ];
     final bodyChildren = <Widget>[section(toolbar)];
     if (!primaryVisible && errorBanner != null) {
@@ -1160,11 +1188,15 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
   const _InstanceDetailOverlayCard({
     super.key,
     required this.instance,
+    required this.desktopEntryAllowed,
+    required this.connected,
     required this.onClose,
     required this.onOpenFullDetail,
   });
 
   final InstanceSummary? instance;
+  final bool desktopEntryAllowed;
+  final bool connected;
   final VoidCallback onClose;
   final VoidCallback? onOpenFullDetail;
 
@@ -1172,6 +1204,8 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final item = instance;
+    final detailStyle = Theme.of(context).textTheme.bodyMedium
+        ?.copyWith(color: theme.text, fontWeight: FontWeight.w500);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       child: ConstrainedBox(
@@ -1179,156 +1213,102 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
         child: OpticalGlassPane(
           tierOverride: OpticalGlassTier.solid,
           borderRadius: BorderRadius.circular(theme.cardCornerRadius),
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  if (item != null) ...[
-                    DistroEmblemBadge(
-                      distroId: item.distroId,
-                      boxSize: 38,
-                      iconSize: 30,
-                      emphasized: true,
-                    ),
-                    const SizedBox(width: 12),
-                  ],
-                  Expanded(
-                    child: Text(
-                      item?.name ?? '实例详情',
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        color: theme.text,
-                        fontWeight: FontWeight.w700,
+          padding: const EdgeInsets.all(16),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    if (item != null) ...[
+                      DistroEmblemBadge(
+                        distroId: item.distroId,
+                        boxSize: 38,
+                        iconSize: 30,
+                        emphasized: true,
+                      ),
+                      const SizedBox(width: 12),
+                    ],
+                    Expanded(
+                      child: Text(
+                        item?.name ?? '实例详情',
+                        style: Theme.of(context).textTheme.titleMedium
+                            ?.copyWith(
+                              color: theme.text,
+                              fontWeight: FontWeight.w700,
+                            ),
                       ),
                     ),
-                  ),
-                  SizedBox(
-                    width: 48,
-                    height: 48,
-                    child: IconButton(
-                      key: const ValueKey('detail_sheet_close_btn'),
-                      tooltip: '关闭详情弹层',
-                      onPressed: onClose,
-                      icon: Icon(Icons.close_rounded, color: theme.text),
+                    SizedBox(
+                      width: 48,
+                      height: 48,
+                      child: IconButton(
+                        key: const ValueKey('detail_sheet_close_btn'),
+                        tooltip: '关闭详情弹层',
+                        onPressed: onClose,
+                        icon: Icon(Icons.close_rounded, color: theme.text),
+                      ),
                     ),
+                  ],
+                ),
+                if (item != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    '${item.hostname}  ·  ${item.engineLabel}',
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: theme.textDim),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '${item.cpuCores} vCPU · 内存 ${capacityText(item.ramMb << 20)} · 磁盘 ${item.diskGb} GiB',
+                    key: const ValueKey('detail_sheet_specs'),
+                    style: detailStyle,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    !connected
+                        ? '等待主机连接'
+                        : !desktopEntryAllowed
+                        ? '桌面入口未开放'
+                        : item.canOpenDesktop
+                        ? '桌面可用'
+                        : '桌面暂不可用',
+                    style: detailStyle,
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '状态 · ${instanceStatusLabel(item.status)}'
+                    '${item.statusDetail != null ? ' — ${item.statusDetail}' : ''}',
+                    style: detailStyle,
+                  ),
+                  const SizedBox(height: 14),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (onOpenFullDetail != null)
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 48),
+                          child: FilledButton(
+                            key: const ValueKey(
+                              'detail_sheet_open_flutter_btn',
+                            ),
+                            onPressed: onOpenFullDetail,
+                            style: FilledButton.styleFrom(
+                              backgroundColor: theme.primary,
+                              foregroundColor: theme.onPrimary,
+                            ),
+                            child: const Text('管理实例'),
+                          ),
+                        ),
+                    ],
                   ),
                 ],
-              ),
-              if (item != null) ...[
-                const SizedBox(height: 6),
-                Text(
-                  '${item.hostname}  ·  ${item.engineLabel}',
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: theme.textDim),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '状态: ${instanceStatusLabel(item.status)}'
-                  '${item.statusDetail != null ? ' — ${item.statusDetail}' : ''}',
-                  style: Theme.of(context).textTheme.bodyMedium
-                      ?.copyWith(color: theme.text),
-                ),
-                const SizedBox(height: 14),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    if (onOpenFullDetail != null)
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(minHeight: 48),
-                        child: FilledButton(
-                          key: const ValueKey('detail_sheet_open_flutter_btn'),
-                          onPressed: onOpenFullDetail,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: theme.primary,
-                            foregroundColor: theme.onPrimary,
-                          ),
-                          child: const Text('管理实例'),
-                        ),
-                      ),
-                  ],
-                ),
               ],
-            ],
+            ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _WorkstationStorageSection extends StatelessWidget {
-  const _WorkstationStorageSection({
-    required this.telemetryChanges,
-    required this.resourceSelection,
-    required this.showPendingPlaceholder,
-  });
-
-  final ValueListenable<TelemetrySnapshot?> telemetryChanges;
-  final ValueListenable<ResourceKind?> resourceSelection;
-  final bool showPendingPlaceholder;
-
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder<TelemetrySnapshot?>(
-      valueListenable: telemetryChanges,
-      builder: (context, reading, _) => ValueListenableBuilder<ResourceKind?>(
-        valueListenable: resourceSelection,
-        builder: (context, selection, _) {
-          if (selection != null && selection != ResourceKind.storage) {
-            return const SizedBox.shrink();
-          }
-          final t = reading;
-          final storage = t == null ? null : resourceUsage(t, memory: false);
-          if (storage == null) {
-            if (!showPendingPlaceholder) return const SizedBox.shrink();
-            final theme = OpticalTheme.of(context);
-            final type = Theme.of(context).textTheme;
-            return OpticalSurfaceCard(
-              key: const ValueKey('workstation_storage_section'),
-              flat: true,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-              child: Wrap(
-                alignment: WrapAlignment.spaceBetween,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                runSpacing: 4,
-                children: [
-                  Semantics(
-                    header: true,
-                    child: Text('存储与配额', style: type.titleMedium),
-                  ),
-                  Text(
-                    '等待存储采样',
-                    style: type.bodySmall?.copyWith(
-                      color: OpticalSurfaceCard.inkOnCard(
-                        context,
-                        theme.textDim,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          }
-          return KeyedSubtree(
-            key: const ValueKey('workstation_storage_section'),
-            child: RepaintBoundary(
-              child: StorageDistribution(
-                key: const ValueKey('host_storage_distribution'),
-                parts: [
-                  (label: '已用', bytes: t!.storageUsedBytes),
-                  (
-                    label: '可用',
-                    bytes: t.storageTotalBytes - t.storageUsedBytes,
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
       ),
     );
   }

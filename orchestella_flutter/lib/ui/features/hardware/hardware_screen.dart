@@ -293,7 +293,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
     await _loadData();
   }
 
-  String _capacity(num amount) => '${amount.toStringAsFixed(1)} GB';
+  String _capacity(num amount) => '${amount.toStringAsFixed(1)} GiB';
 
   String _hostPageSizeLabel(int bytes) {
     if (bytes <= 0) return '页大小未知';
@@ -327,9 +327,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
                     SectionMasthead(
                       title: '硬件与连接',
                       compact: widget.compact,
-                      subtitle: _hostInfo == null
-                          ? '宿主探测中…'
-                          : '${_hostInfo!.architecture} · ${_hostPageSizeLabel(_hostInfo!.pageSizeBytes)}',
+                      subtitle: _loading ? '宿主探测中…' : null,
                       action: SizedBox(
                         width: 48,
                         height: 48,
@@ -415,21 +413,23 @@ class _HardwareScreenState extends State<HardwareScreen> {
 
   Widget _diskQuotas(OpticalThemeData theme) {
     final allInstances = widget.viewModel.snapshot!.instances;
-    final disks =
-        allInstances.where((i) => i.diskGb > 0).toList()
-          ..sort((a, b) => b.diskGb.compareTo(a.diskGb));
+    final disks = allInstances.where((i) => i.diskGb > 0).toList()
+      ..sort((a, b) => b.diskGb.compareTo(a.diskGb));
     final extras = disks.skip(3).fold<int>(0, (sum, disk) => sum + disk.diskGb);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(8, 16, 8, 4),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+    return OpticalSurfaceCard(
+      flat: true,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      child: ExpansionTile(
+        key: const ValueKey('hardware_disk_quotas'),
+        leading: Icon(Icons.storage_rounded, color: theme.text, size: 20),
+        title: Text('虚拟磁盘配额', style: Theme.of(context).textTheme.titleSmall),
+        tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+        childrenPadding: const EdgeInsets.only(bottom: 12),
+        shape: const Border(),
+        collapsedShape: const Border(),
         children: [
-          const OpticalSectionHeading(
-            icon: Icons.storage_rounded,
-            title: '虚拟磁盘配额',
-          ),
-          const SizedBox(height: 8),
           StorageDistribution(
+            onCard: true,
             parts: [
               for (final disk in disks.take(3))
                 (
@@ -443,8 +443,9 @@ class _HardwareScreenState extends State<HardwareScreen> {
           const SizedBox(height: 4),
           Text(
             '按实例设置的容量上限统计，实际占用见实例详情。',
-            style: Theme.of(context).textTheme.bodySmall
-                ?.copyWith(color: theme.canvasInk(theme.textDim)),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: OpticalSurfaceCard.inkOnCard(context, theme.textDim),
+            ),
           ),
         ],
       ),
@@ -462,13 +463,91 @@ class _HardwareScreenState extends State<HardwareScreen> {
         onAction: _loadData,
       );
     }
-    final hasCpu = info.totalCores > 0 && info.recommendedCores > 0;
-    final memoryKnown = info.totalRamMb > 0 && info.availRamMb >= 0;
+    final coresKnown = info.totalCores > 0 && info.totalCores <= 512;
+    final hasCpu =
+        coresKnown &&
+        info.recommendedCores > 0 &&
+        info.recommendedCores <= info.totalCores;
+    final memoryKnown =
+        info.totalRamMb > 0 &&
+        info.availRamMb >= 0 &&
+        info.availRamMb <= info.totalRamMb;
     final storageKnown =
-        info.storageTotalBytes > 0 && info.storageAvailBytes >= 0;
+        info.storageTotalBytes > 0 &&
+        info.storageAvailBytes >= 0 &&
+        info.storageAvailBytes <= info.storageTotalBytes;
     const gib = 1024 * 1024 * 1024;
+    // Use the same rounded boundary as the home usage dial and breakdown.
+    String availableShare(int available, int total) =>
+        '${100 - ((total - available) / total * 100).round()}%';
     String summary(int available, int total, int divisor) =>
-        '${(available / divisor).toStringAsFixed(1)} / ${_capacity(total / divisor)}';
+        '可用 ${_capacity(available / divisor)}\n总容量 ${_capacity(total / divisor)}';
+
+    Widget resource({
+      required String id,
+      required String asset,
+      required String title,
+      required String details,
+      required String value,
+      UnitLightGrid? units,
+      double? fraction,
+    }) {
+      void showDetails() {
+        showOpticalDialog<void>(
+          context: context,
+          builder: (dialog) => prism.AlertDialog(
+            title: title,
+            actions: [
+              prism.TextButton(
+                key: const ValueKey('hardware_resource_close'),
+                onPressed: () => Navigator.of(dialog).pop(),
+                child: const Text('关闭'),
+              ),
+            ],
+            // Prism already scrolls the body independently of the actions.
+            child: Text(details, style: TextStyle(color: theme.text)),
+          ),
+        );
+      }
+
+      return Semantics(
+        key: ValueKey('hardware_$id'),
+        label: [title, if (value.isNotEmpty) value, details].join('，'),
+        button: true,
+        hint: '查看资源详情',
+        onTap: showDetails,
+        excludeSemantics: true,
+        child: prism.PressSurface(
+          shape: theme.roundedActionShape,
+          fill: Colors.transparent,
+          childFills: true,
+          onPressed: showDetails,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Row(
+              spacing: 8,
+              children: [
+                Expanded(
+                  child: CapacityRow(
+                    label: title,
+                    asset: asset,
+                    value: value,
+                    units: units,
+                    fraction: fraction,
+                    detail: value == '—' ? '未采样' : '',
+                  ),
+                ),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  color: theme.textDim,
+                  size: 18,
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -488,87 +567,80 @@ class _HardwareScreenState extends State<HardwareScreen> {
                 ),
 
                 const SizedBox(height: 16),
-                CapacityRow(
-                  key: const ValueKey('hardware_cpu_recommended'),
+                resource(
+                  id: 'cpu_recommended',
                   asset: OrchestellaIconAssets.icSymBolt,
-                  label: 'CPU 核心',
-                  detail: hasCpu ? '建议分配' : '无建议',
-                  value: hasCpu
-                      ? '${info.recommendedCores} / ${info.totalCores} 核'
-                      : info.totalCores > 0
-                      ? '${info.totalCores} 核'
-                      : '—',
-                  units: info.totalCores > 0
+                  title: 'CPU 核心',
+                  value: coresKnown ? '' : '—',
+                  units: coresKnown
                       ? UnitLightGrid.cores(
                           count: info.totalCores,
-                          assigned: hasCpu ? info.recommendedCores : null,
+                          assigned: hasCpu ? info.recommendedCores : 0,
                         )
                       : null,
-                  semanticLabel: hasCpu
-                      ? '物理 CPU 共 ${info.totalCores} 核，建议分配不超过 ${info.recommendedCores} 核'
-                      : null,
+                  details: hasCpu
+                      ? '宿主 CPU 共 ${info.totalCores} 核，建议分配不超过 ${info.recommendedCores} 核。\n亮格表示建议分配的核心，非实时负载。'
+                      : coresKnown
+                      ? '宿主共 ${info.totalCores} 核，暂无分配建议。'
+                      : '未读取到 CPU 核心数，请刷新后重试。',
                 ),
-                const SizedBox(height: 16),
-                CapacityRow(
-                  key: const ValueKey('hardware_ram_available'),
+                const SizedBox(height: 8),
+                resource(
+                  id: 'ram_available',
                   asset: OrchestellaIconAssets.icSymMemory,
-                  label: '可用内存',
-                  detail: memoryKnown
-                      ? summary(info.availRamMb, info.totalRamMb, 1024)
-                      : '未采样',
+                  title: '可用内存',
+                  details: [
+                    if (memoryKnown)
+                      summary(info.availRamMb, info.totalRamMb, 1024)
+                    else
+                      '未读取到可用内存，请刷新后重试。',
+                    if (info.maxSafeRamMb > 0)
+                      '内存分配安全上限 ${_capacity(info.maxSafeRamMb / 1024)}',
+                  ].join('\n'),
                   value: memoryKnown
-                      ? '${(info.availRamMb * 100 / info.totalRamMb).round()}%'
+                      ? availableShare(info.availRamMb, info.totalRamMb)
                       : '—',
                   fraction: memoryKnown
                       ? info.availRamMb / info.totalRamMb
                       : null,
                 ),
-                const SizedBox(height: 16),
-                CapacityRow(
-                  key: const ValueKey('hardware_storage_available'),
+                const SizedBox(height: 8),
+                resource(
+                  id: 'storage_available',
                   asset: OrchestellaIconAssets.icSymHardDisk,
-                  label: '可用存储',
-                  detail: storageKnown
+                  title: '可用存储',
+                  details: storageKnown
                       ? summary(
                           info.storageAvailBytes,
                           info.storageTotalBytes,
                           gib,
                         )
-                      : '未采样',
+                      : '未读取到可用存储，请刷新后重试。',
                   value: storageKnown
-                      ? '${(info.storageAvailBytes * 100 / info.storageTotalBytes).round()}%'
+                      ? availableShare(info.storageAvailBytes, info.storageTotalBytes)
                       : '—',
                   fraction: storageKnown
                       ? info.storageAvailBytes / info.storageTotalBytes
                       : null,
                 ),
-                if (info.maxSafeRamMb > 0) ...[
-                  const SizedBox(height: 12),
-                  Text(
-                    '内存分配安全上限 ${_capacity(info.maxSafeRamMb / 1024)}',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: OpticalSurfaceCard.inkOnCard(
-                        context,
-                        theme.textDim,
-                      ),
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ],
                 Divider(color: theme.divider, height: 16),
                 OpticalDisclosure(
                   embedded: true,
                   icon: Icons.code_rounded,
-                  title: '宿主内核',
-                  detail: info.kernelVersion,
+                  key: const ValueKey('hardware_host_info'),
+                  title: '架构与内核',
+                  detail:
+                      '${info.architecture} · ${_hostPageSizeLabel(info.pageSizeBytes)}\n${info.kernelVersion}',
                 ),
               ],
             ),
           ),
         ),
         if (widget.viewModel.snapshot?.instances.any((i) => i.diskGb > 0) ??
-            false)
+            false) ...[
+          const SizedBox(height: 12),
           RepaintBoundary(child: _diskQuotas(theme)),
+        ],
         const SizedBox(height: 12),
         RepaintBoundary(
           child: OpticalSurfaceCard(

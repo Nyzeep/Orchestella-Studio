@@ -114,17 +114,16 @@ void main() {
       verifyPlotGap('resource_history_tabs', 'resource_matrix');
       final card = named('telemetry_ram_slot');
       final middle = tester.getCenter(card).dx;
-      for (final label in [
-        '宿主内存',
-        capacityText(sample.telemetry.ramTotalBytes),
-      ]) {
-        final labelFinder = find.descendant(
-          of: card,
-          matching: find.text(label),
-        );
-        expect(tester.getCenter(labelFinder).dx, closeTo(middle, .5));
-        expect(tester.widget<Text>(labelFinder).textAlign, TextAlign.center);
-      }
+      expect(
+        find.text(capacityText(sample.telemetry.ramTotalBytes)),
+        findsNothing,
+      );
+      final labelFinder = find.descendant(
+        of: card,
+        matching: find.text('内存已用'),
+      );
+      expect(tester.getCenter(labelFinder).dx, closeTo(middle, .5));
+      expect(tester.widget<Text>(labelFinder).textAlign, TextAlign.center);
 
       tester.platformDispatcher.textScaleFactorTestValue = 2;
       await tester.binding.setSurfaceSize(const Size(320, 1500));
@@ -152,17 +151,15 @@ void main() {
       expect(find.byType(prism.NavigationDock), findsOneWidget);
       expect(find.byType(prism.LiquidGlassHost), findsOneWidget);
       final parts = find.byKey(const ValueKey('host_storage_distribution'));
-      expect(
-        find.descendant(of: parts, matching: find.byType(prism.LiquidGlass)),
-        findsNWidgets(2),
-      );
-      expect(find.text('已用  38%'), findsOneWidget);
-      expect(find.text('可用  62%'), findsOneWidget);
+      expect(parts, findsNothing);
       await tester.tap(find.byKey(const ValueKey('telemetry_ram_slot')));
       await tester.pumpAndSettle();
       expect(find.text('宿主内存 · 可用'), findsOneWidget);
       expect(find.text('总容量'), findsOneWidget);
-      expect(find.text('3.0 GB'), findsOneWidget);
+      expect(find.text('3.0 GiB'), findsOneWidget);
+      expect(find.textContaining('更新于'), findsOneWidget);
+      expect(find.textContaining('每 3 秒采样'), findsOneWidget);
+      expect(find.textContaining('亮格为已用'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('host_storage_distribution')),
         findsNothing,
@@ -170,6 +167,13 @@ void main() {
       await tester.tap(find.text('存储'));
       await tester.pumpAndSettle();
       expect(find.text('存储空间 · 可用'), findsOneWidget);
+      expect(
+        find.descendant(of: parts, matching: find.byType(prism.LiquidGlass)),
+        findsNWidgets(2),
+      );
+      expect(find.text('已用  38%'), findsOneWidget);
+      expect(find.text('可用  62%'), findsOneWidget);
+      expect(find.text('62%'), findsOneWidget);
       expect(
         find.byKey(const ValueKey('host_storage_distribution')),
         findsOneWidget,
@@ -187,6 +191,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('存储点阵'), findsOneWidget);
       await tester.tap(find.text('历史'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('每格 3 秒'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('telemetry_storage_slot')));
       await tester.pumpAndSettle();
       expect(find.text('每格 3 秒 · 1 次采样'), findsOneWidget);
       final second = buildSampleSnapshot(

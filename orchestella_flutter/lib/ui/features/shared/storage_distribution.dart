@@ -4,25 +4,34 @@ import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../core/glass/optical_glass_host.dart';
+import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 
 typedef StoragePart = ({String label, int bytes});
 
-String capacityText(int bytes) {
+/// Formats a byte count using binary IEC units (GiB / MiB / B).
+String capacityText(int bytes, {int gibDecimals = 1}) {
   const gib = 1 << 30;
   const mib = 1 << 20;
-  if (bytes == 0) return '0 B';
-  if (bytes < mib) return '<1 MB';
+  if (bytes <= 0) return '0 B';
+  if (bytes < mib) return '<1 MiB';
   return bytes >= gib
-      ? '${(bytes / gib).toStringAsFixed(1)} GB'
-      : '${(bytes / mib).round()} MB';
+      ? '${(bytes / gib).toStringAsFixed(gibDecimals)} GiB'
+      : '${(bytes / mib).round()} MiB';
 }
 
 /// The denominator is always the sum of a single source. Never mix sparse
 /// virtual disk capacity and occupied filesystem bytes in one graphic.
 class StorageDistribution extends StatelessWidget {
-  const StorageDistribution({super.key, required this.parts});
+  const StorageDistribution({
+    super.key,
+    required this.parts,
+    this.gibDecimals = 1,
+    this.onCard = false,
+  });
   final List<StoragePart> parts;
+  final int gibDecimals;
+  final bool onCard;
 
   static const _tints = [
     Color(0xff4989ee),
@@ -49,7 +58,9 @@ class StorageDistribution extends StatelessWidget {
     final text = TextStyle(
       fontSize: 12,
       fontWeight: FontWeight.w600,
-      color: theme.canvasInk(theme.text),
+      color: onCard
+          ? OpticalSurfaceCard.inkOnCard(context, theme.text)
+          : theme.canvasInk(theme.text),
       fontFeatures: const [FontFeature.tabularFigures()],
       locale: OpticalThemeData.uiLocale,
       leadingDistribution: TextLeadingDistribution.even,
@@ -66,7 +77,7 @@ class StorageDistribution extends StatelessWidget {
     return Semantics(
       label: [
         for (final (i, p) in parts.indexed)
-          '${p.label} ${capacityText(p.bytes)}，${percent(i)}',
+          '${p.label} ${capacityText(p.bytes, gibDecimals: gibDecimals)}，${percent(i)}',
       ].join('，'),
       excludeSemantics: true,
       child: Column(
@@ -89,9 +100,7 @@ class StorageDistribution extends StatelessWidget {
                             start: Radius.circular(
                               i == visible.first.$1 ? 14 : 5,
                             ),
-                            end: Radius.circular(
-                              i == visible.last.$1 ? 14 : 5,
-                            ),
+                            end: Radius.circular(i == visible.last.$1 ? 14 : 5),
                           ).resolve(Directionality.of(context));
                           final color = colors[i];
                           final fill = Color.lerp(
@@ -103,7 +112,8 @@ class StorageDistribution extends StatelessWidget {
                             child: box.maxWidth < 35 * scale
                                 ? null
                                 : Text(
-                                    box.maxWidth > 96 * scale
+                                    box.maxWidth > 96 * scale &&
+                                            part.label.length <= 4
                                         ? '${part.label}  ${percent(i)}'
                                         : percent(i),
                                     maxLines: 1,
@@ -166,7 +176,7 @@ class StorageDistribution extends StatelessWidget {
                     ),
                     Flexible(
                       child: Text(
-                        '${p.label}  ${capacityText(p.bytes)}',
+                        '${p.label}  ${capacityText(p.bytes, gibDecimals: gibDecimals)}',
                         style: text,
                       ),
                     ),
