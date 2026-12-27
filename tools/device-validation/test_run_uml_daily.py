@@ -196,6 +196,88 @@ class MeasurementTest(unittest.TestCase):
             host.summarize_run(sub_m, require_reboot=False)
         self.assertEqual(host.summarize_run(sub_m, require_reboot=False, allow_affinity_subset=True)["affinity"], [0, 1])
 
+    def test_host_sampling_interval_is_subsecond_and_deadline_paced(self):
+        self.assertLessEqual(host.DEFAULT_HOST_SAMPLE_INTERVAL_S, 1.0)
+        self.assertEqual(host.MAX_HOST_SAMPLE_INTERVAL_S, 1.0)
+        self.assertEqual(host.validate_sample_interval(0.5), 0.5)
+        self.assertEqual(host.validate_sample_interval(1.0), 1.0)
+        for bad in (0, -0.5, 1.01, 4.0):
+            with self.subTest(interval=bad), self.assertRaises(ValueError):
+                host.validate_sample_interval(bad)
+        # Simulate adb shell latency of 150 ms per sample at 0.5 s cadence.
+        now = [10.0]
+        seen = []
+        stop = Mock()
+        waits = []
+
+        def fake_clock():
+            return now[0]
+
+        def fake_shell(_):
+            t_ms = int(round(now[0] * 1000))
+            now[0] += 0.15
+            return (f"{t_ms / 1000:.2f} 600.00\n4096\n  Thermal Status: 0\n"
+                    f"  temperature: 320\nMemAvailable: 5000000 kB\n")
+
+        def fake_wait(delay):
+            waits.append(round(delay, 3))
+            now[0] += delay
+            return len(seen) >= 4
+
+        stop.wait.side_effect = fake_wait
+        samples = host.poll_host_samples(fake_shell, stop, interval_s=0.5,
+                                         on_sample=seen.append, clock=fake_clock)
+        self.assertEqual(len(samples), 4)
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(waits, [0.35, 0.35, 0.35, 0.35])
+        summary = host.host_summary(samples, max_sample_gap_ms=1000)
+        self.assertEqual(summary["maxSampleGapMs"], 500)
+        with self.assertRaises(ValueError):
+            host.poll_host_samples(fake_shell, stop, interval_s=4.0, clock=fake_clock)
+        with self.assertRaises(ValueError):
+            host.host_summary(samples, max_sample_gap_ms=400)
+
+    def test_summarize_run_aggregates_round_telemetry_when_present(self):
+        guest = dict(distro="debian", version="13", arch="aarch64", uid=65534, euid=65534,
+                     pid1="sh", guestPageBytes=16384, online=[0, 1], onlineVcpus=2,
+                     sysconfVcpus=2, affinity=[0, 1], ncpus=None, standalone=True)
+        measured = dict(
+            command="run", status="passed", storageIntegrity="passed", listenerClosed=True,
+            serviceRestarted=True, incrementalObjects=["price.c.o"],
+            fullSha256="a" * 64, incrementalSha256="b" * 64,
+            timings=[[2000, 1400], [2100, 1420]], rounds=2, rows=2, jobs=2,
+            sourceCommit="c" * 40, runId="r2", seal="s" * 64, requestedVcpus=2,
+            guest=guest, endGuest=guest, minAvailableKiB=1400000,
+            health=dict(attempts=4, successes=4, errorRate=0, maxGapMs=1000.0, elapsedMs=4000),
+            writes=dict(attempts=2, successes=2, errorRate=0, maxGapMs=2100.0),
+            roundSummaries=[
+                dict(round=1, fullMs=2000, incrementalMs=1400, wallMinusMonoDriftMs=-0.5,
+                     tickWaitLoops=0, editDeltaNs=5000000, minPositiveMtimeDiffNs=1000000,
+                     portStatus="listening"),
+                dict(round=2, fullMs=2100, incrementalMs=1420, wallMinusMonoDriftMs=1.25,
+                     tickWaitLoops=2, editDeltaNs=8000000, minPositiveMtimeDiffNs=400000,
+                     portStatus="listening"),
+            ],
+        )
+        summary = host.summarize_run(measured, require_reboot=False)
+        self.assertEqual(summary["roundTelemetry"], {
+            "count": 2,
+            "maxAbsWallMinusMonoDriftMs": 1.25,
+            "maxTickWaitLoops": 2,
+            "minEditDeltaNs": 5000000,
+            "minPositiveMtimeDiffNs": 400000,
+            "nonListeningRounds": 0,
+        })
+        bad = dict(measured, roundSummaries=measured["roundSummaries"][:1])
+        with self.assertRaises(ValueError):
+            host.summarize_run(bad, require_reboot=False)
+
+    def test_min_positive_mtime_diff_includes_source_entries(self):
+        same_obj = {"exists": True, "mtimeNs": 10_000_000}
+        source_shifted = {"exists": True, "mtimeNs": 10_500_000}
+        self.assertIsNone(daily.min_positive_mtime_diff_ns([same_obj, dict(same_obj)]))
+        self.assertEqual(daily.min_positive_mtime_diff_ns([same_obj, dict(same_obj), source_shifted]), 500_000)
+
 
 LINUX = sys.platform == "linux"
 TOOLS = all(shutil.which(t) for t in ("cc", "git", "cmake", "ninja"))
@@ -286,6 +368,98 @@ class ProjectTest(unittest.TestCase):
         self.assertIsNotNone(diag["fdCount"])
 
     @unittest.skipUnless(TOOLS, "build tools required")
+    def test_backward_clock_jump_between_full_and_edit_reports_clock_skew_immediately(self):
+        for jump_ns in (-11_000_000_000, -50_000_000):
+            with self.subTest(jump_ns=jump_ns):
+                sub_root = self.root.parent / f"skew_{abs(jump_ns)}"
+                daily.setup(sub_root, {})
+                orig_write = Path.write_text
+                orig_time_ns = time.time_ns
+                offset = [0]
+
+                def fake_time_ns():
+                    return orig_time_ns() + offset[0]
+
+                def jump_during_edit(path, data):
+                    n = orig_write(path, data)
+                    if path.name == "price.c":
+                        offset[0] = jump_ns
+                        obj = sub_root / "build/CMakeFiles/orders.dir/price.c.o"
+                        stamp = obj.stat().st_mtime_ns
+                        os.utime(path, ns=(stamp, stamp))
+                    return n
+
+                result = {}
+                started = time.monotonic()
+                with patch.object(daily.time, "time_ns", side_effect=fake_time_ns), \
+                        patch.object(Path, "write_text", jump_during_edit):
+                    with self.assertRaises(daily.Failure) as ctx:
+                        daily.build_round(sub_root, 2, result)
+                elapsed = time.monotonic() - started
+                self.assertEqual(str(ctx.exception), "clock_skew")
+                self.assertLess(elapsed, 1.0)
+                diag = result["diagnostic"]
+                self.assertEqual(diag["stage"], "edit")
+                self.assertTrue(diag["time"]["clockSkewDetected"])
+                self.assertTrue(diag["time"]["wallBackwardDetected"])
+                self.assertEqual(diag["time"]["tickWaitLoops"], 0)
+                self.assertLess(diag["time"]["wallMinusMonoDriftMs"], 0)
+
+    @unittest.skipUnless(TOOLS, "build tools required")
+    def test_source_timestamp_stalled_still_fires_without_clock_skew(self):
+        daily.setup(self.root, {})
+        orig_write = Path.write_text
+        orig_utime = os.utime
+        base_wall = time.time_ns()
+        mono = [100.0]
+
+        def freeze_mtime(path, data):
+            n = orig_write(path, data)
+            if path.name == "price.c":
+                obj = self.root / "build/CMakeFiles/orders.dir/price.c.o"
+                stamp = obj.stat().st_mtime_ns
+                orig_utime(path, ns=(stamp, stamp))
+            return n
+
+        def fake_utime(path, *args, **kwargs):
+            if Path(path).name == "price.c":
+                mono[0] += 1.5
+                return
+            return orig_utime(path, *args, **kwargs)
+
+        result = {}
+        with patch.object(Path, "write_text", freeze_mtime), \
+                patch.object(daily.os, "utime", side_effect=fake_utime), \
+                patch.object(daily.time, "sleep"), \
+                patch.object(daily.time, "monotonic", side_effect=lambda: mono[0]), \
+                patch.object(daily.time, "monotonic_ns", side_effect=lambda: int(mono[0] * 1_000_000_000)), \
+                patch.object(daily.time, "time_ns", side_effect=lambda: base_wall + int((mono[0] - 100.0) * 1_000_000_000)):
+            with self.assertRaises(daily.Failure) as ctx:
+                daily.build_round(self.root, 2, result)
+        self.assertEqual(str(ctx.exception), "source_timestamp_stalled")
+        self.assertFalse(result["diagnostic"]["time"]["clockSkewDetected"])
+        self.assertFalse(result["diagnostic"]["time"]["wallBackwardDetected"])
+        self.assertGreater(result["diagnostic"]["time"]["tickWaitLoops"], 0)
+
+    @unittest.skipUnless(TOOLS, "build tools required")
+    def test_healthy_round_records_telemetry_fields_and_port_status(self):
+        report = self.cli("run", self.root, "--jobs", 2, "--rounds", 2)
+        self.assertEqual(len(report["roundSummaries"]), 2)
+        for index, entry in enumerate(report["roundSummaries"], start=1):
+            self.assertEqual(entry["round"], index)
+            self.assertIn("wallMinusMonoDriftMs", entry)
+            self.assertIsInstance(entry["tickWaitLoops"], int)
+            self.assertGreaterEqual(entry["tickWaitLoops"], 0)
+            self.assertIsNotNone(entry["editDeltaNs"])
+            self.assertGreater(entry["editDeltaNs"], 0)
+            self.assertIsNotNone(entry["minPositiveMtimeDiffNs"])
+            self.assertGreater(entry["minPositiveMtimeDiffNs"], 0)
+            self.assertEqual(entry["portStatus"], "listening")
+        for key in ("wallMinusMonoDriftMs", "tickWaitLoops", "editDeltaNs", "minPositiveMtimeDiffNs"):
+            self.assertIn(key, report)
+        self.assertEqual(report["portStatus"], "listening")
+
+    @unittest.skipUnless(TOOLS, "build tools required")
     def test_extra_incremental_object_captures_ninja_explain_and_hashes(self):
         daily.setup(self.root, {})
         orig_exec = daily.execute
@@ -293,8 +467,10 @@ class ProjectTest(unittest.TestCase):
         def touch_order_before_incremental(cwd, *args, stdin=None, trace=None):
             if args[:3] == ("ninja", "-d", "explain"):
                 order_c = self.root / "project/order.c"
+                order_o = self.root / "build/CMakeFiles/orders.dir/order.c.o"
                 st = order_c.stat()
-                os.utime(order_c, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+                target = max(st.st_mtime_ns, order_o.stat().st_mtime_ns) + 2_000_000_000
+                os.utime(order_c, ns=(st.st_atime_ns, target))
             return orig_exec(cwd, *args, stdin=stdin, trace=trace)
 
         result = {}
@@ -338,7 +514,7 @@ class ProjectTest(unittest.TestCase):
 
     @unittest.skipUnless(TOOLS, "build tools required")
     def test_build_failure_still_accounts_for_the_unobserved_tail(self):
-        def fail_build(root, jobs, result):
+        def fail_build(root, jobs, result, port=None):
             result["incrementalObjects"] = ["price.c.o", "order.c.o"]
             time.sleep(0.02)
             raise daily.Failure("incremental_rebuild")

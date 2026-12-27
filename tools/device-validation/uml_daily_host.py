@@ -9,9 +9,39 @@ import json
 from pathlib import Path
 import re
 import sys
+import time
 
 
 DEFAULT_INTERLEAVED_ORDER = (2, 4, 4, 2)
+DEFAULT_HOST_SAMPLE_INTERVAL_S = 0.5
+MAX_HOST_SAMPLE_INTERVAL_S = 1.0
+
+
+def validate_sample_interval(interval_s):
+    """Enforce host thermal sampling cadence <= 1.0 s to match ~1.6 s 4-vCPU builds."""
+    if interval_s <= 0 or interval_s > MAX_HOST_SAMPLE_INTERVAL_S:
+        raise ValueError("host sample interval must be within (0, 1.0] seconds")
+    return float(interval_s)
+
+
+def poll_host_samples(shell, stop_event, interval_s=DEFAULT_HOST_SAMPLE_INTERVAL_S,
+                      on_sample=None, clock=time.monotonic):
+    """Collect deadline-paced Android telemetry samples at <= 1.0 s intervals."""
+    interval = validate_sample_interval(interval_s)
+    samples = []
+    next_at = clock()
+    while True:
+        sample = android_sample(shell)
+        samples.append(sample)
+        if on_sample is not None:
+            on_sample(sample)
+        next_at += interval
+        delay = next_at - clock()
+        if delay < 0:
+            next_at = clock()
+            delay = 0.0
+        if stop_event.wait(delay):
+            return samples
 
 
 def android_sample(shell):
@@ -32,15 +62,18 @@ def android_sample(shell):
                 memAvailableKiB=int(values[5]))
 
 
-def host_summary(samples):
+def host_summary(samples, max_sample_gap_ms=None):
     """Fold consecutive android_sample results for one uninterrupted host window."""
     if len(samples) < 2 or len({s["hostPageBytes"] for s in samples}) != 1:
         raise ValueError("need multiple samples from the same host")
     gaps = [b["uptimeMs"] - a["uptimeMs"] for a, b in zip(samples, samples[1:])]
     if min(gaps) <= 0:
         raise ValueError("non-monotonic Android uptime")
+    max_gap = max(gaps)
+    if max_sample_gap_ms is not None and max_gap > max_sample_gap_ms:
+        raise ValueError(f"host sample gap {max_gap}ms exceeds limit {max_sample_gap_ms}ms")
     return dict(samples=len(samples), hostPageBytes=samples[0]["hostPageBytes"],
-                elapsedMs=sum(gaps), maxSampleGapMs=max(gaps),
+                elapsedMs=sum(gaps), maxSampleGapMs=max_gap,
                 peakThermalStatus=max(s["thermalStatus"] for s in samples),
                 peakBatteryDeciC=max(s["batteryDeciC"] for s in samples),
                 minAvailableKiB=min(s["memAvailableKiB"] for s in samples))
@@ -152,7 +185,7 @@ def summarize_run(measured, resumed=None, host_samples=None, host_ncpus_arg=None
              "memAvailableKiB": s["memAvailableKiB"]}
             for s in host_samples
         ]
-    return {
+    summary = {
         "jobs": jobs,
         "rounds": rounds,
         "sourceCommit": measured["sourceCommit"],
@@ -189,6 +222,24 @@ def summarize_run(measured, resumed=None, host_samples=None, host_ncpus_arg=None
         "fullSha256": measured["fullSha256"],
         "incrementalSha256": measured["incrementalSha256"],
     }
+    round_summaries = measured.get("roundSummaries")
+    if round_summaries is not None:
+        if len(round_summaries) != rounds:
+            raise ValueError("roundSummaries count mismatch")
+        drifts = [abs(float(r["wallMinusMonoDriftMs"])) for r in round_summaries]
+        waits = [int(r["tickWaitLoops"]) for r in round_summaries]
+        deltas = [int(r["editDeltaNs"]) for r in round_summaries if r.get("editDeltaNs") is not None]
+        diffs = [int(r["minPositiveMtimeDiffNs"]) for r in round_summaries
+                 if r.get("minPositiveMtimeDiffNs") is not None]
+        summary["roundTelemetry"] = {
+            "count": len(round_summaries),
+            "maxAbsWallMinusMonoDriftMs": max(drifts) if drifts else None,
+            "maxTickWaitLoops": max(waits) if waits else None,
+            "minEditDeltaNs": min(deltas) if deltas else None,
+            "minPositiveMtimeDiffNs": min(diffs) if diffs else None,
+            "nonListeningRounds": sum(1 for r in round_summaries if r.get("portStatus") != "listening"),
+        }
+    return summary
 
 
 def _pct_delta(new_val, old_val):

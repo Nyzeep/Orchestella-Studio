@@ -26,6 +26,7 @@ INPUT = "2,350\n3,200\n1,75\n"
 FULL = "6,1375,1306"
 INCREMENTAL = "6,1375,1238"
 HOST = "127.0.0.1"
+CLOCK_SKEW_THRESHOLD_NS = 250_000_000
 
 
 class Failure(Exception):
@@ -337,21 +338,26 @@ def setup(root, report):
     execute(src, "cmake", "-S", ".", "-B", "../build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release")
 
 
-def build_round(root, jobs, result):
+def build_round(root, jobs, result, port=None):
     src, build = root / "project", root / "build"
     binary = build / "orders"
     objdir = build / "CMakeFiles/orders.dir"
     log = build / ".ninja_log"
     source_paths = sorted(p for p in src.iterdir() if p.suffix in (".c", ".h") or p.name == "CMakeLists.txt")
     sources_before = snapshot_files(source_paths)
+    sources_after = {}
     objects_before = {}
+    objects_after = {}
     binary_before = {}
+    binary_after = {}
     full_trace = {}
     recompact_trace = {}
     inc_trace = {}
     stage = "clean"
     round_wall_start = time.time_ns()
     round_mono_start = time.monotonic_ns()
+    last_wall_ns = round_wall_start
+    wall_backward_detected = False
     previous = None
     edit_delta_ns = None
     tick_wait_loops = 0
@@ -361,14 +367,29 @@ def build_round(root, jobs, result):
     built = []
     last_trace = {}
 
+    def sample_clock():
+        nonlocal last_wall_ns, wall_backward_detected
+        wall_now = time.time_ns()
+        mono_now = time.monotonic_ns()
+        if wall_now < last_wall_ns:
+            wall_backward_detected = True
+        else:
+            last_wall_ns = wall_now
+        drift_ns = (wall_now - round_wall_start) - (mono_now - round_mono_start)
+        skewed = (abs(drift_ns) > CLOCK_SKEW_THRESHOLD_NS
+                  or wall_backward_detected
+                  or bool(newer_after_full))
+        return wall_now, mono_now, drift_ns, skewed
+
+    def check_clock_skew():
+        _, _, _, skewed = sample_clock()
+        require(not skewed, "clock_skew")
+
     def capture_diagnostic():
-        wall_end = time.time_ns()
-        mono_end = time.monotonic_ns()
-        wall_delta = wall_end - round_wall_start
-        mono_delta = mono_end - round_mono_start
-        drift_ns = wall_delta - mono_delta
-        objects_after = snapshot_files(sorted(objdir.glob("*.c.o")))
-        binary_after = file_stat_entry(binary)
+        wall_end, mono_end, drift_ns, skewed = sample_clock()
+        sources_after_diag = snapshot_files(source_paths)
+        objects_after_diag = snapshot_files(sorted(objdir.glob("*.c.o")))
+        binary_after_diag = file_stat_entry(binary)
         explain = inc_trace.get("stderrTail") or None
         if not explain:
             explain = ninja_explain_dry_run(build, jobs)
@@ -377,24 +398,27 @@ def build_round(root, jobs, result):
             "exitCode": last_trace.get("exitCode"),
             "command": last_trace.get("cmd"),
             "sourcesBefore": sources_before,
-            "sourcesAfter": snapshot_files(source_paths),
+            "sourcesAfter": sources_after_diag,
             "objectsBefore": objects_before,
-            "objectsAfter": objects_after,
+            "objectsAfter": objects_after_diag,
             "binaryBefore": binary_before,
-            "binaryAfter": binary_after,
+            "binaryAfter": binary_after_diag,
             "time": {
                 "wallStartNs": round_wall_start,
                 "wallEndNs": wall_end,
                 "monoStartNs": round_mono_start,
                 "monoEndNs": mono_end,
                 "wallMinusMonoDriftMs": round(drift_ns / 1_000_000, 3),
-                "clockSkewDetected": abs(drift_ns) > 250_000_000 or bool(newer_after_full),
+                "wallBackwardDetected": wall_backward_detected,
+                "clockSkewDetected": skewed,
                 "previousPriceObjMtimeNs": previous,
                 "editDeltaNs": edit_delta_ns,
                 "tickWaitLoops": tick_wait_loops,
                 "sourceNewerThanObjAfterFull": newer_after_full,
                 "minPositiveMtimeDiffNs": min_positive_mtime_diff_ns(
-                    [*objects_before.values(), *objects_after.values(), binary_before, binary_after]),
+                    [*sources_before.values(), *sources_after_diag.values(),
+                     *objects_before.values(), *objects_after_diag.values(),
+                     binary_before, binary_after_diag]),
             },
             "ninjaExplain": explain,
             "buildLog": {"full": full_trace, "recompact": recompact_trace, "incremental": inc_trace},
@@ -403,6 +427,7 @@ def build_round(root, jobs, result):
             "builtEntries": built,
             "meminfo": memory_safe(),
             "fdCount": fd_count(),
+            "portStatus": port_status(port),
         }
 
     def compile_and_test(key, expected, trace, explain=False):
@@ -438,20 +463,25 @@ def build_round(root, jobs, result):
             elif name.endswith(".h") and item["mtimeNs"] > min_obj_mtime:
                 newer_after_full.append({"source": name, "sourceMtimeNs": item["mtimeNs"],
                                          "object": "min(*.c.o)", "objectMtimeNs": min_obj_mtime})
-        require(not newer_after_full, "clock_skew")
+        check_clock_skew()
         stage = "edit"
+        check_clock_skew()
         price = src / "price.c"
         original = price.read_text()
         price.write_text(original.replace("percent = 5", "percent = 10"))
         # A fast build and edit can share one filesystem tick. Wait for a real
         # timestamp change before timing Ninja, without assigning a future mtime.
+        # Check clock skew on every iteration so a backward wall jump between
+        # full and edit reports clock_skew immediately instead of stalling 3s.
         previous = (objdir / "price.c.o").stat().st_mtime_ns
         deadline = time.monotonic() + 3
         while price.stat().st_mtime_ns <= previous:
+            check_clock_skew()
             require(time.monotonic() < deadline, "source_timestamp_stalled")
             tick_wait_loops += 1
             time.sleep(0.01)
             os.utime(price)
+        check_clock_skew()
         edit_delta_ns = price.stat().st_mtime_ns - previous
         stage = "recompact"
         # Ninja may otherwise compact the log during a long series and invalidate
@@ -468,6 +498,7 @@ def build_round(root, jobs, result):
             built = [Path(row.split("\t")[3]).name for row in stream.read().decode().splitlines()
                      if len(row.split("\t")) >= 4]
         require(inode_after == inode_before, "ninja_log_replaced")
+        check_clock_skew()
         stage = "verify"
         result["incrementalObjects"] = [name for name in built if name.endswith(".o")]
         changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
@@ -479,6 +510,21 @@ def build_round(root, jobs, result):
         stage = "restore"
         execute(src, "git", "checkout", "--", "price.c", trace=last_trace)
         require(not execute(src, "git", "status", "--porcelain", trace=last_trace), "dirty_checkout")
+        _, _, drift_ns, skewed = sample_clock()
+        require(not skewed, "clock_skew")
+        sources_after = snapshot_files(source_paths, include_hash=False)
+        objects_after = snapshot_files(sorted(objdir.glob("*.c.o")), include_hash=False)
+        binary_after = file_stat_entry(binary, include_hash=False)
+        result.update(
+            wallMinusMonoDriftMs=round(drift_ns / 1_000_000, 3),
+            tickWaitLoops=tick_wait_loops,
+            editDeltaNs=edit_delta_ns,
+            minPositiveMtimeDiffNs=min_positive_mtime_diff_ns(
+                [*sources_before.values(), *sources_after.values(),
+                 *objects_before.values(), *objects_after.values(),
+                 binary_before, binary_after]),
+            portStatus=port_status(port),
+        )
     except (Failure, OSError, subprocess.SubprocessError):
         result["diagnostic"] = capture_diagnostic()
         raise
@@ -550,7 +596,7 @@ def run(args, report):
 
     check_observer()
     root = args.workspace
-    report.update(runId=secrets.token_hex(16), jobs=args.jobs, rounds=0, timings=[])
+    report.update(runId=secrets.token_hex(16), jobs=args.jobs, rounds=0, timings=[], roundSummaries=[])
     setup(root, report)
     run_id = report["runId"]
     with service(root, run_id, report, new=True) as port:
@@ -561,7 +607,7 @@ def run(args, report):
                 check_observer()
                 result = {}
                 try:
-                    build_round(root, args.jobs, result)
+                    build_round(root, args.jobs, result, port=port)
                 except (Failure, OSError, subprocess.SubprocessError):
                     if "diagnostic" in result:
                         result["diagnostic"].setdefault("portStatus", port_status(port))
@@ -577,6 +623,16 @@ def run(args, report):
                     writes.add(time.monotonic(), count == seq)
                 report.update(result, rounds=seq, rows=count)
                 report["timings"].append([result["fullMs"], result["incrementalMs"]])
+                report["roundSummaries"].append({
+                    "round": seq,
+                    "fullMs": result["fullMs"],
+                    "incrementalMs": result["incrementalMs"],
+                    "wallMinusMonoDriftMs": result["wallMinusMonoDriftMs"],
+                    "tickWaitLoops": result["tickWaitLoops"],
+                    "editDeltaNs": result["editDeltaNs"],
+                    "minPositiveMtimeDiffNs": result["minPositiveMtimeDiffNs"],
+                    "portStatus": result["portStatus"],
+                })
             with closing(sqlite3.connect(root / "orders.db")) as db, \
                     closing(sqlite3.connect(root / "snapshot.db")) as dest:
                 db.backup(dest)
