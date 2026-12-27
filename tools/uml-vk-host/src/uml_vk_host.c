@@ -1472,6 +1472,19 @@ static bool host_wait_stall_should_log_fence(HostDevice *hd, uint64_t timeout,
     return emit;
 }
 
+/* The isolated legacy Zink profile emits SPIR-V 1.3 without the KHR
+ * memory-model declaration and does not enable the corresponding features.
+ * Restrict only the advertised extension on that path. Modern Zink, other
+ * clients and application hosts keep the driver's original feature set. */
+static bool host_legacy_zink_excludes(const HostInstFns *ifn, VkPhysicalDevice pd, const char *name) {
+    if (!name || strcmp(name, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) != 0) return false;
+    const char *profile = host_isolated_env("ORCHESTELLA_VK_LEGACY_ZINK");
+    if (!profile || strcmp(profile, "1") != 0 || !ifn->vkGetPhysicalDeviceProperties) return false;
+    VkPhysicalDeviceProperties props = {0};
+    ifn->vkGetPhysicalDeviceProperties(pd, &props);
+    return props.apiVersion >= VK_API_VERSION_1_1 && props.apiVersion < VK_API_VERSION_1_2;
+}
+
 static bool is_supported_host_device_ext(const char *name) {
     if (!name) return false;
     if (host_diag_disable_push_desc() && strcmp(name, "VK_KHR_push_descriptor") == 0) {
@@ -3104,7 +3117,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         if (vr == VK_SUCCESS || vr == VK_INCOMPLETE) {
             uint32_t kept = 0u;
             for (uint32_t i = 0u; i < cnt; ++i) {
-                if (is_supported_host_device_ext(exts[i].extensionName)) {
+                if (is_supported_host_device_ext(exts[i].extensionName) &&
+                    !host_legacy_zink_excludes(&s->ifn, pd, exts[i].extensionName)) {
                     filtered[kept++] = exts[i];
                 }
             }
@@ -3247,6 +3261,12 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         uint32_t kept = 0u;
         for (uint32_t i = 0u; i < ecnt; ++i) {
             ext_strs[i] = rr_str_dup(&r);
+            /* A stale request must fail, never silently drop an extension
+             * from the guest's explicit device creation contract. */
+            if (host_legacy_zink_excludes(&s->ifn, pd, ext_strs[i])) {
+                for (uint32_t j = 0; j <= i; ++j) free(ext_strs[j]);
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
             if (ext_strs[i] && is_supported_host_device_ext(ext_strs[i])) {
                 exts[kept++] = ext_strs[i];
             }
