@@ -1254,7 +1254,9 @@ class FlutterWorkspaceController(
                     effectiveStatus == InstanceStatus.DISCONNECTED,
                 statusDetail = when {
                     restarting -> "正在重启 Linux，终端就绪后可连接"
-                    starting && effectiveStatus == InstanceStatus.PREPARING -> "正在启动 Linux，终端就绪后可连接"
+                    starting && effectiveStatus == InstanceStatus.PREPARING ->
+                        rec.statusDetail?.takeIf { rec.status == InstanceStatus.PREPARING && it.isNotBlank() }
+                            ?: "正在启动 Linux，终端就绪后可连接"
                     else -> rec.statusDetail
                 },
             )

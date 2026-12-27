@@ -1474,6 +1474,10 @@ public final class UmlInstanceLauncherContractTest {
         UmlProcessFactory sharedFactory = (spec, cols, rows) -> {
             if (spec.rootMode() == UmlLaunchSpec.RootMode.HOSTFS) {
                 provisionSpawns.incrementAndGet();
+                var progress = UmlInstanceLauncher.currentProvisionProgress(alpine.id());
+                assertNotNull(progress);
+                assertEquals(UmlInstanceRootfsProvisioner.ProvisionPhase.STAGING_TOOLS, progress.phase());
+                assertNull(UmlInstanceLauncher.currentProvisionProgress("another-instance"));
                 Path stageDir = spec.ephemeralRootDir();
                 String script = new String(
                         Files.readAllBytes(stageDir.resolve("um-command.sh")),
@@ -1493,6 +1497,8 @@ public final class UmlInstanceLauncherContractTest {
                 }
                 return new ImmediateConsoleProcess(0, okLine + "\n");
             }
+            // Neither the real boot after publication nor the next boot should show assembly.
+            assertNull(UmlInstanceLauncher.currentProvisionProgress(alpine.id()));
             int seq = bootSpawns.getAndIncrement();
             bootSpecs.add(spec);
             return new FakeUmlProcessHandle(4800L + seq, seq == 0 ? bootExit1 : bootExit2, 0);

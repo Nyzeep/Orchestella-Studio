@@ -208,6 +208,19 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
     private static final ConcurrentMap<String, RuntimeProcessSupervisor.StopResult>
             LAST_FAILED_CLEANUP = new ConcurrentHashMap<>();
+
+    /** Presentation only. A late console callback can update its own slot, never a later boot. */
+    public record ProvisionProgress(UmlInstanceRootfsProvisioner.ProvisionPhase phase, long startedNanos) {}
+
+    private static final ConcurrentMap<String, AtomicReference<ProvisionProgress>> PROVISIONING =
+            new ConcurrentHashMap<>();
+
+    public static ProvisionProgress currentProvisionProgress(String instanceId) {
+        String generation = InstanceLaunchGuard.generation(instanceId);
+        var slot = generation == null ? null : PROVISIONING.get(generation);
+        return slot == null ? null : slot.get();
+    }
+
     private static final AtomicBoolean PROCESS_BUDGET_CONFIGURED = new AtomicBoolean(false);
     private static final long UML_GPU_PREFLIGHT_TIMEOUT_MS = 5_000L;
     private static final long UML_GPU_READY_TIMEOUT_MS = 5_000L;
@@ -1471,13 +1484,18 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                                     guestProvisionSpec,
                                     StandaloneUmlPreflightProbe.isDistroValidationBuild(
                                             binaries.runtimeProfile().distroId(), binaries.runtimeProfile().version()));
+                    var progress = new AtomicReference<ProvisionProgress>();
+                    PROVISIONING.put(generation, progress);
                     try {
                         instanceProvisioner.provisionWithHeldReservation(
                                 provRequest,
                                 reservation,
-                                phase -> timeline.notePhase(
-                                        "uml-provision-to-" + phase.name().toLowerCase(Locale.ROOT),
-                                        (monotonicNanos.getAsLong() - provisionStartNanos) / 1_000_000L));
+                                phase -> {
+                                    progress.set(new ProvisionProgress(phase, provisionStartNanos));
+                                    timeline.notePhase(
+                                            "uml-provision-to-" + phase.name().toLowerCase(Locale.ROOT),
+                                            (monotonicNanos.getAsLong() - provisionStartNanos) / 1_000_000L);
+                                });
                         timeline.notePhase(
                                 "uml-provision",
                                 Math.max(0L, (monotonicNanos.getAsLong() - provisionStartNanos) / 1_000_000L));
@@ -1498,6 +1516,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         timeline.noteDegradation("provision-failed: "
                                 + summary.substring(0, Math.min(summary.length(), 1600)));
                         throw provFailure;
+                    } finally {
+                        PROVISIONING.remove(generation, progress);
                     }
                 } else {
                     timeline.markCredentialsOnly(LaunchTimeline.CredentialsOnlyOutcome.HIT);

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import java.io.File
@@ -45,6 +46,7 @@ import io.github.nyzeep.orchestella.QemuInstanceLauncher
 import io.github.nyzeep.orchestella.ServerLeaseRegistry
 import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
 import io.github.nyzeep.orchestella.TerminalActivity
+import io.github.nyzeep.orchestella.UmlInstanceLauncher
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine
@@ -55,6 +57,7 @@ import io.github.nyzeep.orchestella.runtime.distro.DistroCatalogRegistry
 import io.github.nyzeep.orchestella.runtime.distro.OfficialAlpineCatalog
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.VersionedInstall
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner.ProvisionPhase
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager
 import io.github.nyzeep.orchestella.ssh.SshProfile
@@ -89,6 +92,28 @@ internal fun projectedInstanceStatus(state: InstanceLifecycle.State, live: Boole
         InstanceLifecycle.State.INTERRUPTED,
         InstanceLifecycle.State.CRASHED -> InstanceStatus.ERROR
     }
+
+private fun launchDetail(instanceId: String, launching: Boolean): String? {
+    if (!launching) return null
+    val progress = UmlInstanceLauncher.currentProvisionProgress(instanceId)
+        ?: return "正在启动 Linux，终端就绪后可连接"
+    return firstBootDetail(progress, SystemClock.elapsedRealtimeNanos())
+}
+
+internal fun firstBootDetail(progress: UmlInstanceLauncher.ProvisionProgress, nowNanos: Long): String {
+    val phase = when (progress.phase()) {
+        ProvisionPhase.VERIFYING_SEED -> "校验镜像"
+        ProvisionPhase.CHECKING_STORAGE -> "检查空间"
+        ProvisionPhase.STAGING_TOOLS -> "准备工具"
+        ProvisionPhase.BOOTSTRAPPING_EXTRACTOR -> "准备解包"
+        ProvisionPhase.EXTRACTING -> "解包和配置系统"
+        ProvisionPhase.SYNCING -> "同步磁盘"
+        ProvisionPhase.PUBLISHED -> "系统盘已就绪"
+    }
+    val seconds = (nowNanos - progress.startedNanos()).coerceAtLeast(0L) / 1_000_000_000L
+    val elapsed = if (seconds < 60) "${seconds}秒" else "${seconds / 60}分${seconds % 60}秒"
+    return "首次装配 · $phase · 已用$elapsed"
+}
 
 /** VM lifecycle status means the emulator is alive, not that a guest command can run. */
 internal fun qemuTerminalStatusDetail(shellReady: Boolean, provisioned: Boolean): String = when {
@@ -233,8 +258,7 @@ class AndroidWorkspaceHostPort(
                 blocked = umlBlocker != null,
                 statusDetail = when {
                     umlBlocker != null -> umlBlocker
-                    status == InstanceStatus.PREPARING ->
-                        if (launching) "正在启动 Linux，终端就绪后可连接" else null
+                    status == InstanceStatus.PREPARING -> launchDetail(instance.id(), launching)
                     status == InstanceStatus.RUNNING ->
                         qemuTerminalStatusDetail(live, instance.isProvisioned) ?: liveNetworkHint
                     status == InstanceStatus.DISCONNECTED ->
@@ -482,7 +506,7 @@ class AndroidWorkspaceHostPort(
                 (status == InstanceStatus.PREPARING && !launching) ||
                 status == InstanceStatus.DISCONNECTED,
             statusDetail = umlBlocker ?: when (status) {
-                InstanceStatus.PREPARING -> if (launching) "正在启动 Linux，终端就绪后可连接" else null
+                InstanceStatus.PREPARING -> launchDetail(instance.id(), launching)
                 InstanceStatus.RUNNING -> qemuTerminalStatusDetail(live, instance.isProvisioned)
                 InstanceStatus.DISCONNECTED -> "运行会话已中断，请复位状态或重新启动"
                 InstanceStatus.ERROR -> "实例上次运行异常中断，建议查看日志或复位"
