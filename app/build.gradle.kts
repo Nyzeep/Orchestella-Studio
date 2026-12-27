@@ -53,7 +53,9 @@ val pythonExecutable: String = providers.environmentVariable("PYTHON")
     ?: if (System.getProperty("os.name").lowercase().contains("windows")) "python" else "python3"
 
 // Build channels separate public releases from internal development and isolated QA
-// builds (docs/standards/VERSIONING.md section 5). The default stays "release":
+// builds. Note: docs/standards/VERSIONING.md was removed from the public repo
+// tree in 6f74a816 (2026-11-14); the local spec checkout only carries the older
+// 0.4.0 VERSIONING_POLICY.md snapshot. The default stays "release":
 // a plain :app:assembleDebug keeps the historical applicationId and versionName.
 val buildChannel: String = providers.gradleProperty("orchestella.buildChannel")
     .orNull
@@ -305,12 +307,13 @@ android {
         } else {
             36
         }
-        // 0.7.0 / 700 — Wave 01–04 full UML Linux runtime + Wayland desktop + host
-        // NDK-Vulkan acceleration backend (W04·07) + Guest Mesa Zink / Vulkan 3-tier
-        // honest degradation & UI identity projection (W04·08). Major subsystem
-        // expansion while staying backward-compatible, so MINOR advances to 7 and
-        // PATCH resets to 0 (VERSIONING.md §3.2).
-        // versionCode = MAJOR*10000 + MINOR*100 + PATCH (VERSIONING.md §2).
+        // 0.7.1 / 701 — Patch release (2026-12-18) on top of 0.7.0 / 700 (Wave 01–04,
+        // 2026-12-16): enables standalone UML dual profiles and LAN SSH on 4 KB host
+        // ARM64 devices alongside stability fixes (see CHANGELOG.md).
+        // versionCode = MAJOR*10000 + MINOR*100 + PATCH (SemVer mapping; note that
+        // docs/standards/VERSIONING.md was removed in 6f74a816 on 2026-11-14 and
+        // only the 2026-10-14 0.4.0 VERSIONING_POLICY.md snapshot exists under
+        // .local/r14-spec-checkout/docs/agent-handoff/DEFENSIVE_CONSTRAINTS/).
         versionCode = 701
         versionName = "0.7.1"
         buildConfigField("String", "BUILD_CHANNEL", "\"$buildChannel\"")
@@ -1230,7 +1233,8 @@ if (enablePreview) {
 }
 
 // Internal builds keep both the stable app-debug.apk path used by tooling and a
-// channel-identifying copy required by VERSIONING.md section 5.3. When the pVM
+// channel-identifying copy (see buildChannel notes above; VERSIONING.md was
+// removed from the public repo tree in 6f74a816 on 2026-11-14). When the pVM
 // payload repack pipeline is enabled (both staging parameters present), the
 // channel copy is the repacked, re-signed full-package APK, not AGP's raw
 // packaging output — the channel artifact must be the shippable bytes.
