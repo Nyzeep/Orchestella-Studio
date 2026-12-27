@@ -83,6 +83,8 @@ class EvidenceTest(unittest.TestCase):
             self.assertIsNone(probe.failure(fields, 0, "zink", True))
             self.assertEqual(probe.failure(fields, 0, "zink", True, True), "focus-recovery")
         recovered = dict(self.good, focusLoss="2", focusRegain="2", focusRecovery="complete")
+        self.assertEqual(probe.failure(recovered, 0, "zink", True, True), "focus-recovery")
+        recovered["cursorRestored"] = "true"
         self.assertIsNone(probe.failure(recovered, 0, "zink", True, True))
         for change in (dict(focusLoss="0", focusRegain="0"), dict(focusRegain="1"),
                        dict(focusLoss="-1", focusRegain="-1"), dict(focusRecovery="incomplete")):
@@ -110,7 +112,107 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(probe.failure({"stage": "create-window"}, 1, "zink", True), "create-window")
 
 
+def complete_trace():
+    trace = []
+    for gen in (1, 2):
+        meta = dict(gen=gen, surface=27)
+        layout = dict(width=960, height=540, stride=3840, offset=0, bytes=2073600)
+        trace.extend([
+            dict(layer="backbuffer", gen=gen, format="RGBA8", **layout, allBlack=False, mismatches=0),
+            dict(layer="wl_shm_precommit", **meta, **layout, format=0, allBlack=False, mismatches=0, ok=True),
+            dict(layer="swap_wait", **meta, phase="enter"),
+            dict(layer="swap_wait", **meta, phase="exit", ok=True),
+            dict(layer="wl_shm_commit", **meta, **layout, format=0, buffer=gen+30, flushOk=True),
+            dict(layer="wl_callback_done", **meta),
+            dict(layer="wl_buffer_release", **meta, buffer=gen+30),
+        ])
+    phases = ("render_start", "render_done", "gl_finish", "swap_start", "swap_done", "poll_done")
+    return trace + [dict(gen=g, phase=p, layer="window_lifecycle") for g in (1, 2) for p in phases]
+
+
 class CompositorTest(unittest.TestCase):
+    def test_both_swaps_flushes_callbacks_and_releases_are_required(self):
+        frame = dict(gen=2, allBlack=False, mismatches=0)
+        trace = complete_trace()
+        self.assertIsNone(probe.validate_layers(trace))
+        for index, event in enumerate(trace):
+            with self.subTest(missing=event):
+                partial = trace[:index] + trace[index+1:]
+                diag = check_output.diagnose_layers(partial, compositor=frame)
+                self.assertEqual(diag["status"], "incomplete")
+                self.assertIsNotNone(probe.validate_layers(partial))
+                duplicate = trace[:index] + [event] + trace[index:]
+                self.assertEqual(check_output.diagnose_layers(duplicate, frame)["status"], "failed")
+        for index, field, value in ((0, "gen", True), (1, "ok", False), (2, "surface", 1),
+                                    (3, "ok", 1), (4, "flushOk", False), (11, "flushOk", 1),
+                                    (6, "buffer", 32), (8, "width", 1), (12, "surface", 28)):
+            with self.subTest(index=index, field=field):
+                bad = trace.copy()
+                bad[index] = dict(bad[index], **{field: value})
+                self.assertEqual(check_output.diagnose_layers(bad, frame)["status"], "failed")
+                self.assertIsNotNone(probe.validate_layers(bad))
+        trace[2], trace[3] = trace[3], trace[2]
+        self.assertEqual(check_output.diagnose_layers(trace, frame)["status"], "failed")
+
+    def test_native_swap_wait_does_not_get_masked_by_java_done(self):
+        trace = complete_trace()
+        del trace[10]
+        trace.append(dict(layer="window_lifecycle", gen=2, phase="swap_done"))
+        self.assertEqual(probe.infer_hang_point(trace), "gen2_swap")
+        self.assertEqual(probe.infer_hang_point(complete_trace()), "unknown")
+        self.assertEqual(probe.infer_hang_point([dict(gen=1, layer="swap_wait", phase="enter"),
+                                                 dict(gen=2, layer="swap_wait", phase="exit")]), "gen1_swap")
+
+    def test_java_completion_cannot_replace_native_exit(self):
+        trace = [event for event in complete_trace() if event["layer"] != "window_lifecycle"]
+        java = [event for event in complete_trace() if event["layer"] == "window_lifecycle"]
+        self.assertEqual(check_output.check_transport(trace)["status"], "incomplete")
+        self.assertIsNone(check_output.check_transport(java + trace))
+        self.assertEqual(check_output.check_transport(java[:-1] + trace)["status"], "incomplete")
+        del trace[10]
+        self.assertEqual(check_output.check_transport(java + trace)["gen"], 2)
+
+    def test_stderr_is_collected_on_normal_exit_and_timeout(self):
+        native = 'OE_FRAME_LAYER {"gen":2,"layer":"swap_wait","phase":"enter"}\n'
+        for timeout in (False, True):
+            def child(cmd, **kwargs):
+                probe.os.write(kwargs["stderr"], native.encode())
+                stdout = 'OE_WINDOW_LAYER {"gen":1,"phase":"render_start"}\n'
+                if timeout:
+                    raise subprocess.TimeoutExpired(cmd, 120, output=stdout.encode())
+                return subprocess.CompletedProcess(cmd, 0, stdout)
+
+            args = type("Args", (), dict(java="java", jars=Path("."), classes=Path("."),
+                        driver="zink", input=True, require_focus_recovery=False,
+                        trace_layers=True, layer_log=None))()
+            report = {}
+            info = dict(arch="aarch64", euid=1000, guestPageBytes=4096)
+            with patch.object(probe, "guest", return_value=info), \
+                    patch.dict(probe.os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=True), \
+                    patch.object(probe, "libraries", return_value=[]), \
+                    patch.object(probe.subprocess, "run", side_effect=child):
+                probe.run(args, report)
+            self.assertEqual([r["layer"] for r in report["layers"]], ["window_lifecycle", "swap_wait"])
+            self.assertEqual(report["transport"]["status"], "incomplete")
+            if timeout:
+                self.assertEqual(report["hangPoint"], "gen2_swap")
+
+    def test_android_output_is_generation_and_pixel_exact(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable")
+        source = check_output.expected_frame(1)
+        image = Image.frombytes("RGB", (960, 540), source)
+        frame = check_output.android_frame(image, (0, 0), source, 1)
+        self.assertEqual(frame["mismatches"], 0)
+        self.assertEqual(frame["fnv1a64"], frame["referenceFnv1a64"])
+        result = check_output.diagnose_layers(complete_trace(), frame, dict(frame, gen=2))
+        self.assertEqual(result["breakPoint"], "android_output")
+        image.putpixel((959, 539), (0, 0, 254))
+        self.assertEqual(check_output.android_frame(image, (0, 0), source, 1)["mismatches"], 1)
+        with self.assertRaises(ValueError):
+            check_output.android_frame(image, (0, 0), source, 2)
     def test_full_output(self):
         red, blue = b"\xff\0\0", b"\0\0\xff"
         rows = []
@@ -163,7 +265,8 @@ class CompositorTest(unittest.TestCase):
         )
         # Backbuffer ok, compositor all black (v1/v2 symptom).
         diag = check_output.diagnose_layers(bb, compositor=dict(gen=2, allBlack=True, mismatches=518400))
-        self.assertEqual(diag["breakPoint"], "compositor")
+        self.assertEqual(diag["breakPoint"], "wl_shm_precommit")
+        self.assertEqual(diag["status"], "incomplete")
         # wl_shm precommit black frame caught before compositor.
         pre_black = [
             dict(layer="wl_shm_precommit", gen=1, format=0, width=960, height=540,
@@ -187,11 +290,11 @@ class CompositorTest(unittest.TestCase):
         waits = [dict(layer="swap_wait", gen=2, timedOut=True, reason="wl_callback.done never arrived")]
         self.assertEqual(
             check_output.diagnose_layers(bb + pre_ok + commits + waits)["breakPoint"],
-            "wl_buffer_release_or_callback",
+            "swap_wait",
         )
         # All guest layers pass -> Android explicitly unmeasured.
         ok_diag = check_output.diagnose_layers(
-            bb + pre_ok + commits,
+            complete_trace(),
             compositor=dict(gen=2, allBlack=False, mismatches=0),
         )
         self.assertEqual(ok_diag["breakPoint"], "none_headless_only")
@@ -217,7 +320,7 @@ class CompositorTest(unittest.TestCase):
         parsed = probe.parse_layers(log)
         self.assertEqual(probe.infer_hang_point(parsed), "gen2_swap")
         self.assertEqual(probe.validate_layers(parsed), "layer-generations")
-        self.assertEqual(probe.validate_layers(bb), None)
+        self.assertIsNotNone(probe.validate_layers(bb))
         self.assertEqual(probe.validate_layers([bb[0], dict(bb[1], stride=1024)]), "layer-stride")
         self.assertEqual(probe.validate_layers([bb[0], dict(bb[1], format="BGRA8")]), "layer-format")
         self.assertEqual(probe.validate_layers([bb[0], dict(bb[1], allBlack=True)]), "layer-backbuffer")
@@ -280,18 +383,7 @@ class CompositorTest(unittest.TestCase):
             tdir = Path(tmp)
             png = tdir / "ok.png"
             Image.frombytes("RGB", (check_output.WIDTH, check_output.HEIGHT), frame).save(png)
-            base_layers = [
-                dict(layer="backbuffer", gen=1, format="RGBA8", width=960, height=540,
-                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
-                dict(layer="backbuffer", gen=2, format="RGBA8", width=960, height=540,
-                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
-                dict(layer="wl_shm_precommit", gen=1, format=0, width=960, height=540,
-                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
-                dict(layer="wl_shm_precommit", gen=2, format=0, width=960, height=540,
-                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
-                dict(layer="wl_shm_commit", gen=1, surface=27, buffer=37),
-                dict(layer="wl_shm_commit", gen=2, surface=27, buffer=42),
-            ]
+            base_layers = complete_trace()
             layers_ok = tdir / "layers_ok.jsonl"
             layers_ok.write_text("".join(json.dumps(r) + "\n" for r in base_layers), encoding="utf-8")
             res_ok = subprocess.run(
@@ -306,15 +398,24 @@ class CompositorTest(unittest.TestCase):
 
             # Negative 1: precommit mismatch (missing/nonzero) caught even when PNG is valid.
             bad_pre = list(base_layers)
-            bad_pre[2] = dict(bad_pre[2], mismatches=12)
+            bad_pre[1] = dict(bad_pre[1], mismatches=12)
             layers_bad = tdir / "layers_bad.jsonl"
             layers_bad.write_text("".join(json.dumps(r) + "\n" for r in bad_pre), encoding="utf-8")
             res_bad = subprocess.run(
                 [sys.executable, "-B", str(script), str(png), "--layers", str(layers_bad)],
                 capture_output=True, text=True, check=False,
             )
-            self.assertEqual(res_bad.returncode, 0, msg=res_bad.stderr)
+            self.assertEqual(res_bad.returncode, 1, msg=res_bad.stderr)
             self.assertEqual(json.loads(res_bad.stdout)["diagnosis"]["breakPoint"], "wl_shm_precommit")
+
+            missing = [r for r in base_layers if r["layer"] != "wl_shm_precommit"]
+            layers_bad.write_text("".join(json.dumps(r) + "\n" for r in missing), encoding="utf-8")
+            no_shm = subprocess.run(
+                [sys.executable, "-B", str(script), str(png), "--layers", str(layers_bad)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(no_shm.returncode, 1)
+            self.assertEqual(json.loads(no_shm.stdout)["diagnosis"]["status"], "incomplete")
 
             # Negative 2: all-black compositor PNG returns exit code 1 and attributes compositor.
             black_png = tdir / "black.png"

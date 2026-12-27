@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Check a private compositor capture and diagnose per-layer presentation breaks."""
 import argparse
+import hashlib
+import io
 import json
 from pathlib import Path
 
@@ -33,16 +35,18 @@ def pixel_stats(rgb, width=WIDTH, height=HEIGHT):
 
 def validate_shm_layout(fmt, width, height, stride, offset, buf_size):
     """Strictly validate wl_shm buffer layout parameters."""
-    if fmt not in VALID_SHM_FORMATS:
+    if type(fmt) not in (int, str) or fmt not in VALID_SHM_FORMATS:
         raise ValueError(f"unsupported wl_shm format: {fmt!r}")
-    if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+    if any(type(v) is not int for v in (width, height, stride, offset, buf_size)):
+        raise ValueError("non-integer wl_shm layout")
+    if width <= 0 or height <= 0:
         raise ValueError(f"invalid dimensions: {width}x{height}")
-    if not isinstance(stride, int) or stride < width * 4 or (stride % 4) != 0:
+    if stride < width * 4 or (stride % 4) != 0:
         raise ValueError(f"invalid stride: {stride} for width {width}")
-    if not isinstance(offset, int) or offset < 0 or (offset % 4) != 0:
+    if offset < 0 or (offset % 4) != 0:
         raise ValueError(f"invalid offset: {offset}")
     required = offset + stride * height
-    if not isinstance(buf_size, int) or buf_size < required:
+    if buf_size < required:
         raise ValueError(f"buffer too small: {buf_size} < {required}")
     return dict(format=fmt, width=width, height=height, stride=stride, offset=offset, requiredBytes=required)
 
@@ -88,71 +92,157 @@ def mismatches(rgb):
     return mismatches_frame(rgb, gen=2)
 
 
+def android_frame(image, origin, source, gen):
+    """Compare all displayed pixels in the screenshot's own encoding.
+
+    The source is the verified sRGB compositor crop. Converting the quantized
+    screenshot back to sRGB can lose information, particularly near gamut edges.
+    """
+    from PIL import Image, ImageCms
+    x, y = origin
+    if (getattr(image, "is_animated", False) or max(image.size) > 4096 or not 0 <= x <= image.width - WIDTH
+            or not 0 <= y <= image.height - HEIGHT or mismatches_frame(source, gen)):
+        raise ValueError("invalid Android capture, origin or compositor reference")
+    area = image.crop((x, y, x + WIDTH, y + HEIGHT))
+    if area.convert("RGBA").getchannel("A").getextrema() != (255, 255):
+        raise ValueError("expected an opaque Android output")
+    profile = image.info.get("icc_profile")
+    expected = source
+    encoding = "sRGB"
+    if profile is not None:
+        native = ImageCms.ImageCmsProfile(io.BytesIO(profile))
+        encoding = ImageCms.getProfileDescription(native).strip()
+        if encoding not in ("Display P3 Gamut with sRGB Transfer", "Display P3", "sRGB IEC61966-2.1", "sRGB"):
+            raise ValueError("unsupported Android color profile")
+        expected = ImageCms.profileToProfile(
+            Image.frombytes("RGB", (WIDTH, HEIGHT), source), ImageCms.createProfile("sRGB"), native,
+            renderingIntent=1, outputMode="RGB",
+        ).tobytes()
+    rgb = area.convert("RGB").tobytes()
+    errors = sum(rgb[i:i+3] != expected[i:i+3] for i in range(0, len(rgb), 3)) if rgb != expected else 0
+    return dict(gen=gen, origin=[x, y], encoding=encoding, mismatches=errors,
+                profileSha256=hashlib.sha256(profile).hexdigest() if profile else None,
+                referenceFnv1a64=fnv1a64(expected), **pixel_stats(rgb))
+
+
 def _mismatches_zero(rec):
-    m = rec.get("mismatches")
-    return not rec.get("allBlack") and isinstance(m, int) and not isinstance(m, bool) and m == 0
+    return rec.get("allBlack") is False and type(rec.get("mismatches")) is int and rec["mismatches"] == 0
+
+
+def _problem(layer, reason, gen=None, missing=False):
+    return dict(status="incomplete" if missing else "failed", breakPoint=layer, gen=gen, reason=reason)
+
+
+def check_transport(records):
+    """Require both generations. Java and native streams need not interleave."""
+    layers = ("backbuffer", "wl_shm_precommit", "swap_wait", "wl_shm_commit",
+              "wl_callback_done", "wl_buffer_release")
+    by_layer = {name: [] for name in layers}
+    lifecycle = []
+    for pos, rec in enumerate(records):
+        if not isinstance(rec, dict) or not isinstance(rec.get("layer"), str):
+            return _problem("invalid_record", "expected a named layer")
+        layer, gen = rec.get("layer"), rec.get("gen")
+        if layer == "window_lifecycle":
+            if type(gen) is not int:
+                return _problem(layer, "invalid window generation")
+            lifecycle.append((gen, rec.get("phase")))
+        if layer not in by_layer:
+            continue
+        if type(gen) is not int or gen not in (1, 2):
+            return _problem("generation_invalid", f"invalid {layer} generation")
+        if layer == "swap_wait" and rec.get("timedOut"):
+            return _problem(layer, "swap wait timed out", gen)
+        by_layer[layer].append((pos, rec))
+
+    # Async events may be interleaved with a later frame. Never borrow its release.
+    frames = {1: {}, 2: {}}
+    for layer, items in by_layer.items():
+        expected = [(1, None), (2, None)]
+        if layer == "swap_wait":
+            expected = [(g, phase) for g in (1, 2) for phase in ("enter", "exit")]
+        keys = [(r["gen"], r.get("phase")) for _, r in items]
+        point = "generation_invalid" if layer == "backbuffer" else layer
+        if len(keys) > len(expected) or any(k not in expected or keys.count(k) != 1 for k in keys):
+            return _problem(point, f"unexpected or duplicate {layer} event")
+        for gen, phase in expected:
+            if (gen, phase) not in keys:
+                return _problem(point, f"missing {layer} {phase or 'event'}", gen, missing=True)
+        if layer not in ("wl_buffer_release", "wl_callback_done") and keys != expected:
+            return _problem(point, f"out-of-order {layer}")
+        for pos, rec in items:
+            gen = rec["gen"]
+            frames[gen][rec.get("phase") or layer] = (pos, rec)
+            if layer == "wl_shm_precommit":
+                try:
+                    validate_shm_layout(*(rec.get(k) for k in ("format", "width", "height", "stride", "offset", "bytes")))
+                except ValueError as err:
+                    return _problem("shm_layout_invalid", str(err), gen)
+            if layer in ("backbuffer", "wl_shm_precommit"):
+                if not _mismatches_zero(rec):
+                    return _problem(layer, "black or mismatched pixels", gen,
+                                    "allBlack" not in rec or "mismatches" not in rec)
+                if (type(rec.get("width")) is not int or type(rec.get("height")) is not int
+                        or rec["width"] != WIDTH or rec["height"] != HEIGHT):
+                    return _problem(layer, "unexpected frame dimensions", gen)
+                if layer == "backbuffer":
+                    for key, value in (("format", "RGBA8"), ("offset", 0), ("stride", WIDTH * 4),
+                                       ("bytes", WIDTH * HEIGHT * 4)):
+                        if type(rec.get(key)) is not type(value) or rec[key] != value:
+                            return _problem(layer, f"invalid {key}", gen, key not in rec)
+            if layer == "wl_shm_precommit" or rec.get("phase") == "exit":
+                if rec.get("ok") is not True:
+                    return _problem(layer, "operation not confirmed", gen, "ok" not in rec)
+            if layer == "wl_shm_commit" and rec.get("flushOk") is not True:
+                return _problem(layer, "flush not confirmed", gen, "flushOk" not in rec)
+
+    surface = frames[1]["wl_shm_precommit"][1].get("surface")
+    previous_commit = -1
+    for gen, events in frames.items():
+        pre_pos, pre = events["wl_shm_precommit"]
+        commit_pos, commit = events["wl_shm_commit"]
+        if not previous_commit < pre_pos < events["enter"][0] < events["exit"][0] < commit_pos:
+            return _problem("swap_wait", "invalid submit sequence", gen)
+        previous_commit = commit_pos
+        for name, (pos, rec) in events.items():
+            if name == "backbuffer":
+                continue
+            if type(rec.get("surface")) is not int or rec["surface"] != surface or surface <= 0:
+                return _problem(rec["layer"], "wrong surface", gen, "surface" not in rec)
+            if name in ("wl_callback_done", "wl_buffer_release") and pos < commit_pos:
+                return _problem(name, "event before commit", gen)
+        for key in ("format", "width", "height", "stride", "offset", "bytes"):
+            if type(commit.get(key)) is not type(pre[key]) or commit[key] != pre[key]:
+                return _problem("wl_shm_commit", f"inconsistent {key}", gen, key not in commit)
+        buffer = commit.get("buffer")
+        release = events["wl_buffer_release"][1].get("buffer")
+        if type(buffer) is not int or buffer <= 0 or type(release) is not int or buffer != release:
+            return _problem("wl_buffer_release", "wrong buffer", gen, None in (buffer, release))
+    phases = ("render_start", "render_done", "gl_finish", "swap_start", "swap_done", "poll_done")
+    expected = [(g, p) for g in (1, 2) for p in phases]
+    if lifecycle != expected:
+        return _problem("window_lifecycle", "incomplete or out-of-order Java trace",
+                        missing=len(lifecycle) < len(expected))
+    return None
 
 
 def diagnose_layers(records, compositor=None, android=None):
-    """Attribute the exact break point across backbuffer -> wl_shm -> compositor -> android."""
-    by_layer = {}
-    for rec in records:
-        layer = rec.get("layer")
-        if layer:
-            by_layer.setdefault(layer, []).append(rec)
-
-    bb = by_layer.get("backbuffer", [])
-    gens = [r.get("gen") for r in bb]
-    if gens != [1, 2]:
-        return dict(breakPoint="generation_invalid", reason=f"expected backbuffer gens [1, 2], got {gens}")
-
-    for rec in bb:
-        if not _mismatches_zero(rec):
-            return dict(breakPoint="backbuffer", gen=rec.get("gen"), reason="backbuffer black or mismatched")
-
-    pre = by_layer.get("wl_shm_precommit", [])
-    if pre:
-        if [r.get("gen") for r in pre] != [1, 2]:
-            return dict(breakPoint="generation_invalid", reason="wl_shm_precommit generations do not match [1, 2]")
-        for rec in pre:
-            try:
-                validate_shm_layout(
-                    rec.get("format"),
-                    rec.get("width"),
-                    rec.get("height"),
-                    rec.get("stride"),
-                    rec.get("offset"),
-                    rec.get("bytes"),
-                )
-            except ValueError as err:
-                return dict(breakPoint="shm_layout_invalid", gen=rec.get("gen"), reason=str(err))
-            if not _mismatches_zero(rec):
-                return dict(breakPoint="wl_shm_precommit", gen=rec.get("gen"),
-                            reason="wl_shm buffer black or mismatched before commit")
-
-    commits = by_layer.get("wl_shm_commit", [])
-    if pre and [r.get("gen") for r in commits] != [1, 2]:
-        return dict(breakPoint="wl_shm_commit", reason=f"expected commits [1, 2], got {[r.get('gen') for r in commits]}")
-
-    waits = by_layer.get("swap_wait", [])
-    for rec in waits:
-        if rec.get("timedOut"):
-            return dict(breakPoint="wl_buffer_release_or_callback", gen=rec.get("gen"),
-                        reason=rec.get("reason", "swap wait timed out"))
-
+    problem = check_transport(records)
+    if problem:
+        return problem
     if compositor is None:
-        return dict(breakPoint="compositor_unmeasured", reason="no compositor capture provided")
+        return _problem("compositor_unmeasured", "no compositor capture", missing=True)
+    if type(compositor.get("gen")) is not int or compositor["gen"] not in (1, 2):
+        return _problem("generation_invalid", "invalid compositor generation", missing="gen" not in compositor)
     if not _mismatches_zero(compositor):
-        return dict(breakPoint="compositor", gen=compositor.get("gen", 2),
-                    reason="compositor output black or mismatched",
-                    mismatches=compositor.get("mismatches"))
-
+        return _problem("compositor", "compositor output black or mismatched", compositor.get("gen"))
     if android is None:
-        return dict(breakPoint="none_headless_only", android="unmeasured",
+        return dict(status="passed", breakPoint="none_headless_only", android="unmeasured",
                     reason="headless compositor passed; Android display not measured")
-    if not _mismatches_zero(android):
-        return dict(breakPoint="android_output", reason="Android surface black or mismatched")
-    return dict(breakPoint="none", android="pass")
+    if (type(android.get("gen")) is not int or android["gen"] not in (1, 2)
+            or android["gen"] != compositor.get("gen") or not _mismatches_zero(android)):
+        return _problem("android_output", "Android frame mismatched", android.get("gen"))
+    return dict(status="passed", breakPoint="none", android="pass")
 
 
 def load_layer_log(path):
@@ -164,7 +254,10 @@ def load_layer_log(path):
         if line.startswith("OE_FRAME_LAYER "):
             line = line[len("OE_FRAME_LAYER "):]
         elif line.startswith("OE_WINDOW_LAYER "):
-            line = line[len("OE_WINDOW_LAYER "):]
+            rec = json.loads(line[len("OE_WINDOW_LAYER "):])
+            rec.setdefault("layer", "window_lifecycle")
+            records.append(rec)
+            continue
         records.append(json.loads(line))
     return records
 
@@ -178,7 +271,11 @@ def main():
                         help="expected frame generation (1=green, 2=red, default=2)")
     parser.add_argument("--layers", type=Path, default=None,
                         help="optional JSONL layer trace from WindowProbe/shm_layer_trace")
+    parser.add_argument("--android", type=Path, help="unscaled PNG screenshot of this generation")
+    parser.add_argument("--android-origin", nargs=2, type=int, metavar=("X", "Y"))
     args = parser.parse_args()
+    if args.android and not args.layers:
+        parser.error("--android requires --layers")
     from PIL import Image
     with Image.open(args.capture, formats=["PNG"]) as image:
         if image.width > 4096 or image.height > 4096 or image.is_animated:
@@ -196,9 +293,13 @@ def main():
     out = dict(origin=[x, y], gen=args.gen, pixels=WIDTH * HEIGHT, mismatches=count,
                fnv1a64=stats["fnv1a64"], nonzeroPixels=stats["nonzeroPixels"], allBlack=stats["allBlack"])
     if args.layers is not None:
-        out["diagnosis"] = diagnose_layers(load_layer_log(args.layers), compositor=out)
+        if args.android and not count:
+            with Image.open(args.android, formats=["PNG"]) as image:
+                origin = args.android_origin or ((image.width - WIDTH) // 2, (image.height - HEIGHT) // 2)
+                out["android"] = android_frame(image, origin, rgb, args.gen)
+        out["diagnosis"] = diagnose_layers(load_layer_log(args.layers), compositor=out, android=out.get("android"))
     print(json.dumps(out))
-    return int(count != 0)
+    return int(count != 0 or (args.layers is not None and out["diagnosis"]["status"] != "passed"))
 
 
 if __name__ == "__main__":
