@@ -9,6 +9,8 @@ public class W0211RunitTest {
     @Test public void onlyOneCurrentCompleteFrameCounts() {
         String command = W0211Runit.command("a12b");
         assertTrue(command.contains("id -un") && command.contains("id -u"));
+        // QA acceptance gate is stricter than provisioning's non-root (uid > 0) check.
+        assertTrue(command.contains("[ \"$(id -u)\" -ge 1000 ]"));
         assertTrue(command.contains("sudo -n sv status"));
         assertTrue(command.contains("orchdev") && command.indexOf("orchdev") < command.indexOf("sudo -n"));
         String echo = "orchdev$ " + command + "\r\nrunit\r\n";

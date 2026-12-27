@@ -159,7 +159,7 @@ def verify_generation_closure(snapshot, *, lock_path=DEFAULT_LOCK, boot1_log="")
         raise ValueError("Generation 1 path does not match locked base system path")
     if gen2["path"] == gen1["path"]:
         raise ValueError("Generation 2 must differ from generation 1")
-    if m2.group(1) != lock["expected_gen2_hash"] or not m2.group(2).startswith("oe-26.11"):
+    if m2.group(1) != lock["expected_gen2_hash"] or f"nixos-system-{m2.group(2)}" != lock["expected_gen2_name"]:
         raise ValueError("Generation 2 full system path disagrees with locked derivation output")
     drv = gen2.get("derivation")
     if not DRV_PATH_RE.fullmatch(str(drv or "")):

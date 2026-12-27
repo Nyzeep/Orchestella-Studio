@@ -243,6 +243,21 @@ class NixOSSystemTest(unittest.TestCase):
             ("user_profile_used", dict(good, user_profile_used=True)),
             ("bad_profile_path", dict(good, system_profile_path="/root/.nix-profile")),
             ("sqlite_bad", dict(good, sqlite_integrity="corrupt")),
+            ("valid_paths_zero", dict(good, valid_paths=0)),
+            ("valid_paths_negative", dict(good, valid_paths=-1)),
+            ("valid_paths_bool", dict(good, valid_paths=False)),
+            ("valid_paths_none", dict(good, valid_paths=None)),
+            ("valid_paths_str", dict(good, valid_paths="469")),
+            ("gen2_equals_gen1", dict(good, generation_2=dict(
+                good["generation_2"], path=lock["base_system_path"]))),
+            ("wrong_gen1_path", dict(good, generation_1=dict(
+                good["generation_1"], path="/nix/store/" + ("d" * 32) + "-nixos-system-nixos-lxc-26.11"))),
+            ("wrong_gen2_hash", dict(good, generation_2=dict(
+                good["generation_2"], path=f"/nix/store/{'e' * 32}-{lock['expected_gen2_name']}"))),
+            ("wrong_gen2_name", dict(good, generation_2=dict(
+                good["generation_2"], path=f"/nix/store/{lock['expected_gen2_hash']}-nixos-system-other-26.11"))),
+            ("wrong_gen2_name_suffix", dict(good, generation_2=dict(
+                good["generation_2"], path=f"/nix/store/{lock['expected_gen2_hash']}-{lock['expected_gen2_name']}-extra"))),
             ("bare_gen2_hash", dict(good, generation_2=dict(good["generation_2"], path=lock["expected_gen2_hash"]))),
             ("missing_drv", dict(good, generation_2=dict(good["generation_2"], derivation=None))),
             ("missing_unit", dict(good, generation_2=dict(
@@ -257,6 +272,33 @@ class NixOSSystemTest(unittest.TestCase):
                 nixos_verify.verify_generation_closure(bad, boot1_log=f"building '{drv}'...")
         with self.assertRaisesRegex(ValueError, "pass 1"):
             nixos_verify.verify_generation_closure(good, boot1_log="no build output")
+
+    def test_inspect_cold_image_rejects_symlink_short_oversized_and_bad_digest(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            raw = b"cold-image-fixture" * 16
+            raw_sha = hashlib.sha256(raw).hexdigest()
+            packed = root / "cold.ext4.gz"
+            packed.write_bytes(gzip.compress(raw))
+
+            with self.assertRaisesRegex(ValueError, "regular cold snapshot"):
+                nixos_verify.inspect_cold_image(root / "missing.gz", raw_sha, len(raw))
+            with self.assertRaisesRegex(ValueError, "regular cold snapshot"):
+                nixos_verify.inspect_cold_image(root, raw_sha, len(raw))
+            with self.assertRaisesRegex(ValueError, "Short cold image"):
+                nixos_verify.inspect_cold_image(packed, raw_sha, len(raw) + 1)
+            with self.assertRaisesRegex(ValueError, "Oversized cold image"):
+                nixos_verify.inspect_cold_image(packed, raw_sha, len(raw) - 1)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                nixos_verify.inspect_cold_image(packed, "0" * 64, len(raw))
+
+            link = root / "cold-link.ext4.gz"
+            try:
+                link.symlink_to(packed)
+            except OSError:
+                self.skipTest("no permission to create a test symlink")
+            with self.assertRaisesRegex(ValueError, "regular cold snapshot"):
+                nixos_verify.inspect_cold_image(link, raw_sha, len(raw))
 
     def test_insufficient_disk_space_fails_closed_without_partial_files(self):
         Usage = shutil._ntuple_diskusage

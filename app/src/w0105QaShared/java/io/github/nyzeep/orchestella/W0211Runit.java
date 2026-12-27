@@ -8,6 +8,7 @@ final class W0211Runit {
             "\\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\))");
 
     // One short record, constructed only in the guest. Echoed input never contains its prefix.
+    // QA tightens provisioning's non-root guard (uid > 0) to uid >= 1000 for orchdev.
     static String command(String nonce) {
         return "([ \"$(id -un)\" = orchdev ] && [ \"$(id -u)\" -ge 1000 ] || exit 1; "
                 + "init=$(cat /proc/1/comm) || exit 1; pids=; "

@@ -134,6 +134,8 @@ class InstallWizardProjectionTest {
         assertEquals("void", snapshot["distro"])
         assertEquals("voiddev", snapshot["terminalUser"])
         assertEquals(false, snapshot["sudo"])
+        assertTrue(snapshot["sudoLabel"].toString().contains("默认关闭"))
+        assertTrue(snapshot["firstBootHint"].toString().contains("无法创建实例"))
         assertEquals("USER_MODE_KERNEL", snapshot["strategy"])
         assertEquals(listOf("USER_MODE_KERNEL"), snapshot["strategies"])
         assertEquals("Void XBPS (musl)", snapshot["manager"])
@@ -183,6 +185,7 @@ class InstallWizardProjectionTest {
                 assertTrue(snapshot["sudoLabel"].toString().contains("不为普通用户配置"))
             } else {
                 assertTrue(snapshot["sudoLabel"].toString().contains("免密"))
+                assertFalse(snapshot["sudoLabel"].toString().contains("默认关闭"))
                 assertEquals("Ubuntu 26.04.1 APT (Deb822)", snapshot["manager"])
                 assertTrue(snapshot["firstBootHint"].toString().contains("6–7"))
             }

@@ -96,6 +96,21 @@ Observed full-profile boot warnings on Void musl (4 KiB host, 16 KiB guest):
 | `perf_event_paranoid` missing | Full UML defconfig omits `CONFIG_PERF_EVENTS` | Hardware/kernel `perf` counters unavailable inside guest; normal builds/services unaffected |
 | `/sys/kernel/security` mount missing | `CONFIG_SECURITYFS` is unset | Informational stage-1 warning only; Landlock/DAC unaffected |
 | `WARNING: tzdata-2025a_1: invalid provides: py3:tzdata-2025a` | Upstream Void `tzdata-2025a_1` package metadata | Non-fatal XBPS metadata warning; does not block self-update, `tree`, or `xbps-pkgdb` |
+| `Warning: tempdir .../cache/trial-.../tmp is not on tmpfs` (physical device only) | Android app-private `cache/` resides on device storage (ext4/f2fs), not tmpfs | Performance/informational warning only (not a failure); UML `PROT_EXEC mmap`, `cycle counter`, and `seccomp` stay `OK`; private `umask 077` dir is removed after run |
+
+Guest ordinary-user identity checks intentionally use two layers: runtime
+provisioning (`UmlInstanceRootfsProvisioner.prepareUserConsole` and
+`UmlPersistentGuestScripts.READ_CONSOLE_USER`) enforces non-root (`uid > 0`
+and `gid > 0`), whereas QA acceptance probes (`W0211Runit.java`,
+`W0105FullValidationProbe.java`, and `w0211_distro_guest.sh`) additionally
+require `uid >= 1000` for the ordinary `orchdev` account.
+
+Verify the isolated Void QA agent source and hash locks (never modifies the
+release QEMU `guest_agent_runtime.json`):
+
+```sh
+python3 -B tools/distro/verify_void_agent_lock.py
+```
 
 The wizard defaults new Void instances to an ordinary account with sudo off.
 Existing volumes retain their login path. The W0211 management suite needs

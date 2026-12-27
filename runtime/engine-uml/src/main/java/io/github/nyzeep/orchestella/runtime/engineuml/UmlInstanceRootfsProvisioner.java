@@ -1863,6 +1863,9 @@ public final class UmlInstanceRootfsProvisioner {
                         [ "$("$BB" stat -c '%u:%g:%a' "$parent")" = 0:0:755 ] || fail_prov exchange_parent 1
                     uid=$("$BB" chroot /mnt/target /usr/bin/id -u @USER@) || fail_prov exchange_uid $?
                     gid=$("$BB" chroot /mnt/target /usr/bin/id -g @USER@) || fail_prov exchange_gid $?
+                    # Runtime provisioning rejects root (uid/gid > 0), matching READ_CONSOLE_USER.
+                    # QA probes (W0211Runit, W0105FullValidationProbe, w0211_distro_guest.sh)
+                    # additionally require uid >= 1000 for the ordinary orchdev account.
                     [ "$uid" -gt 0 ] && [ "$gid" -gt 0 ] || fail_prov exchange_owner 1
                     # Plain mkdir rejects any existing entry, including a dangling link.
                     "$BB" mkdir -m 0700 "$parent/exchange" || fail_prov exchange_create $?
