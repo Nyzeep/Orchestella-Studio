@@ -18,6 +18,7 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.time.Clock
 import io.github.nyzeep.orchestella.BuildConfig
+import io.github.nyzeep.orchestella.DevToolchainPolicy
 import io.github.nyzeep.orchestella.BatteryOptimizationHelper
 import io.github.nyzeep.orchestella.PvmCompileGate
 import io.github.nyzeep.orchestella.SettingsManager
@@ -1200,34 +1201,36 @@ class AndroidWorkspaceHostPort(
         else HostActionOutcome(accepted = false, errorCode = "ROUTE_RETIRED", message = "已统一使用新版工作站")
 
     override fun readGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData {
-        // An explicit selection must never silently resolve to another guest.
+        // A missing or stale selection must never borrow another guest's catalog.
         val target = try {
             instanceId?.let { id -> instanceStore.load(id).takeIf { it.id() == id } }
         } catch (_: Exception) {
             null
         }
-        val distroId = target?.distro()?.id() ?: "ubuntu"
-        val session = target?.id()?.let { ExecutionSessionRegistry.get(it) }
+        val distroId = target?.distro()?.id()
+        val session = target?.id()?.let { ExecutionSessionRegistry.getLiveSession(it) }
+            ?.takeIf { it.isAlive }?.rawSession()
         val running = session != null
         val fileChannel = session?.hasAvailableSecondaryTerminal() == true
         val supportsRfb = session?.capabilityMatrix()?.supportsRfbDisplay() == true
         val desktopAllowed = DesktopEntryPolicy.effectiveCanLaunchDesktop(running, supportsRfb)
         val editorSupported = target != null && session != null && LocalEditorReadiness.supported(target, session)
-        val toolchain = when (distroId) {
-            "alpine" -> "apk add --no-cache build-base git curl python3"
-            "arch", "archlinux" -> "pacman -Syu --noconfirm base-devel git curl python"
-            "fedora", "rocky", "almalinux" -> "dnf install -y gcc gcc-c++ make git curl python3"
-            "opensuse" -> "zypper --non-interactive install -y gcc gcc-c++ make git curl python3"
-            else -> "sudo apt update && sudo apt install -y build-essential git curl python3"
+        val toolchain = if (running && target != null) {
+            DevToolchainPolicy.guide(distroId, target.distro().version())
+        } else null
+        val toolchainStatus = when {
+            target == null -> "请先选择有效实例。"
+            !running -> "请先启动所选实例，再检查开发工具。"
+            else -> "等待在终端检查"
         }
         val features = listOf(
             GuestFeatureItemData(
                 profileId = "dev-toolchain",
-                title = "开发工具链一键命令",
-                description = "安装编译器、Git、Curl 与 Python 基础环境，可直接复制或插入原生终端执行。",
-                statusLabel = if (target != null) "可用于 ${target.hostname()}" else "需先创建实例",
-                available = target != null,
-                recommendedCommand = toolchain,
+                title = "检查开发工具",
+                description = toolchain?.description ?: toolchainStatus,
+                statusLabel = toolchainStatus,
+                available = toolchain != null,
+                recommendedCommand = toolchain?.command,
             ),
             GuestFeatureItemData(
                 profileId = "ssh-server",
@@ -1241,10 +1244,10 @@ class AndroidWorkspaceHostPort(
             GuestFeatureItemData(
                 profileId = "file-exchange",
                 title = "手机与 Linux 交换文件",
-                description = "在实例终端选择「文件」，把手机或 U 盘里的单个文件复制到 /mnt/exchange，也可导出该目录里的文件。修改后需重新导出。",
+                description = "在实例终端选择「文件」交换单个文件。导入需要当前账号对 /mnt/exchange 有写入权限，导出需要读取权限。终端连接不会验证这些权限。",
                 statusLabel = when {
                     !running -> "需启动实例"
-                    fileChannel -> "终端通道可用"
+                    fileChannel -> "终端通道可用，目录写入未验证"
                     else -> "终端通道暂不可用"
                 },
                 available = fileChannel,
@@ -1277,8 +1280,8 @@ class AndroidWorkspaceHostPort(
         )
         return GuestFeaturesSnapshotData(
             instanceId = target?.id(),
-            instanceName = target?.let { "${it.distro().id()} · ${it.hostname()}" } ?: "尚未创建实例",
-            toolchainCommand = toolchain,
+            instanceName = target?.let { "${it.distro().id()} · ${it.hostname()}" } ?: "未选择有效实例",
+            toolchainCommand = toolchain?.command.orEmpty(),
             desktopEntryAllowed = desktopAllowed,
             desktopDisabledReason = if (desktopAllowed) {
                 "当前运行会话已满足图形桌面启动条件。"

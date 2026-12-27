@@ -205,7 +205,7 @@ public class TerminalActivity extends ComponentActivity {
         if (restoredId == null || restoredId.equals(requestedId)) {
             bridgeToken = getIntent().getStringExtra("bridgeToken");
         }
-        commandDraft = getIntent().getStringExtra(EXTRA_COMMAND_DRAFT);
+        commandDraft = takeCommandDraft(getIntent(), instanceId);
         // Direct launch (desktop shortcut / notification) may carry no instanceId.
         // The store read used to run synchronously here on the main thread; since
         // G-10 it runs on the background executor (startDirectLaunchResolution below):
@@ -1306,6 +1306,7 @@ public class TerminalActivity extends ComponentActivity {
         if (intent != null) {
             String newInstanceId = intent.getStringExtra("instanceId");
             if (newInstanceId != null && !newInstanceId.isEmpty() && !newInstanceId.equals(this.instanceId)) {
+                commandDraft = null;
                 fileExchange.changedInstance();
                 // G-10 重入：显式 instanceId 使在途直启解析失效（generation 防护）。
                 if (directLaunchCoordinator != null) directLaunchCoordinator.cancel();
@@ -1333,6 +1334,14 @@ public class TerminalActivity extends ComponentActivity {
         }
         reconcileAndConnect();
         handleCommandExtra(intent);
+    }
+
+    /** An unbound picker or a restored tab cannot inherit another guest's pending draft. */
+    static String takeCommandDraft(Intent intent, String selectedId) {
+        String draft = intent.getStringExtra(EXTRA_COMMAND_DRAFT);
+        intent.removeExtra(EXTRA_COMMAND_DRAFT);
+        return selectedId != null && !selectedId.isBlank() && selectedId.equals(intent.getStringExtra("instanceId"))
+                ? draft : null;
     }
 
     private void handleCommandExtra(Intent intent) {

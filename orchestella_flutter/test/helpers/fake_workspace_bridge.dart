@@ -1546,17 +1546,17 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   ) async => GuestFeaturesSnapshotData(
     instanceId: instanceId ?? _snapshot.activeInstanceId,
     instanceName: 'Ubuntu 24.04 LTS · ubuntu-dev',
-    toolchainCommand: 'sudo apt update && sudo apt install -y build-essential git curl python3',
+    toolchainCommand: 'id -u && command -v git',
     desktopEntryAllowed: false,
     desktopDisabledReason: '公开默认构建未开放图形桌面入口（DesktopEntryPolicy），仅保留纯终端工作流。',
     features: <GuestFeatureItemData>[
       GuestFeatureItemData(
         profileId: 'dev-toolchain',
-        title: '开发工具链一键命令',
-        description: '安装编译器、Git、Curl 与 Python 基础环境。',
-        statusLabel: '可用于 ubuntu-dev',
+        title: '开发工具检查',
+        description: '只读检查当前终端的账号和工具，不安装软件。',
+        statusLabel: '需在终端确认',
         available: true,
-        recommendedCommand: 'sudo apt update && sudo apt install -y build-essential git curl python3',
+        recommendedCommand: 'id -u && command -v git',
       ),
       GuestFeatureItemData(
         profileId: 'code-server',

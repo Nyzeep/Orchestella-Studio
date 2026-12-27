@@ -45,6 +45,18 @@ import org.robolectric.annotation.Config
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], application = Application::class, qualifiers = "w640dp-h360dp-mdpi")
 class TerminalActivitySettingsTest {
+    @Test fun toolchainDraftIsConsumedOnceOnlyForItsRequestedGuest() {
+        val command = DevToolchainCard.commandFor("void")
+        fun request() = terminalIntent("selected").putExtra(TerminalActivity.EXTRA_COMMAND_DRAFT, command)
+        val fresh = request()
+        assertEquals(command, TerminalActivity.takeCommandDraft(fresh, "selected"))
+        assertNull(TerminalActivity.takeCommandDraft(fresh, "selected"))
+        assertNull(TerminalActivity.takeCommandDraft(request(), "restored"))
+        assertNull(TerminalActivity.takeCommandDraft(request(), null))
+        assertNull(TerminalActivity.takeCommandDraft(
+            terminalIntent(null).putExtra(TerminalActivity.EXTRA_COMMAND_DRAFT, command), "selected"))
+    }
+
     @Test
     fun advancedSettingsOpensFromTheDrawerWithoutFinishingTheTerminal() {
         Robolectric.buildActivity(TerminalActivity::class.java).setup().use { controller ->
