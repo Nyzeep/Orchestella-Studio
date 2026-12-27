@@ -143,6 +143,11 @@ def check_safety(sh_fn):
     }
 
 
+def complete_settings(settings):
+    lines = settings.splitlines() if isinstance(settings, str) else []
+    return len(lines) == 5 and all(line.strip() for line in lines)
+
+
 def snapshot(phone, *, apk_path, expected_instances=None):
     package = phone.package
     sh_fn = phone.shell
@@ -175,10 +180,11 @@ def snapshot(phone, *, apk_path, expected_instances=None):
 
     safety = check_safety(sh_fn)
     settings = sh_fn(
-        "wm user-rotation; settings get system user_rotation; "
-        "settings get system accelerometer_rotation; settings get system font_scale; "
+        "wm user-rotation && settings get system user_rotation && "
+        "settings get system accelerometer_rotation && settings get system font_scale && "
         "settings get system screen_off_timeout"
     )
+    require(complete_settings(settings), "Incomplete settings snapshot, manual review required")
     focus = sh_fn("dumpsys window | grep mCurrentFocus || true")
     power_out = _ignore_pipe_noise(sh_fn("dumpsys power 2>/dev/null || true"))
     wake_match = re.search(r"mWakefulness=\S+", power_out)
@@ -243,9 +249,12 @@ def compare_snapshots(before, snap):
     keys = (
         "device_alias", "sdk", "abi", "host_page_bytes", "current_user",
         "package", "apk_sha256", "packages", "active_uml", "forwards", "reverses",
-        "leftover_trials", "instance_states", "file_count", "files_sha256_digest", "files",
+        "leftover_trials", "instance_states", "file_count", "files_sha256_digest", "files", "settings",
     )
-    return [key for key in keys if key not in before or key not in snap or snap[key] != before[key]]
+    changes = [key for key in keys if key not in before or key not in snap or snap[key] != before[key]]
+    if "settings" not in changes and not complete_settings(snap["settings"]):
+        changes.append("settings")
+    return changes
 
 
 class LoggedPhone(qa.Phone):
@@ -413,8 +422,8 @@ def main():
         write_new(target, snap)
         if args.action == "after":
             diffs = compare_snapshots(before, snap)
-            require(not diffs, f"Baseline drift detected: {diffs}")
-            print("AFTER_MATCHES_BEFORE=True", "SETTINGS_EQUAL=", snap["settings"] == before["settings"])
+            require(not diffs, f"Baseline drift detected: {diffs}. Manual review required, no changes reverted.")
+            print("AFTER_MATCHES_BEFORE=True")
         print(json.dumps({k: v for k, v in snap.items() if k != "files"}, indent=2, ensure_ascii=False))
     else:
         require(args.trial_dir is not None, "--trial-dir is required for void/nixos actions")

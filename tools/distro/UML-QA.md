@@ -158,7 +158,9 @@ For the dedicated three-boot audits use an external, unlinked evidence
 directory and a current platform-tools client with transport IDs. The lab
 alias is fixed. Each invocation binds one live connection in memory and
 checks it again. Comparisons between invocations cover the alias, build,
-profile and file inventory. Confirm physical custody separately. Use a new
+profile, file inventory, rotation, font scale and display timeout. A change
+blocks a successful handoff and retains both snapshots for manual review.
+The tool never restores older settings. Confirm physical custody separately. Use a new
 directory for a new baseline and a fresh positive attempt number for retries.
 The audit refuses to replace earlier evidence.
 

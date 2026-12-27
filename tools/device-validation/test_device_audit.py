@@ -189,6 +189,25 @@ class DeviceAuditTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "already exists"):
                     audit.main()
 
+            # A changed preference belongs to the user. Preserve both receipts,
+            # block the handoff and never attempt to restore settings from before.
+            changed = dict(snap, settings="free\n0\n1\n1.25\n60000")
+            argv[1] = "after"
+            with patch.object(audit.sys, "argv", argv), patch.object(audit, "LoggedPhone") as phone, \
+                    patch.object(audit, "snapshot", return_value=changed), \
+                    patch("sys.stdout", new_callable=io.StringIO) as printed:
+                with self.assertRaisesRegex(RuntimeError, "settings"):
+                    audit.main()
+                self.assertNotIn("AFTER_MATCHES_BEFORE=True", printed.getvalue())
+                self.assertEqual(phone.return_value.method_calls, [])
+                self.assertEqual(json.loads((out / "before.json").read_text(encoding="utf8")), snap)
+                self.assertEqual(json.loads((out / "after.json").read_text(encoding="utf8")), changed)
+            for incomplete in ("", None, "  ", "free\n0\n1\n1.0", "free\n0\n1\n\n60000"):
+                invalid = dict(snap, settings=incomplete)
+                self.assertIn("settings", audit.compare_snapshots(invalid, invalid))
+            del invalid["settings"]
+            self.assertIn("settings", audit.compare_snapshots(invalid, invalid))
+
             for kwargs in (
                 {"pkgs": f"package:{pkg}\npackage:io.github.nyzeep.orchestella.extra"},
                 {"active_uml": "1234"},
