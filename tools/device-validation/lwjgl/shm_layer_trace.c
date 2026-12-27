@@ -143,8 +143,8 @@ static void emit_json(const char *msg) {
 
 static uint64_t fnv1a64(const void *buf, size_t n) {
     const uint8_t *p = (const uint8_t *)buf;
-    uint64_t h = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * UINT64_C(1099511628211);
+    uint64_t h = ((uint64_t)0xcbf29ce4u << 32) | 0x84222325u;
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * UINT64_C(0x100000001b3);
     return h;
 }
 

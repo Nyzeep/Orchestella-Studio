@@ -17,9 +17,10 @@ import sys
 
 
 def fnv1a64(data: bytes) -> str:
-    h = 14695981039346656037
+    h = (0xCBF29CE4 << 32) | 0x84222325
+    mask = (1 << 64) - 1
     for b in data:
-        h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        h = ((h ^ b) * 0x100000001B3) & mask
     return f"{h:016x}"
 
 
@@ -125,13 +126,13 @@ float eval_shadow(vec2 p_in, vec2 geo_size, float sigma, float shadow_a, vec2 wi
     float step = (end - start) * 0.25;
     float dx = inversesqrt(2.0) / sigma;
     float sum = 0.0;
-    float norm = sqrt(6.283185307179586) * sigma;
+    float norm = sqrt(6.2831853) * sigma;
     for (int i = 0; i < 4; i++) {
         float y = start + (float(i) + 0.5) * step;
         float r = max(0.0, half_g.x);
         float fx = 0.5 * (0.5 * (1.0 + erf_approx((p.x + r) * dx))
                         - 0.5 * (1.0 + erf_approx((p.x - r) * dx)));
-        float fy = exp2(-(y * y) / (2.0 * sigma * sigma) * 1.4426950408889634) / norm;
+        float fy = exp2(-(y * y) / (2.0 * sigma * sigma) * 1.44269504) / norm;
         sum += fx * fy;
     }
     float alpha = shadow_a * step * sum;
@@ -147,7 +148,7 @@ layout(location = 0) out vec4 outColor;
 """ + SHADOW_MATH_BODY + """
 void main() {
     vec2 geo_pos = vec2(1370.0 * uv.x - 39.0, 53.0 * uv.y + 692.0);
-    float a = eval_shadow(geo_pos, vec2(1292.0, 706.0), 12.814814567565918, 0.3137255012989044, vec2(1278.0, 692.0));
+    float a = eval_shadow(geo_pos, vec2(1292.0, 706.0), 12.8148146, 80.0 / 255.0, vec2(1278.0, 692.0));
     outColor = vec4(0.0, 0.0, 0.0, a);
 }
 """
@@ -411,8 +412,8 @@ def build_bundle(out_dir: Path, niri_spv_dir: Path | None = None) -> dict:
 
     if niri_spv_dir is not None:
         # Optional external replay of exact archived Niri GLSL450 1.3 VS/FS pair.
-        niri_vs = niri_spv_dir / "spv_5f8332705319e730_orig.spv"
-        niri_fs = niri_spv_dir / "spv_678cc1c4f9a1cb07_orig.spv"
+        niri_vs = niri_spv_dir / "spv_5f8332705319e730_orig.spv"  # hash-named archive dump
+        niri_fs = niri_spv_dir / "spv_678cc1c4f9a1cb07_orig.spv"  # hash-named archive dump
         if niri_vs.is_file() and niri_fs.is_file():
             dst_vs = out_dir / "niri_exact_vs.spv"
             dst_fs = out_dir / "niri_exact_fs.spv"

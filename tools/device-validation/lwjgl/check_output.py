@@ -12,9 +12,10 @@ VALID_SHM_FORMATS = (WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888, "ARGB8888",
 
 
 def fnv1a64(data):
-    h = 14695981039346656037
+    h = (0xCBF29CE4 << 32) | 0x84222325
+    mask = (1 << 64) - 1
     for b in data:
-        h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        h = ((h ^ b) * 0x100000001B3) & mask
     return f"{h:016x}"
 
 

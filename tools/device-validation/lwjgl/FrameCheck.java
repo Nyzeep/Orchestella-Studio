@@ -142,7 +142,7 @@ final class FrameCheck implements AutoCloseable {
     }
 
     private static long fnv1a64(ByteBuffer pixels, int bytes) {
-        long hash = 0xcbf29ce484222325L;
+        long hash = (0xcbf29ce4L << 32) | 0x84222325L;
         for (int i = 0; i < bytes; i++) {
             hash = (hash ^ (pixels.get(i) & 0xffL)) * 0x100000001b3L;
         }

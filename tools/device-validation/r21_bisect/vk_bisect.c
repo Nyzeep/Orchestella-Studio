@@ -87,9 +87,9 @@ static const CaseSpec kCases[] = {
 
 static uint64_t fnv1a64(const void *data, size_t n) {
     const uint8_t *p = (const uint8_t *)data;
-    uint64_t h = UINT64_C(14695981039346656037);
+    uint64_t h = ((uint64_t)0xcbf29ce4u << 32) | 0x84222325u;
     for (size_t i = 0; i < n; ++i) {
-        h = (h ^ p[i]) * UINT64_C(1099511628211);
+        h = (h ^ p[i]) * UINT64_C(0x100000001b3);
     }
     return h;
 }
@@ -139,7 +139,7 @@ static void cpu_shadow_pixel(double uvx, double uvy, float out[4]) {
     double end = fmin(fmax(3.0 * sigma, low), py);
     double step = (end - start) * 0.25;
     double dx = (1.0 / sqrt(2.0)) / sigma;
-    double norm = sqrt(2.0 * 3.14159265358979323846) * sigma;
+    double norm = sqrt(2.0 * 3.14159265358979) * sigma;
     double sum = 0.0;
     for (int i = 0; i < 4; ++i) {
         double y = start + ((double)i + 0.5) * step;
