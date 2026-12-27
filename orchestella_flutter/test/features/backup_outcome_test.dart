@@ -1,0 +1,379 @@
+import 'dart:async';
+
+import 'package:flutter/widgets.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/data/repositories/workspace_repository.dart';
+import 'package:orchestella_flutter/ui/core/overlays/optical_overlays.dart';
+
+import '../helpers/fake_workspace_bridge.dart';
+import '../helpers/test_font_loader.dart';
+import '../helpers/workspace_finder.dart';
+
+const picker = '已打开系统文档选择器导出冷备份';
+const importing = '已打开实例归档选择器';
+const exported = '实例冷备份导出成功';
+
+CommandResult result(
+  String id,
+  CommandStatus status,
+  String message, [
+  String? error,
+]) => CommandResult(
+  requestId: id,
+  status: status,
+  message: message,
+  errorCode: error,
+  resultingVersion: 1,
+  retryable: false,
+);
+
+class _Bridge extends FakeWorkspaceBridgeService {
+  _Bridge()
+    : super(
+        initialSnapshot: buildSampleSnapshot(
+          primaryStatus: InstanceStatus.stopped,
+          reduceMotion: true,
+        ),
+      );
+
+  String? exportId;
+  String get importId => 'distro:import_archive:$importArchiveCalls';
+  Completer<CommandResult>? reply;
+  bool disconnected = false;
+
+  @override
+  Future<WorkspaceSnapshot> refreshWorkspace() async {
+    if (disconnected) throw StateError('disconnected');
+    return super.refreshWorkspace();
+  }
+
+  @override
+  Future<CommandResult> exportInstanceBackup(CommandRequest request) async {
+    exportBackupCalls.add(request.instanceId);
+    exportId = request.requestId;
+    return reply?.future ?? result(exportId!, CommandStatus.accepted, picker);
+  }
+
+  @override
+  Future<CommandResult> importInstanceArchive() async {
+    importArchiveCalls++;
+    return reply?.future ?? result(importId, CommandStatus.accepted, importing);
+  }
+}
+
+Finder key(String id) => workspaceTarget(id);
+
+Future<void> tap(WidgetTester t, String id) async {
+  final item = key(id);
+  await t.ensureVisible(item);
+  await t.pumpAndSettle();
+  await t.tap(item);
+  await t.pumpAndSettle();
+}
+
+Future<_Bridge> _show(WidgetTester t, String tab) async {
+  await t.binding.setSurfaceSize(const Size(412, 892));
+  addTearDown(() => t.binding.setSurfaceSize(null));
+  final bridge = _Bridge();
+  await t.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+  await t.pumpAndSettle();
+  await tap(t, 'dock_item_$tab');
+  return bridge;
+}
+
+void main() {
+  setUpAll(() async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    await ensureReadableTestFonts();
+  });
+
+  testWidgets('detail replaces picker with persistent matching ZIP result', (
+    t,
+  ) async {
+    final bridge = await _show(t, 'instances');
+    await tap(t, 'instance_detail_btn_inst-debian');
+    await tap(t, 'detail_backup_btn');
+    expect(find.text(exported), findsNothing);
+    bridge.pushCommandEvent(
+      result(bridge.exportId!, CommandStatus.completed, exported),
+    );
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 120));
+    expect(find.text(picker), findsNothing);
+    expect(find.textContaining(exported), findsOneWidget);
+    expect(bridge.exportBackupCalls, ['inst-debian']);
+  });
+
+  testWidgets('catalog replaces import picker even after selection changes', (
+    t,
+  ) async {
+    final bridge = await _show(t, 'distros');
+    await tap(t, 'distros_import_archive_btn');
+    bridge.pushHostSnapshot(
+      copySnapshot(bridge.currentSnapshot, activeInstanceId: 'inst-debian'),
+    );
+    bridge.pushCommandEvent(
+      result(bridge.importId, CommandStatus.completed, '已成功导入实例：副本'),
+    );
+    await t.pumpAndSettle();
+    expect(find.text(importing), findsNothing);
+    expect(find.textContaining('已成功导入实例：副本'), findsOneWidget);
+  });
+
+  test('an unrelated backup cannot settle a pending start', () async {
+    final bridge = _Bridge();
+    final repo = WorkspaceRepository(bridge: bridge);
+    addTearDown(repo.dispose);
+    await repo.initialize();
+    bridge.nextStartResult = result('start', CommandStatus.accepted, '正在启动');
+    await repo.startInstance('inst-ubuntu');
+    expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
+    bridge.pushCommandEvent(
+      result('export:inst-debian', CommandStatus.completed, exported),
+    );
+    expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
+    expect(repo.commandFeedback.message, isNot(exported));
+  });
+
+  testWidgets('late result cannot attach to a new detail page or to home', (
+    t,
+  ) async {
+    final bridge = await _show(t, 'instances');
+    await tap(t, 'instance_detail_btn_inst-debian');
+    await tap(t, 'detail_backup_btn');
+    await tap(t, 'detail_backup_btn');
+    expect(bridge.exportBackupCalls, ['inst-debian']);
+    await tap(t, 'instance_detail_back_btn');
+    await tap(t, 'instance_detail_btn_inst-ubuntu');
+    bridge.pushCommandEvent(
+      result(bridge.exportId!, CommandStatus.completed, exported),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining(exported), findsNothing);
+    await tap(t, 'instance_detail_back_btn');
+    await tap(t, 'dock_item_workstation');
+    expect(find.textContaining(exported), findsNothing);
+  });
+
+  testWidgets(
+    'list export cancellation is neutral and retries reject the previous receipt',
+    (t) async {
+      final bridge = await _show(t, 'instances');
+      Future<void> launch() async {
+        await tap(t, 'instance_more_inst-debian');
+        await tap(t, 'menu_action_backup');
+      }
+
+      await launch();
+      final old = bridge.exportId!;
+      bridge.pushCommandEvent(
+        result(old, CommandStatus.rejected, '已取消导出实例备份', 'EXPORT_CANCELLED'),
+      );
+      await t.pumpAndSettle();
+      expect(find.textContaining('已取消导出实例备份'), findsOneWidget);
+      expect(find.byType(OpticalErrorBanner), findsNothing);
+      await launch();
+      expect(bridge.exportId, isNot(old));
+      bridge.pushCommandEvent(result(old, CommandStatus.completed, '旧备份'));
+      bridge.pushCommandEvent(
+        result('export:inst-ubuntu', CommandStatus.failed, '其他实例'),
+      );
+      await t.pumpAndSettle();
+      expect(find.textContaining('等待备份导出结果'), findsOneWidget);
+      expect(find.textContaining('已取消导出实例备份'), findsNothing);
+      bridge.pushCommandEvent(
+        result(
+          bridge.exportId!,
+          CommandStatus.failed,
+          '目标空间不足',
+          'EXPORT_FAILED',
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(find.textContaining('目标空间不足'), findsOneWidget);
+      expect(find.byType(OpticalErrorBanner), findsOneWidget);
+      expect(find.textContaining('等待备份导出结果'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'settings decline repeated submissions and do not relabel an old export',
+    (t) async {
+      final bridge = await _show(t, 'config');
+      await tap(t, 'settings_backup_export_btn');
+      await tap(t, 'settings_backup_import_btn');
+      expect(bridge.importArchiveCalls, 0);
+      expect(bridge.exportBackupCalls, ['inst-ubuntu']);
+      bridge.pushHostSnapshot(
+        copySnapshot(bridge.currentSnapshot, activeInstanceId: 'inst-debian'),
+      );
+      bridge.pushCommandEvent(
+        result(bridge.exportId!, CommandStatus.completed, exported),
+      );
+      await t.pumpAndSettle();
+      expect(find.textContaining(exported), findsNothing);
+      await tap(t, 'settings_backup_import_btn');
+      bridge.pushCommandEvent(
+        result(
+          bridge.importId,
+          CommandStatus.failed,
+          '备份格式错误',
+          'IMPORT_FAILED',
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('备份格式错误'), findsOneWidget);
+      await tap(t, 'settings_backup_import_btn');
+      bridge.pushCommandEvent(
+        result(
+          bridge.importId,
+          CommandStatus.rejected,
+          '已取消重复导入',
+          'IMPORT_CANCELLED',
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('备份格式错误'), findsNothing);
+      expect(find.text('已取消重复导入'), findsOneWidget);
+      expect(find.byType(OpticalErrorBanner), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'terminal before receipt wins and unrelated events stay isolated',
+    (t) async {
+      final bridge = await _show(t, 'distros');
+      bridge.reply = Completer<CommandResult>();
+      await tap(t, 'distros_import_archive_btn');
+      await tap(t, 'distros_import_archive_btn');
+      expect(bridge.importArchiveCalls, 1);
+      bridge.pushCommandEvent(
+        result('distro:import_archive:old', CommandStatus.completed, '较旧结果'),
+      );
+      bridge.pushCommandEvent(
+        result(
+          bridge.importId,
+          CommandStatus.rejected,
+          '已取消导入实例备份',
+          'IMPORT_CANCELLED',
+        ),
+      );
+      bridge.pushCommandEvent(
+        result(bridge.importId, CommandStatus.completed, '重复结果'),
+      );
+      bridge.reply!.complete(
+        result(bridge.importId, CommandStatus.accepted, importing),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('已取消导入实例备份'), findsOneWidget);
+      bridge.pushCommandEvent(
+        result(bridge.importId, CommandStatus.completed, '重复结果'),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('已取消导入实例备份'), findsOneWidget);
+      expect(find.text('较旧结果'), findsNothing);
+      expect(find.text('重复结果'), findsNothing);
+      expect(find.text(importing), findsNothing);
+    },
+  );
+
+  test(
+    'unknown receipt is not success and late callbacks cannot reopen it',
+    () async {
+      final bridge = _Bridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      bridge.reply = Completer<CommandResult>()
+        ..complete(result('unrelated', CommandStatus.accepted, '已受理'));
+      await repo.exportInstanceBackup('inst-debian');
+      expect(repo.backups.value!.result!.errorCode, 'ARCHIVE_UNKNOWN');
+      bridge.pushCommandEvent(
+        result(bridge.exportId!, CommandStatus.completed, exported),
+      );
+      expect(repo.backups.value!.result!.errorCode, 'ARCHIVE_UNKNOWN');
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.idle);
+      for (final status in [CommandStatus.rejected, CommandStatus.failed]) {
+        bridge.reply = Completer<CommandResult>()
+          ..complete(result('different', status, '旧请求', 'EXPORT_CANCELLED'));
+        await repo.exportInstanceBackup('inst-debian');
+        expect(repo.backups.value!.result!.errorCode, 'ARCHIVE_UNKNOWN');
+      }
+    },
+  );
+
+  test(
+    'disconnect is unknown until the matching late event, without retry',
+    () async {
+      final bridge = _Bridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      await repo.importInstanceArchive();
+      bridge.disconnected = true;
+      await repo.refresh();
+      expect(repo.backups.busy, isFalse);
+      expect(repo.backups.value!.result!.errorCode, 'ARCHIVE_UNKNOWN');
+      bridge.pushCommandEvent(
+        result('distro:import_archive:old', CommandStatus.completed, '错误目标'),
+      );
+      expect(repo.backups.value!.result!.errorCode, 'ARCHIVE_UNKNOWN');
+      bridge.pushCommandEvent(
+        result(bridge.importId, CommandStatus.completed, '导入成功'),
+      );
+      expect(repo.backups.value!.result!.message, '导入成功');
+      expect(bridge.importArchiveCalls, 1);
+    },
+  );
+
+  test('export before reply stays with its requester even across a repeated launch', () async {
+    final bridge = _Bridge()..reply = Completer<CommandResult>();
+    final repo = WorkspaceRepository(bridge: bridge);
+    addTearDown(repo.dispose);
+    await repo.initialize();
+    final owner = Object();
+    final first = repo.exportInstanceBackup('inst-debian', owner: owner);
+    final duplicate = await repo.importInstanceArchive(owner: Object());
+    expect(duplicate.errorCode, 'ARCHIVE_BUSY');
+    expect(bridge.importArchiveCalls, 0);
+    final id = bridge.exportId!;
+    bridge.pushCommandEvent(result(id, CommandStatus.completed, exported));
+    bridge.pushCommandEvent(
+      result('distro:import_archive:other', CommandStatus.failed, '导入错误'),
+    );
+    expect(repo.backups.busy, isTrue);
+    bridge.reply!.complete(result(id, CommandStatus.accepted, picker));
+    await first;
+    expect(repo.backups.value!.owner, same(owner));
+    expect(repo.backups.value!.instanceId, 'inst-debian');
+    expect(repo.backups.value!.result!.message, exported);
+    expect(repo.backups.busy, isFalse);
+  });
+
+  test('broken transport and mismatched success remain unconfirmed; dispose ignores late reply', () async {
+    final bridge = _Bridge();
+    final repo = WorkspaceRepository(bridge: bridge);
+    await repo.initialize();
+    bridge.reply = Completer<CommandResult>();
+    final request = repo.importInstanceArchive();
+    bridge.reply!.completeError(StateError('no reply'));
+    await request;
+    expect(repo.backups.value!.result!.errorCode, 'ARCHIVE_UNKNOWN');
+    bridge.reply = Completer<CommandResult>()
+      ..complete(result('wrong', CommandStatus.completed, exported));
+    await repo.exportInstanceBackup('inst-debian');
+    expect(repo.backups.value!.result!.errorCode, 'ARCHIVE_UNKNOWN');
+    bridge.reply = Completer<CommandResult>();
+    final last = repo.importInstanceArchive();
+    repo.dispose();
+    bridge.reply!.complete(
+      result(bridge.importId, CommandStatus.accepted, importing),
+    );
+    await last;
+    bridge.pushCommandEvent(
+      result(bridge.importId, CommandStatus.completed, '已结束'),
+    );
+  });
+}

@@ -9,6 +9,7 @@ import '../../core/icons/orchestella_icons.dart';
 import '../../core/motion/optical_breathing_rim.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
+import '../shared/backup_banner.dart';
 import '../shared/session_commands.dart';
 import '../shared/compat_lab_entry.dart';
 import '../../core/surfaces/optical_surface_card.dart';
@@ -47,6 +48,7 @@ class _InstancesScreenState extends State<InstancesScreen> {
     keepScrollOffset: false,
   )..addListener(_savePosition);
   String? _bannerMessage;
+  final _backupOwner = Object();
   bool _bannerIsError = false;
 
   void _savePosition() {
@@ -308,8 +310,9 @@ class _InstancesScreenState extends State<InstancesScreen> {
           label: '导出冷备份归档（SAF）',
           iconAsset: OrchestellaIconAssets.icOeBackup,
           enabled:
-              item.status == InstanceStatus.stopped ||
-              item.status == InstanceStatus.error,
+              !widget.viewModel.backups.busy &&
+              (item.status == InstanceStatus.stopped ||
+                  item.status == InstanceStatus.error),
         ),
         OpticalMenuAction(
           id: 'delete',
@@ -357,15 +360,10 @@ class _InstancesScreenState extends State<InstancesScreen> {
           });
         }
       case 'backup':
-        final res = await widget.viewModel.exportInstanceBackup(item.id);
-        if (mounted) {
-          setState(() {
-            _bannerMessage = res.message ?? '已请求导出冷备份';
-            _bannerIsError =
-                res.status == CommandStatus.failed ||
-                res.status == CommandStatus.rejected;
-          });
-        }
+        await widget.viewModel.exportInstanceBackup(
+          item.id,
+          owner: _backupOwner,
+        );
       case 'delete':
         await _confirmAndDelete(item);
     }
@@ -503,6 +501,7 @@ class _InstancesScreenState extends State<InstancesScreen> {
       header: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          BackupBanner(vm: vm, owner: _backupOwner, allowAnyInstance: true),
           if (_catalog.query.isEmpty &&
               _catalog.status == InstanceFilter.all &&
               _catalog.distro == null)

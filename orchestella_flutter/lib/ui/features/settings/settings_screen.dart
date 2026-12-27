@@ -9,6 +9,7 @@ import '../../core/surfaces/equal_height_row.dart';
 import '../../core/theme/optical_signature.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
+import '../shared/backup_banner.dart';
 import '../shared/compat_lab_entry.dart';
 import '../shared/section_masthead.dart';
 import '../workstation/workstation_view_model.dart';
@@ -34,6 +35,7 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   String? _feedback;
+  final _backupOwner = Object();
   bool _feedbackError = false;
   bool _themeBannerFocused = false;
   ServerPowerStatusData? _powerStatus;
@@ -260,6 +262,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               _GroupTitle(label: '数据与诊断'),
+                              BackupBanner(
+                                vm: vm,
+                                owner: _backupOwner,
+                                instanceId: active?.id,
+                              ),
                               _SettingsNavTile(
                                 key: const ValueKey(
                                   'settings_backup_export_btn',
@@ -272,21 +279,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                     : active.status == InstanceStatus.stopped
                                     ? '$activeLabel · ZIP'
                                     : '请先关闭 $activeLabel',
-                                onTap: () async {
-                                  if (active == null) {
-                                    _showFeedback('暂无可导出的实例', isError: true);
-                                    return;
-                                  }
-                                  final res = await vm.exportInstanceBackup(
-                                    active.id,
-                                  );
-                                  _showFeedback(
-                                    res.message ?? '已请求冷备份导出',
-                                    isError:
-                                        res.status == CommandStatus.failed ||
-                                        res.status == CommandStatus.rejected,
-                                  );
-                                },
+                                onTap: vm.backups.busy
+                                    ? null
+                                    : () async {
+                                        if (active == null) {
+                                          _showFeedback(
+                                            '暂无可导出的实例',
+                                            isError: true,
+                                          );
+                                          return;
+                                        }
+                                        await vm.exportInstanceBackup(
+                                          active.id,
+                                          owner: _backupOwner,
+                                        );
+                                      },
                               ),
                               _SettingsNavTile(
                                 key: const ValueKey(
@@ -295,15 +302,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 iconAsset: OrchestellaIconAssets.icOeImport,
                                 title: '从备份恢复实例',
                                 subtitle: '选择 ZIP 归档',
-                                onTap: () async {
-                                  final res = await vm.importInstanceArchive();
-                                  _showFeedback(
-                                    res.message ?? '已打开归档选择器',
-                                    isError:
-                                        res.status == CommandStatus.failed ||
-                                        res.status == CommandStatus.rejected,
-                                  );
-                                },
+                                onTap: vm.backups.busy
+                                    ? null
+                                    : () => vm.importInstanceArchive(
+                                        owner: _backupOwner,
+                                      ),
                               ),
                               _SettingsNavTile(
                                 key: const ValueKey('settings_nav_logs'),
@@ -502,7 +505,7 @@ class _SettingsNavTile extends StatelessWidget {
   final String title;
   final String subtitle;
   final bool showSubtitle;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {

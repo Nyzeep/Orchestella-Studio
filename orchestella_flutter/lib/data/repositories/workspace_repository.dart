@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import '../bridge/orchestella_bridge.g.dart';
 import '../services/workspace_bridge_service.dart';
+import 'backup_transfers.dart';
 
 /// Feedback state for the primary command contour arc.
 enum CommandFeedbackPhase { idle, pending, success, failure }
@@ -41,6 +42,7 @@ class WorkspaceRepository extends ChangeNotifier {
     : _bridge = bridge;
 
   final WorkspaceBridgeService _bridge;
+  late final backups = BackupTransfers(_bridge);
 
   WorkspaceSnapshot? _snapshot;
   WorkspaceSnapshot? get snapshot => _snapshot;
@@ -102,6 +104,7 @@ class WorkspaceRepository extends ChangeNotifier {
     } catch (e) {
       _bridgeDisconnected = true;
       _connectionError = '无法连接 Android 宿主状态源：$e';
+      backups.connectionLost();
     } finally {
       _loading = false;
       notifyListeners();
@@ -123,6 +126,7 @@ class WorkspaceRepository extends ChangeNotifier {
     } catch (e) {
       _bridgeDisconnected = true;
       _connectionError = '刷新宿主状态失败：$e';
+      backups.connectionLost();
     } finally {
       _loading = false;
       notifyListeners();
@@ -452,13 +456,10 @@ class WorkspaceRepository extends ChangeNotifier {
     return res;
   }
 
-  Future<CommandResult> exportInstanceBackup(String instanceId) =>
-      _dispatchCommand(
-        actionKey: 'export:$instanceId',
-        instanceId: instanceId,
-        action: 'export_backup',
-        invoke: _bridge.exportInstanceBackup,
-      );
+  Future<CommandResult> exportInstanceBackup(
+    String instanceId, {
+    Object? owner,
+  }) => backups.start(owner, _snapshot?.version ?? 0, instanceId: instanceId);
 
   Future<CommandResult> openLocalEditor(String instanceId) =>
       _bridge.openLocalEditor(instanceId);
@@ -551,8 +552,8 @@ class WorkspaceRepository extends ChangeNotifier {
     return result;
   }
 
-  Future<CommandResult> importInstanceArchive() =>
-      _bridge.importInstanceArchive();
+  Future<CommandResult> importInstanceArchive({Object? owner}) =>
+      backups.start(owner, _snapshot?.version ?? 0);
 
   Future<CreateInstanceResultData> createInstance(
     CreateInstanceRequestData request,
@@ -850,6 +851,7 @@ class WorkspaceRepository extends ChangeNotifier {
     String? instanceId,
     String? action,
   }) {
+    if (action == null && backups.handle(result)) return;
     switch (result.status) {
       case CommandStatus.completed:
         _commandFeedback = CommandFeedback(
@@ -894,6 +896,7 @@ class WorkspaceRepository extends ChangeNotifier {
 
   @override
   void dispose() {
+    backups.dispose();
     if (_attached) {
       _bridge.detachCallbacks();
       _attached = false;

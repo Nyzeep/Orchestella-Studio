@@ -81,8 +81,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var archRecoveryChannel: ArchRecoveryChannel? = null
     private var aboutChannel: AboutChannel? = null
     private var guestDesktopChannel: GuestDesktopChannel? = null
-    @Volatile
-    private var pendingExportInstanceId: String? = null
+    // Accessed on the main thread. Keep the receipt with its original
+    // target even if the workspace selection changes during the picker.
+    private data class ArchivePicker(val requestId: String, val exportId: String?)
+    private var picker: ArchivePicker? = null
+    private var activeArchiveId: String? = null
 
     private val themeChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         mainHandler.post {
@@ -96,9 +99,12 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private val safExportBackupLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip"),
     ) { uri ->
-        val instanceId = pendingExportInstanceId
-        pendingExportInstanceId = null
-        if (uri == null || instanceId == null || isFinishing || isDestroyed) {
+        val request = picker ?: return@registerForActivityResult
+        val instanceId = request.exportId ?: return@registerForActivityResult
+        picker = null
+        if (isFinishing || isDestroyed) return@registerForActivityResult
+        if (uri == null) {
+            pickerResult(request.requestId, "EXPORT_CANCELLED", "已取消导出实例备份")
             return@registerForActivityResult
         }
         backgroundExecutor.execute {
@@ -122,9 +128,9 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 )
                 adapter.exportToDocumentUri(instance, uri)
                 CommandResult(
-                    requestId = "export:$instanceId",
+                    requestId = request.requestId,
                     status = CommandStatus.COMPLETED,
-                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    resultingVersion = archiveVersion(),
                     errorCode = null,
                     message = "实例冷备份导出成功",
                     retryable = false,
@@ -132,19 +138,15 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             } catch (ex: Exception) {
                 runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
                 CommandResult(
-                    requestId = "export:$instanceId",
+                    requestId = request.requestId,
                     status = CommandStatus.FAILED,
-                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                    resultingVersion = archiveVersion(),
                     errorCode = "EXPORT_FAILED",
                     message = ex.message ?: "实例冷备份导出失败",
                     retryable = true,
                 )
             }
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed) {
-                    flutterApi?.onCommandEvent(outcome) { }
-                }
-            }
+            dispatchArchiveOutcome(outcome)
         }
     }
 
@@ -179,24 +181,18 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private val importArchiveLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
-        if (uri == null || isFinishing || isDestroyed) return@registerForActivityResult
-        backgroundExecutor.execute {
+        if (isFinishing || isDestroyed || picker?.exportId != null) return@registerForActivityResult
+        // A restored picker has no matching Flutter receipt. Never attach
+        // its outcome to the next import.
+        val requestId = picker?.requestId ?: "distro:import_archive"
+        picker = null
+        if (uri == null) {
+            pickerResult(requestId, "IMPORT_CANCELLED", "已取消导入实例备份")
+            return@registerForActivityResult
+        }
+        checkArchiveForImport(requestId) {
             val adapter = io.github.nyzeep.orchestella.AndroidSafImportAdapter(this, Clock.systemUTC())
-            val inspected = try {
-                adapter.inspectMetadata(uri)
-            } catch (ex: Exception) {
-                dispatchImportOutcome(
-                    CommandResult(
-                        requestId = "distro:import_archive",
-                        status = CommandStatus.FAILED,
-                        resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
-                        errorCode = "IMPORT_FAILED",
-                        message = ex.message ?: "无法解析备份归档元数据",
-                        retryable = true,
-                    ),
-                )
-                return@execute
-            }
+            val inspected = adapter.inspectMetadata(uri)
             val duplicate = runCatching {
                 io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
                     .findDuplicateImportCandidate(instanceStore, inspected)
@@ -217,10 +213,29 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             if (blocker != null || duplicate != null) {
                 mainHandler.post {
                     if (isFinishing || isDestroyed) return@post
-                    promptSafImportConfirmation(uri, inspected, duplicate, blocker, canMigrateToQemu)
+                    try {
+                        promptSafImportConfirmation(uri, inspected, duplicate, blocker, canMigrateToQemu, requestId)
+                    } catch (_: RuntimeException) {
+                        pickerResult(requestId, "IMPORT_PROMPT_FAILED", "无法显示归档导入确认")
+                    }
                 }
             } else {
-                executeSafImport(uri, migrateUmlFullToQemu = false)
+                executeSafImport(uri, requestId, migrateUmlFullToQemu = false)
+            }
+        }
+    }
+
+    private fun checkArchiveForImport(requestId: String, check: () -> Unit) {
+        backgroundExecutor.execute {
+            try {
+                check()
+            } catch (ex: Exception) {
+                dispatchArchiveOutcome(
+                    CommandResult(
+                        requestId, CommandStatus.FAILED, archiveVersion(), "IMPORT_FAILED",
+                        ex.message ?: "无法核对备份归档", true,
+                    ),
+                )
             }
         }
     }
@@ -231,6 +246,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         duplicate: io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.Instance?,
         umlBlocker: String?,
         canMigrateToQemu: Boolean,
+        requestId: String,
     ) {
         val theme = io.github.nyzeep.orchestella.ui.theme.ThemeStore(this).resolve()
         val tonalFill = io.github.nyzeep.orchestella.ui.theme.ThemeColors.surfaceHigh(theme)
@@ -244,16 +260,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         fun dispatchCancelled(message: String) {
             if (decided) return
             decided = true
-            dispatchImportOutcome(
-                CommandResult(
-                    requestId = "distro:import_archive",
-                    status = CommandStatus.REJECTED,
-                    resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
-                    errorCode = "IMPORT_CANCELLED",
-                    message = message,
-                    retryable = false,
-                ),
-            )
+            pickerResult(requestId, "IMPORT_CANCELLED", message)
         }
 
         val content = android.widget.LinearLayout(this).apply {
@@ -338,7 +345,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 inkColor = io.github.nyzeep.orchestella.ui.theme.ThemeColors.onColor(theme.primary),
             ) {
                 decided = true
-                backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = false) }
+                backgroundExecutor.execute { executeSafImport(uri, requestId, migrateUmlFullToQemu = false) }
             }
             if (canMigrateToQemu) {
                 addActionButton(
@@ -347,7 +354,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                     inkColor = tonalInk,
                 ) {
                     decided = true
-                    backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = true) }
+                    backgroundExecutor.execute { executeSafImport(uri, requestId, migrateUmlFullToQemu = true) }
                 }
             }
             addActionButton(
@@ -364,7 +371,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 inkColor = io.github.nyzeep.orchestella.ui.theme.ThemeColors.onColor(theme.primary),
             ) {
                 decided = true
-                backgroundExecutor.execute { executeSafImport(uri, migrateUmlFullToQemu = false) }
+                backgroundExecutor.execute { executeSafImport(uri, requestId, migrateUmlFullToQemu = false) }
             }
             addActionButton(
                 label = "取消",
@@ -383,9 +390,9 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         dialog.window?.setLayout(width, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
     }
 
-    private fun executeSafImport(uri: android.net.Uri, migrateUmlFullToQemu: Boolean) {
-        val previousSelection = settingsManager.lastActiveInstanceId
+    private fun executeSafImport(uri: android.net.Uri, requestId: String, migrateUmlFullToQemu: Boolean) {
         val outcome = try {
+            val previousSelection = settingsManager.lastActiveInstanceId
             val adapter = io.github.nyzeep.orchestella.AndroidSafImportAdapter(this, Clock.systemUTC())
             val controller = InstanceLifecycle.Controller(instanceStore, Clock.systemUTC())
             val rootVolumesDir = filesDir.toPath().resolve("root-volumes")
@@ -396,36 +403,55 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager.DEFAULT_IMPORT_FREE_MARGIN_BYTES,
             )
             val imported = adapter.importArchiveToStorage(uri, rootVolumesDir, options, controller)
-            settingsManager.replaceLastActiveInstanceIfUnchanged(previousSelection, imported.id())
-            bridgeController?.buildAndPublishSnapshot()
+            // The adapter already committed the copy. A failed UI refresh
+            // must not tell the user to repeat that import.
+            val refreshed = try {
+                settingsManager.replaceLastActiveInstanceIfUnchanged(previousSelection, imported.id())
+                bridgeController?.buildAndPublishSnapshot() != null
+            } catch (_: Exception) {
+                false
+            }
             val detail = if (migrateUmlFullToQemu) {
                 "已按 QEMU 策略导入副本：${imported.hostname()}。首次启动时会检查根盘兼容性。"
             } else {
                 "已成功导入实例：${imported.hostname()}"
             }
             CommandResult(
-                requestId = "distro:import_archive",
+                requestId = requestId,
                 status = CommandStatus.COMPLETED,
-                resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                resultingVersion = archiveVersion(),
                 errorCode = null,
-                message = detail,
+                message = if (refreshed) detail else "${detail.trimEnd('。')}。列表未能刷新，请核对实例，勿重复导入。",
                 retryable = false,
             )
         } catch (ex: Exception) {
             CommandResult(
-                requestId = "distro:import_archive",
+                requestId = requestId,
                 status = CommandStatus.FAILED,
-                resultingVersion = bridgeController?.getWorkspaceSnapshot()?.version ?: 0L,
+                resultingVersion = archiveVersion(),
                 errorCode = "IMPORT_FAILED",
                 message = ex.message ?: "导入实例归档失败",
                 retryable = true,
             )
         }
-        dispatchImportOutcome(outcome)
+        dispatchArchiveOutcome(outcome)
     }
 
-    private fun dispatchImportOutcome(outcome: CommandResult) {
+    private fun archiveVersion(): Long = try {
+        bridgeController?.getWorkspaceSnapshot()?.version ?: 0L
+    } catch (_: Exception) {
+        0L
+    }
+
+    private fun pickerResult(requestId: String, code: String, message: String) {
+        dispatchArchiveOutcome(
+            CommandResult(requestId, CommandStatus.REJECTED, 0L, code, message, false),
+        )
+    }
+
+    private fun dispatchArchiveOutcome(outcome: CommandResult) {
         mainHandler.post {
+            if (activeArchiveId == outcome.requestId) activeArchiveId = null
             if (!isFinishing && !isDestroyed) {
                 flutterApi?.onCommandEvent(outcome) { }
             }
@@ -712,20 +738,14 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun launchBackupExporter(instanceId: String): HostActionOutcome {
+    private fun launchBackupExporter(instanceId: String, requestId: String): HostActionOutcome {
         return try {
             ColdBackupGuard.requireExportable(
                 instanceId,
                 instanceStore,
                 "请先完全关机后再导出完整冷备份",
             )
-            pendingExportInstanceId = instanceId
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed) {
-                    safExportBackupLauncher.launch("$instanceId-backup.zip")
-                }
-            }
-            HostActionOutcome(accepted = true, completed = false, message = "已打开系统文档选择器导出冷备份")
+            launchArchivePicker(ArchivePicker(requestId, instanceId))
         } catch (ex: Exception) {
             HostActionOutcome(
                 accepted = false,
@@ -751,22 +771,32 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         }
     }
 
-    private fun launchArchiveImporter(): HostActionOutcome {
-        return try {
-            mainHandler.post {
-                if (!isFinishing && !isDestroyed) {
+    private fun launchArchiveImporter(requestId: String): HostActionOutcome =
+        launchArchivePicker(ArchivePicker(requestId, null))
+
+    private fun launchArchivePicker(request: ArchivePicker): HostActionOutcome {
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            // A lost bridge reply must not allow another picker while the
+            // first archive is still being written or awaiting confirmation.
+            if (activeArchiveId != null) {
+                pickerResult(request.requestId, "ARCHIVE_BUSY", "已有备份任务，请等待结果。")
+                return@post
+            }
+            activeArchiveId = request.requestId
+            picker = request
+            try {
+                if (request.exportId != null) {
+                    safExportBackupLauncher.launch("${request.exportId}-backup.zip")
+                } else {
                     importArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
                 }
+            } catch (_: RuntimeException) {
+                picker = null
+                pickerResult(request.requestId, "ARCHIVE_LAUNCH_FAILED", "无法打开系统文档选择器")
             }
-            HostActionOutcome(accepted = true, completed = false, message = "已打开实例归档选择器")
-        } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "IMPORT_LAUNCH_FAILED",
-                message = ex.message ?: "无法打开归档选择器",
-                retryable = true,
-            )
         }
+        return HostActionOutcome(accepted = true)
     }
 
     private fun delegateInstanceRestart(instanceId: String): HostActionOutcome {
