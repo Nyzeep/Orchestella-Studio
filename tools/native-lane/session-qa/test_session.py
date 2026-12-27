@@ -73,6 +73,16 @@ class SessionTest(unittest.TestCase):
                       both + b"persistence exit=1 signal=0 reaped=ok\n"):
             with self.assertRaises(ValueError):
                 check_report(mixed, True)
+        with self.assertRaises(ValueError):
+            check_report(both, True, diag=True)
+        with_diag = both.replace(
+            b"SESSION_ROOTS ",
+            b"diag=end all_ok=1\nroot=alpine mode=diag exit=0 signal=0\n"
+            b"diag=end all_ok=1\nroot=debian mode=diag exit=0 signal=0\nSESSION_ROOTS ",
+        )
+        check_report(with_diag, True, diag=True)
+        with self.assertRaises(ValueError):
+            check_report(with_diag.replace(b"all_ok=1", b"all_ok=0", 1), True, diag=True)
 
     def test_private_data_and_ordinary_android_policy(self):
         root = ET.parse(HERE / "AndroidManifest.xml").getroot()
@@ -138,6 +148,120 @@ class SessionTest(unittest.TestCase):
                 self.assertNotIn(b"install", child.stdout)
                 if name != "other":
                     self.assertIn(b"shell exit=0 signal=0 reaped=ok", child.stdout)
+                    self.assertIn(b"orphans=1", child.stdout)
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
+                         "needs a non-root Linux C compiler")
+    def test_root_supervisor_reports_exit_255_sanitized_stderr_and_diag_bisect(self):
+        with tempfile.TemporaryDirectory() as work:
+            probe = Path(work) / "libroots.so"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                            HERE / "root_probe.c", "-o", probe], check=True)
+            tracer = probe.with_name("libproot.so")
+            loader = probe.with_name("libloader.so")
+            loader.write_bytes(b"stub")
+            loader.chmod(0o700)
+            debian = Path(work) / "debian"
+            (debian / "usr/bin").mkdir(parents=True)
+            (debian / "usr/lib/aarch64-linux-gnu").mkdir(parents=True)
+            (debian / "bin").symlink_to("usr/bin")
+            (debian / "lib").symlink_to("usr/lib")
+            dash = debian / "usr/bin/dash"
+            dash.write_bytes(b"stub")
+            dash.chmod(0o700)
+            (debian / "usr/bin/sh").symlink_to("dash")
+            # Mode 1: zero-byte stderr exit 255
+            tracer.write_text("#!/bin/sh\nexit 255\n", encoding="utf-8")
+            tracer.chmod(0o700)
+            silent = subprocess.run([probe, "debian", "install"], cwd=work, env={}, text=True,
+                                    timeout=10, stdout=subprocess.PIPE)
+            self.assertEqual(silent.returncode, 5)
+            self.assertIn("shell exit=255 signal=0 reaped=ok\n", silent.stdout)
+            self.assertIn("stdout_bytes=0\n", silent.stdout)
+            self.assertIn("stderr_bytes=0\n", silent.stdout)
+            # Mode 2: stderr with host path + guest path
+            tracer.write_text(
+                "#!/bin/sh\n"
+                "echo 'out-hint' \n"
+                "printf 'proot error: execve(\"%s/debian/bin/sh\") /secret/host/path /lib/ld-linux-aarch64.so.1 missing\\n' \"$PWD\" >&2\n"
+                "exit 255\n",
+                encoding="utf-8",
+            )
+            tracer.chmod(0o700)
+            noisy = subprocess.run([probe, "debian", "install"], cwd=work, env={}, text=True,
+                                   timeout=10, stdout=subprocess.PIPE)
+            self.assertEqual(noisy.returncode, 5)
+            self.assertIn("stdout_bytes=9\n", noisy.stdout)
+            self.assertIn("[work]/debian/bin/sh", noisy.stdout)
+            self.assertIn("[path]", noisy.stdout)
+            self.assertIn("/lib/ld-linux-aarch64.so.1", noisy.stdout)
+            self.assertNotIn("/secret/host/path", noisy.stdout)
+            self.assertNotIn(work, noisy.stdout)
+            # Mode 3: diag mode runs read-only bisect probes and reports preflight
+            tracer.write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                "  *'--version'*) echo 'proot 5.4.0'; exit 0 ;;\n"
+                "  *'/usr/bin/dash'*) echo 'DIRECT_OK'; exit 0 ;;\n"
+                "  *'/bin/sh'*) echo 'proot info: seccomp_filter = enabled' >&2; exit 255 ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            tracer.chmod(0o700)
+            diag = subprocess.run([probe, "debian", "diag"], cwd=work, env={}, text=True,
+                                  timeout=15, stdout=subprocess.PIPE)
+            self.assertEqual(diag.returncode, 8, diag.stdout)
+            self.assertIn("diag=begin", diag.stdout)
+            self.assertIn("check usr/bin/dash kind=reg mode=0700 rwx=rwx", diag.stdout)
+            self.assertIn("check bin/sh kind=lnk", diag.stdout)
+            self.assertIn("diag_proot_version exit=0", diag.stdout)
+            self.assertIn("diag_shell_v9 exit=255", diag.stdout)
+            self.assertIn("seccomp_filter = enabled", diag.stdout)
+            self.assertIn("diag_direct_dash exit=0", diag.stdout)
+            self.assertIn("diag=end all_ok=0", diag.stdout)
+            self.assertNotIn(work, diag.stdout)
+            self.assertFalse((debian / "tmp/persist").exists())
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
+                         "needs a non-root Linux C compiler")
+    def test_session_reaps_orphan_grandchild_and_sanitizes_loader_failure(self):
+        with tempfile.TemporaryDirectory() as work:
+            probe = Path(work) / "libsession.so"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+                            HERE / "session.c", "-o", probe], check=True)
+            loader = probe.with_name("libloader.so")
+            loader.write_bytes(b"stub")
+            loader.chmod(0o700)
+            tracer = probe.with_name("libproot.so")
+            # Scenario 1: tracer prints QA_LOADED, spawns an orphan grandchild, exits 0 early
+            subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", tracer],
+                           input=b"#include <stdio.h>\n#include <unistd.h>\n"
+                                 b"int main(void){if(fork()==0){sleep(10);return 0;}puts(\"QA_LOADED\");return 0;}",
+                           check=True)
+            left = subprocess.run([probe], cwd=work, env={}, text=True, timeout=15, stdout=subprocess.PIPE)
+            self.assertNotEqual(left.returncode, 0, left.stdout)
+            self.assertIn("pty=ok resize=ok interrupt=ok reaped=ok", left.stdout)
+            self.assertIn("loader=left-child", left.stdout)
+            self.assertIn("proot=blocked", left.stdout)
+            # Scenario 2: tracer exits 255 with stderr containing host path
+            tracer.write_text("#!/bin/sh\necho \"fatal $PWD/x /secret/y\" >&2\nexit 255\n", encoding="utf-8")
+            tracer.chmod(0o700)
+            err = subprocess.run([probe], cwd=work, env={}, text=True, timeout=15, stdout=subprocess.PIPE)
+            self.assertNotEqual(err.returncode, 0, err.stdout)
+            self.assertIn("loader=blocked exit=255 signal=0", err.stdout)
+            self.assertIn("loader_stderr_bytes=", err.stdout)
+            self.assertIn("[work]", err.stdout)
+            self.assertNotIn("/secret/y", err.stdout)
+            self.assertNotIn(work, err.stdout)
+            # Scenario 3: tracer killed by signal -> no lingering files
+            subprocess.run(["cc", "-Wall", "-Werror", "-O2", "-x", "c", "-", "-o", tracer],
+                           input=b"#include <signal.h>\nint main(void){raise(SIGKILL);return 1;}",
+                           check=True)
+            sig = subprocess.run([probe], cwd=work, env={}, text=True, timeout=15, stdout=subprocess.PIPE)
+            self.assertNotEqual(sig.returncode, 0, sig.stdout)
+            self.assertIn("loader=blocked exit=-1 signal=9", sig.stdout)
+            self.assertEqual(sorted(os.listdir(work)), ["libloader.so", "libproot.so", "libsession.so"])
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
                          "needs a non-root Linux C compiler")

@@ -18,7 +18,7 @@ def sample(apk):
     return checked(apk.read("lib/arm64-v8a/libsample.so"), SAMPLE)
 
 
-def check_report(report, roots):
+def check_report(report, roots, diag=False):
     if any(marker in report for marker in (b"unpacking failed", b"Kernel panic", b"FAILED",
                                            b"=blocked", b"=timeout", b"=left-child")):
         raise ValueError("Linux control reported a failure")
@@ -30,13 +30,17 @@ def check_report(report, roots):
                                  (b"verify", (b"shell", b"persistence"))):
                 stages.extend(s + b" exit=0 signal=0 reaped=ok" for s in checks)
                 stages.append(b"root=" + name + b" mode=" + mode + b" exit=0 signal=0")
+        if diag:
+            for name in (b"alpine", b"debian"):
+                stages.append(b"diag=end all_ok=1")
+                stages.append(b"root=" + name + b" mode=diag exit=0 signal=0")
         stages += [b"SESSION_ROOTS alpine=1 debian=1 host_uid=1001", b"SESSION_ROOTS_OK"]
-    root_lines = (b"shell ", b"install ", b"reentry ", b"persistence ", b"root=", b"SESSION_ROOTS")
+    root_lines = (b"shell ", b"install ", b"reentry ", b"persistence ", b"root=", b"SESSION_ROOTS", b"diag=end")
     if [line for line in report.splitlines() if line in stages or line.startswith(root_lines)] != stages:
         raise ValueError("Incomplete or inconsistent Linux control report")
 
 
-def run(archive, apk, inputs=None):
+def run(archive, apk, inputs=None, diag=False):
     assets = HERE.parents[2] / "app/src/main/assets"
     kernel = assets / "Image"
     digest = hashlib.sha256(kernel.read_bytes()).hexdigest()
@@ -58,6 +62,8 @@ def run(archive, apk, inputs=None):
             programs.append(("root_probe.c", "lib/libroots.so"))
         for source, target in programs:
             extra = ["-DSESSION_ROOTS", HERE / "roots.c"] if inputs and source == "vm_init.c" else []
+            if diag and inputs and source == "vm_init.c":
+                extra.insert(0, "-DSESSION_ROOTS_DIAG")
             subprocess.run(["aarch64-linux-gnu-gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-static",
                             HERE / source, *extra, "-o", root / target], check=True)
         members = ["init", "lib"] + ["lib/" + name for name in sorted(os.listdir(root / "lib"))]
@@ -73,7 +79,7 @@ def run(archive, apk, inputs=None):
             "-append", "console=ttyAMA0 rdinit=/init rootfstype=ramfs quiet panic=-1",
         ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240 if inputs else 40, check=True)
         print(result.stdout.decode("utf-8", "replace"))
-        check_report(result.stdout, bool(inputs))
+        check_report(result.stdout, bool(inputs), diag=diag)
 
 
 if __name__ == "__main__":
@@ -81,5 +87,6 @@ if __name__ == "__main__":
     parser.add_argument("--proot-apk", required=True, type=Path)
     parser.add_argument("--apk", required=True, type=Path)
     parser.add_argument("--roots", type=Path, help="optional directory of pinned offline test inputs")
+    parser.add_argument("--diag", action="store_true", help="also emit read-only diag probes after root checks")
     args = parser.parse_args()
-    run(args.proot_apk, args.apk, args.roots)
+    run(args.proot_apk, args.apk, args.roots, args.diag)

@@ -43,7 +43,11 @@ final class RootSession {
             for (String id : new String[]{"alpine", "debian"}) {
                 File running = new File(pair, "." + id + "-running");
                 if (!running.createNewFile()) return report + id + " previously stopped";
-                if (!check(context, pair, id, fresh, report)) return report + "stopped";
+                if (!check(context, pair, id, fresh, report)) {
+                    // On failure, run strictly read-only diagnostics without retrying install/verify.
+                    diagnose(context, pair, id, report);
+                    return report + "stopped";
+                }
                 if (!running.delete()) throw new IOException();
             }
             return report + "pair=ok";
@@ -104,9 +108,32 @@ final class RootSession {
 
     private static boolean check(Context context, File pair, String id, boolean fresh, StringBuilder report)
             throws IOException {
+        StringBuilder captured = new StringBuilder();
+        int code = runProbe(context, pair, id, fresh ? "install" : "verify", report, captured, true);
+        if (code == Integer.MIN_VALUE) return false;
+        String stages = captured.toString();
+        String ok = " exit=0 signal=0 reaped=ok\n";
+        String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
+        return code == 0 && stages.equals("shell" + ok + expected);
+    }
+
+    private static void diagnose(Context context, File pair, String id, StringBuilder report) {
+        try {
+            report.append(id).append(" diag_start\n");
+            int code = runProbe(context, pair, id, "diag", report, null, false);
+            if (code != Integer.MIN_VALUE) {
+                report.append(id).append(" diag_exit=").append(code).append('\n');
+            }
+        } catch (IOException | RuntimeException failure) {
+            report.append(id).append(" diag_error=").append(failure.getClass().getSimpleName()).append('\n');
+        }
+    }
+
+    private static int runProbe(Context context, File pair, String id, String mode, StringBuilder report,
+                                StringBuilder captured, boolean header) throws IOException {
         var binary = new File(context.getApplicationInfo().nativeLibraryDir, "libroots.so");
         if (!binary.canExecute() || binary.canWrite()) throw new IOException();
-        var builder = new ProcessBuilder(binary.getPath(), id, fresh ? "install" : "verify")
+        var builder = new ProcessBuilder(binary.getPath(), id, mode)
                 .directory(pair).redirectErrorStream(true);
         builder.environment().clear();
         Process process = builder.start();
@@ -114,22 +141,29 @@ final class RootSession {
              var error = process.getErrorStream()) {
             process.getOutputStream().close();
             if (!process.waitFor(135, TimeUnit.SECONDS)) {
-                report.append(id).append(" supervisor=timeout reaped=unknown\n");
-                return false;
+                report.append(id).append(header ? " supervisor=timeout reaped=unknown\n" : " diag=timeout reaped=unknown\n");
+                return Integer.MIN_VALUE;
             }
-            byte[] bytes = new byte[4096];
+            byte[] bytes = new byte[32768];
             int length = 0;
-            while (length < bytes.length) {
+            boolean truncated = false;
+            while (true) {
                 int n = input.read(bytes, length, bytes.length - length);
                 if (n < 0) break;
                 length += n;
+                if (length == bytes.length) {
+                    truncated = true;
+                    break;
+                }
             }
-            if (length == bytes.length) throw new IOException();
             String stages = new String(bytes, 0, length, StandardCharsets.US_ASCII);
-            report.append(id).append(" supervisor=").append(process.exitValue()).append("\n").append(stages);
-            String ok = " exit=0 signal=0 reaped=ok\n";
-            String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
-            return process.exitValue() == 0 && stages.equals("shell" + ok + expected);
+            if (truncated) stages += "\n...[truncated]\n";
+            if (header) {
+                report.append(id).append(" supervisor=").append(process.exitValue()).append("\n");
+            }
+            if (captured != null && !truncated) captured.append(stages);
+            report.append(stages);
+            return process.exitValue();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(e);
