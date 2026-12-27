@@ -4,7 +4,9 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -17,12 +19,13 @@ class NixOSSystemTest(unittest.TestCase):
     spec = runner.preparation.profiles()["nixos"]
     nonce = "f" * 32
     base = "zvfha8f575qhvhrbiq7gdaqxc55cpv5x"
-    second = "a" * 32
+    second = nixos_verify.load_root_lock()["expected_gen2_hash"]
 
     def receipt(self, number):
         running = self.second if number == 2 else self.base
         selected = self.second if number == 1 else self.base
-        return ("OE_TRIAL_GUEST id=nixos version=26.11 init=systemd arch=aarch64 uid=1101 euid=1101 "
+        return ("OE_NIXOS_BOOT id=nixos version=26.11 arch=aarch64 pid1=systemd online=0\n"
+                "OE_TRIAL_GUEST id=nixos version=26.11 init=systemd arch=aarch64 uid=1101 euid=1101 "
                 "online=0 affinity=0 page_bytes=16384 total_kib=1450000 available_kib=590120\n"
                 f"OE_NIXOS_SYSTEM nonce={self.nonce} backend=uml pass={number} "
                 f"boot={number:032x} running={running} selected={selected} "
@@ -52,7 +55,9 @@ class NixOSSystemTest(unittest.TestCase):
         for actual in ("online=0-3 affinity=2", "online=0 affinity=1", "online=0, affinity=-"):
             bad = probe.replace("online=0 affinity=0", actual)
             self.assertFalse(runner.check_output(bad, self.spec, self.nonce, 1, False))
-        for bad in (probe + "\n" + probe, probe + "\nKernel panic", probe.replace(self.second, self.base)):
+        for bad in (probe + "\n" + probe, probe + "\nKernel panic", probe.replace(self.second, self.base),
+                    probe.replace(self.base, "b"*32), probe.replace(self.second, "a"*32),
+                    probe.replace("pid1=systemd", "pid1=other")):
             self.assertFalse(runner.check_output(bad, self.spec, self.nonce, 1, False))
 
     def test_three_distinct_boot_ids_duration_and_generation_chain(self):
@@ -66,7 +71,7 @@ class NixOSSystemTest(unittest.TestCase):
         self.assertTrue(runner.complete(self.spec, rows, False))
         self.assertFalse(runner.complete(self.spec, rows[:2], False))
         for field, bad in (("boot", rows[0]["system"]["boot"]), ("running", "c" * 32),
-                           ("selected", "c" * 32)):
+                           ("selected", "c" * 32), ("service", 0)):
             with patch.dict(rows[1]["system"], {field: bad}):
                 self.assertFalse(runner.complete(self.spec, rows, False))
         self.assertTrue(runner.complete(self.spec, [{"passed": True}] * 2, True))
@@ -214,22 +219,73 @@ class NixOSSystemTest(unittest.TestCase):
             with self.subTest(user_marker=user_marker):
                 self.assertIsNone(runner.system_receipt(user_marker + self.receipt(1), self.nonce, 1))
 
+    def fixture_db(self, lock):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT, hash TEXT, narSize INTEGER, deriver TEXT);
+            CREATE TABLE Refs (referrer INTEGER, reference INTEGER);
+            CREATE TABLE DerivationOutputs (drv INTEGER, id TEXT, path TEXT);
+            INSERT INTO Refs VALUES (1,1),(1,4),(2,1),(2,2),(3,1),(4,5),(5,4);
+        """)
+        paths = (lock["base_system_path"], nixos_verify.second_system(lock), lock["expected_derivation"],
+                 lock["system_path"], lock["coreutils_path"])
+        db.executemany("INSERT INTO ValidPaths VALUES (?, ?, ?, 1024, ?)",
+                       [(i, p, "sha256:" + "1" * 64, paths[2] if i == 2 else None)
+                        for i, p in enumerate(paths, 1)])
+        db.execute("INSERT INTO DerivationOutputs VALUES (3,'out',?)", (paths[1],))
+        return db
+
+    def test_closure_walk_handles_cycles_but_rejects_missing_indirect_paths_and_edges(self):
+        lock = nixos_verify.load_root_lock()
+        db = self.fixture_db(lock)
+        graph = nixos_verify.read_store_graph(db, lock)
+        lock["closure_sha256"] = nixos_verify.graph_digest(graph)
+        found = nixos_verify.verify_store_graph(graph, set(graph), lock)
+        self.assertEqual((3, 4, 4, 7), tuple(found[k] for k in
+                         ("base_paths", "second_paths", "derivation_paths", "references")))
+        for key in ("system_path", "coreutils_path", "expected_derivation", "base_system_path"):
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, "on-disk"):
+                nixos_verify.verify_store_graph(graph, set(graph) - {lock[key]}, lock)
+        # Removing an edge from a cycle preserves reachability but breaks the locked graph.
+        for sql in ("DELETE FROM Refs WHERE referrer=5", "DELETE FROM Refs WHERE reference=5",
+                    "DELETE FROM ValidPaths WHERE id=5", "INSERT INTO Refs VALUES (90,1)",
+                    "UPDATE DerivationOutputs SET drv=4", "UPDATE DerivationOutputs SET id='other'",
+                    "DELETE FROM DerivationOutputs", "UPDATE ValidPaths SET deriver='other' WHERE id=2",
+                    "UPDATE ValidPaths SET narSize=1 WHERE id=5"):
+            with self.subTest(sql=sql), self.assertRaises(ValueError):
+                altered = self.fixture_db(lock)
+                altered.execute(sql)
+                changed = nixos_verify.read_store_graph(altered, lock)
+                nixos_verify.verify_store_graph(changed, set(changed), lock)
+
     def test_generation_2_full_path_and_closure_negatives(self):
         lock = nixos_verify.load_root_lock()
-        drv = "/nix/store/" + ("b" * 32) + "-nixos-system-oe-26.11.drv"
+        drv = lock["expected_derivation"]
         gen2_path = f"/nix/store/{lock['expected_gen2_hash']}-{lock['expected_gen2_name']}"
+        graph = nixos_verify.read_store_graph(self.fixture_db(lock), lock)
+        lock["closure_sha256"] = nixos_verify.graph_digest(graph)
+        patcher = patch.object(nixos_verify, "load_root_lock", return_value=lock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        source = (nixos_verify.HERE / "system.nix").read_text(encoding="utf8")
+        unit = textwrap.dedent(source.split("<<EOF\n")[1].split("        EOF")[0]).replace(
+            "$base", lock["base_system_path"])
         good = {
             "generation_scope": "system",
             "system_profile_path": "/nix/var/nix/profiles/system",
             "user_profile_used": False,
             "sqlite_integrity": "ok",
-            "valid_paths": 469,
+            "valid_paths": len(graph),
+            "store_graph": graph,
+            "store_entries": set(graph),
+            "system_links": [lock["base_system_path"], gen2_path],
             "generation_1": {"path": lock["base_system_path"], "derivation": None},
             "generation_2": {
                 "path": gen2_path,
                 "derivation": drv,
                 "closure_files": ["init", "activate", "etc/systemd/system", "units/oe-generation.service"],
-                "service_unit": "[Service]\nUser=oecheck\n",
+                "service_unit": unit,
             },
             "profile_link_target": "system-1-link",
         }
@@ -260,6 +316,11 @@ class NixOSSystemTest(unittest.TestCase):
                 good["generation_2"], path=f"/nix/store/{lock['expected_gen2_hash']}-{lock['expected_gen2_name']}-extra"))),
             ("bare_gen2_hash", dict(good, generation_2=dict(good["generation_2"], path=lock["expected_gen2_hash"]))),
             ("missing_drv", dict(good, generation_2=dict(good["generation_2"], derivation=None))),
+            ("another_drv", dict(good, generation_2=dict(
+                good["generation_2"], derivation=drv.replace("vyi1", "aaaa")))),
+            ("wrong_links", dict(good, system_links=good["system_links"][::-1])),
+            ("no_graph", dict(good, store_graph={})),
+            ("no_disk", dict(good, store_entries=set())),
             ("missing_unit", dict(good, generation_2=dict(
                 good["generation_2"], closure_files=["init", "activate", "etc/systemd/system"]))),
             ("missing_activate", dict(good, generation_2=dict(
@@ -270,8 +331,17 @@ class NixOSSystemTest(unittest.TestCase):
         for label, bad in cases:
             with self.subTest(label=label), self.assertRaises(ValueError):
                 nixos_verify.verify_generation_closure(bad, boot1_log=f"building '{drv}'...")
-        with self.assertRaisesRegex(ValueError, "pass 1"):
-            nixos_verify.verify_generation_closure(good, boot1_log="no build output")
+        for log in ("", "no build output", drv, f"# building '{drv}'...", f"building '{drv}.bak'..."):
+            with self.subTest(log=log), self.assertRaisesRegex(ValueError, "pass 1"):
+                nixos_verify.verify_generation_closure(good, boot1_log=log)
+        for change in ("#User=oecheck", ";User=oecheck", "User=root\n#User=oecheck",
+                       "User=oecheck\nUser=root", "[Unit]\nUser=oecheck"):
+            altered = unit.replace("User=oecheck", change)
+            # Even a matching checksum cannot turn a commented directive into an active User=.
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "oecheck"):
+                nixos_verify.verify_service(altered, dict(lock, service_sha256=hashlib.sha256(altered.encode()).hexdigest()))
+        with self.assertRaisesRegex(ValueError, "locked service"):
+            nixos_verify.verify_service(unit.replace("/bin/id", "/bin/another"), lock)
 
     def test_inspect_cold_image_rejects_symlink_short_oversized_and_bad_digest(self):
         with tempfile.TemporaryDirectory() as d:

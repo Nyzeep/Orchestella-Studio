@@ -24,6 +24,7 @@ import zipfile
 SOURCE = Path(__file__).resolve().parents[1] / "distro"
 sys.path.insert(0, str(SOURCE))
 import prepare_uml_trial as preparation
+from nixos import verify_generation as nixos
 
 QA = "io.github.nyzeep.orchestella.qa."
 KERNEL = "libuml_kernel_full.so"
@@ -42,7 +43,10 @@ def verify_full_payload(name, value):
 
 
 def validate(directory):
-    record = json.loads((directory / "trial.json").read_text(encoding="utf8"))
+    receipt = directory / "trial.json"
+    if receipt.is_symlink() or not receipt.is_file():
+        raise ValueError("Expected a regular trial receipt")
+    record = json.loads(receipt.read_text(encoding="utf8"))
     image = directory / "root.ext4.gz"
     spec = preparation.profiles().get(record.get("profile"))
     if (not spec or record.get("input") != spec["sha256"] or
@@ -61,12 +65,41 @@ def validate(directory):
     return spec, record
 
 
+def verify_audit_profile(action, spec, record):
+    """A generic smoke disk must never qualify for either three-boot experiment."""
+    fields = {"profile", "input", "size", "image", "gzip", "probe"}
+    if action not in ("void", "nixos") or record.get("profile") != action or spec.get("os") != action:
+        raise ValueError("Audit action disagrees with the prepared system")
+    expected = preparation.profiles()[action]
+    if action == "void":
+        fields.add("void_recovery")
+        if (expected["init"] != "runit" or
+                expected["url"] != "https://repo-default.voidlinux.org/live/20250202/"
+                                   "void-aarch64-musl-ROOTFS-20250202.tar.xz" or
+                expected["sha256"] != "8f66e05401a953d151b3e82d132437840e0b24a51edff27f13202c9010dfa27d" or
+                spec.get("recovery") is not True or record.get("void_recovery") != preparation.recovery_inputs()):
+            raise ValueError("Expected the pinned Void musl recovery fixture")
+        expected = dict(expected, recovery=True)
+        size = 768 * preparation.MiB
+    else:
+        fields.update(("nixos", "signer"))
+        lock = nixos.verify_root_lock()
+        if (expected["init"] != "systemd" or "recovery" in spec or
+                record.get("signer") != lock["signer_fingerprint"] or
+                record.get("nixos") != preparation.nixos_inputs()):
+            raise ValueError("Expected the signed NixOS system fixture")
+        size = 2304 * preparation.MiB
+    if (spec != expected or set(record) != fields or record["input"] != expected["sha256"]
+            or record["size"] != size):
+        raise ValueError("Trial profile, release lock or recovery mode mismatch")
+
+
 def classify_void_interruption(output):
     """Separate pre-unpack download cuts from package transaction failures."""
     lines = output.splitlines()
+    unpacked = re.search(r":\s*(?:unpacking|configuring)\b", output, re.I) is not None
     if any(line.startswith("OE_VOID_ERROR") for line in lines):
-        return "error"
-    unpacked = re.search(r":\s*(?:unpacking|configuring)\s+\.\.\.", output) is not None
+        return "package_transaction_interrupted" if unpacked else "error"
     if "XBPS_SELF_UPDATE=download_failed" in lines or "OE_XBPS_INTERRUPTED" in lines:
         return "package_transaction_interrupted" if unpacked else "download_interrupted"
     if unpacked and ("ERROR:" in output or "Transaction failed!" in output):
@@ -81,13 +114,39 @@ def classify_void_interruption(output):
 def recovery_receipt(output, nonce, number):
     lines = output.splitlines()
     records = [line for line in lines if line.startswith("OE_VOID_RECOVERY ")]
-    if (number not in (1, 2, 3) or len(records) != 1 or "OE_VOID_ERROR" in output
-            or lines.count("ORCHESTELLA/READY 1") != 1 or lines.count("ORCHESTELLA/OK power") != 1
-            or lines.count("OE_XBPS_INTERRUPTED") != int(number == 1)
-            or lines.count("OE_XBPS_RETRIED offset=32768") != int(number == 2)):
+    if (number not in (1, 2, 3) or len(records) != 1 or "OE_NIXOS_" in output
+            or sum(line.startswith("OE_VOID_BOOT ") for line in lines) != 1):
         return None
     kind = classify_void_interruption(output)
-    if number == 1 and kind != "download_interrupted":
+    if kind != ("download_interrupted", "completed_after_retry", "completed")[number - 1]:
+        return None
+    signed = [line for line in lines if re.fullmatch(r"[1-9]\d* http://127\.0\.0\.1:19223 \(RSA signed\)", line)]
+    if len(signed) != int(number != 3):
+        return None
+    # The guest dumps the server trace *after* XBPS returns. Bind the cut and
+    # restart to actual byte ranges for the same package, not just helper labels.
+    request = "OE_XBPS_GET libcrypto3-3.5.10_1.aarch64-musl.xbps "
+    stages = {
+        1: ["XBPS_SELF_UPDATE=approval_required", "XBPS_SELF_UPDATE=download_failed",
+            request + "offset=0 end=32768", "OE_XBPS_CUT bytes=32768", "OE_XBPS_INTERRUPTED"],
+        2: ["XBPS_SELF_UPDATE=xbps-0.60.7_1", request + "offset=32768 end=2514068",
+            "OE_XBPS_RETRIED offset=32768"],
+        3: [],
+    }
+    if [line for line in lines if line.startswith(("XBPS_SELF_UPDATE=", request, "OE_XBPS_CUT",
+                                                  "OE_XBPS_INTERRUPTED", "OE_XBPS_RETRIED"))] != stages[number]:
+        return None
+    ordered = [f"OE_VOID_BOOT pass={number} id=void arch=aarch64 pid1=runit online=0",
+               *signed, *stages[number], records[0], "ORCHESTELLA/READY 1", "ORCHESTELLA/OK power",
+               "- runit: enter stage: /etc/runit/3", "- runit: leave stage: /etc/runit/3",
+               "- runit: power off..."]
+    if [line for line in lines if line in ordered] != ordered:
+        return None
+    if number == 1 and any(line.endswith(("updated successfully.", "installed successfully.")) for line in lines):
+        return None
+    if number == 2 and ("xbps-0.60.7_1: updated successfully." not in lines or
+                        "tree-2.3.2_1: installed successfully." not in lines or
+                        "libcrypto3-3.5.10_1: verifying RSA signature..." not in lines):
         return None
     expected = "0.59.2_3" if number == 1 else "0.60.7_1"
     match = re.fullmatch(
@@ -95,11 +154,12 @@ def recovery_receipt(output, nonce, number):
         rf"uid=1101 xbps=xbps-(?P<version>{re.escape(expected)})", records[0])
     if not match:
         return None
-    return dict(match.groupdict(), interruption_kind=kind)
+    return dict(match.groupdict(), interruption_kind=kind, runit_stage3=True,
+                cut_bytes=32768 if number == 1 else None, resumed_at=32768 if number == 2 else None)
 
 
 def system_receipt(output, nonce, number, backend="uml"):
-    if re.search(r"OE_NIXOS_USER_PROFILE|\b(?:profile_scope|generation_scope)=user\b", output):
+    if re.search(r"OE_VOID_|OE_NIXOS_USER_PROFILE|\b(?:profile_scope|generation_scope)=user\b", output):
         return None
     lines = [line for line in output.splitlines() if line.startswith("OE_NIXOS_SYSTEM ")]
     if len(lines) != 1 or number not in (1, 2, 3):
@@ -109,11 +169,17 @@ def system_receipt(output, nonce, number, backend="uml"):
         r"boot=(?P<boot>[0-9a-f]{32}) running=(?P<running>[a-z0-9]{32}) "
         rf"selected=(?P<selected>[a-z0-9]{{32}}) uid=1101 daemon=active "
         rf"service={int(number == 2)} persisted=1", lines[0])
-    if not match or (match["running"] == match["selected"]) != (number == 3):
+    lock = nixos.load_root_lock()
+    base = lock["base_system_path"].split("/")[-1].split("-")[0]
+    second = lock["expected_gen2_hash"]
+    if (not match or match["running"] != (second if number == 2 else base)
+            or match["selected"] != (second if number == 1 else base)
+            or output.splitlines().count("OE_NIXOS_BOOT id=nixos version=26.11 arch=aarch64 pid1=systemd online=0") != 1):
         return None
     data = match.groupdict()
     return dict(
         data,
+        service=int(number == 2),
         generation_scope="system",
         system_profile_path="/nix/var/nix/profiles/system",
         user_profile_used=False,
@@ -140,26 +206,35 @@ def guest_facts(output, spec):
         r"page_bytes=(?P<page_bytes>4096|16384|65536) total_kib=(?P<total_kib>[1-9]\d*) "
         r"available_kib=(?P<available_kib>\d+)", lines[0])
     if (not match or match["id"] != spec["os"] or match["init"] != spec["init"]
-            or (spec["os"] == "nixos" and match["version"] != "26.11")):
+            or (spec["os"] == "nixos" and match["version"] != "26.11")
+            or (spec["os"] == "void" and match["version"] != "rolling")):
         return None
     return match.groupdict()
 
 
 def complete(spec, rows, userspace):
-    if not all(row["passed"] for row in rows):
+    if not all(row.get("passed") is True for row in rows):
         return False
     if len(rows) != len(passes(spec, userspace)):
         return False
-    if not userspace and spec.get("recovery"):
-        return len({row["recovery"]["boot"] for row in rows if row.get("recovery")}) == 3
-    if userspace or spec["os"] != "nixos":
+    if userspace or not (spec.get("recovery") or spec["os"] == "nixos"):
         return True
-    if any(not row.get("system") for row in rows):
+    if any(row.get("boot") != number or row.get("returncode") != 0
+           for number, row in enumerate(rows, 1)):
         return False
-    first, second, last = (row["system"] for row in rows)
-    return (len({row["system"]["boot"] for row in rows}) == 3
-            and first["running"] == second["selected"] == last["running"] == last["selected"]
-            and first["selected"] == second["running"] != first["running"])
+    receipts = [row.get("recovery" if spec.get("recovery") else "system") or {} for row in rows]
+    if (any(not re.fullmatch(r"[0-9a-f]{32}", item.get("boot", "")) for item in receipts)
+            or len({item["boot"] for item in receipts}) != 3):
+        return False
+    if spec.get("recovery"):
+        return (spec["os"] == "void" and all(item.get("runit_stage3") is True for item in receipts)
+                and receipts[0].get("cut_bytes") == receipts[1].get("resumed_at") == 32768
+                and [item.get("interruption_kind") for item in receipts] ==
+                ["download_interrupted", "completed_after_retry", "completed"])
+    lock = nixos.load_root_lock()
+    base, second = lock["base_system_path"].split("/")[-1][:32], lock["expected_gen2_hash"]
+    return ([(item.get("running"), item.get("selected"), item.get("service")) for item in receipts] ==
+            [(base, second, 0), (second, base, 1), (base, base, 0)])
 
 
 def check_output(output, spec, nonce, number, userspace):
@@ -169,7 +244,7 @@ def check_output(output, spec, nonce, number, userspace):
         # The offline host prints its own power-down line after UML exits.
         # Only count a guest shutdown after the final in-guest acknowledgement.
         guest = output.partition("OE_UML_EXIT ")[0]
-        marker = "ORCHESTELLA/OK power" if spec.get("recovery") else "OE_NIXOS_SYSTEM "
+        marker = "- runit: power off..." if spec.get("recovery") else "OE_NIXOS_SYSTEM "
         _, found, tail = guest.rpartition(marker)
         if not found or not re.search(r"\[\s*\d+\.\d+\] reboot: Power down\r?$", tail, re.M):
             return False
@@ -197,6 +272,9 @@ DIAGNOSTIC_TOKENS = (
     ("missing_kexec_sysctl", ("kexec_load_disabled",)),
     ("missing_yama_sysctl", ("yama.ptrace_scope", "yama/ptrace_scope")),
     ("missing_perf_sysctl", ("perf_event_paranoid",)),
+    ("missing_securityfs", ("mount: /sys/kernel/security: mount point does not exist",)),
+    ("tzdata_provides", ("invalid provides: py3:tzdata",)),
+    ("tempdir_disk_backed", ("is not on tmpfs",)),
     ("dinit_start_timeout", ("start-timeout",)),
     ("dinit_stop_timeout", ("stop-timeout",)),
     ("service_timed_out", ("timed out",)),
@@ -243,12 +321,13 @@ class Phone:
         if purpose not in ("w04", "w0211"):
             raise ValueError("Unsupported QA purpose")
         self.adb = adb
+        self.target = ("-d",)
         self.package = QA + purpose
         self.leaf = "cache/trial-" + secrets.token_hex(6)
         self.owned = False
 
     def call(self, *args, timeout=30):
-        raw = sp.run([self.adb, "-d", *args], stdout=sp.PIPE, stderr=sp.STDOUT,
+        raw = sp.run([self.adb, *self.target, *args], stdout=sp.PIPE, stderr=sp.STDOUT,
                      timeout=timeout, check=True)
         return raw.stdout.decode("utf8", "replace").strip()
 
@@ -291,7 +370,7 @@ class Phone:
         self.owned = True
         self.private("umask 077; mkdir " + self.leaf + "/tmp")
         with (directory / "root.ext4.gz").open("rb") as source:
-            sp.run([self.adb, "-d", "exec-in", "run-as", self.package,
+            sp.run([self.adb, *self.target, "exec-in", "run-as", self.package,
                     "dd", "of=" + name, "bs=65536"], stdin=source, stdout=sp.DEVNULL,
                    stderr=sp.PIPE, check=True, timeout=1800)
         if self.private(f"sha256sum {name}", 240).split()[0] != record["gzip"]:

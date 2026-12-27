@@ -105,15 +105,29 @@ class TrialTest(unittest.TestCase):
         spec = dict(prepare.profiles()["void"], recovery=True)
         rows = []
         for number, version in enumerate(("0.59.2_3", "0.60.7_1", "0.60.7_1"), 1):
-            stage = ("OE_XBPS_INTERRUPTED", "OE_XBPS_RETRIED offset=32768", "")[number - 1]
-            output = ("OE_TRIAL_GUEST id=void version=rolling init=runit arch=aarch64 uid=1101 euid=1101 "
+            signed = "14196 http://127.0.0.1:19223 (RSA signed)\n"
+            request = "OE_XBPS_GET libcrypto3-3.5.10_1.aarch64-musl.xbps "
+            stage = (
+                signed + "XBPS_SELF_UPDATE=approval_required\nXBPS_SELF_UPDATE=download_failed\n"
+                + request + "offset=0 end=32768\nOE_XBPS_CUT bytes=32768\nOE_XBPS_INTERRUPTED",
+                signed + "libcrypto3-3.5.10_1: verifying RSA signature...\n"
+                "xbps-0.60.7_1: updated successfully.\nXBPS_SELF_UPDATE=xbps-0.60.7_1\n"
+                "tree-2.3.2_1: installed successfully.\n"
+                + request + "offset=32768 end=2514068\nOE_XBPS_RETRIED offset=32768",
+                "",
+            )[number - 1]
+            output = (f"OE_VOID_BOOT pass={number} id=void arch=aarch64 pid1=runit online=0\n"
+                      "OE_TRIAL_GUEST id=void version=rolling init=runit arch=aarch64 uid=1101 euid=1101 "
                       "online=0 affinity=0 page_bytes=16384 total_kib=1450000 available_kib=590120\n"
                       f"{stage}\nOE_VOID_RECOVERY nonce={self.nonce} pass={number} "
                       f"boot={number:032x} uid=1101 xbps=xbps-{version}\n"
                       "ORCHESTELLA/READY 1\nORCHESTELLA/OK power\n"
+                      "- runit: enter stage: /etc/runit/3\n- runit: leave stage: /etc/runit/3\n"
+                      "- runit: power off...\n"
                       "[   78.420000] reboot: Power down\n")
             self.assertTrue(runner.check_output(output, spec, self.nonce, number, False))
-            for key in ("uid=1101", "OK power", self.nonce, version, "reboot: Power down"):
+            for key in ("uid=1101", "OK power", self.nonce, version, "reboot: Power down",
+                        "version=rolling", "pid1=runit", "enter stage", "leave stage", *stage.splitlines()):
                 self.assertFalse(runner.check_output(output.replace(key, "x"), spec, self.nonce, number, False))
             for affinity in ("online=0-1 affinity=0", "online=0 affinity=1", "online=0-3 affinity=2"):
                 self.assertFalse(runner.check_output(
@@ -121,11 +135,18 @@ class TrialTest(unittest.TestCase):
             if stage:
                 self.assertFalse(runner.check_output(output.replace(stage, ""), spec, self.nonce, number, False))
             if number == 2:
-                self.assertFalse(runner.check_output(output.replace("offset=32768", "offset=0"),
+                self.assertFalse(runner.check_output(output.replace("offset=32768", "offset=0", 1),
                                                      spec, self.nonce, number, False))
-            rows.append(dict(passed=True, recovery=runner.recovery_receipt(output, self.nonce, number)))
+                self.assertFalse(runner.check_output("ERROR: Transaction failed!\nxbps: unpacking ...\n" + output,
+                                                     spec, self.nonce, number, False))
+            rows.append(dict(passed=True, boot=number, returncode=0,
+                             recovery=runner.recovery_receipt(output, self.nonce, number)))
         self.assertFalse(runner.complete(spec, rows[:2], False))
         self.assertTrue(runner.complete(spec, rows, False))
+        with patch.dict(rows[1]["recovery"], resumed_at=0):
+            self.assertFalse(runner.complete(spec, rows, False))
+        with patch.dict(rows[1], returncode=1):
+            self.assertFalse(runner.complete(spec, rows, False))
         rows[2]["recovery"] = rows[1]["recovery"]
         self.assertFalse(runner.complete(spec, rows, False))
 
