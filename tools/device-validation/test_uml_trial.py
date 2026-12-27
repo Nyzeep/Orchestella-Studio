@@ -108,11 +108,16 @@ class TrialTest(unittest.TestCase):
             signed = "14196 http://127.0.0.1:19223 (RSA signed)\n"
             request = "OE_XBPS_GET libcrypto3-3.5.10_1.aarch64-musl.xbps "
             stage = (
-                signed + "XBPS_SELF_UPDATE=approval_required\nXBPS_SELF_UPDATE=download_failed\n"
+                signed + "XBPS_SELF_UPDATE=approval_required\n"
+                "ERROR: [trans] failed to download `libcrypto3-3.5.10_1' package from `http://127.0.0.1:19223': I/O error\n"
+                "Transaction failed! see above for errors.\nXBPS_SELF_UPDATE=download_failed\nOE_XBPS_LISTEN\n"
                 + request + "offset=0 end=32768\nOE_XBPS_CUT bytes=32768\nOE_XBPS_INTERRUPTED",
                 signed + "libcrypto3-3.5.10_1: verifying RSA signature...\n"
+                "libcrypto3-3.5.10_1: verifying RSA signature...\n"
+                "musl-1.2.6_2: updated successfully.\nlibcrypto3-3.5.10_1: updated successfully.\n"
+                "libssl3-3.5.10_1: updated successfully.\nlibxbps-0.60.7_1: updated successfully.\n"
                 "xbps-0.60.7_1: updated successfully.\nXBPS_SELF_UPDATE=xbps-0.60.7_1\n"
-                "tree-2.3.2_1: installed successfully.\n"
+                "tree-2.3.2_1: installed successfully.\nOE_XBPS_LISTEN\n"
                 + request + "offset=32768 end=2514068\nOE_XBPS_RETRIED offset=32768",
                 "",
             )[number - 1]
@@ -126,6 +131,24 @@ class TrialTest(unittest.TestCase):
                       "- runit: power off...\n"
                       "[   78.420000] reboot: Power down\n")
             self.assertTrue(runner.check_output(output, spec, self.nonce, number, False))
+            for item in (*stage.splitlines(), *output.splitlines()[:2]):
+                late = output.replace(item + "\n", "", 1) + item + "\n"
+                with self.subTest(number=number, late=item):
+                    self.assertFalse(runner.check_output(late, spec, self.nonce, number, False))
+                    self.assertIsNone(runner.recovery_receipt(late, self.nonce, number))
+            for extra in ("ERROR: Transaction failed!", "Transaction failed! see above for errors.",
+                          "ORCHESTELLA/OK other", "OE_VOID_BOOT pid1=other", "OE_NIXOS_BOOT bad",
+                          "OE_XBPS_RETRIED offset=0", "XBPS_SELF_UPDATE=bad"):
+                for malformed in (extra + "\n" + output, output + "OE_UML_EXIT status=0\n" + extra):
+                    with self.subTest(number=number, extra=extra):
+                        self.assertFalse(runner.check_output(malformed, spec, self.nonce, number, False))
+            if number == 2:
+                updated = "xbps-0.60.7_1: updated successfully.\n"
+                self.assertFalse(runner.check_output(updated + output.replace(updated, ""),
+                                                     spec, self.nonce, number, False))
+            if number == 3:
+                self.assertEqual("package_transaction_interrupted",
+                                 runner.classify_void_interruption("ERROR: Transaction failed!\n" + output))
             for key in ("uid=1101", "OK power", self.nonce, version, "reboot: Power down",
                         "version=rolling", "pid1=runit", "enter stage", "leave stage", *stage.splitlines()):
                 self.assertFalse(runner.check_output(output.replace(key, "x"), spec, self.nonce, number, False))
@@ -161,6 +184,8 @@ class TrialTest(unittest.TestCase):
             "OE_XBPS_INTERRUPTED\n"
         )
         self.assertEqual("download_interrupted", runner.classify_void_interruption(download_cut))
+        self.assertEqual("package_transaction_interrupted",
+                         runner.classify_void_interruption(download_cut + "ERROR: Transaction failed!\n"))
         txn_failure = (
             "xbps-0.60.7_1: unpacking ...\n"
             "ERROR: [trans] failed to unpack `xbps-0.60.7_1': No space left on device\n"

@@ -24,10 +24,12 @@ class NixOSSystemTest(unittest.TestCase):
     def receipt(self, number):
         running = self.second if number == 2 else self.base
         selected = self.second if number == 1 else self.base
+        drv = nixos_verify.load_root_lock()["expected_derivation"]
+        build = f"building '{drv}'...\n" if number == 1 else ""
         return ("OE_NIXOS_BOOT id=nixos version=26.11 arch=aarch64 pid1=systemd online=0\n"
                 "OE_TRIAL_GUEST id=nixos version=26.11 init=systemd arch=aarch64 uid=1101 euid=1101 "
                 "online=0 affinity=0 page_bytes=16384 total_kib=1450000 available_kib=590120\n"
-                f"OE_NIXOS_SYSTEM nonce={self.nonce} backend=uml pass={number} "
+                f"{build}OE_NIXOS_SYSTEM nonce={self.nonce} backend=uml pass={number} "
                 f"boot={number:032x} running={running} selected={selected} "
                 f"uid=1101 daemon=active service={int(number == 2)} persisted=1\n"
                 "[   76.470000] reboot: Power down\n")
@@ -41,6 +43,29 @@ class NixOSSystemTest(unittest.TestCase):
         self.assertTrue(runner.check_output(full + outer, self.spec, self.nonce, 1, False))
         for incomplete in (receipt, power + receipt, receipt + outer, receipt + "Power down\n"):
             self.assertFalse(runner.check_output(incomplete, self.spec, self.nonce, 1, False))
+
+    def test_system_events_are_unique_and_ordered_before_guest_shutdown(self):
+        for number in (1, 2, 3):
+            full = self.receipt(number)
+            boot, guest = full.splitlines()[:2]
+            for tampered in (
+                boot.replace("pid1=systemd", "pid1=other") + "\n" + full,
+                full.replace(boot, "") + boot + "\n",
+                full.replace(guest, "") + guest + "\n",
+                full.replace(boot + "\n" + guest, guest + "\n" + boot),
+                full + "OE_UML_EXIT status=0\n" + boot + "\n",
+                full + "OE_NIXOS_SYSTEM invalid\n",
+                "OE_NIXOS_BOOT pid1=other\n" + full,
+                "OE_VOID_BOOT pass=1\n" + full,
+            ):
+                with self.subTest(number=number, sample=tampered[:70]):
+                    self.assertFalse(runner.check_output(tampered, self.spec, self.nonce, number, False))
+                    self.assertIsNone(runner.system_receipt(tampered, self.nonce, number))
+        first = self.receipt(1)
+        build = next(line for line in first.splitlines() if line.startswith("building "))
+        for altered in (first.replace(build, "") + build, first.replace(build, "# " + build),
+                        first.replace(build, build.replace("26.11", "24.11"))):
+            self.assertFalse(runner.check_output(altered, self.spec, self.nonce, 1, False))
 
     def test_ordinary_two_boot_or_profile_only_receipt_is_insufficient(self):
         generic = ("OE_TRIAL_RESULT id=nixos init=systemd mode=native pass=1 "

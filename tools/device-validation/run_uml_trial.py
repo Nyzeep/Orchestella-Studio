@@ -94,16 +94,44 @@ def verify_audit_profile(action, spec, record):
         raise ValueError("Trial profile, release lock or recovery mode mismatch")
 
 
+TRIAL_PREFIXES = ("OE_TRIAL_", "OE_NIXOS_", "OE_VOID_", "OE_XBPS_", "ORCHESTELLA/", "XBPS_SELF_UPDATE")
+VOID_CUT_ERRORS = [
+    "ERROR: [trans] failed to download `libcrypto3-3.5.10_1' package from `http://127.0.0.1:19223': I/O error",
+    "Transaction failed! see above for errors.",
+]
+
+
+def guest_events(output):
+    """Keep receipts inside the guest lifetime, before the outer host shuts down."""
+    guest, _, host = output.partition("OE_UML_EXIT ")
+    powers = list(re.finditer(r"\[[ \t]*\d+\.\d+\] reboot: Power down\r*$", guest, re.M))
+    if len(powers) != 1:
+        return []
+    # Android can flush buffered UML startup diagnostics after the power line.
+    # Neither these diagnostics nor the outer QEMU host may carry trial events.
+    trailer = guest[powers[0].end():] + "\n" + host
+    if (any(prefix in trailer for prefix in TRIAL_PREFIXES)
+            or re.search(r"RSA (?:signed|signature)|(?:updated|installed) successfully|building '"
+                         r"|Transaction failed!|ERROR:|- runit:|: (?:unpacking|configuring)", trailer)):
+        return []
+    return [line for line in guest[:powers[0].start()].splitlines() if line]
+
+
 def classify_void_interruption(output):
     """Separate pre-unpack download cuts from package transaction failures."""
     lines = output.splitlines()
     unpacked = re.search(r":\s*(?:unpacking|configuring)\b", output, re.I) is not None
     if any(line.startswith("OE_VOID_ERROR") for line in lines):
         return "package_transaction_interrupted" if unpacked else "error"
+    failures = [line for line in lines if "Transaction failed!" in line or "ERROR:" in line]
+    if "Transaction failed!" in output and failures != VOID_CUT_ERRORS:
+        return "package_transaction_interrupted"
     if "XBPS_SELF_UPDATE=download_failed" in lines or "OE_XBPS_INTERRUPTED" in lines:
         return "package_transaction_interrupted" if unpacked else "download_interrupted"
-    if unpacked and ("ERROR:" in output or "Transaction failed!" in output):
+    if "Transaction failed!" in output or (unpacked and "ERROR:" in output):
         return "package_transaction_interrupted"
+    if "ERROR:" in output:
+        return "error"
     if "XBPS_SELF_UPDATE=approval_required" in lines and "OE_XBPS_CUT " not in output:
         return "approval_required"
     if any(line.startswith("OE_VOID_RECOVERY ") for line in lines):
@@ -112,10 +140,10 @@ def classify_void_interruption(output):
 
 
 def recovery_receipt(output, nonce, number):
-    lines = output.splitlines()
+    lines = guest_events(output)
     records = [line for line in lines if line.startswith("OE_VOID_RECOVERY ")]
-    if (number not in (1, 2, 3) or len(records) != 1 or "OE_NIXOS_" in output
-            or sum(line.startswith("OE_VOID_BOOT ") for line in lines) != 1):
+    identities = [line for line in lines if line.startswith("OE_TRIAL_GUEST ")]
+    if number not in (1, 2, 3) or len(records) != 1 or len(identities) != 1:
         return None
     kind = classify_void_interruption(output)
     if kind != ("download_interrupted", "completed_after_retry", "completed")[number - 1]:
@@ -126,27 +154,40 @@ def recovery_receipt(output, nonce, number):
     # The guest dumps the server trace *after* XBPS returns. Bind the cut and
     # restart to actual byte ranges for the same package, not just helper labels.
     request = "OE_XBPS_GET libcrypto3-3.5.10_1.aarch64-musl.xbps "
+    # Download-only XBPS emits its own "Transaction failed!" for the intended
+    # range cut. Admit just that exact pair, in its original position in pass 1.
     stages = {
-        1: ["XBPS_SELF_UPDATE=approval_required", "XBPS_SELF_UPDATE=download_failed",
+        1: ["XBPS_SELF_UPDATE=approval_required", *VOID_CUT_ERRORS,
+            "XBPS_SELF_UPDATE=download_failed", "OE_XBPS_LISTEN",
             request + "offset=0 end=32768", "OE_XBPS_CUT bytes=32768", "OE_XBPS_INTERRUPTED"],
-        2: ["XBPS_SELF_UPDATE=xbps-0.60.7_1", request + "offset=32768 end=2514068",
+        2: ["libcrypto3-3.5.10_1: verifying RSA signature...",
+            "libcrypto3-3.5.10_1: verifying RSA signature...",
+            "musl-1.2.6_2: updated successfully.", "libcrypto3-3.5.10_1: updated successfully.",
+            "libssl3-3.5.10_1: updated successfully.", "libxbps-0.60.7_1: updated successfully.",
+            "xbps-0.60.7_1: updated successfully.", "XBPS_SELF_UPDATE=xbps-0.60.7_1",
+            "tree-2.3.2_1: installed successfully.", "OE_XBPS_LISTEN", request + "offset=32768 end=2514068",
             "OE_XBPS_RETRIED offset=32768"],
         3: [],
     }
-    if [line for line in lines if line.startswith(("XBPS_SELF_UPDATE=", request, "OE_XBPS_CUT",
-                                                  "OE_XBPS_INTERRUPTED", "OE_XBPS_RETRIED"))] != stages[number]:
-        return None
     ordered = [f"OE_VOID_BOOT pass={number} id=void arch=aarch64 pid1=runit online=0",
-               *signed, *stages[number], records[0], "ORCHESTELLA/READY 1", "ORCHESTELLA/OK power",
+               identities[0], *signed, *stages[number], records[0], "ORCHESTELLA/READY 1", "ORCHESTELLA/OK power",
                "- runit: enter stage: /etc/runit/3", "- runit: leave stage: /etc/runit/3",
                "- runit: power off..."]
-    if [line for line in lines if line in ordered] != ordered:
-        return None
-    if number == 1 and any(line.endswith(("updated successfully.", "installed successfully.")) for line in lines):
-        return None
-    if number == 2 and ("xbps-0.60.7_1: updated successfully." not in lines or
-                        "tree-2.3.2_1: installed successfully." not in lines or
-                        "libcrypto3-3.5.10_1: verifying RSA signature..." not in lines):
+    events = []
+    seen_requests = set()
+    for line in lines:
+        if line.startswith("OE_XBPS_GET ") and not line.startswith(request):
+            extra = re.fullmatch(r"OE_XBPS_GET ([\w.+-]+) offset=0 end=[1-9]\d*", line)
+            if (not extra or extra[1] in seen_requests or not events or
+                    events[-1] not in ("OE_XBPS_LISTEN", request + "offset=32768 end=2514068")):
+                return None
+            seen_requests.add(extra[1])
+            continue
+        if (line.lstrip().startswith(TRIAL_PREFIXES) or line in ordered
+                or "ERROR:" in line or "Transaction failed!" in line or "RSA signed" in line
+                or line.endswith(("updated successfully.", "installed successfully."))):
+            events.append(line)
+    if events != ordered:
         return None
     expected = "0.59.2_3" if number == 1 else "0.60.7_1"
     match = re.fullmatch(
@@ -161,20 +202,22 @@ def recovery_receipt(output, nonce, number):
 def system_receipt(output, nonce, number, backend="uml"):
     if re.search(r"OE_VOID_|OE_NIXOS_USER_PROFILE|\b(?:profile_scope|generation_scope)=user\b", output):
         return None
-    lines = [line for line in output.splitlines() if line.startswith("OE_NIXOS_SYSTEM ")]
-    if len(lines) != 1 or number not in (1, 2, 3):
+    lines = [line for line in guest_events(output) if line.lstrip().startswith((*TRIAL_PREFIXES, "building '"))]
+    lock = nixos.load_root_lock()
+    build = [f"building '{lock['expected_derivation']}'..."] if number == 1 else []
+    if (number not in (1, 2, 3) or len(lines) != 3 + len(build)
+            or lines[0] != "OE_NIXOS_BOOT id=nixos version=26.11 arch=aarch64 pid1=systemd online=0"
+            or not lines[1].startswith("OE_TRIAL_GUEST ") or lines[2:-1] != build):
         return None
     match = re.fullmatch(
         rf"OE_NIXOS_SYSTEM nonce={re.escape(nonce)} backend={backend} pass={number} "
         r"boot=(?P<boot>[0-9a-f]{32}) running=(?P<running>[a-z0-9]{32}) "
         rf"selected=(?P<selected>[a-z0-9]{{32}}) uid=1101 daemon=active "
-        rf"service={int(number == 2)} persisted=1", lines[0])
-    lock = nixos.load_root_lock()
+        rf"service={int(number == 2)} persisted=1", lines[-1])
     base = lock["base_system_path"].split("/")[-1].split("-")[0]
     second = lock["expected_gen2_hash"]
     if (not match or match["running"] != (second if number == 2 else base)
-            or match["selected"] != (second if number == 1 else base)
-            or output.splitlines().count("OE_NIXOS_BOOT id=nixos version=26.11 arch=aarch64 pid1=systemd online=0") != 1):
+            or match["selected"] != (second if number == 1 else base)):
         return None
     data = match.groupdict()
     return dict(
@@ -241,19 +284,11 @@ def check_output(output, spec, nonce, number, userspace):
     if "Kernel panic" in output or "UM_INIT_ERROR" in output:
         return False
     if not userspace and (spec.get("recovery") or spec["os"] == "nixos"):
-        # The offline host prints its own power-down line after UML exits.
-        # Only count a guest shutdown after the final in-guest acknowledgement.
-        guest = output.partition("OE_UML_EXIT ")[0]
-        marker = "- runit: power off..." if spec.get("recovery") else "OE_NIXOS_SYSTEM "
-        _, found, tail = guest.rpartition(marker)
-        if not found or not re.search(r"\[\s*\d+\.\d+\] reboot: Power down\r?$", tail, re.M):
-            return False
         # Both trial launchers pin ncpus=1. Keep the observed values in
         # guest_facts for diagnostics even when they disqualify this run.
-        facts = guest_facts(guest, spec)
+        facts = guest_facts(output, spec)
         if not facts or facts["online"] != "0" or facts["affinity"] != "0":
             return False
-        output = guest
     if not userspace and spec.get("recovery"):
         return recovery_receipt(output, nonce, number) is not None
     if not userspace and spec["os"] == "nixos":
