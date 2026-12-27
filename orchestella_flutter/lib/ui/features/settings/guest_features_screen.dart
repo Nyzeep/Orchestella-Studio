@@ -35,8 +35,7 @@ class GuestFeaturesScreen extends StatefulWidget {
 }
 
 class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
-  late String? _instanceId =
-      widget.instanceId ?? widget.viewModel.activeInstance?.id;
+  String? get _instanceId => widget.instanceId;
   int _loadRevision = 0;
   bool _drafting = false;
   GuestFeaturesSnapshotData? _data;
@@ -53,7 +52,6 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
   void didUpdateWidget(GuestFeaturesScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.instanceId != oldWidget.instanceId) {
-      _instanceId = widget.instanceId ?? widget.viewModel.activeInstance?.id;
       _load();
     }
   }
@@ -72,8 +70,7 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
   Future<void> _load() async {
     final revision = ++_loadRevision;
     final target = _instanceId;
-    // A null catalog query may resolve the host's last active instance. A
-    // management screen without a selection must not acquire that guest.
+    // Only the instance pinned when this page opened may supply commands.
     setState(() {
       _loading = target != null;
       _data = null;
@@ -121,11 +118,23 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
     final theme = OpticalTheme.of(context);
     final data = _data;
     final displayName = _disambiguatedName(data);
-    // Live controls own desktop state. The initial catalog cannot reflect a
-    // later install, stop or QA opt-in.
+    final toolchain = data?.features
+        .where((item) => item.profileId == 'dev-toolchain')
+        .firstOrNull;
+    final canCheck =
+        toolchain?.available == true &&
+        data != null &&
+        data.instanceId != null &&
+        data.toolchainCommand.trim().isNotEmpty &&
+        data.toolchainCommand == toolchain?.recommendedCommand;
+    // The desktop and toolchain have dedicated controls above the list.
     final features =
         data?.features
-            .where((item) => item.profileId != 'desktop-labwc')
+            .where(
+              (item) =>
+                  item.profileId != 'desktop-labwc' &&
+                  item.profileId != 'dev-toolchain',
+            )
             .toList() ??
         [];
 
@@ -219,70 +228,81 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                       children: [
                                         const OpticalSectionHeading(
                                           icon: Icons.terminal_rounded,
-                                          title: '安装开发工具',
+                                          title: '检查开发工具',
                                         ),
                                         const SizedBox(height: 8),
-                                        Container(
-                                          width: double.infinity,
-                                          padding: const EdgeInsets.all(12),
-                                          decoration: BoxDecoration(
-                                            color: theme.terminalBg,
-                                            borderRadius: BorderRadius.circular(
-                                              12,
+                                        Text(
+                                          toolchain?.description ??
+                                              '暂未获取所选实例的工具检查指引。',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .bodySmall
+                                              ?.copyWith(color: theme.text),
+                                        ),
+                                        if (canCheck) ...[
+                                          const SizedBox(height: 8),
+                                          Container(
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.all(12),
+                                            decoration: BoxDecoration(
+                                              color: theme.terminalBg,
+                                              borderRadius:
+                                                  BorderRadius.circular(12),
                                             ),
-                                          ),
-                                          child: SelectionArea(
-                                            child: Text(
-                                              data.toolchainCommand,
-                                              style: TextStyle(
-                                                fontFamily: 'monospace',
-                                                color: theme.terminalFg,
-                                                fontSize: 12.5,
+                                            child: SelectionArea(
+                                              child: Text(
+                                                data.toolchainCommand,
+                                                style: TextStyle(
+                                                  fontFamily: 'monospace',
+                                                  color: theme.terminalFg,
+                                                  fontSize: 12.5,
+                                                ),
                                               ),
                                             ),
                                           ),
-                                        ),
+                                        ],
                                         const SizedBox(height: 10),
                                         Wrap(
                                           spacing: 8,
                                           runSpacing: 8,
                                           children: [
-                                            ConstrainedBox(
-                                              constraints: const BoxConstraints(
-                                                minHeight: 48,
-                                              ),
-                                              child: FilledButton.icon(
-                                                key: const ValueKey(
-                                                  'guest_copy_toolchain_btn',
-                                                ),
-                                                onPressed: () {
-                                                  Clipboard.setData(
-                                                    ClipboardData(
-                                                      text:
-                                                          data.toolchainCommand,
+                                            if (canCheck) ...[
+                                              ConstrainedBox(
+                                                constraints:
+                                                    const BoxConstraints(
+                                                      minHeight: 48,
                                                     ),
-                                                  );
-                                                  setState(
-                                                    () => _feedback =
-                                                        '已复制工具链安装命令',
-                                                  );
-                                                },
-                                                style: FilledButton.styleFrom(
-                                                  backgroundColor:
-                                                      theme.primary,
-                                                  foregroundColor:
-                                                      theme.onPrimary,
+                                                child: FilledButton.icon(
+                                                  key: const ValueKey(
+                                                    'guest_copy_toolchain_btn',
+                                                  ),
+                                                  onPressed: () {
+                                                    Clipboard.setData(
+                                                      ClipboardData(
+                                                        text: data
+                                                            .toolchainCommand,
+                                                      ),
+                                                    );
+                                                    setState(
+                                                      () => _feedback =
+                                                          '已复制只读检查命令',
+                                                    );
+                                                  },
+                                                  style: FilledButton.styleFrom(
+                                                    backgroundColor:
+                                                        theme.primary,
+                                                    foregroundColor:
+                                                        theme.onPrimary,
+                                                  ),
+                                                  icon: OrchestellaIcon(
+                                                    OrchestellaIconAssets
+                                                        .icSymContentCopy,
+                                                    size: 16,
+                                                    color: theme.onPrimary,
+                                                  ),
+                                                  label: const Text('复制检查命令'),
                                                 ),
-                                                icon: OrchestellaIcon(
-                                                  OrchestellaIconAssets
-                                                      .icSymContentCopy,
-                                                  size: 16,
-                                                  color: theme.onPrimary,
-                                                ),
-                                                label: const Text('复制命令'),
                                               ),
-                                            ),
-                                            if (data.instanceId case final id?)
                                               OutlinedButton(
                                                 key: const ValueKey(
                                                   'guest_toolchain_draft_btn',
@@ -295,9 +315,12 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                                 ),
                                                 onPressed: _drafting
                                                     ? null
-                                                    : () => _draft(id),
-                                                child: const Text('在终端填入命令'),
+                                                    : () => _draft(
+                                                        data.instanceId!,
+                                                      ),
+                                                child: const Text('在终端预填检查命令'),
                                               ),
+                                            ],
                                             if (data.instanceId != null &&
                                                 features.any(
                                                   (item) =>

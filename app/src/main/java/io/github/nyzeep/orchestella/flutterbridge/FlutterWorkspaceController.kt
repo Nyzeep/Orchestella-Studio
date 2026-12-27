@@ -160,7 +160,7 @@ interface WorkspaceHostPort {
     fun readGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData = GuestFeaturesSnapshotData(
         instanceId = instanceId,
         instanceName = "未选择实例",
-        toolchainCommand = "sudo apt update && sudo apt install -y build-essential git curl",
+        toolchainCommand = "",
         desktopEntryAllowed = DesktopEntryPolicy.supportsDesktop(),
         desktopDisabledReason = "公开构建默认采用纯终端工作流，图形桌面入口受策略门控。",
         features = emptyList(),
@@ -1129,8 +1129,12 @@ class FlutterWorkspaceController(
         return mapMutationOutcome("settings:flutter_shell", outcome, refreshOnSuccess = false, defaultError = "SHELL_TOGGLE_FAILED")
     }
 
-    override fun getGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData =
-        hostPort.readGuestFeatures(instanceId ?: settingsManager.lastActiveInstanceId)
+    override fun getGuestFeatures(instanceId: String?): GuestFeaturesSnapshotData {
+        val page = hostPort.readGuestFeatures(instanceId ?: settingsManager.lastActiveInstanceId)
+        // A default selection can supply display metadata, never a terminal draft.
+        if (!instanceId.isNullOrBlank() && instanceId == page.instanceId) return page
+        return page.copy(toolchainCommand = "", features = page.features.filterNot { it.profileId == "dev-toolchain" })
+    }
 
     override fun dockerEngine(
         instanceId: String,

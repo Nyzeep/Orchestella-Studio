@@ -442,9 +442,14 @@ class WorkstationViewModel extends ChangeNotifier {
     _detailInstanceId = null;
     // Pin diagnostics to their origin. A later host snapshot may switch the
     // active instance while the user is reading or confirming a log action.
+    final active = activeInstance?.id;
     _settingsSubpage = (
       page: subpageKey,
-      instanceId: instanceId ?? activeInstance?.id,
+      instanceId:
+          instanceId ??
+          (subpageKey == 'guest_features' && active != snapshot?.activeInstanceId
+              ? null
+              : active),
     );
     notifyListeners();
   }

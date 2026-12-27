@@ -16,6 +16,7 @@ class _DiagnosticsBridge extends FakeWorkspaceBridgeService {
 
   final calls = <(String, String?)>[];
   bool failFeatures = false;
+  bool toolchainUnavailable = false;
   String? fallbackGuestId;
   Completer<void>? pendingAppRead;
   final dockerCalls = <(String, DockerEngineAction, String?)>[];
@@ -38,7 +39,14 @@ class _DiagnosticsBridge extends FakeWorkspaceBridgeService {
   Future<GuestFeaturesSnapshotData> getGuestFeatures(String? instanceId) async {
     calls.add(('features', instanceId));
     if (failFeatures) throw StateError('offline');
-    return super.getGuestFeatures(fallbackGuestId ?? instanceId);
+    final page = await super.getGuestFeatures(fallbackGuestId ?? instanceId);
+    if (toolchainUnavailable) {
+      page.toolchainCommand = 'stale toolchain';
+      page.features.singleWhere((item) => item.profileId == 'dev-toolchain')
+        ..available = false
+        ..description = '请先启动所选实例，再检查开发工具。';
+    }
+    return page;
   }
 
   @override
@@ -567,6 +575,38 @@ void main() {
     ]);
     expect(bridge.selectInstanceCalls, isEmpty);
   });
+
+  testWidgets(
+    'missing active id does not select the first guest for diagnostics',
+    (tester) async {
+      final bridge = await launch(tester);
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 2, reduceMotion: true)
+          ..activeInstanceId = null,
+      );
+      await tester.pumpAndSettle();
+      await tap(tester, 'dock_item_config');
+      await tap(tester, 'settings_nav_guest_features');
+      expect(bridge.calls, isEmpty);
+      expect(find.textContaining('请先创建或选择实例'), findsOneWidget);
+      expect(workspaceTarget('guest_copy_toolchain_btn'), findsNothing);
+      expect(workspaceTarget('guest_toolchain_draft_btn'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'unavailable diagnostics never expose a stale draft or copy action',
+    (tester) async {
+      final bridge = await launch(tester);
+      bridge.toolchainUnavailable = true;
+      await openDebianDiagnostics(tester);
+      await tap(tester, 'detail_open_guest_features_btn');
+      expect(find.textContaining('请先启动所选实例'), findsOneWidget);
+      expect(find.text('stale toolchain'), findsNothing);
+      expect(workspaceTarget('guest_copy_toolchain_btn'), findsNothing);
+      expect(workspaceTarget('guest_toolchain_draft_btn'), findsNothing);
+    },
+  );
 
   testWidgets('guest feature failure and retry keep the detailed instance', (
     tester,

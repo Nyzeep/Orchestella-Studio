@@ -324,6 +324,9 @@ void main() {
       await _tap(tester, 'dock_item_config');
       await _tap(tester, 'settings_nav_guest_features');
       expect(find.text('Wayland 桌面'), findsOneWidget);
+      expect(find.text('检查开发工具'), findsOneWidget);
+      expect(find.textContaining('只读检查当前终端'), findsOneWidget);
+      expect(find.text('安装开发工具'), findsNothing);
       expect(workspaceTarget('guest_copy_toolchain_btn'), findsOneWidget);
       expect(workspaceTarget('guest_open_editor_btn'), findsOneWidget);
       await _tap(tester, 'guest_feature_INSTALL');

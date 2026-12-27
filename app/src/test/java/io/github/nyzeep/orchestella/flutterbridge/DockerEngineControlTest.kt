@@ -37,6 +37,7 @@ class DockerEngineControlTest {
         private val keepOpen = PipedOutputStream(console)
         override fun waitFor() = 0
         override fun capabilityMatrix() = matrix
+        override fun hasAvailableSecondaryTerminal() = true
         override fun terminalInput() = ByteArrayOutputStream()
         override fun terminalOutput() = console
         override fun controlInput() = wire
@@ -88,6 +89,27 @@ class DockerEngineControlTest {
 
     private fun response(state: String, fields: String = "") =
         """ORCHESTELLA/OK features {"version":1,"profile":"docker-engine","state":"$state"$fields}""" + "\n"
+
+    @Test fun diagnosticsNeverBorrowTheLastGuestOrWriteToItsBridge() = fixture { api, active, id ->
+        val session = Session("").apply { authenticate() }
+        ExecutionSessionRegistry.register(active, session)
+        for (unavailable in listOf(null, "missing", id)) {
+            val page = api.getGuestFeatures(unavailable)
+            assertTrue(page.toolchainCommand.isEmpty())
+            assertFalse(page.features.any { it.profileId == "dev-toolchain" && it.available })
+            if (unavailable == null) assertEquals(active, page.instanceId)
+            if (unavailable == "missing") assertNull(page.instanceId)
+        }
+        val selected = api.getGuestFeatures(active)
+        assertTrue(selected.toolchainCommand.contains("id -u"))
+        assertTrue(selected.toolchainCommand.contains("apt-get"))
+        val guide = selected.features.single { it.profileId == "dev-toolchain" }
+        assertEquals(selected.toolchainCommand, guide.recommendedCommand)
+        assertFalse(guide.statusLabel.contains("可用于"))
+        val files = selected.features.single { it.profileId == "file-exchange" }
+        assertTrue(files.statusLabel.contains("目录写入未验证"))
+        assertEquals(0, session.wire.size())
+    }
 
     @Test fun selectedGuestGetsOnlyFixedProfileCommandsAndVerifiedState() = fixture { api, active, id ->
         val a = Session("").apply { authenticate() }
