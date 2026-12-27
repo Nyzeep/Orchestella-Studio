@@ -22,7 +22,10 @@ final class RootSession {
         File pair = new File(context.getNoBackupFilesDir(), "pair");
         File ready = new File(pair, ".ready");
         try {
-            if (!ready.isFile()) {
+            // Only the call that unpacks the pinned fixture may install. Missing
+            // guest data on a later visit must fail verification, never trigger a repair.
+            boolean fresh = !ready.isFile();
+            if (fresh) {
                 if (!pair.mkdir()) return "fixture=incomplete";
                 unpack(context.getAssets(), pair);
                 if (!ready.createNewFile()) return "fixture=blocked";
@@ -40,7 +43,7 @@ final class RootSession {
             for (String id : new String[]{"alpine", "debian"}) {
                 File running = new File(pair, "." + id + "-running");
                 if (!running.createNewFile()) return report + id + " previously stopped";
-                if (!check(context, pair, id, report)) return report + "stopped";
+                if (!check(context, pair, id, fresh, report)) return report + "stopped";
                 if (!running.delete()) throw new IOException();
             }
             return report + "pair=ok";
@@ -99,11 +102,12 @@ final class RootSession {
         throw new IOException();
     }
 
-    private static boolean check(Context context, File pair, String id, StringBuilder report)
+    private static boolean check(Context context, File pair, String id, boolean fresh, StringBuilder report)
             throws IOException {
         var binary = new File(context.getApplicationInfo().nativeLibraryDir, "libroots.so");
         if (!binary.canExecute() || binary.canWrite()) throw new IOException();
-        var builder = new ProcessBuilder(binary.getPath(), id).directory(pair).redirectErrorStream(true);
+        var builder = new ProcessBuilder(binary.getPath(), id, fresh ? "install" : "verify")
+                .directory(pair).redirectErrorStream(true);
         builder.environment().clear();
         Process process = builder.start();
         try {
@@ -124,7 +128,8 @@ final class RootSession {
                 String stages = new String(bytes, 0, length, StandardCharsets.US_ASCII);
                 report.append(id).append(" supervisor=").append(process.exitValue()).append("\n").append(stages);
                 String ok = " exit=0 signal=0 reaped=ok\n";
-                return process.exitValue() == 0 && stages.equals("shell" + ok + "install" + ok + "reentry" + ok);
+                String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
+                return process.exitValue() == 0 && stages.equals("shell" + ok + expected);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

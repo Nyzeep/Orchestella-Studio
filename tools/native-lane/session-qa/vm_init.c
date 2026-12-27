@@ -15,6 +15,7 @@ int check_roots(void);
 #endif
 
 int main(void) {
+    if (getpid() != 1) return 1;
     setvbuf(stdout, NULL, _IONBF, 0);
     mkdir("/dev", 0755);
     mkdir("/proc", 0755);

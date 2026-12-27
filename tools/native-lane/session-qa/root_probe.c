@@ -101,7 +101,8 @@ static int stage(const char *name, const char *root, const char *proot, const ch
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (strcmp(argv[1], "alpine") && strcmp(argv[1], "debian")) ||
+    if (argc != 3 || (strcmp(argv[1], "alpine") && strcmp(argv[1], "debian")) ||
+        (strcmp(argv[2], "install") && strcmp(argv[2], "verify")) ||
         getuid() != geteuid() || !getuid() || clearenv() || prctl(PR_SET_CHILD_SUBREAPER, 1)) return 1;
     char libs[PATH_MAX], work[PATH_MAX], proot[PATH_MAX], loader[PATH_MAX], root[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", libs, sizeof(libs) - 1);
@@ -117,17 +118,20 @@ int main(int argc, char **argv) {
         setenv("HOME", "/root", 1) || setenv("LC_ALL", "C", 1) ||
         setenv("PATH", "/usr/sbin:/usr/bin:/sbin:/bin", 1)) return 4;
     int alpine = !strcmp(argv[1], "alpine");
+    int install = !strcmp(argv[2], "install");
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!stage("shell", root, proot, alpine
         ? ". /etc/os-release; test \"$ID\" = alpine; test \"$(id -u)\" = 0"
         : ". /etc/os-release; test \"$ID:$VERSION_ID\" = debian:13; test \"$(id -u)\" = 0")) return 5;
-    if (!stage("install", root, proot, alpine
-        ? "if ! test -e /tmp/persist; then test -L /usr/bin/tree; apk --no-network --no-cache add /tmp/tree.apk; "
-          "test ! -L /usr/bin/tree; /usr/bin/tree --version; echo alpine > /tmp/persist; fi"
-        : "if ! test -e /tmp/persist; then test ! -e /usr/bin/hello; dpkg -i /tmp/hello.deb; "
-          "hello; echo debian > /tmp/persist; fi")) return 6;
-    if (!stage("reentry", root, proot, alpine
-        ? "test \"$(cat /tmp/persist)\" = alpine; apk info -e tree; /usr/bin/tree --version | grep 'v2.3.2'; test ! -e /usr/bin/hello"
+    if (install && !stage("install", root, proot, alpine
+        ? "test ! -e /tmp/persist; test ! -L /tmp/persist; test -L /usr/bin/tree; "
+          "apk --no-network --no-cache add /tmp/tree.apk; test ! -L /usr/bin/tree; "
+          "/usr/bin/tree --version; echo alpine > /tmp/persist"
+        : "test ! -e /tmp/persist; test ! -L /tmp/persist; test ! -e /usr/bin/hello; "
+          "dpkg -i /tmp/hello.deb; hello; echo debian > /tmp/persist")) return 6;
+    if (!stage(install ? "reentry" : "persistence", root, proot, alpine
+        ? "test \"$(cat /tmp/persist)\" = alpine; apk info -e tree; test ! -L /usr/bin/tree; "
+          "/usr/bin/tree --version | grep -F 'v2.3.2'; test ! -e /usr/bin/hello"
         : "test \"$(cat /tmp/persist)\" = debian; dpkg -s hello | grep 'Status: install ok installed'; "
           "test \"$(hello)\" = 'Hello, world!'; test ! -e /usr/bin/tree")) return 7;
     return 0;

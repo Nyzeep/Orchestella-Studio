@@ -26,10 +26,13 @@ def check_report(report, roots):
               b"proot=ok reaped=ok", b"SESSION_LINUX_CONTROL_OK"]
     if roots:
         for name in (b"alpine", b"debian"):
-            stages.extend(s + b" exit=0 signal=0 reaped=ok" for s in (b"shell", b"install", b"reentry"))
-            stages.append(b"root=" + name + b" exit=0 signal=0")
+            for mode, checks in ((b"install", (b"shell", b"install", b"reentry")),
+                                 (b"verify", (b"shell", b"persistence"))):
+                stages.extend(s + b" exit=0 signal=0 reaped=ok" for s in checks)
+                stages.append(b"root=" + name + b" mode=" + mode + b" exit=0 signal=0")
         stages += [b"SESSION_ROOTS alpine=1 debian=1 host_uid=1001", b"SESSION_ROOTS_OK"]
-    if [line for line in report.splitlines() if line in stages] != stages:
+    root_lines = (b"shell ", b"install ", b"reentry ", b"persistence ", b"root=", b"SESSION_ROOTS")
+    if [line for line in report.splitlines() if line in stages or line.startswith(root_lines)] != stages:
         raise ValueError("Incomplete or inconsistent Linux control report")
 
 
