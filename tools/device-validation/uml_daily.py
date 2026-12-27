@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Run inside a disposable Linux guest. No device transport, package or power actions."""
+import argparse
+from contextlib import closing, contextmanager
+import errno
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import select
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+
+
+SOURCE = Path(__file__).resolve().with_name("daily_project")
+INPUT = "2,350\n3,200\n1,75\n"
+FULL = "6,1375,1306"
+INCREMENTAL = "6,1375,1238"
+HOST = "127.0.0.1"
+
+
+class Failure(Exception):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Failure(reason)
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def cpu_ids(spec):
+    cpus = []
+    for group in spec.split(","):
+        match = re.fullmatch(r"(\d+)(?:-(\d+))?", group)
+        if not match:
+            raise ValueError("bad CPU list")
+        lo, hi = int(match[1]), int(match[2] or match[1])
+        if hi < lo or hi >= 65536 or (cpus and lo <= cpus[-1]):
+            raise ValueError("bad CPU range")
+        cpus.extend(range(lo, hi + 1))
+    return cpus
+
+
+def memory():
+    fields = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith(("MemTotal:", "MemAvailable:")):
+            name, size, unit = line.split()
+            if unit == "kB":
+                fields[name] = int(size)
+    return {"memTotalKiB": fields["MemTotal:"], "memAvailableKiB": fields["MemAvailable:"]}
+
+
+def probe():
+    distro = platform.freedesktop_os_release()
+    online = cpu_ids(Path("/sys/devices/system/cpu/online").read_text().strip())
+    args = Path("/proc/cmdline").read_text().split()
+    counts = [arg[6:] for arg in args if arg.startswith("ncpus=")]
+    require(not counts or (len(counts) == 1 and counts[0].isdigit()), "invalid_ncpus")
+    return dict(distro=distro["ID"], version=distro.get("VERSION_ID"), arch=platform.machine(),
+                uid=os.getuid(), euid=os.geteuid(), pid1=Path("/proc/1/comm").read_text().strip(),
+                guestPageBytes=os.sysconf("SC_PAGE_SIZE"), online=online, onlineVcpus=len(online),
+                sysconfVcpus=os.sysconf("SC_NPROCESSORS_ONLN"), affinity=sorted(os.sched_getaffinity(0)),
+                ncpus=int(counts[0]) if counts else None,
+                standalone="um.standalone=1" in args, **memory())
+
+
+def check_cpus(info, expected):
+    # The full UML launcher may consume ncpus. Never fill in the missing
+    # command-line observation with the requested count or Ninja job limit.
+    visible = info["ncpus"]
+    require((visible == expected or (visible is None and info["standalone"]))
+            and info["onlineVcpus"] == info["sysconfVcpus"] == expected
+            and info["affinity"] == info["online"], "cpu_mismatch")
+
+
+def identity(info):
+    # Available memory may change. Account, processor selection and ABI must not.
+    return {key: value for key, value in info.items() if key not in ("memTotalKiB", "memAvailableKiB")}
+
+
+class Samples:
+    """Use successful completion times and both window boundaries, including outages."""
+    def __init__(self, start):
+        self.start = self.last = start
+        self.attempts = self.successes = self.gap = 0
+
+    def add(self, at, ok):
+        self.attempts += 1
+        if ok:
+            self.successes += 1
+            self.gap = max(self.gap, at - self.last)
+            self.last = at
+
+    def report(self, end):
+        return dict(attempts=self.attempts, successes=self.successes,
+                    errorRate=(self.attempts - self.successes) / self.attempts if self.attempts else None,
+                    maxGapMs=round(1000 * max(self.gap, end - self.last), 3),
+                    elapsedMs=round(1000 * (end - self.start), 3))
+
+
+def request(port, run_id, record=None):
+    with closing(http.client.HTTPConnection(HOST, port, timeout=4)) as client:
+        if record is None:
+            client.request("GET", "/health")
+        else:
+            client.request("POST", "/build", json.dumps(record), {"X-Run": run_id})
+        response = client.getresponse()
+        require(response.status == 200, "http_status")
+        data = json.loads(response.read(256))
+        require(data["run"] == run_id, "wrong_service")
+        return data["rows"]
+
+
+@contextmanager
+def service(root, run_id, report, new=False):
+    # A resumed workspace supplies data only. Never launch its scripts, Git or venv.
+    python = root / "venv/bin/python" if new else sys.executable
+    api = root / "project/api.py" if new else SOURCE / "api.py"
+    cmd = [python, "-I", "-B", api, "new" if new else "read", run_id]
+    report["listenerClosed"] = False
+    with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        try:
+            require(select.select([child.stdout], [], [], 30)[0], "api_timeout")
+            hello = json.loads(child.stdout.readline())
+            require(not new or hello["venv"], "missing_venv")
+            port = hello["port"]
+            yield port
+        finally:
+            child.stdin.close()
+            try:
+                child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                raise Failure("api_shutdown")
+        require(child.returncode == 0, "api_exit")
+    with socket.socket() as check:
+        check.settimeout(2)
+        require(check.connect_ex((HOST, port)) == errno.ECONNREFUSED, "listener_close_unconfirmed")
+    report["listenerClosed"] = True
+
+
+@contextmanager
+def monitor(port, run_id, report, events):
+    stop = threading.Event()
+    samples = Samples(time.monotonic())
+    available = [report["guest"]["memAvailableKiB"]]
+
+    def observe():
+        while True:
+            try:
+                ok = request(port, run_id) >= 0
+            except (OSError, http.client.HTTPException, ValueError, KeyError, Failure):
+                ok = False
+            samples.add(time.monotonic(), ok)
+            available[0] = min(available[0], memory()["memAvailableKiB"])
+            if events:
+                print(json.dumps(dict(event="health", ok=ok, sample=samples.attempts,
+                                      elapsedMs=round((time.monotonic() - samples.start) * 1000))),
+                      file=sys.stderr, flush=True)
+            if stop.wait(1):
+                return
+
+    worker = threading.Thread(target=observe)
+    worker.start()
+    try:
+        yield
+        require(worker.is_alive(), "monitor_stopped")
+    finally:
+        stop.set()
+        worker.join()
+        report["health"] = samples.report(time.monotonic())
+        report["minAvailableKiB"] = available[0]
+    require(report["health"]["errorRate"] == 0, "health_checks")
+
+
+def execute(cwd, *args, stdin=None):
+    # Ignore user Git identity, signing, hooks, wrappers and build flags.
+    env = dict(PATH=os.environ["PATH"], HOME=str(cwd), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_DATE="2000-01-01T00:00:00Z",
+               GIT_COMMITTER_DATE="2000-01-01T00:00:00Z", TMPDIR=str(cwd.parent))
+    result = subprocess.run(args, input=stdin, cwd=cwd, env=env, timeout=120,
+                            capture_output=True, text=True)
+    if result.returncode:
+        print(result.stderr[-800:], file=sys.stderr)
+        raise Failure("command_" + Path(args[0]).name)
+    return result.stdout.strip()
+
+
+def setup(root, report):
+    root.mkdir(mode=0o700)
+    src = root / "project"
+    src.mkdir()
+    for path in sorted(SOURCE.iterdir()):
+        if path.suffix in (".c", ".h", ".py") or path.name == "CMakeLists.txt":
+            # Normalize checkouts from Windows before creating the fixture commit.
+            (src / path.name).write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+    report["versions"] = {cmd: execute(src, cmd, "--version").splitlines()[0]
+                          for cmd in ("git", "cc", "cmake", "ninja")}
+    report["versions"].update(python=platform.python_version(), sqlite=sqlite3.sqlite_version)
+    execute(src, "git", "init", "-q", "--template=")
+    execute(src, "git", "add", ".")
+    execute(src, "git", "-c", "user.name=Daily", "-c", "user.email=",
+            "commit", "-q", "-m", "Order report baseline")
+    report["sourceCommit"] = execute(src, "git", "rev-parse", "HEAD")
+    execute(src, sys.executable, "-I", "-m", "venv", "--without-pip", root / "venv")
+    execute(src, "cmake", "-S", ".", "-B", "../build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release")
+
+
+def build_round(root, jobs, result):
+    src, build = root / "project", root / "build"
+    binary = build / "orders"
+    objdir = build / "CMakeFiles/orders.dir"
+
+    def compile_and_test(key, expected):
+        start = time.monotonic()
+        execute(build, "ninja", "-j", str(jobs))
+        result[key + "Ms"] = round(1000 * (time.monotonic() - start), 3)
+        require(execute(src, binary, stdin=INPUT) == expected, key + "_output")
+        result[key + "Sha256"] = sha(binary)
+        return {p.name: sha(p) for p in objdir.glob("*.c.o")}
+
+    execute(build, "ninja", "-t", "clean")
+    require(not binary.exists() and not list(objdir.glob("*.c.o")), "clean_build")
+    before = compile_and_test("full", FULL)
+    require(len(before) == 4, "missing_objects")
+    price = src / "price.c"
+    original = price.read_text()
+    price.write_text(original.replace("percent = 5", "percent = 10"))
+    # Ninja may otherwise compact the log during a long series and invalidate
+    # the offset for the next incremental build.
+    execute(build, "ninja", "-t", "recompact")
+    log = build / ".ninja_log"
+    with log.open("rb") as stream:
+        stream.seek(0, 2)
+        after = compile_and_test("incremental", INCREMENTAL)
+        built = [Path(row.split("\t")[3]).name for row in stream.read().decode().splitlines()
+                 if len(row.split("\t")) >= 4]
+    result["incrementalObjects"] = [name for name in built if name.endswith(".o")]
+    require(result["incrementalObjects"] == ["price.c.o"] and "orders" in built
+            and before.keys() == after.keys()
+            and [k for k in before if before[k] != after[k]] == ["price.c.o"]
+            and result["fullSha256"] != result["incrementalSha256"], "incremental_rebuild")
+    execute(src, "git", "checkout", "--", "price.c")
+    require(not execute(src, "git", "status", "--porcelain"), "dirty_checkout")
+
+
+def project_digest(root):
+    # Read the original checkout (including Git) and venv without running them.
+    # Keep links as links, e.g. the interpreter installed by venv.
+    entries = []
+    for name in ("project", "venv"):
+        folder = root / name
+        require(folder.is_dir() and not folder.is_symlink(), "missing_project")
+        for path in sorted(folder.rglob("*")):
+            if path.is_symlink():
+                value = str(path.readlink())
+            elif path.is_file():
+                value = sha(path)
+            elif path.is_dir():
+                continue
+            else:
+                raise Failure("unexpected_project_entry")
+            entries.append((str(path.relative_to(root)), path.lstat().st_mode, value))
+    require(os.access(root / "venv/bin/python", os.X_OK), "missing_interpreter")
+    return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
+
+
+def verify_data(root, manifest):
+    require(not (root / "orders.db").samefile(root / "snapshot.db"), "snapshot_alias")
+    rows = manifest["rows"]
+    for name in ("orders.db", "snapshot.db"):
+        require((root / name).is_file() and not (root / name).is_symlink(), "not_a_database_file")
+        with closing(sqlite3.connect((root / name).as_uri() + "?mode=ro", uri=True)) as db:
+            require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "sqlite_integrity")
+            require(db.execute("SELECT run FROM identity").fetchall() == [(manifest["run"],)],
+                    "wrong_ledger")
+            records = db.execute("SELECT seq,full,incremental FROM builds ORDER BY seq")
+            for index in range(1, rows + 1):
+                require(records.fetchone() == (index, FULL, INCREMENTAL), "row_mismatch")
+            require(records.fetchone() is None, "extra_rows")
+    binary = root / "build/orders"
+    require(binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
+            and sha(binary) == manifest["binary"], "binary_drift")
+    require(project_digest(root) == manifest["project"], "project_drift")
+
+
+def boot_marker(run_id):
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    require(bool(boot), "missing_boot_identity")
+    return hashlib.sha256((run_id + boot).encode()).hexdigest()
+
+
+@contextmanager
+def write_window(report):
+    samples = Samples(time.monotonic())
+    try:
+        yield samples
+    finally:
+        report["writes"] = samples.report(time.monotonic())
+
+
+def run(args, report):
+    def check_observer():
+        if args.stop_file is not None:
+            try:
+                args.stop_file.lstat()
+            except FileNotFoundError:
+                return
+            raise Failure("stop_requested")
+
+    check_observer()
+    root = args.workspace
+    report.update(runId=secrets.token_hex(16), jobs=args.jobs, rounds=0, timings=[])
+    setup(root, report)
+    run_id = report["runId"]
+    with service(root, run_id, report, new=True) as port:
+        require(request(port, run_id) == 0, "initial_ledger")
+        with monitor(port, run_id, report, args.events), write_window(report) as writes:
+            until = writes.start + args.seconds
+            while report["rounds"] < args.rounds or time.monotonic() < until:
+                check_observer()
+                result = {}
+                build_round(root, args.jobs, result)
+                check_observer()
+                seq = report["rounds"] + 1
+                count = None
+                try:
+                    count = request(port, run_id, dict(seq=seq, full=FULL, incremental=INCREMENTAL))
+                    require(count == seq, "ledger_count")
+                finally:
+                    writes.add(time.monotonic(), count == seq)
+                report.update(result, rounds=seq, rows=count)
+                report["timings"].append([result["fullMs"], result["incrementalMs"]])
+            with closing(sqlite3.connect(root / "orders.db")) as db, \
+                    closing(sqlite3.connect(root / "snapshot.db")) as dest:
+                db.backup(dest)
+        require(request(port, run_id) == count, "post_backup")
+    manifest = dict(run=run_id, rows=count, boot=boot_marker(run_id), project=project_digest(root),
+                    guest=identity(report["guest"]), requestedVcpus=args.expect_vcpus,
+                    binary=report["incrementalSha256"], source=report["sourceCommit"])
+    verify_data(root, manifest)
+    with service(root, run_id, report) as port:
+        require(request(port, run_id) == count, "service_restart")
+    report.update(serviceRestarted=True, storageIntegrity="passed")
+    check_observer()
+    return manifest
+
+
+def resume(args, report):
+    root = args.workspace
+    path = root / "receipt.json"
+    data = path.read_bytes()
+    require(hashlib.sha256(data).hexdigest() == args.seal, "receipt_mismatch")
+    manifest = json.loads(data)
+    require(manifest["guest"] == identity(report["guest"])
+            and manifest["requestedVcpus"] == args.expect_vcpus, "guest_changed")
+    run_id = manifest["run"]
+    report.update(runId=run_id, rows=manifest["rows"], sourceCommit=manifest["source"],
+                  bootChanged=manifest["boot"] != boot_marker(run_id))
+    require(report["bootChanged"] or not args.require_reboot, "same_boot")
+    verify_data(root, manifest)
+    with service(root, run_id, report) as port:
+        require(request(port, run_id) == manifest["rows"], "reopen")
+    report.update(storageIntegrity="passed", seal=args.seal)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("probe", help="read the current Linux identity and resource limits")
+    fresh = commands.add_parser("run", help="create and exercise a new private project")
+    fresh.add_argument("--rounds", type=int, default=3, help="minimum number of paired builds")
+    fresh.add_argument("--jobs", type=int, default=2, choices=(2, 4))
+    fresh.add_argument("--seconds", type=int, default=0, help="minimum active build window")
+    fresh.add_argument("--events", action="store_true", help="emit heartbeat JSON on stderr")
+    fresh.add_argument("--stop-file", type=Path,
+                       help="abort at a build boundary if a supervisor creates this marker")
+    restart = commands.add_parser("resume", help="read a completed project after restart")
+    restart.add_argument("--seal", required=True, help="seal captured from the original run")
+    restart.add_argument("--require-reboot", action="store_true")
+    for command in (fresh, restart):
+        command.add_argument("workspace", type=Path)
+        command.add_argument("--expect-vcpus", choices=(2, 4), type=int,
+                             help="check the launcher's ncpus against online and allowed CPUs")
+    args = parser.parse_args()
+    report = dict(schema="orchestella.daily.v1", command=args.command, status="failed")
+    try:
+        require(sys.platform == "linux", "linux_required")
+        guest = probe()
+        if args.command == "probe":
+            report.update(guest)
+        else:
+            report.update(guest=guest, requestedVcpus=args.expect_vcpus)
+            if args.expect_vcpus is not None:
+                check_cpus(guest, args.expect_vcpus)
+            args.workspace = args.workspace.absolute()
+            if args.command == "run":
+                require(1 <= args.rounds <= 1000 and 0 <= args.seconds <= 43200, "invalid_duration")
+                manifest = run(args, report)
+            else:
+                resume(args, report)
+            report["endGuest"] = probe()
+            if args.expect_vcpus is not None:
+                check_cpus(report["endGuest"], args.expect_vcpus)
+            require(identity(guest) == identity(report["endGuest"]), "guest_changed")
+            if args.command == "run":
+                path = args.workspace / "receipt.json"
+                with path.open("x") as f:
+                    json.dump(manifest, f, sort_keys=True)
+                report["seal"] = sha(path)
+        report["status"] = "passed"
+    except Failure as error:
+        report["failure"] = str(error)
+    except (OSError, sqlite3.Error, http.client.HTTPException, KeyError, ValueError,
+            subprocess.SubprocessError) as error:
+        report["failure"] = type(error).__name__
+    print(json.dumps(report, sort_keys=True, separators=(",", ":")), flush=True)
+    return 0 if report["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

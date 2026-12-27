@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.16)
+project(order_report LANGUAGES C)
+add_executable(orders main.c order.c price.c report.c)
+target_compile_features(orders PRIVATE c_std_99)
+target_compile_options(orders PRIVATE -Wall -Wextra -Werror)
