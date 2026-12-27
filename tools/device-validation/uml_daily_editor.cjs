@@ -7,7 +7,6 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { setTimeout: delay } = require("node:timers/promises");
-const { chromium } = require("playwright-core");
 
 const host = "127.0.0.1";
 const port = 8080;
@@ -47,20 +46,30 @@ function signalGroup(service, signal) {
     }
 }
 
-async function release(service, project, file) {
+async function stopService(service, graceMs = 10000) {
     try {
         signalGroup(service, "SIGTERM");
+        await until(() => !signalGroup(service, 0), graceMs);
+    } catch (error) {
+        // Only the detached group created by this run. Forced cleanup never passes the test.
+        signalGroup(service, "SIGKILL");
+        await until(() => !signalGroup(service, 0), 10000);
+        throw error;
+    }
+}
+
+async function release(service, project, file) {
+    const cleanup = report.isolationCleanup = { permissionAction: "test_chmod_000" };
+    try {
+        await stopService(service);
     } finally {
         fs.chmodSync(project, 0);
-        report.projectDenied = false;
-        try { fs.readFileSync(file); } catch (e) { report.projectDenied = e.code === "EACCES"; }
+        cleanup.projectReadDenied = false;
+        try { fs.readFileSync(file); } catch (e) { cleanup.projectReadDenied = e.code === "EACCES"; }
+        cleanup.processGroupClosed = !signalGroup(service, 0);
+        cleanup.listenerClosed = listeners().length === 0;
     }
-    await until(() => {
-        report.listenerClosed = listeners().length === 0;
-        report.processGroupClosed = !signalGroup(service, 0);
-        return report.listenerClosed && report.processGroupClosed;
-    }, 30000);
-    check(report.projectDenied);
+    check(cleanup.projectReadDenied && cleanup.processGroupClosed && cleanup.listenerClosed);
 }
 
 async function until(condition, timeout = 90000) {
@@ -74,6 +83,7 @@ async function until(condition, timeout = 90000) {
 async function run() {
     check(process.platform === "linux" && process.getuid() !== 0 && process.geteuid() !== 0);
     check(loopbackOnly() && listeners().length === 0);
+    const { chromium } = require("playwright-core");
     const launcher = fs.realpathSync(process.argv[2]);
     const executablePath = fs.realpathSync(process.argv[3]);
     process.umask(0o077);
@@ -89,6 +99,8 @@ async function run() {
     const suffix = randomBytes(8).toString("hex");
     const cookie = "code-server-session-" + suffix;
     let service, browser;
+    const emergencyStop = () => signalGroup(service, "SIGKILL");
+    process.once("exit", emergencyStop);
     try {
         report.stage = "verify-version";
         const version = execFileSync(launcher, ["--version", "--config", config],
@@ -182,21 +194,26 @@ async function run() {
         const after = await open();
         await after.tab.locator('input[type="password"]').waitFor();
         check(!after.connected() && !await loggedIn() && editorReady());
-        report.signedOut = true;
+        report.browserLogout = { cookieCleared: true, loginRequiredOnNewPage: true, serviceStillListening: true };
         report.stage = "release";
     } finally {
         try {
-            if (browser) await browser.close();
-        } finally {
             await release(service, project, file);
+            process.off("exit", emergencyStop);
+        } finally {
+            if (browser) await browser.close();
         }
     }
     report.status = "passed";
     report.stage = "complete";
 }
 
-run().catch(error => {
-    // Never log URLs, credentials, cookies, browser traces, process arguments or project paths.
-    report.error = error.name;
-    process.exitCode = 1;
-}).finally(() => console.log(JSON.stringify(report)));
+if (require.main === module) {
+    run().catch(error => {
+        // Never log URLs, credentials, cookies, browser traces, process arguments or project paths.
+        report.error = error.name;
+        process.exitCode = 1;
+    }).finally(() => console.log(JSON.stringify(report)));
+}
+
+module.exports = { stopService };
