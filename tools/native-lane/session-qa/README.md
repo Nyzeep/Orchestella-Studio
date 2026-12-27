@@ -23,6 +23,8 @@ python3 -B vm_pty.py --inputs "$INPUT" --apk "$OUT/session-unsigned.apk"
 
 Linux 对照使用同一单根、程序与 loader，监督器以同一 C 源码静态构建。只验证跨进程持久性、尺寸、连续输入、中断、后台子进程和退出回收。Android 生命周期、真实冷启及 16 KiB 物理设备仍须分开验证。
 
+前台不读输入时，对照持续写入 4095 字节的行，直到写端稳定阻塞。分别验证撤销私有输入标记和直接断管能在 6 秒内退出。另以只在内存机使用的故障程序模拟跟踪器意外退出。监督器仅处理由内核确认为本次直接子进程的任务。退出 13 表示异常后已确认清退，退出 12 表示未确认。两者都保留运行标记并阻止自动重启。若内核无法提供子进程列表，测试等待限时夹具自行退出，再独立检查 ECHILD。此结果不能证明任意脱离会话的进程都能即时清退。
+
 ## 独立导出压力测试
 
 专用 Gradle JVM 测试 `CompatExportTest.streamedSnapshotReopensAndChecksEveryByte` 用实际临时文件和 Robolectric 文件提供方，按 64 KiB 分块生成、导出、关闭回读并独立重开验证 SHA-256。默认 1 MiB，环境变量 `ORCHESTELLA_STREAM_MIB=128` 时连同全部 CompatExportTest 反例一起跑，确认通过再选 1024。换档须重新执行测试任务，避免复用测试缓存。输出吞吐和授权检查点采样的 JVM 堆使用量。此实验不改变用户入口的 64 KiB 文件交换或 4 MiB 分块命令上限。

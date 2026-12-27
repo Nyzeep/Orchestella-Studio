@@ -52,6 +52,9 @@ static int pump(int master, pid_t child, int *status) {
     long long deadline = 0;
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || fcntl(1, F_SETFL, O_NONBLOCK) < 0) return 0;
     for (;;) {
+        // An independent stop latch survives a blocked Java pipe writer. The
+        // trusted owner removes it even when no more bytes fit in either pipe.
+        if (!dead && access(".input-open", F_OK) != 0) return 0;
         if (!dead) {
             pid_t done = waitpid(child, status, WNOHANG);
             if (done == child) {
@@ -61,7 +64,8 @@ static int pump(int master, pid_t child, int *status) {
         }
         if (dead && (now_ms() >= deadline || (eof && sent == out))) return 1;
         struct pollfd fds[] = {
-            { .fd = dead || in != pos ? -1 : 0, .events = POLLIN },
+            // poll reports HUP/ERR even with events=0. Keep watching a full input queue.
+            { .fd = dead ? -1 : 0, .events = in == pos ? POLLIN : 0 },
             { .fd = eof ? -1 : master, .events = (sent == out ? POLLIN : 0) | (in != pos ? POLLOUT : 0) },
             { .fd = sent == out ? -1 : 1, .events = POLLOUT },
         };
@@ -69,7 +73,8 @@ static int pump(int master, pid_t child, int *status) {
             if (errno == EINTR) continue;
             return dead;
         }
-        if (fds[0].revents) {
+        if (fds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) return 0;
+        if (fds[0].revents & POLLIN) {
             ssize_t n = read(0, input, sizeof(input));
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return 0;
@@ -104,9 +109,29 @@ static int pump(int master, pid_t child, int *status) {
     }
 }
 
+// Only the dedicated subreaper has this child list. After the tracer dies,
+// jobs may be in different sessions. Confirm direct parentage with waitid
+// before signalling. No other thread can reap or recycle a PID here.
+static int stop_adopted(void) {
+    char path[96];
+    snprintf(path, sizeof(path), "/proc/self/task/%ld/children", (long)getpid());
+    FILE *children = fopen(path, "r");
+    if (!children) return 0;
+    int stopped = 0;
+    int child;
+    while (fscanf(children, "%d", &child) == 1) {
+        siginfo_t info = {0};
+        if (child > 1 && !waitid(P_PID, (id_t)child, &info, WEXITED | WNOHANG | WNOWAIT) &&
+            info.si_pid == 0 && kill(child, SIGKILL) == 0) stopped++;
+    }
+    fclose(children);
+    return stopped;
+}
+
 // ECHILD is the sole successful receipt. CTRL-C remains terminal input.
 // On UI disconnect ask the tracer to retire all tracees, then bound shutdown.
 static int finish(pid_t child, int dead, int status) {
+    int lost = dead && WIFSIGNALED(status);
     if (!dead) kill(child, SIGQUIT);
     long long start = now_ms();
     int forced = 0;
@@ -117,9 +142,11 @@ static int finish(pid_t child, int dead, int status) {
             dead = 1;
             status = extra;
         } else if (got < 0 && errno == ECHILD && dead) {
+            if (lost) return 13; // abnormal tracer loss, reaped but do not reopen
             if (forced) return 11;
             return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 10;
         } else if (got < 0 && errno != EINTR) break;
+        if (dead && !got && stop_adopted()) lost = 1;
         if (!dead && !forced && now_ms() - start > 2000) {
             if (getsid(child) == child) kill(-child, SIGKILL);
             kill(child, SIGKILL);

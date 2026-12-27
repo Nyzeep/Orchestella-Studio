@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -47,6 +48,8 @@ static int run(int fresh) {
     }
     if (!clean(pid, 0)) return 0;
     int input[2], output[2];
+    int latch = open(".input-open", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (latch < 0 || close(latch)) return 0;
     if (pipe2(input, O_CLOEXEC) || pipe2(output, O_CLOEXEC)) return 0;
     pid = fork();
     if (!pid) {
@@ -87,12 +90,88 @@ static int run(int fresh) {
     int retired = clean(pid, !fresh);
     if (ok && fresh) close(in);
     close(out);
-    return ok && retired;
+    return ok && retired && !unlink(".input-open");
+}
+
+static long long millis(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) _exit(96);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+}
+
+// Simulate an owner whose writer has filled both the pipe and the PTY.
+// Leave the pipe open during a requested stop. Separately test abrupt EOF.
+static int pressure(int disconnect) {
+    int latch = open(".input-open", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int in[2], out[2];
+    if (latch < 0 || close(latch) || pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC)) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0) _exit(92);
+        execl("/lib/libalpinepty.so", "/lib/libalpinepty.so", (char *)NULL);
+        _exit(93);
+    }
+    close(in[0]);
+    close(out[1]);
+    if (pid < 0 || !command(in[1], out[0], "", "qa# ") ||
+        !command(in[1], out[0], "stty -echo; echo BUSY-$(echo OK); sleep 60\n", "BUSY-OK") ||
+        fcntl(in[1], F_SETFL, O_NONBLOCK)) return 0;
+    char line[4095];
+    memset(line, 'x', sizeof(line) - 1);
+    line[sizeof(line) - 1] = '\n';
+    int blocked = 0, sent = 0;
+    for (int i = 0; i < 512 && blocked < 20; i++) {
+        ssize_t n = write(in[1], line, sizeof(line));
+        if (n == (ssize_t)sizeof(line)) {
+            blocked = 0;
+            sent++;
+        } else if (n < 0 && errno == EAGAIN) {
+            blocked++;
+            usleep(15000);
+        } else return 0;
+    }
+    if (sent < 5 || blocked < 20) return 0;
+    long long start = millis();
+    if (disconnect ? close(in[1]) : unlink(".input-open")) return 0;
+    int ok = clean(pid, 1);
+    long long elapsed = millis() - start;
+    if (disconnect ? unlink(".input-open") : close(in[1])) return 0;
+    close(out[0]);
+    printf("pressure mode=%s lines=%d elapsed_ms=%lld clean=%d\n",
+           disconnect ? "disconnect" : "stop", sent, elapsed, ok);
+    return ok && elapsed < 6000;
+}
+
+static int tracer_loss(void) {
+    int latch = open(".input-open", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    int in[2], status;
+    if (latch < 0 || close(latch) || pipe2(in, O_CLOEXEC)) return 0;
+    pid_t pid = fork();
+    if (!pid) {
+        if (dup2(in[0], 0) < 0) _exit(92);
+        execl("/fault/libalpinepty.so", "/fault/libalpinepty.so", (char *)NULL);
+        _exit(93);
+    }
+    close(in[0]);
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return 0;
+    close(in[1]);
+    int code = WEXITSTATUS(status);
+    int no_children = waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD;
+    printf("tracer_loss code=%d empty=%d\n", code, no_children);
+    // A kernel without the optional children file must return unknown.
+    // This VM owns only the short-lived fixture. Never signal by global name.
+    if (code == 12 && !no_children) {
+        if (waitpid(-1, &status, 0) <= 0 || waitpid(-1, &status, WNOHANG) >= 0 || errno != ECHILD) return 0;
+        puts("fixture_expired=1 empty=1");
+        return 1;
+    }
+    return code == 13 && no_children;
 }
 
 int check_pty(void) {
     if (getuid() != 1001 || chdir("/pair") || prctl(PR_SET_CHILD_SUBREAPER, 1)) return 0;
     if (!run(1) || !run(0)) return 0;
+    if (!pressure(0) || !pressure(1) || !tracer_loss()) return 0;
     puts("ALPINE_PTY_OK uid=1001 sessions=2 children=0");
     return 1;
 }

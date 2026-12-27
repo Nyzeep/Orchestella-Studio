@@ -8,6 +8,12 @@ import java.util.concurrent.RejectedExecutionException;
 /** Deterministic lifecycle interleavings and local child process receipts. */
 public final class SessionTaskTest {
     public static void main(String[] args) throws Exception {
+        var terminal = new TerminalText();
+        for (String chunk : new String[]{"abc\r", "\nqa# \033[6", "n\rqa# \033", "[Jstty size\r\n",
+                "\033]0;hidden", "\033", "\\32 96\r\n"}) {
+            terminal.append(chunk.toCharArray(), chunk.length());
+        }
+        assert terminal.text.toString().equals("abc\nqa# stty size\n32 96\n");
         if (new java.io.File("/bin/sh").isFile()) {
             var cache = java.nio.file.Files.createTempDirectory("probe-test").toFile();
             var pair = new java.io.File(cache, "pair");

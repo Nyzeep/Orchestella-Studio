@@ -20,7 +20,7 @@ final class AlpineTerminal {
     private static final byte[] CLOSE = new byte[0];
     private final ArrayBlockingQueue<byte[]> commands = new ArrayBlockingQueue<>(32);
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final StringBuilder history = new StringBuilder();
+    private final TerminalText history = new TerminalText();
     volatile State state = State.STARTING;
     private final Runnable expire = () -> {
         if (state == State.STARTING) stop("启动超时，正在停止…");
@@ -63,17 +63,13 @@ final class AlpineTerminal {
     }
 
     synchronized String output() {
-        return history.toString();
+        return history.text.toString();
     }
 
     private synchronized void append(char[] data, int count) {
-        for (int i = 0; i < count; i++) {
-            char c = data[i];
-            if (c == '\n' || c == '\t' || !Character.isISOControl(c)) history.append(c);
-        }
-        if (history.length() > 32768) history.delete(0, history.length() - 24576);
-        if (state == State.STARTING && history.indexOf("Alpine 3.24.3 | PTY 96x32") >= 0 &&
-                history.indexOf("qa# ") >= 0) {
+        history.append(data, count);
+        if (state == State.STARTING && history.text.indexOf("Alpine 3.24.3 | PTY 96x32") >= 0 &&
+                history.text.indexOf("qa# ") >= 0) {
             ui.removeCallbacks(expire);
             entered = true;
             update(State.READY, "可输入 · 仅限可信命令，PRoot 与测试应用共用身份");
@@ -111,6 +107,16 @@ final class AlpineTerminal {
         }
     }
 
+    private void read(Process process) {
+        try (var reader = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
+            char[] chunk = new char[4096];
+            int count;
+            while ((count = reader.read(chunk)) >= 0) append(chunk, count);
+        } catch (IOException e) {
+            stop("显示通道已断开，正在停止…");
+        }
+    }
+
     void start(Context app) {
         new Thread(() -> {
             try {
@@ -142,27 +148,72 @@ final class AlpineTerminal {
         builder.environment().clear();
         int code = 0;
         if (state == State.STARTING) {
+            File latch = new File(work, ".input-open");
+            if (!latch.createNewFile()) throw new IOException();
             Process process = builder.start();
             Thread writer = new Thread(() -> write(process), "alpine-input");
+            Thread reader = new Thread(() -> read(process), "alpine-output");
+            reader.start();
             writer.start();
             ui.postDelayed(expire, 20000);
-            try (var reader = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
-                char[] chunk = new char[4096];
-                int count;
-                while ((count = reader.read(chunk)) >= 0) {
-                    append(chunk, count);
+            // Neither an unread PTY nor a blocked writer can keep this owner
+            // from withdrawing the latch and starting the shutdown deadline.
+            try {
+                while (!process.waitFor(100, TimeUnit.MILLISECONDS)) {
+                    if (state != State.STOPPING) continue;
+                    if (!latch.delete() || !process.waitFor(6, TimeUnit.SECONDS)) throw new IOException();
+                    break;
                 }
             } finally {
                 writer.interrupt();
-                if (!process.waitFor(6, TimeUnit.SECONDS)) throw new IOException();
-                writer.join(1000);
-                if (writer.isAlive()) throw new IOException();
             }
+            writer.join(1000);
+            reader.join(1000);
+            if (writer.isAlive() || reader.isAlive() || (latch.exists() && !latch.delete())) throw new IOException();
             code = process.exitValue();
+            if (code == 13) {
+                update(State.BLOCKED, "跟踪进程异常退出。子进程已清退，已阻止自动重启。");
+                return;
+            }
         }
         // Native 0/10/11 all require ECHILD. Other exits and signal deaths leave the marker.
         if ((code != 0 && code != 10 && code != 11) || !running.delete()) throw new IOException();
         boolean clean = entered && code == 0;
         update(State.CLEAN, clean ? "已退出，子进程已清退。" : "会话已停止，子进程已清退。");
+    }
+}
+
+/** Plain scrollback for the line-oriented QA console. BusyBox ash emits
+ * cursor-position queries, erase commands and carriage returns even in dumb
+ * mode. Keep escape processing state across arbitrary UTF-8 reader chunks. */
+final class TerminalText {
+    final StringBuilder text = new StringBuilder();
+    private boolean carriage;
+    private int escape;
+
+    void append(char[] chunk, int count) {
+        for (int i = 0; i < count; i++) {
+            char c = chunk[i];
+            if (escape == 3 || escape == 4) {
+                if (c == 7 || (escape == 4 && c == '\\')) escape = 0;
+                else escape = c == 27 ? 4 : 3;
+            } else if (c == 27) {
+                escape = 1;
+            } else if (escape == 1) {
+                escape = c == '[' ? 2 : c == ']' ? 3 : 0;
+            } else if (escape == 2) {
+                if (c >= '@' && c <= '~') escape = 0;
+            } else if (c == '\r') {
+                carriage = true;
+            } else if (c == '\n') {
+                carriage = false;
+                text.append(c);
+            } else if (c == '\t' || !Character.isISOControl(c)) {
+                if (carriage) text.setLength(text.lastIndexOf("\n") + 1);
+                carriage = false;
+                text.append(c);
+            }
+        }
+        if (text.length() > 32768) text.delete(0, text.length() - 24576);
     }
 }

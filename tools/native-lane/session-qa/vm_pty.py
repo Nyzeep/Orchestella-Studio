@@ -2,6 +2,8 @@
 """Offline ARM64 control, using the exact single-root APK input and QA protocol."""
 import argparse
 import hashlib
+import re
+import shutil
 from pathlib import Path
 import struct
 import subprocess
@@ -44,16 +46,33 @@ def check_report(text):
     expected += ["control exit=0 signal=0", "shell exit=0 signal=0 reaped=ok",
                  "persistence exit=0 signal=0 reaped=ok", "control exit=0 signal=0",
                  "matched=qa# ", "matched=COLD-47", "matched=v2.3.2", "matched=STOP-ACTIVE",
-                 "control exit=0 signal=0",
-                 "ALPINE_PTY_OK uid=1001 sessions=2 children=0", "SESSION_LINUX_CONTROL_OK"]
+                 "control exit=0 signal=0"]
+    # Exit 10 is a reaped nonzero guest exit, valid only on an intentional disconnect.
+    interrupted = {len(expected) - 1}
+    markers = [line for line in lines if line.startswith(("pressure ", "tracer_loss ", "fixture_expired="))]
+    for index, mode in enumerate(("stop", "disconnect")):
+        if len(markers) < 3:
+            raise ValueError("missing pressure receipts")
+        match = re.fullmatch(rf"pressure mode={mode} lines=(\d+) elapsed_ms=(\d+) clean=1", markers[index])
+        if not match or int(match[1]) < 5 or int(match[2]) >= 6000:
+            raise ValueError("unconfirmed or late shutdown")
+        expected.extend(["matched=qa# ", "matched=BUSY-OK", "control exit=0 signal=0"])
+        interrupted.add(len(expected) - 1)
+        expected.append(markers[index])
+    if markers[2:] not in (["tracer_loss code=13 empty=1"],
+                           ["tracer_loss code=12 empty=0", "fixture_expired=1 empty=1"]):
+        raise ValueError("unexpected tracer loss receipt")
+    expected.extend(markers[2:])
+    expected.extend(["ALPINE_PTY_OK uid=1001 sessions=2 children=0", "SESSION_LINUX_CONTROL_OK"])
     actual = [
         line for line in lines if line.startswith(("shell ", "install ", "reentry ", "control ", "matched=",
-                                                    "persistence ", "ALPINE_", "SESSION_"))
+                                                    "persistence ", "ALPINE_", "SESSION_", "pressure ",
+                                                    "tracer_loss ", "fixture_expired="))
     ]
-    disconnected = expected.copy()
-    disconnected[-3] = "control exit=10 signal=0"
-    if any(s in text for s in ("FAILED", "Kernel panic", "missing=", "unpacking failed")) or actual not in (
-            expected, disconnected):
+    for index in interrupted:
+        if len(actual) == len(expected) and actual[index] == "control exit=10 signal=0":
+            actual[index] = "control exit=0 signal=0"
+    if any(s in text for s in ("FAILED", "Kernel panic", "missing=", "unpacking failed")) or actual != expected:
         raise ValueError("incomplete, mixed or failed Alpine PTY receipt")
 
 
@@ -67,6 +86,7 @@ def run(inputs, apk):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "lib").mkdir()
+        (root / "fault").mkdir()
         (root / "pair").mkdir()
         unpack(fixture, root / "pair")
         proot, loader = images(inputs / "proot-static.apk")
@@ -81,12 +101,15 @@ def run(inputs, apk):
             binary.write_bytes(data)
             binary.chmod(0o755)
         for name, sources in (("init", ["vm_init.c", "pty_control.c"]),
+                              ("fault/libproot.so", ["tracer_fault.c"]),
                               ("lib/libroots.so", ["root_probe.c"]), ("lib/libalpinepty.so", ["alpine_pty.c"])):
             subprocess.run(["aarch64-linux-gnu-gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-static",
                             "-DSESSION_PTY", *(HERE / src for src in sources), "-o", root / name], check=True)
+        shutil.copyfile(root / "lib/libalpinepty.so", root / "fault/libalpinepty.so")
+        (root / "fault/libalpinepty.so").chmod(0o755)
         ram = root / "ram.cpio"
         with ram.open("wb") as out:
-            for owner, members in (("0:0", ["init", "lib"]), ("1001:1001", ["pair"])):
+            for owner, members in (("0:0", ["init", "lib", "fault"]), ("1001:1001", ["pair"])):
                 paths = subprocess.check_output(["find", *members, "-print0"], cwd=root)
                 subprocess.run(["cpio", "--quiet", "--null", "-o", "-H", "newc", "--owner=" + owner],
                                cwd=root, input=paths, stdout=out, check=True)
