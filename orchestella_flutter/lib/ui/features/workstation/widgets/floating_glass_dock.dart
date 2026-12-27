@@ -1,5 +1,5 @@
 import 'package:prism_ui/icons/icons.dart';
-import 'package:flutter/gestures.dart' show kTouchSlop;
+import 'package:flutter/gestures.dart' show kPrimaryButton, kTouchSlop;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -332,7 +332,7 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
       // A drag recognizer also ends when the system cancels an accepted
       // drag. Only a real pointer-up may change the selected page.
       onPointerDown: (event) {
-        if (_dragPointer != null) return;
+        if (_dragPointer != null || event.buttons & kPrimaryButton == 0) return;
         _dragPointer = event.pointer;
         _origin = _axis(event.localPosition);
       },

@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart'
+    show kMiddleMouseButton, kPrimaryMouseButton, kSecondaryMouseButton;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -304,6 +306,37 @@ void main() {
       await t.pumpAndSettle();
       expect(t.widget<Semantics>(item).properties.selected, isTrue);
     }
+  });
+
+  testWidgets('fallback dock ignores non-primary mouse drags', (t) async {
+    await _show(t, tier: GlassTierValue.light);
+    expect(find.byType(prism.NavigationDock), findsNothing);
+    final home = _key('dock_item_workstation');
+    final settings = _key('dock_item_config');
+    final start = t.getCenter(home);
+    final end = t.getCenter(settings);
+    for (final button in [kSecondaryMouseButton, kMiddleMouseButton]) {
+      final drag = await t.startGesture(
+        start,
+        kind: ui.PointerDeviceKind.mouse,
+        buttons: button,
+      );
+      await drag.moveTo(end);
+      await t.pump();
+      expect(t.widget<Semantics>(home).properties.selected, isTrue);
+      await drag.up();
+      await t.pumpAndSettle();
+      expect(_key('shell_settings_screen'), findsNothing);
+    }
+    await t.dragFrom(
+      start,
+      end - start,
+      kind: ui.PointerDeviceKind.mouse,
+      buttons: kPrimaryMouseButton,
+    );
+    await t.pumpAndSettle();
+    expect(_key('shell_settings_screen'), findsOneWidget);
+    expect(t.widget<Semantics>(settings).properties.selected, isTrue);
   });
 
   testWidgets('frosted phone dock can drag without a refractive lens', (
