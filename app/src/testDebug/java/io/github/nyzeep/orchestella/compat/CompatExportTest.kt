@@ -180,4 +180,115 @@ class CompatExportTest {
             assertEquals(listOf("rw", "r"), modes)
         }
     }
+
+    @Test fun chineseAndSpaceNamesAutoRenameWithoutOverwritingAndVerifySha256AfterReopen() {
+        val original = tmp.newFile("报告.html").apply { writeText("ORIGINAL_KEEP") }
+        val originalBytes = original.readBytes()
+        val payload = "<!doctype html><title>中文 报告</title><p>内容 123</p>".toByteArray(Charsets.UTF_8)
+        val expectedSha = java.security.MessageDigest.getInstance("SHA-256").digest(payload)
+        displayName = "中文 报告 (1).html"
+        size = 0L
+        val receipt = CompatExport.document(PhoneDocuments.Document("中文 报告.html", payload)).use {
+            it.save(host, uri, both) { true }
+        }
+        assertEquals("已保存并核验", receipt.title)
+        assertTrue(receipt.text.contains("中文 报告 (1).html"))
+        assertTrue(receipt.text.contains("${payload.size} 字节"))
+        assertArrayEquals(originalBytes, original.readBytes())
+        // Reopen independently from disk after save() closed both descriptors.
+        val reopenedSha = file.inputStream().use { java.security.MessageDigest.getInstance("SHA-256").digest(it.readBytes()) }
+        assertArrayEquals(expectedSha, reopenedSha)
+        assertArrayEquals(payload, file.readBytes())
+        // Unsafe provider labels must fall back to a neutral label.
+        for (unsafe in listOf("../bad.html", "a\\b.html", "bad\u0000.html", "x".repeat(256))) {
+            file.writeBytes(byteArrayOf())
+            displayName = unsafe
+            size = 0L
+            val fallback = save(payload)
+            assertEquals("已保存并核验", fallback.title)
+            assertTrue(fallback.text.startsWith("所选文件\n"))
+        }
+    }
+
+    @Test fun zeroByteAndFourMiBExportsMatchSha256AfterIndependentReopen() {
+        for (payload in listOf(byteArrayOf(), ByteArray(CompatStreamRequest.MAX_BYTES) { (it * 31).toByte() })) {
+            file.writeBytes(byteArrayOf())
+            modes.clear()
+            size = 0L
+            displayName = "边界 校验.html"
+            val expectedSha = java.security.MessageDigest.getInstance("SHA-256").digest(payload)
+            val receipt = save(payload)
+            assertEquals("已保存并核验", receipt.title)
+            assertEquals(listOf("rw", "r"), modes)
+            val reopenedSha = file.inputStream().use {
+                java.security.MessageDigest.getInstance("SHA-256").digest(it.readBytes())
+            }
+            assertArrayEquals(expectedSha, reopenedSha)
+        }
+    }
+
+    @Test fun revocationDuringMultiChunkWriteStopsAndReleasesLock() {
+        val payload = ByteArray(131073) { it.toByte() }
+        // Revoke write permission once the first 64 KiB chunk hits the backing file.
+        val dynamic = object : ContextWrapper(app) {
+            override fun checkUriPermission(uri: Uri, pid: Int, uid: Int, flags: Int): Int {
+                if (flags == Intent.FLAG_GRANT_WRITE_URI_PERMISSION && file.length() >= 65536L) {
+                    write = false
+                }
+                val ok = when (flags) {
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION -> read
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION -> write
+                    else -> false
+                }
+                return if (ok) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+            }
+        }
+        val receipt = CompatExport.document(PhoneDocuments.Document("分段.html", payload)).use {
+            it.save(dynamic, uri, both) { true }
+        }
+        assertEquals("保存未完成", receipt.title)
+        assertTrue(file.length() < payload.size.toLong())
+        // Lock must be released so a subsequent valid empty document save succeeds.
+        write = true
+        file.writeBytes(byteArrayOf())
+        size = 0L
+        assertEquals("已保存并核验", save("retry".toByteArray()).title)
+    }
+
+    @Test fun providerDisconnectOnOpenWriteAndReadbackNeverCrashesOrLeaksLock() {
+        onOpen = { throw IOException("provider died") }
+        assertEquals("无法确认保存位置", save("abc".toByteArray()).title)
+        assertEquals(0L, file.length())
+        onOpen = {}
+        onRead = { throw SecurityException("provider revoked") }
+        assertEquals("已写入，未能核验", save("abc".toByteArray()).title)
+        // Lock released for retry on a fresh empty file.
+        onRead = {}
+        file.writeBytes(byteArrayOf())
+        size = 0L
+        assertEquals("已保存并核验", save("ok".toByteArray()).title)
+    }
+
+    @Test fun cancelBeforeOpenAndOverLimitInputNeverTouchProvider() {
+        val spool = tmp.newFile("未保存 中文.html").apply { writeText("keep") }
+        CompatExport.html("${CompatFiles.HOME}/未保存 中文.html", spool, 4L).use {
+            assertEquals("保存授权已失效", it.save(host, uri, both) { false }.title)
+        }
+        assertTrue(modes.isEmpty())
+        assertEquals(0L, file.length())
+        // 4 MiB + 1 byte is rejected before any provider call or workspace write.
+        val over = ByteArray(CompatStreamRequest.MAX_BYTES + 1)
+        assertThrows(PhoneDocuments.TooLarge::class.java) {
+            PhoneDocuments.boundedBytes(over.inputStream(), CompatStreamRequest.MAX_BYTES)
+        }
+        val rejected = CompatChunkedStream.writeFrom(
+            java.io.DataInputStream(byteArrayOf().inputStream()),
+            java.io.DataOutputStream(java.io.ByteArrayOutputStream()),
+            "${CompatFiles.HOME}/over.html",
+            over.size.toLong(),
+            over.inputStream(),
+        )
+        assertEquals(CompatFiles.TOO_LARGE, rejected.exitCode)
+        assertTrue(modes.isEmpty())
+    }
 }

@@ -111,6 +111,9 @@ class PreviewTest(unittest.TestCase):
     def test_no_qa_runtime_probe_or_unrestricted_tool(self):
         for extra in ({"classes2.dex": _build_dex(["Lio/github/nyzeep/orchestella/W04AcceptanceProbe;"])},
                       {gate.ABI + "libuml_vk_host.so": b"qa"}, {gate.ABI + "liborchestella_compat.so": b"old"},
+                      {gate.ABI + "libproot.so": b"qa"}, {gate.ABI + "libloader.so": b"qa"},
+                      {gate.ABI + "libroots.so": b"qa"}, {gate.ABI + "libsession.so": b"qa"},
+                      {gate.ABI + "libsample.so": b"qa"},
                       {"assets/uml-gpu-guest/file": b"qa"}, {"assets/liborchestella_lua.so": b"duplicate"}):
             with self.assertRaises(gate.InvalidPreview):
                 self.check(extra)

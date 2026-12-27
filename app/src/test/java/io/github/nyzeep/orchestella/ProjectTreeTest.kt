@@ -178,6 +178,36 @@ class ProjectTreeTest {
         assertEquals("one", source.readText())
     }
 
+    @Test fun chineseSpaceCreateSameNameAndOverLimitRespectBoundaries() {
+        val folder = writable()
+        val payload = "中文 空格 内容".toByteArray(Charsets.UTF_8)
+        folder.create("src/中文 报告.txt", payload)
+        assertArrayEquals(payload, folder.open("src/中文 报告.txt").use { it.readBytes() })
+        assertThrows(FileAlreadyExistsException::class.java) {
+            folder.create("src/中文 报告.txt", "overwrite".toByteArray())
+        }
+        assertArrayEquals(payload, folder.open("src/中文 报告.txt").use { it.readBytes() })
+        assertThrows(IOException::class.java) {
+            folder.create("src/超限.bin", ByteArray(GuestFolderBridge.MAX_FILE + 1))
+        }
+        assertEquals("one", source.readText())
+    }
+
+    @Test fun midChunkWriteRevocationStopsAfterFirstChunk() {
+        // Revoke write permission after the first 64 KiB chunk lands on a 70 KiB create.
+        var revokedMidChunk = false
+        val revoking = PhoneFolder(app.contentResolver, tree, {
+            if (added.length() >= 65536L) revokedMidChunk = true
+            if (revokedMidChunk || !open) throw SecurityException()
+        }) {}
+        assertThrows(SecurityException::class.java) {
+            revoking.create("src/分段撤权.bin", ByteArray(70001) { it.toByte() })
+        }
+        assertTrue(revokedMidChunk)
+        assertEquals(65536L, added.length())
+        assertEquals("one", source.readText())
+    }
+
     @Test fun nestedDocumentRoundTripChecksBothRevisions() {
         assertEquals("demo", phone().folderName())
         val snapshot = phone().snapshot()
