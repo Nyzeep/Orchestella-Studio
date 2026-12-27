@@ -106,6 +106,8 @@ final class FrameCheck implements AutoCloseable {
     }
 
     void render(int frame, int width, int height) {
+        long startNs = System.nanoTime();
+        int gen = frame + 1;
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
         glViewport(0, 0, SIZE, SIZE);
         glEnable(GL_DEPTH_TEST);
@@ -135,16 +137,26 @@ final class FrameCheck implements AutoCloseable {
         glUseProgram(sample);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         glReadBuffer(GL_BACK);
-        verifyWindow(width, height, expected);
+        verifyWindow(gen, width, height, expected, startNs);
         require(glGetError() == GL_NO_ERROR, "readback");
     }
 
-    private static void verifyWindow(int width, int height, int foreground) {
+    private static long fnv1a64(ByteBuffer pixels, int bytes) {
+        long hash = 0xcbf29ce484222325L;
+        for (int i = 0; i < bytes; i++) {
+            hash = (hash ^ (pixels.get(i) & 0xffL)) * 0x100000001b3L;
+        }
+        return hash;
+    }
+
+    private static void verifyWindow(int gen, int width, int height, int foreground, long startNs) {
         int count = Math.multiplyExact(width, height);
-        ByteBuffer pixels = MemoryUtil.memAlloc(Math.multiplyExact(count, 4));
+        int bytes = Math.multiplyExact(count, 4);
+        ByteBuffer pixels = MemoryUtil.memAlloc(bytes);
         try {
             glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
             int errors = 0;
+            int nonzero = 0;
             for (int y = 0; y < height; y++) {
                 // Coordinates of the nearest texel centre in the 60 x 60 attachment.
                 double ty = Math.floor((y + 0.5) * SIZE / height) + 0.5;
@@ -154,9 +166,20 @@ final class FrameCheck implements AutoCloseable {
                     int pos = (y * width + x) * 4;
                     int rgb = (pixels.get(pos) & 255) << 16 | (pixels.get(pos + 1) & 255) << 8
                             | (pixels.get(pos + 2) & 255);
+                    if (rgb != 0) nonzero++;
                     if (rgb != (inside ? foreground : 0x0000ff)) errors++;
                 }
             }
+            long digest = fnv1a64(pixels, bytes);
+            long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+            System.out.printf(
+                    "OE_FRAME_LAYER {\"gen\":%d,\"layer\":\"backbuffer\",\"format\":\"RGBA8\","
+                    + "\"width\":%d,\"height\":%d,\"stride\":%d,\"offset\":0,\"bytes\":%d,"
+                    + "\"fnv1a64\":\"%016x\",\"nonzeroPixels\":%d,\"allBlack\":%s,"
+                    + "\"mismatches\":%d,\"elapsedMs\":%d}%n",
+                    gen, width, height, width * 4, bytes, digest, nonzero,
+                    nonzero == 0 ? "true" : "false", errors, elapsedMs);
+            System.out.flush();
             require(errors == 0, "window pixel mismatches=" + errors);
         } finally {
             MemoryUtil.memFree(pixels);

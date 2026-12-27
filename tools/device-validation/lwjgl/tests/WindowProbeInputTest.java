@@ -19,6 +19,7 @@ public final class WindowProbeInputTest {
         clickAndMove(events);
         events.leftDown = events.rightDown = events.up = true;
         events.focus(false);
+        events.recordCursorRestore(true);
         check(!events.down && !events.up && !events.captured && !events.leftDown && !events.rightDown);
         check(!events.left && !events.right && !events.scroll && !events.relative);
         events.capture(true, 1, 1);
@@ -42,14 +43,29 @@ public final class WindowProbeInputTest {
         events.capture(true, 2, 2);
         check(!events.up && !events.left && !events.right && !events.scroll && !events.relative);
         events.focus(false);
+        events.recordCursorRestore(true);
         events.focus(true);
         events.capture(true, 3, 3);
         clickAndMove(events);
         events.up = true;
         events.release(true);
-        check(events.complete() && events.recovery().equals("complete"));
+        check(events.complete() && events.cursorRestored && events.recovery().equals("complete"));
         events.focus(false);
+        events.recordCursorRestore(true);
         check(!events.released && !events.complete() && events.recovery().equals("incomplete"));
+
+        // Focus lost during grab without cursor returning to NORMAL must fail recovery.
+        events = new WindowProbe.Input();
+        events.focus(true);
+        events.capture(true, 1, 1);
+        events.focus(false);
+        events.recordCursorRestore(false);
+        events.focus(true);
+        events.capture(true, 2, 2);
+        clickAndMove(events);
+        events.up = true;
+        events.release(true);
+        check(events.complete() && !events.cursorRestored && events.recovery().equals("incomplete"));
 
         events = new WindowProbe.Input();
         events.focus(true);
@@ -59,6 +75,7 @@ public final class WindowProbeInputTest {
         events.release(true);
         check(events.complete() && events.recovery().equals("unmeasured"));
         events.focus(false);
+        events.recordCursorRestore(true);
         events.focus(true);
         events.capture(true, 2, 2);
         clickAndMove(events);

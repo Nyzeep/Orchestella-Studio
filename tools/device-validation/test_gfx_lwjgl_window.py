@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Guest-only LWJGL checks. These fixtures do not create device evidence."""
 import struct
+import subprocess
 import unittest
 from unittest.mock import patch
 
 import lwjgl_window as probe
 from lwjgl import check_output
+from lwjgl import stability_skeleton
 
 
 def image(machine=183, alignment=65536, offset=0):
@@ -113,11 +115,147 @@ class CompositorTest(unittest.TestCase):
             rows.append(b"".join((red if yes else blue) * 16 for yes in inside) * 9)
         frame = b"".join(rows)
         self.assertEqual(check_output.mismatches(frame), 0)
+        self.assertEqual(check_output.mismatches_frame(check_output.expected_frame(1), gen=1), 0)
+        self.assertEqual(check_output.mismatches_frame(check_output.expected_frame(2), gen=2), 0)
         self.assertEqual(check_output.mismatches(frame[:-3] + red), 1)
         self.assertEqual(check_output.mismatches(bytes(len(frame))), 960 * 540)
+        self.assertTrue(check_output.pixel_stats(bytes(len(frame)))["allBlack"])
+        self.assertFalse(check_output.pixel_stats(frame)["allBlack"])
         self.assertGreater(check_output.mismatches(b"".join(reversed(rows))), 0)
         with self.assertRaises(ValueError):
             check_output.mismatches(frame[:-3])
+        with self.assertRaises(ValueError):
+            check_output.expected_frame(3)
+
+    def test_shm_layout_negative_cases(self):
+        ok = check_output.validate_shm_layout(0, 960, 540, 3840, 0, 960 * 540 * 4)
+        self.assertEqual(ok["requiredBytes"], 2073600)
+        # Wrong format, undersized stride, unaligned stride, negative/unaligned offset, truncated buffer.
+        for bad in (
+            (999, 960, 540, 3840, 0, 2073600),
+            ("RGBA8", 960, 540, 3840, 0, 2073600),
+            (0, 960, 540, 3836, 0, 2073600),
+            (0, 960, 540, 3842, 0, 2073600 * 2),
+            (0, 960, 540, 3840, -4, 2073600),
+            (0, 960, 540, 3840, 2, 2073600 + 2),
+            (0, 960, 540, 3840, 0, 2073599),
+            (0, 0, 540, 3840, 0, 2073600),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check_output.validate_shm_layout(*bad)
+
+    def test_layer_diagnosis_and_timeout_attribution(self):
+        bb = [
+            dict(layer="backbuffer", gen=1, format="RGBA8", width=960, height=540,
+                 stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
+            dict(layer="backbuffer", gen=2, format="RGBA8", width=960, height=540,
+                 stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
+        ]
+        # Duplicate or missing generation fails closed.
+        self.assertEqual(check_output.diagnose_layers(bb[:1])["breakPoint"], "generation_invalid")
+        self.assertEqual(
+            check_output.diagnose_layers([bb[0], dict(bb[1], gen=1)])["breakPoint"],
+            "generation_invalid",
+        )
+        # Backbuffer ok, compositor all black (v1/v2 symptom).
+        diag = check_output.diagnose_layers(bb, compositor=dict(gen=2, allBlack=True, mismatches=518400))
+        self.assertEqual(diag["breakPoint"], "compositor")
+        # wl_shm precommit black frame caught before compositor.
+        pre_black = [
+            dict(layer="wl_shm_precommit", gen=1, format=0, width=960, height=540,
+                 stride=3840, offset=0, bytes=2073600, allBlack=True, mismatches=518400),
+            dict(layer="wl_shm_precommit", gen=2, format=0, width=960, height=540,
+                 stride=3840, offset=0, bytes=2073600, allBlack=True, mismatches=518400),
+        ]
+        self.assertEqual(check_output.diagnose_layers(bb + pre_black)["breakPoint"], "wl_shm_precommit")
+        # Bad stride rejected strictly.
+        pre_bad_stride = [
+            dict(pre_black[0], stride=3800, allBlack=False, mismatches=0),
+            dict(pre_black[1], allBlack=False, mismatches=0),
+        ]
+        self.assertEqual(check_output.diagnose_layers(bb + pre_bad_stride)["breakPoint"], "shm_layout_invalid")
+        # w1-style swap wait timeout.
+        pre_ok = [
+            dict(pre_black[0], allBlack=False, mismatches=0),
+            dict(pre_black[1], allBlack=False, mismatches=0),
+        ]
+        commits = [dict(layer="wl_shm_commit", gen=1), dict(layer="wl_shm_commit", gen=2)]
+        waits = [dict(layer="swap_wait", gen=2, timedOut=True, reason="wl_callback.done never arrived")]
+        self.assertEqual(
+            check_output.diagnose_layers(bb + pre_ok + commits + waits)["breakPoint"],
+            "wl_buffer_release_or_callback",
+        )
+        # All guest layers pass -> Android explicitly unmeasured.
+        ok_diag = check_output.diagnose_layers(
+            bb + pre_ok + commits,
+            compositor=dict(gen=2, allBlack=False, mismatches=0),
+        )
+        self.assertEqual(ok_diag["breakPoint"], "none_headless_only")
+        self.assertEqual(ok_diag["android"], "unmeasured")
+
+        # WindowProbe layer parsing and hang-point inference.
+        log = (
+            'OE_WINDOW_LAYER {"gen":1,"phase":"render_start","elapsedMs":0}\n'
+            'OE_FRAME_LAYER {"gen":1,"layer":"backbuffer","format":"RGBA8","width":960,"height":540,'
+            '"stride":3840,"offset":0,"bytes":2073600,"allBlack":false,"mismatches":0}\n'
+            'OE_WINDOW_LAYER {"gen":1,"phase":"swap_done","elapsedMs":1}\n'
+            'OE_WINDOW_LAYER {"gen":2,"phase":"render_done","elapsedMs":3}\n'
+            'OE_WINDOW_LAYER {"gen":2,"phase":"swap_start","elapsedMs":0}\n'
+        )
+        parsed = probe.parse_layers(log)
+        self.assertEqual(probe.infer_hang_point(parsed), "gen2_swap")
+        self.assertEqual(probe.validate_layers(parsed), "layer-generations")
+        self.assertEqual(probe.validate_layers(bb), None)
+        self.assertEqual(probe.validate_layers([bb[0], dict(bb[1], stride=1024)]), "layer-stride")
+        self.assertEqual(probe.validate_layers([bb[0], dict(bb[1], format="BGRA8")]), "layer-format")
+        self.assertEqual(probe.validate_layers([bb[0], dict(bb[1], allBlack=True)]), "layer-backbuffer")
+
+    def test_timeout_records_hang_point_and_partial_fields(self):
+        exc = subprocess.TimeoutExpired(
+            cmd=["java", "WindowProbe"],
+            timeout=120,
+            output=(
+                'OE_WINDOW firstCorrectFrame=0\n'
+                'OE_WINDOW_LAYER {"gen":2,"phase":"swap_start","elapsedMs":0}\n'
+            ),
+        )
+        fake_args = type("Args", (), dict(
+            java="java", jars=probe.Path("."), classes=probe.Path("."),
+            driver="zink", input=True, require_focus_recovery=False,
+            trace_layers=True, layer_log=None,
+        ))()
+        fake_guest = dict(arch="aarch64", euid=1000, guestPageBytes=16384)
+        report = {}
+        with patch.object(probe, "guest", return_value=fake_guest), \
+             patch.dict(probe.os.environ, {"WAYLAND_DISPLAY": "wayland-0"}, clear=True), \
+             patch.object(probe, "libraries", return_value=[]), \
+             patch.object(probe.subprocess, "run", side_effect=exc):
+            res = probe.run(fake_args, report)
+        self.assertEqual(res, "timeout")
+        self.assertTrue(report["timeoutKilled"])
+        self.assertEqual(report["hangPoint"], "gen2_swap")
+        self.assertEqual(report["window"]["firstCorrectFrame"], "0")
+
+    def test_focus_recovery_cursor_not_restored_rejected(self):
+        good = dict(platform="wayland", api="opengl", profile="core", version="3.2",
+                    renderer="zink Vulkan", strict="true", verifiedFrames="2",
+                    input="complete", cleanup="complete", stage="done",
+                    lwjgl="3.3.3", java="21", arch="aarch64", mapped="true", egl="true",
+                    framebuffer="960x540", firstCorrectFrame="0", verifiedPixels="1036800",
+                    focusLoss="1", focusRegain="1", focusRecovery="complete", cursorRestored="false")
+        self.assertEqual(probe.failure(good, 0, "zink", True, True), "focus-recovery")
+        self.assertIsNone(probe.failure(dict(good, cursorRestored="true"), 0, "zink", True, True))
+
+    def test_stability_skeleton_detects_render_thread_sigsegv(self):
+        results = [stability_skeleton.PhaseResult(p, True, 10) for p in stability_skeleton.PHASES]
+        self.assertTrue(stability_skeleton.evaluate_cycle(results)["ok"])
+        bad = stability_skeleton.evaluate_cycle(
+            results,
+            combined_log="Fatal signal 11 (SIGSEGV), code 1, thread 1234 (RenderThread)",
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["reason"], "crash_detected")
+        self.assertFalse(stability_skeleton.evaluate_cycle(results[:-1])["ok"])
 
 
 if __name__ == "__main__":

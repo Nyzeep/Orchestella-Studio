@@ -56,7 +56,55 @@ def parse(log):
     return fields
 
 
-def failure(fields, rc, requested, require_input, require_focus_recovery=False):
+def parse_layers(log):
+    """Extract per-frame and window lifecycle JSONL trace records from probe stdout."""
+    records = []
+    for line in log.splitlines():
+        if line.startswith("OE_FRAME_LAYER "):
+            records.append(json.loads(line[15:]))
+        elif line.startswith("OE_WINDOW_LAYER "):
+            obj = json.loads(line[16:])
+            obj.setdefault("layer", "window_lifecycle")
+            records.append(obj)
+    return records
+
+
+def infer_hang_point(layers):
+    """Identify whether a timed-out probe stalled inside render, gl_finish, swap, or poll."""
+    last_start = None
+    last_done = None
+    for rec in layers:
+        phase = rec.get("phase")
+        gen = rec.get("gen")
+        if phase in ("render_start", "swap_start"):
+            last_start = (gen, phase)
+        elif phase in ("render_done", "swap_done", "gl_finish", "poll_done"):
+            last_done = (gen, phase)
+    if last_start and (last_done is None or last_done[0] < last_start[0] or (
+        last_start[1] == "swap_start" and last_done[1] in ("render_done", "gl_finish")
+    )):
+        return f"gen{last_start[0]}_{last_start[1].replace('_start', '')}"
+    return "unknown"
+
+
+def validate_layers(layers):
+    backbuffers = [r for r in layers if r.get("layer") == "backbuffer"]
+    gens = [r.get("gen") for r in backbuffers]
+    if gens != [1, 2]:
+        return "layer-generations"
+    for rec in backbuffers:
+        if rec.get("allBlack") or rec.get("mismatches") != 0:
+            return "layer-backbuffer"
+        if rec.get("format") != "RGBA8" or rec.get("offset") != 0:
+            return "layer-format"
+        if rec.get("stride") != rec.get("width", 0) * 4:
+            return "layer-stride"
+        if rec.get("bytes") != rec.get("stride", 0) * rec.get("height", 0):
+            return "layer-size"
+    return None
+
+
+def failure(fields, rc, requested, require_input, require_focus_recovery=False, layers=None, require_layers=False):
     if fields.get("stage") != "done":
         return fields.get("stage") or "incomplete"
     if rc != 0:
@@ -81,9 +129,14 @@ def failure(fields, rc, requested, require_input, require_focus_recovery=False):
     if (require_input or require_focus_recovery) and fields.get("input") != "complete":
         return "input"
     if require_focus_recovery and (fields.get("focusRecovery") != "complete"
+                                   or fields.get("cursorRestored") == "false"
                                    or not re.fullmatch(r"[1-9][0-9]*", fields.get("focusLoss", ""))
                                    or fields.get("focusRegain") != fields["focusLoss"]):
         return "focus-recovery"
+    if require_layers:
+        err = validate_layers(layers or [])
+        if err:
+            return err
     return None
 
 
@@ -157,13 +210,28 @@ def run(args, report):
                os.pathsep.join([str(args.classes.resolve()), *paths]), "WindowProbe"]
         if args.input:
             cmd.append("--input")
+        if args.trace_layers:
+            cmd.append("--trace-layers")
         try:
             result = subprocess.run(cmd, env=env, cwd=tmp, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.PIPE, timeout=120, text=True, errors="replace")
         except subprocess.TimeoutExpired as error:
-            report["window"] = parse((error.stdout or b"").decode(errors="replace"))
+            out_text = error.stdout if isinstance(error.stdout, str) else (error.stdout or b"").decode(errors="replace")
+            report["window"] = parse(out_text)
+            layers = report["layers"] = parse_layers(out_text)
+            report["timeoutKilled"] = True
+            report["hangPoint"] = infer_hang_point(layers)
+            if args.layer_log is not None:
+                args.layer_log.write_text(
+                    "".join(json.dumps(item, sort_keys=True) + "\n" for item in layers), encoding="utf-8"
+                )
             return "timeout"
     fields = report["window"] = parse(result.stdout)
+    layers = report["layers"] = parse_layers(result.stdout)
+    if args.layer_log is not None:
+        args.layer_log.write_text(
+            "".join(json.dumps(item, sort_keys=True) + "\n" for item in layers), encoding="utf-8"
+        )
     report["returncode"] = result.returncode
     report["actual"] = renderer(fields.get("renderer", ""))
     if fields.get("mapped") == "true":
@@ -172,7 +240,8 @@ def run(args, report):
             native = report["libraries"][module + "-3.3.3-natives-linux-arm64.jar"]
             if fields.get(name) != native["nativeSha256"]:
                 return "native-mismatch"
-    return failure(fields, result.returncode, args.driver, args.input, args.require_focus_recovery)
+    return failure(fields, result.returncode, args.driver, args.input, args.require_focus_recovery,
+                   layers=layers, require_layers=args.trace_layers)
 
 
 def main():
@@ -184,10 +253,15 @@ def main():
     parser.add_argument("--input", action="store_true", help="require pointer, buttons, wheel and keys")
     parser.add_argument("--require-focus-recovery", action="store_true",
                         help="require a fresh input sequence after losing focus during capture (implies --input)")
+    parser.add_argument("--trace-layers", action="store_true",
+                        help="require per-frame generation and backbuffer layer trace records")
+    parser.add_argument("--layer-log", type=Path, default=None,
+                        help="optional path to write parsed JSONL layer records")
     args = parser.parse_args()
     args.input = args.input or args.require_focus_recovery
     report = dict(requested=args.driver, requireInput=args.input,
-                  requireFocusRecovery=args.require_focus_recovery, failure="guest")
+                  requireFocusRecovery=args.require_focus_recovery,
+                  traceLayers=args.trace_layers, failure="guest")
     try:
         report["failure"] = run(args, report)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as error:

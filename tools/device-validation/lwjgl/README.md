@@ -55,3 +55,14 @@ python3 -B tools/device-validation/lwjgl/check_output.py actual.png
 javac --release 17 -encoding UTF-8 -cp 'jars/*' -d classes tools/device-validation/lwjgl/*.java tools/device-validation/lwjgl/tests/WindowProbeInputTest.java
 java -cp 'classes:jars/*' WindowProbeInputTest
 ```
+
+## 逐层诊断与 S2-R01 已知事实
+
+- `--trace-layers`（可选，默认关闭）给两帧分配独立代次 `gen=1`（绿）与 `gen=2`（红），在 `stdout` 输出 `OE_FRAME_LAYER`（`backbuffer` 像素摘要、`format`、`stride`、`offset`、`bytes`、`allBlack`、`mismatches`）及 `OE_WINDOW_LAYER`（`render_start/done`、`gl_finish`、`swap_start/done`、`poll_done`），不会影响 `stderr` 上供抓图与虚拟席位使用的 `OE_WINDOW_INPUT_READY`。
+- 可选探针 `shm_layer_trace.c`（默认不加载，仅限隔离目录）支持两种模式：
+  - `OE_TRACE_MODE=observe`：透传真实 Wayland EGL surface，记录 `eglSwapBuffers` 进入/退出与 `swapInterval`。
+  - `OE_TRACE_MODE=present`：将 EGL 绑定到私有无角色 surface 并显式设置 `eglSwapInterval(d, 0)`（规避无角色 surface 无限等待 `wl_callback.done` 的 `w1` 死锁模式），逐帧回读后通过不可变 `memfd` 提交 `wl_buffer`，并记录 `wl_shm_precommit`、`wl_shm_commit`、`wl_callback_done` 与 `wl_buffer_release`。
+- `check_output.py` 支持 `--gen 1|2` 与 `--layers trace.jsonl`，严格校验 `wl_shm` 格式（仅 `ARGB8888`/`XRGB8888`）、`stride`、`offset` 与缓冲区大小，并定位首个断裂层（`backbuffer` → `wl_shm_precommit` → `wl_shm_commit` → `wl_buffer_release_or_callback` → `compositor`；无屏幕实测时诚实标记 `android=unmeasured`）。
+- 真机能力边界（诚实口径）：当前真机集成 GPU 通过转发仅暴露 Vulkan `1.1.128`，缺少 `VK_EXT_depth_clip_enable` 且 `shaderTessellationAndGeometryPointSize=false`，Mesa Zink 因此停在桌面 GL `3.1` / GLSL `1.40`（`GL_ARB_depth_clamp` 缺失，严格 3.2 core 返回 GLFW `65543`）。`396fe619` 继续拦截未转发的 `VK_EXT_depth_clip_control`，不得伪造 GL 3.2 或放宽 `DesktopEntryPolicy.supportsDesktop() == false`。
+- `seat_focus_recovery.py` 用于隔离 `labwc` 虚拟席位内验证 `bd2be287` 的“抓取中打开临时窗口失焦 → 光标恢复 `NORMAL` → 关闭临时窗口重获焦 → 重新按 W 抓取并完成全部键鼠与 Esc”流程。
+- `stability_skeleton.py` 仅提供 S2-R02 “进桌面→旋转→多窗→后台→回终端”稳定性回归的离线框架与 `RenderThread` SIGSEGV 检测规则，默认 dry-run，不调用 ADB。

@@ -101,7 +101,7 @@ public final class WindowProbe {
 
     static final class Input {
         boolean down, up, left, right, scroll, relative, released, captured;
-        boolean leftDown, rightDown, focused, interruptedCapture;
+        boolean leftDown, rightDown, focused, interruptedCapture, cursorRestored;
         int focusLoss, focusRegain;
         double x, y;
 
@@ -116,10 +116,16 @@ public final class WindowProbe {
             if (!active) {
                 focusLoss++;
                 interruptedCapture = captured;
+                cursorRestored = false;
                 resetSequence();
             } else if (focusRegain < focusLoss) {
                 focusRegain++;
             }
+        }
+
+        void recordCursorRestore(boolean normal) {
+            cursorRestored = normal;
+            if (!normal) interruptedCapture = false;
         }
 
         void capture(boolean disabled, double cx, double cy) {
@@ -142,7 +148,8 @@ public final class WindowProbe {
         String recovery() {
             // An initial focus event or an idle focus cycle does not test pointer recapture.
             if (focusLoss == 0) return "unmeasured";
-            return interruptedCapture && focusRegain == focusLoss && complete() ? "complete" : "incomplete";
+            return interruptedCapture && cursorRestored && focusRegain == focusLoss && complete()
+                    ? "complete" : "incomplete";
         }
 
         void watch(long window) {
@@ -151,7 +158,7 @@ public final class WindowProbe {
                 focus(active);
                 if (!active) {
                     glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-                    if (glfwGetInputMode(w, GLFW_CURSOR) != GLFW_CURSOR_NORMAL) interruptedCapture = false;
+                    recordCursorRestore(glfwGetInputMode(w, GLFW_CURSOR) == GLFW_CURSOR_NORMAL);
                 }
             });
             glfwSetKeyCallback(window, (w, key, code, action, mods) -> {
@@ -207,12 +214,19 @@ public final class WindowProbe {
             field("escape", released);
             field("focusLoss", focusLoss);
             field("focusRegain", focusRegain);
+            field("cursorRestored", cursorRestored);
             field("focusRecovery", recovery());
             field("input", complete() ? "complete" : "incomplete");
         }
     }
 
-    private static void render(long window, boolean strict, boolean input) throws Exception {
+    private static void layerEvent(int gen, String phase, long elapsedMs) {
+        System.out.printf("OE_WINDOW_LAYER {\"gen\":%d,\"phase\":\"%s\",\"elapsedMs\":%d}%n",
+                gen, phase, elapsedMs);
+        System.out.flush();
+    }
+
+    private static void render(long window, boolean strict, boolean input, boolean traceLayers) throws Exception {
         stage = "context";
         glfwMakeContextCurrent(window);
         require(glfwGetCurrentContext() == window);
@@ -239,10 +253,24 @@ public final class WindowProbe {
         try (FrameCheck frame = new FrameCheck()) {
             frame.prepare(strict);
             for (int i = 0; i < 2; i++) {
+                int gen = i + 1;
                 stage = "frame-" + i;
+                long t0 = System.nanoTime();
+                if (traceLayers) layerEvent(gen, "render_start", 0);
                 frame.render(i, width[0], height[0]);
+                if (traceLayers) layerEvent(gen, "render_done", (System.nanoTime() - t0) / 1_000_000L);
+                if (traceLayers) {
+                    long f0 = System.nanoTime();
+                    glFinish();
+                    layerEvent(gen, "gl_finish", (System.nanoTime() - f0) / 1_000_000L);
+                }
+                long s0 = System.nanoTime();
+                if (traceLayers) layerEvent(gen, "swap_start", 0);
                 glfwSwapBuffers(window);
+                if (traceLayers) layerEvent(gen, "swap_done", (System.nanoTime() - s0) / 1_000_000L);
+                long p0 = System.nanoTime();
                 glfwPollEvents();
+                if (traceLayers) layerEvent(gen, "poll_done", (System.nanoTime() - p0) / 1_000_000L);
                 require(error == 0 && !glfwWindowShouldClose(window));
                 if (i == 0) field("firstCorrectFrame", 0);
             }
@@ -259,7 +287,7 @@ public final class WindowProbe {
         }
     }
 
-    private static void probe(boolean input) throws Exception {
+    private static void probe(boolean input, boolean traceLayers) throws Exception {
         field("java", Runtime.version().feature());
         field("runtime", Runtime.version());
         field("arch", System.getProperty("os.arch"));
@@ -286,7 +314,7 @@ public final class WindowProbe {
                 handle = window(false);
             }
             require(handle != 0 && glfwGetWaylandWindow(handle) != 0);
-            render(handle, strict, input);
+            render(handle, strict, input, traceLayers);
         } finally {
             try {
                 if (handle != 0) {
@@ -307,8 +335,19 @@ public final class WindowProbe {
     }
 
     public static void main(String[] args) throws Exception {
+        boolean input = false;
+        boolean traceLayers = false;
+        for (String arg : args) {
+            if (arg.equals("--input") || arg.equals("--require-focus-recovery")) {
+                input = true;
+            } else if (arg.equals("--trace-layers")) {
+                traceLayers = true;
+            } else {
+                throw new IllegalArgumentException("unknown argument: " + arg);
+            }
+        }
         try {
-            probe(args.length == 1 && args[0].equals("--input"));
+            probe(input, traceLayers);
         } catch (Exception | LinkageError failure) {
             field("stage", stage);
             field("glfwError", error);
