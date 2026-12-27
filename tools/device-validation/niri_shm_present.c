@@ -487,12 +487,53 @@ static void GL_APIENTRY quad_buffer_data(GLenum target, GLsizeiptr size, const v
     upload(target, size, data, usage);
 }
 
+/* Niri 26.04 uses a fixed four-sample integral. Its induction variable
+ * never appears in the body. Emit that same body four times in order to
+ * isolate Zink's loop lowering, without approximating the shadow. The two
+ * fingerprints identify the actual base and DEBUG_FLAGS source uploads,
+ * not an arbitrary program with a similar loop. */
+static void GL_APIENTRY shadow_shader_source(GLuint shader, GLsizei count,
+        const GLchar *const *strings, const GLint *lengths) {
+    PFNGLSHADERSOURCEPROC upload = (PFNGLSHADERSOURCEPROC)get_proc("glShaderSource");
+    if (count == 1 && strings && strings[0] && lengths &&
+            (lengths[0] == 4969 || lengths[0] == 4989)) {
+        const char *s = strings[0];
+        const size_t n = (size_t)lengths[0];
+        uint64_t hash = UINT64_C(14695981039346656037);
+        for (size_t i = 0; i < n; ++i)
+            hash = (hash ^ (uint8_t)s[i]) * UINT64_C(1099511628211);
+        bool debug = n == 4989;
+        const uint64_t expected = debug ? UINT64_C(0x4e46845f589cdc18)  /* FNV-1a debug source hash */
+                                        : UINT64_C(0x717b5908851f5605); /* FNV-1a base source hash */
+        static const char header[] = "for (int i = 0; i < 4; i++) ";
+        if (hash == expected) {
+            const char *loop = memmem(s, n, header, sizeof(header) - 1);
+            const char *body = loop ? loop + sizeof(header) - 1 : NULL;
+            const char *end = body && body < s + n && *body == '{'
+                ? memchr(body, '}', (size_t)(s + n - body)) : NULL;
+            if (end) {
+                ++end;
+                GLint bytes = (GLint)(end - body);
+                const GLchar *chunks[] = {s, body, body, body, body, end};
+                const GLint sizes[] = {(GLint)(loop - s), bytes, bytes, bytes, bytes, (GLint)(s + n - end)};
+                upload(shader, 6, chunks, sizes);
+                fprintf(stderr, "[uml-vk] presenter_shadow samples=4 variant=%s\n", debug ? "debug" : "base");
+                return;
+            }
+        }
+    }
+    upload(shader, count, strings, lengths);
+}
+
 Proc eglGetProcAddress(const char *name) {
     if (!init() || !name) return NULL;
     if (!strcmp(name, "eglGetProcAddress")) return (Proc)eglGetProcAddress;
     if (!strcmp(name, "eglChooseConfig")) return (Proc)eglChooseConfig;
     Proc real = get_proc(name);
     if (!real) return NULL;
+    if (!strcmp(name, "glShaderSource") && env_flag_on("OE_PRESENT_COMPARE_READS") &&
+            env_flag_on("OE_PRESENT_SHADOW_UNROLL") && !env_flag_on("OE_PRESENT_FLIP_DIAGONAL"))
+        return (Proc)shadow_shader_source;
     if (!strcmp(name, "glBufferData") && env_flag_on("OE_PRESENT_COMPARE_READS") &&
             env_flag_on("OE_PRESENT_FLIP_DIAGONAL")) return (Proc)quad_buffer_data;
     if (!strcmp(name, "eglGetPlatformDisplay")) return (Proc)eglGetPlatformDisplay;
