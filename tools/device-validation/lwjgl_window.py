@@ -132,7 +132,9 @@ def environment(driver):
                     "ORCHESTELLA_VK_HOST", "ORCHESTELLA_VK_PORT", "ORCHESTELLA_VK_TOKEN_FILE"):
             env.pop(key, None)
     else:
+        # Mesa Zink's choose_pdev accepts either switch as a request for a CPU device.
         env.pop("LIBGL_ALWAYS_SOFTWARE", None)
+        env.pop("D3D_ALWAYS_SOFTWARE", None)
         env.update(GALLIUM_DRIVER="zink", MESA_LOADER_DRIVER_OVERRIDE="zink")
     return env
 

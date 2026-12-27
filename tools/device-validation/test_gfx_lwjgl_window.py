@@ -36,7 +36,8 @@ class NativeTest(unittest.TestCase):
     def test_clean_driver_selection(self):
         inherited = {"MESA_GL_VERSION_OVERRIDE": "4.6", "MESA_GLSL_VERSION_OVERRIDE": "460",
                      "DISPLAY": ":99", "VK_DRIVER_FILES": "qa.json", "WAYLAND_DISPLAY": "wayland-7",
-                     "LIBGL_ALWAYS_SOFTWARE": "1", "ORCHESTELLA_VK_TOKEN_FILE": "private"}
+                     "LIBGL_ALWAYS_SOFTWARE": "1", "D3D_ALWAYS_SOFTWARE": "1",
+                     "ORCHESTELLA_VK_TOKEN_FILE": "private"}
         with patch.dict(probe.os.environ, inherited, clear=True):
             sw = probe.environment("software")
             vk = probe.environment("zink")
@@ -51,6 +52,7 @@ class NativeTest(unittest.TestCase):
         self.assertEqual(vk["GALLIUM_DRIVER"], "zink")
         self.assertEqual(vk["VK_DRIVER_FILES"], "qa.json")
         self.assertNotIn("LIBGL_ALWAYS_SOFTWARE", vk)
+        self.assertNotIn("D3D_ALWAYS_SOFTWARE", vk)
 
 
 class EvidenceTest(unittest.TestCase):
