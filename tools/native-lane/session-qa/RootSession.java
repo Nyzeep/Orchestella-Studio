@@ -110,27 +110,26 @@ final class RootSession {
                 .directory(pair).redirectErrorStream(true);
         builder.environment().clear();
         Process process = builder.start();
-        try {
+        try (var input = new DataInputStream(process.getInputStream());
+             var error = process.getErrorStream()) {
             process.getOutputStream().close();
             if (!process.waitFor(135, TimeUnit.SECONDS)) {
                 report.append(id).append(" supervisor=timeout reaped=unknown\n");
                 return false;
             }
-            try (var input = new DataInputStream(process.getInputStream())) {
-                byte[] bytes = new byte[4096];
-                int length = 0;
-                while (length < bytes.length) {
-                    int n = input.read(bytes, length, bytes.length - length);
-                    if (n < 0) break;
-                    length += n;
-                }
-                if (length == bytes.length) throw new IOException();
-                String stages = new String(bytes, 0, length, StandardCharsets.US_ASCII);
-                report.append(id).append(" supervisor=").append(process.exitValue()).append("\n").append(stages);
-                String ok = " exit=0 signal=0 reaped=ok\n";
-                String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
-                return process.exitValue() == 0 && stages.equals("shell" + ok + expected);
+            byte[] bytes = new byte[4096];
+            int length = 0;
+            while (length < bytes.length) {
+                int n = input.read(bytes, length, bytes.length - length);
+                if (n < 0) break;
+                length += n;
             }
+            if (length == bytes.length) throw new IOException();
+            String stages = new String(bytes, 0, length, StandardCharsets.US_ASCII);
+            report.append(id).append(" supervisor=").append(process.exitValue()).append("\n").append(stages);
+            String ok = " exit=0 signal=0 reaped=ok\n";
+            String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
+            return process.exitValue() == 0 && stages.equals("shell" + ok + expected);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(e);

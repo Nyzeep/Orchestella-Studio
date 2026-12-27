@@ -18,6 +18,24 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 class SessionTest(unittest.TestCase):
+    def test_session_task_survives_rotation_and_resets_after_failure(self):
+        sdk = Path(os.environ.get("ANDROID_HOME", "")) / "platforms/android-36/android.jar"
+        if not sdk.is_file() or not shutil.which("javac") or not shutil.which("java"):
+            self.skipTest("needs Android SDK 36 and JDK")
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run(["javac", "--release", "11", "-encoding", "UTF-8", "-classpath", sdk,
+                            "-d", out, HERE / "SessionActivity.java", HERE / "RootSession.java",
+                            HERE / "SessionTaskTest.java"], check=True)
+            subprocess.run(["java", "-ea", "-classpath", out,
+                            "io.github.nyzeep.orchestella.qa.litesession.SessionTaskTest"], check=True)
+
+    def test_root_process_streams_are_scoped_across_timeout(self):
+        source = (HERE / "RootSession.java").read_text(encoding="utf-8")
+        before_wait = source.split("Process process = builder.start();")[1].split("if (!process.waitFor(")[0]
+        self.assertIn("try (var input = new DataInputStream(process.getInputStream());", before_wait)
+        self.assertIn("var error = process.getErrorStream())", before_wait)
+        self.assertIn("process.getOutputStream().close();", before_wait)
+
     def test_ram_init_requires_pid_one_before_any_side_effect(self):
         # Inspect the entry point only. Never run the VM init on the host.
         source = (HERE / "vm_init.c").read_text(encoding="utf-8")

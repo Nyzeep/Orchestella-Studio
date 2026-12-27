@@ -2,6 +2,7 @@
 package io.github.nyzeep.orchestella.qa.litesession;
 
 import android.app.Activity;
+import android.content.Context;
 import android.os.Bundle;
 import android.view.WindowInsets;
 import android.widget.ScrollView;
@@ -13,12 +14,22 @@ import android.widget.TextView;
 import java.io.IOException;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 
 /** No terminal input, launch extras, host paths, network or inherited environment. */
 public final class SessionActivity extends Activity {
-    private static final AtomicBoolean running = new AtomicBoolean();
+    private static final SessionTask task = new SessionTask();
+    private Button button;
+    private TextView report;
+    private final Runnable render = () -> {
+        button.setEnabled(!task.running);
+        report.setText(task.message);
+    };
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -32,42 +43,41 @@ public final class SessionActivity extends Activity {
             return insets;
         });
         boolean roots = getPackageName().equals(RootSession.PACKAGE);
-        var button = new Button(this);
+        button = new Button(this);
         button.setText(roots ? "检查轻量会话与双根安装" : "检查轻量会话");
-        var report = new TextView(this);
+        report = new TextView(this);
         report.setTextSize(16);
-        report.setText("独立测试，只运行随包子进程。没有用户数据或目录授权。");
         layout.addView(button);
         layout.addView(report);
         scroll.addView(layout);
         setContentView(scroll);
-        button.setOnClickListener(view -> {
-            if (!running.compareAndSet(false, true)) return;
-            button.setEnabled(false);
-            report.setText("检查中…");
-            new Thread(() -> {
-                String control = probe();
-                String result = roots && control.endsWith("proot=ok reaped=ok\nexit=0")
-                    ? control + "\n" + RootSession.run(this) : control;
-                running.set(false);
-                runOnUiThread(() -> {
-                    if (!isDestroyed()) {
-                        report.setText(result);
-                        button.setEnabled(true);
-                    }
-                });
-            }, "session-qa").start();
-        });
+        Context app = getApplicationContext();
+        button.setOnClickListener(view -> task.start(
+                command -> new Thread(command, "session-qa").start(), app.getMainExecutor(), () -> {
+                    String control = probe(app);
+                    return roots && control.endsWith("proot=ok reaped=ok\nexit=0")
+                            ? control + "\n" + RootSession.run(app) : control;
+                }));
     }
 
-    private String probe() {
-        var app = getApplicationInfo();
-        if (app.targetSdkVersion != 36 || !(getPackageName().equals("io.github.nyzeep.orchestella.qa.litesession")
-            || getPackageName().equals(RootSession.PACKAGE)))
+    @Override protected void onStart() {
+        super.onStart();
+        task.attach(render);
+    }
+
+    @Override protected void onStop() {
+        task.detach(render);
+        super.onStop();
+    }
+
+    private static String probe(Context context) {
+        var app = context.getApplicationInfo();
+        if (app.targetSdkVersion != 36 || !(context.getPackageName().equals("io.github.nyzeep.orchestella.qa.litesession")
+            || context.getPackageName().equals(RootSession.PACKAGE)))
             return "identity=blocked";
         var binary = new File(app.nativeLibraryDir, "libsession.so");
         if (!binary.canExecute() || binary.canWrite()) return "installation=blocked";
-        var builder = new ProcessBuilder(binary.getPath()).directory(getNoBackupFilesDir());
+        var builder = new ProcessBuilder(binary.getPath()).directory(context.getNoBackupFilesDir());
         builder.environment().clear();
         builder.redirectErrorStream(true);
         Process child = null;
@@ -106,5 +116,49 @@ public final class SessionActivity extends Activity {
                 try { child.getErrorStream().close(); } catch (IOException ignored) { }
             }
         }
+    }
+}
+
+/** Process-local receipt. Only the main thread changes state or notifies started activities. */
+final class SessionTask {
+    private final Set<Runnable> views = Collections.newSetFromMap(new WeakHashMap<>());
+    boolean running;
+    String message = "独立测试，只运行随包子进程。没有用户数据或目录授权。";
+
+    void attach(Runnable view) {
+        views.add(view);
+        view.run();
+    }
+
+    void detach(Runnable view) {
+        views.remove(view);
+    }
+
+    void start(Executor worker, Executor main, Supplier<String> probe) {
+        if (running) return;
+        running = true;
+        message = "检查中…";
+        views.forEach(Runnable::run);
+        try {
+            worker.execute(() -> {
+                String result = "supervisor=blocked";
+                try {
+                    result = probe.get();
+                } catch (RuntimeException failure) {
+                    result += " " + failure.getClass().getSimpleName();
+                } finally {
+                    String receipt = result;
+                    main.execute(() -> finish(receipt));
+                }
+            });
+        } catch (RuntimeException failure) {
+            finish("supervisor=blocked " + failure.getClass().getSimpleName());
+        }
+    }
+
+    private void finish(String receipt) {
+        message = receipt;
+        running = false;
+        views.forEach(Runnable::run);
     }
 }
