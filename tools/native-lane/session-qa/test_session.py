@@ -213,6 +213,8 @@ class SessionTest(unittest.TestCase):
                                   timeout=15, stdout=subprocess.PIPE)
             self.assertEqual(diag.returncode, 8, diag.stdout)
             self.assertIn("diag=begin", diag.stdout)
+            self.assertIn("seccomp_obs=skipped reason=requires_android_arm64", diag.stdout)
+            self.assertNotIn("seccomp_obs ", diag.stdout)
             self.assertIn("check usr/bin/dash kind=reg mode=0700 rwx=rwx", diag.stdout)
             self.assertIn("check bin/sh kind=lnk", diag.stdout)
             self.assertIn("diag_proot_version exit=0", diag.stdout)

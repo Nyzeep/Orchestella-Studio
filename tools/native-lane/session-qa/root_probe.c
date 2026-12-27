@@ -450,6 +450,8 @@ static void check_host_entry(const char *label, const char *path, int want_write
     putchar('\n');
 }
 
+// This probe measures the Android arm64 policy, never the build host's ABI.
+#if defined(__ANDROID__) && defined(__aarch64__)
 struct obs_siginfo {
     int signo;
     int err;
@@ -486,7 +488,6 @@ static void on_sigsys_obs(int sig, siginfo_t *si, void *uctx) {
         rec.call_addr_set = si->si_call_addr != NULL ? 1 : 0;
 #endif
     }
-#ifdef __aarch64__
     if (uctx) {
         const ucontext_t *uc = (const ucontext_t *)uctx;
         rec.x0 = (unsigned long long)uc->uc_mcontext.regs[0];
@@ -495,9 +496,6 @@ static void on_sigsys_obs(int sig, siginfo_t *si, void *uctx) {
         rec.x3 = (unsigned long long)uc->uc_mcontext.regs[3];
         rec.x8 = (unsigned long long)uc->uc_mcontext.regs[8];
     }
-#else
-    (void)uctx;
-#endif
     if (g_sig_fd >= 0) {
         ssize_t ignored = write(g_sig_fd, &rec, sizeof(rec));
         (void)ignored;
@@ -555,11 +553,11 @@ static void observe_syscall(const char *label, long nr) {
         unsigned long mask = 0;
         int tid = 0;
         switch (nr) {
-            case 96: rc = syscall(96, &tid); break;
-            case 99: rc = syscall(99, list_head, 24L); break;
-            case 123: rc = syscall(123, 0, sizeof(mask), &mask); break;
-            case 168: rc = syscall(168, &cpu, &node, NULL); break;
-            case 293: rc = syscall(293, NULL, 0, 0, 0); break;
+            case SYS_set_tid_address: rc = syscall(nr, &tid); break;
+            case SYS_set_robust_list: rc = syscall(nr, list_head, sizeof(list_head)); break;
+            case SYS_sched_getaffinity: rc = syscall(nr, 0, sizeof(mask), &mask); break;
+            case SYS_getcpu: rc = syscall(nr, &cpu, &node, NULL); break;
+            case SYS_rseq: rc = syscall(nr, NULL, 0, 0, 0); break;
             default: _exit(99);
         }
         if (rc >= 0) _exit(0);
@@ -589,6 +587,20 @@ static void observe_syscall(const char *label, long nr) {
     } else {
         printf("seccomp_obs %s nr=%ld unknown\n", label, nr);
     }
+}
+
+#endif
+
+static void observe_android_policy(void) {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    observe_syscall("set_tid_address", SYS_set_tid_address);
+    observe_syscall("set_robust_list", SYS_set_robust_list);
+    observe_syscall("sched_getaffinity", SYS_sched_getaffinity);
+    observe_syscall("getcpu", SYS_getcpu);
+    observe_syscall("rseq", SYS_rseq);
+#else
+    puts("seccomp_obs=skipped reason=requires_android_arm64");
+#endif
 }
 
 static void format_map_offset(pid_t pid, uint64_t addr, char *out, size_t cap) {
@@ -858,11 +870,7 @@ static int diagnose(const char *root, const char *proot, const char *loader, int
     if (!alpine) {
         // Observe Android seccomp-bpf disposition for glibc 2.41 startup syscalls
         // in disposable forked children without relaxing seccomp or targetSdk.
-        observe_syscall("set_tid_address", 96);
-        observe_syscall("set_robust_list", 99);
-        observe_syscall("sched_getaffinity", 123);
-        observe_syscall("getcpu", 168);
-        observe_syscall("rseq", 293);
+        observe_android_policy();
     }
     check_host_entry("proot", proot, 0);
     check_host_entry("loader", loader, 0);
