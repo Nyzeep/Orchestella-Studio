@@ -9,12 +9,13 @@ on:
   pull_request:
     branches: [main, "ui3/**"]
   push:
-    branches: [main, "ui3/**"]
+    branches: [main, "ui3/**", "feat/**"]
     paths:
       - "app/src/main/java/io/github/nyzeep/orchestella/ui/**"
-      - "app/src/main/java/io/github/nyzeep/orchestella/*.kt"
+      - "app/src/main/java/io/github/nyzeep/orchestella/**/*.kt"
       - "app/src/main/java/io/github/nyzeep/orchestella/*Presenter*.java"
       - "app/src/main/java/io/github/nyzeep/orchestella/*Activity*.java"
+      - "runtime/**/src/main/**"
       - "app/src/main/res/**"
       - "app/src/test/**"
       - "app/src/testDebug/**"
