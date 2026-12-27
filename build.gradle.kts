@@ -6,7 +6,7 @@ plugins {
 }
 
 // P3-4: single source of truth for the strict JVM compile contract. Every
-// `java-library` module in this build (currently the 14 runtime/* modules)
+// `java-library` module in this build (currently the 15 runtime/* modules)
 // compiles with these flags; they used to be duplicated verbatim in each
 // runtime/*/build.gradle.kts. The Android modules (:app, :accel-extension)
 // never carried these flags and are deliberately not covered. A module that
