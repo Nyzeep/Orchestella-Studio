@@ -15,6 +15,7 @@ import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
 import org.junit.Test;
@@ -277,19 +278,29 @@ public final class GatewaySlotLeaseTest {
         Path root = temporaryFolder.getRoot().toPath();
         String instance = availableInstance();
         GatewaySlotLease holder = acquire(root, instance);
-        Thread releaser = new Thread(() -> {
-            try {
-                Thread.sleep(45L);
-                holder.releaseAfterExit();
-            } catch (Exception ignored) {
-            }
-        });
-        releaser.start();
-        GatewaySlotLease waiter = acquire(root, instance);
+        FutureTask<GatewaySlotLease> acquisition = new FutureTask<>(() -> acquire(root, instance));
+        Thread waiter = new Thread(acquisition, "gateway-test-contender");
+        boolean observedRetry = false;
         try {
-            releaser.join(5000);
+            waiter.start();
+            // The contender's only timed wait is the production retry backoff.
+            // Release as soon as contention is real, not 45 ms after an unrelated thread starts.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (waiter.isAlive() && System.nanoTime() < deadline) {
+                if (waiter.getState() == Thread.State.TIMED_WAITING) {
+                    observedRetry = true;
+                    break;
+                }
+                Thread.sleep(1L);
+            }
         } finally {
-            waiter.releaseAfterExit();
+            holder.releaseAfterExit();
+        }
+        GatewaySlotLease acquired = acquisition.get(5, TimeUnit.SECONDS);
+        try {
+            assertTrue("contender never reached retry backoff", observedRetry);
+        } finally {
+            acquired.releaseAfterExit();
         }
 
         GatewaySlotLease busy = acquire(root, instance);
