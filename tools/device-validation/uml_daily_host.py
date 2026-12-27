@@ -15,11 +15,12 @@ import time
 DEFAULT_INTERLEAVED_ORDER = (2, 4, 4, 2)
 DEFAULT_HOST_SAMPLE_INTERVAL_S = 0.5
 MAX_HOST_SAMPLE_INTERVAL_S = 1.0
+MAX_HOST_SAMPLE_GAP_MS = 1000
 
 
 def validate_sample_interval(interval_s):
     """Enforce host thermal sampling cadence <= 1.0 s to match ~1.6 s 4-vCPU builds."""
-    if interval_s <= 0 or interval_s > MAX_HOST_SAMPLE_INTERVAL_S:
+    if type(interval_s) not in (int, float) or not 0 < interval_s <= MAX_HOST_SAMPLE_INTERVAL_S:
         raise ValueError("host sample interval must be within (0, 1.0] seconds")
     return float(interval_s)
 
@@ -35,6 +36,9 @@ def poll_host_samples(shell, stop_event, interval_s=DEFAULT_HOST_SAMPLE_INTERVAL
         samples.append(sample)
         if on_sample is not None:
             on_sample(sample)
+        # Preserve the offending sample for the supervisor before aborting.
+        if len(samples) >= 2:
+            host_summary(samples[-2:])
         next_at += interval
         delay = next_at - clock()
         if delay < 0:
@@ -62,15 +66,23 @@ def android_sample(shell):
                 memAvailableKiB=int(values[5]))
 
 
-def host_summary(samples, max_sample_gap_ms=None):
+def host_summary(samples, max_sample_gap_ms=MAX_HOST_SAMPLE_GAP_MS):
     """Fold consecutive android_sample results for one uninterrupted host window."""
+    if type(max_sample_gap_ms) is not int or not 0 < max_sample_gap_ms <= MAX_HOST_SAMPLE_GAP_MS:
+        raise ValueError("host sample gap limit must be within (0, 1000] milliseconds")
+    fields = ("uptimeMs", "hostPageBytes", "thermalStatus", "batteryDeciC", "memAvailableKiB")
+    for sample in samples:
+        if (not isinstance(sample, dict) or any(type(sample.get(k)) is not int for k in fields)
+                or sample["uptimeMs"] < 0 or sample["hostPageBytes"] <= 0
+                or sample["memAvailableKiB"] < 0 or not 0 <= sample["thermalStatus"] <= 6):
+            raise ValueError("invalid Android telemetry")
     if len(samples) < 2 or len({s["hostPageBytes"] for s in samples}) != 1:
         raise ValueError("need multiple samples from the same host")
     gaps = [b["uptimeMs"] - a["uptimeMs"] for a, b in zip(samples, samples[1:])]
     if min(gaps) <= 0:
         raise ValueError("non-monotonic Android uptime")
     max_gap = max(gaps)
-    if max_sample_gap_ms is not None and max_gap > max_sample_gap_ms:
+    if max_gap > max_sample_gap_ms:
         raise ValueError(f"host sample gap {max_gap}ms exceeds limit {max_sample_gap_ms}ms")
     return dict(samples=len(samples), hostPageBytes=samples[0]["hostPageBytes"],
                 elapsedMs=sum(gaps), maxSampleGapMs=max_gap,
@@ -96,17 +108,18 @@ def percentile(values, p):
 
 
 def validate_schedule(order):
-    """Require a balanced interleaved 2/4 schedule with zero linear position bias."""
+    """Require balanced slots with the smallest attainable position-sum difference."""
     seq = tuple(order)
     if len(seq) < 4 or len(seq) % 2 != 0:
         raise ValueError("interleaved schedule must have even length >= 4")
-    if set(seq) != {2, 4}:
+    if any(type(n) is not int for n in seq) or set(seq) != {2, 4}:
         raise ValueError("interleaved schedule must include both 2 and 4 vCPUs")
     if seq.count(2) != seq.count(4):
         raise ValueError("interleaved schedule must balance 2 and 4 vCPU slots")
     pos2 = sum(i for i, v in enumerate(seq) if v == 2)
     pos4 = sum(i for i, v in enumerate(seq) if v == 4)
-    if pos2 != pos4:
+    # Six slots sum to 15. A 7:8 split is optimal but still has residual bias.
+    if abs(pos2 - pos4) != (pos2 + pos4) % 2:
         raise ValueError("interleaved schedule has linear thermal-order bias")
     return seq
 
@@ -114,11 +127,13 @@ def validate_schedule(order):
 def summarize_run(measured, resumed=None, host_samples=None, host_ncpus_arg=None,
                   require_reboot=True, allow_affinity_subset=False):
     """Summarize one verified uml_daily run (and optional reboot resume + host telemetry)."""
+    if require_reboot and resumed is None:
+        raise ValueError("missing required reboot resume")
     if measured.get("status") != "passed" or measured.get("command") != "run":
         raise ValueError("measured run did not pass")
-    if measured.get("storageIntegrity") != "passed" or not measured.get("listenerClosed"):
+    if measured.get("storageIntegrity") != "passed" or measured.get("listenerClosed") is not True:
         raise ValueError("measured run storage or listener check failed")
-    if not measured.get("serviceRestarted"):
+    if measured.get("serviceRestarted") is not True:
         raise ValueError("measured run did not verify service restart")
     if measured.get("incrementalObjects") != ["price.c.o"]:
         raise ValueError("unexpected incremental objects")
@@ -137,12 +152,13 @@ def summarize_run(measured, resumed=None, host_samples=None, host_ncpus_arg=None
     guest = measured["guest"]
     end_guest = measured["endGuest"]
     keys = ("online", "onlineVcpus", "sysconfVcpus", "affinity", "ncpus",
-            "uid", "euid", "pid1", "arch", "distro", "version", "guestPageBytes")
+            "uid", "euid", "pid1", "arch", "distro", "version", "guestPageBytes", "standalone")
     for key in keys:
         if guest[key] != end_guest[key]:
             raise ValueError(f"guest identity drifted for {key}")
     jobs = measured["jobs"]
-    if guest["onlineVcpus"] != guest["sysconfVcpus"]:
+    if (guest["onlineVcpus"] != guest["sysconfVcpus"] or guest["onlineVcpus"] != len(guest["online"])
+            or sorted(set(guest["online"])) != guest["online"]):
         raise ValueError("guest online CPU or sysconf mismatch")
     if allow_affinity_subset:
         if host_ncpus_arg is not None:
@@ -152,20 +168,21 @@ def summarize_run(measured, resumed=None, host_samples=None, host_ncpus_arg=None
     elif guest["affinity"] != guest["online"]:
         raise ValueError("guest online CPU or affinity mismatch")
     if host_ncpus_arg is not None:
-        if host_ncpus_arg != jobs or guest["onlineVcpus"] != host_ncpus_arg:
+        if (host_ncpus_arg != jobs or guest["onlineVcpus"] != host_ncpus_arg
+                or measured.get("requestedVcpus") != host_ncpus_arg):
             raise ValueError("host ncpus arg does not match guest online vCPUs")
-        if guest["ncpus"] not in (None, host_ncpus_arg):
+        if guest["ncpus"] != host_ncpus_arg and not (guest["ncpus"] is None and guest["standalone"] is True):
             raise ValueError("guest cmdline ncpus contradicts host launch arg")
     boot_changed = None
     if resumed is not None:
         if resumed.get("status") != "passed" or resumed.get("command") != "resume":
             raise ValueError("resumed run did not pass")
-        if resumed.get("storageIntegrity") != "passed" or not resumed.get("listenerClosed"):
+        if resumed.get("storageIntegrity") != "passed" or resumed.get("listenerClosed") is not True:
             raise ValueError("resumed run storage or listener check failed")
         if require_reboot and resumed.get("bootChanged") is not True:
             raise ValueError("resume did not cross a reboot")
         for key in ("seal", "runId", "rows", "sourceCommit", "requestedVcpus"):
-            if measured.get(key) != resumed.get(key):
+            if key not in measured or key not in resumed or measured[key] != resumed[key]:
                 raise ValueError(f"resume mismatch for {key}")
         for g in (resumed["guest"], resumed["endGuest"]):
             for key in keys:
@@ -178,6 +195,8 @@ def summarize_run(measured, resumed=None, host_samples=None, host_ncpus_arg=None
     thermal_curve = []
     if host_samples is not None:
         host_info = host_summary(host_samples)
+        if host_info["elapsedMs"] < health["elapsedMs"]:
+            raise ValueError("host telemetry shorter than guest observation")
         t0 = host_samples[0]["uptimeMs"]
         thermal_curve = [
             {"uptimeMs": s["uptimeMs"], "elapsedMs": s["uptimeMs"] - t0,
@@ -248,9 +267,25 @@ def _pct_delta(new_val, old_val):
     return round((new_val - old_val) * 100.0 / old_val, 2)
 
 
-def summarize_interleaved(slots):
-    """Aggregate balanced interleaved slots (e.g. 2->4->4->2 or 4->2->2->4)."""
-    order = validate_schedule([slot["jobs"] for slot in slots])
+def summarize_interleaved(raw_slots):
+    """Validate each raw slot here so CLI and Python callers share the same checks."""
+    order = validate_schedule([slot["jobs"] for slot in raw_slots])
+    slots = []
+    labels, runs = set(), set()
+    for item in raw_slots:
+        if ("summary" in item or item.get("requireReboot", True) is not True
+                or item.get("allowAffinitySubset", False) is not False):
+            raise ValueError("precomputed summary or relaxed checks in a benchmark slot")
+        if (not item.get("hostSamples") or item.get("hostNcpusArg") != item["jobs"]
+                or not item.get("measured") or not item.get("resumed")):
+            raise ValueError("missing raw run, resume, host launch or telemetry")
+        label, measured = item["label"], item["measured"]
+        if not label or label in labels or not measured.get("runId") or measured["runId"] in runs:
+            raise ValueError("missing or repeated slot label or run")
+        labels.add(label)
+        runs.add(measured["runId"])
+        summary = summarize_run(measured, item["resumed"], item["hostSamples"], item["hostNcpusArg"])
+        slots.append(dict(label=label, jobs=item["jobs"], summary=summary))
     first = slots[0]["summary"]
     invariants = ("sourceCommit", "fullSha256", "incrementalSha256",
                   "guestPageBytes", "hostPageBytes", "uid", "euid", "arch")
@@ -312,6 +347,7 @@ def summarize_interleaved(slots):
     return {
         "schema": "orchestella.daily.interleaved.v1",
         "schedule": list(order),
+        "positionSum4Minus2": sum(i if n == 4 else -i for i, n in enumerate(order)),
         "guestPageBytes": first["guestPageBytes"],
         "hostPageBytes": first["hostPageBytes"],
         "sourceCommit": first["sourceCommit"],
@@ -328,8 +364,7 @@ def summarize_interleaved(slots):
         "defaultVcpuRecommendation": {
             "action": "keep_current_default",
             "sufficientForGlobalDefaultChange": False,
-            "reason": ("单机短时交错基准仅用于消除温升顺序偏置并比较当前小项目构建，"
-                       "不能代替多小时长稳与多机型数据，不据此修改产品全局默认核数。"),
+            "reason": "交错顺序只减小位置偏差，单机小项目不足以调整全局默认核数。",
         },
     }
 
@@ -342,21 +377,7 @@ def main(argv=None):
     agg.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     raw = json.loads(args.input.read_text(encoding="utf-8-sig"))
-    slots = []
-    for item in raw["slots"]:
-        if "summary" in item:
-            summary = item["summary"]
-        else:
-            summary = summarize_run(
-                item["measured"],
-                resumed=item.get("resumed"),
-                host_samples=item.get("hostSamples"),
-                host_ncpus_arg=item.get("hostNcpusArg"),
-                require_reboot=item.get("requireReboot", True),
-                allow_affinity_subset=item.get("allowAffinitySubset", False),
-            )
-        slots.append({"label": item["label"], "jobs": item["jobs"], "summary": summary})
-    result = summarize_interleaved(slots)
+    result = summarize_interleaved(raw["slots"])
     text = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=False)
     if args.output is not None:
         args.output.write_text(text + "\n", encoding="utf-8")

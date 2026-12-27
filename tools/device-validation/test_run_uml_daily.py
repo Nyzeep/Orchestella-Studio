@@ -53,13 +53,29 @@ class MeasurementTest(unittest.TestCase):
     def test_observer_rejects_decreasing_uptime_and_page_changes(self):
         start = dict(uptimeMs=150, hostPageBytes=4096, thermalStatus=0, batteryDeciC=321,
                      memAvailableKiB=6000)
-        end = dict(start, uptimeMs=6000, thermalStatus=2, memAvailableKiB=3000)
-        self.assertEqual(host.host_summary([start, end])["maxSampleGapMs"], 5850)
+        end = dict(start, uptimeMs=1150, thermalStatus=2, memAvailableKiB=3000)
+        self.assertEqual(host.host_summary([start, end])["maxSampleGapMs"], 1000)
         self.assertEqual(host.host_summary([start, end])["peakThermalStatus"], 2)
         self.assertEqual(host.host_summary([start, end])["minAvailableKiB"], 3000)
-        for rows in ([], [start], [end, start], [start, dict(end, hostPageBytes=16384)]):
+        for rows in ([], [start], [end, start], [start, dict(end, hostPageBytes=16384)],
+                     [start, dict(end, uptimeMs=1151)], [start, dict(end, uptimeMs=float("nan"))],
+                     [start, dict(end, thermalStatus=7)], [start, dict(end, memAvailableKiB=-1)]):
             with self.assertRaises(ValueError):
                 host.host_summary(rows)
+        for limit in (None, 1001, 0, float("nan")):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                host.host_summary([start, end], max_sample_gap_ms=limit)
+
+    def test_live_overrun_preserves_offending_sample_then_stops(self):
+        samples = []
+        stop = Mock()
+        stop.wait.side_effect = [False, True]
+        raw = ["1.00", "2.01"]
+        shell = Mock(side_effect=[f"{t} 1.00\n4096\nThermal Status: 0\n"
+                                  "temperature: 311\nMemAvailable: 50000 kB" for t in raw])
+        with self.assertRaisesRegex(ValueError, "1010ms"):
+            host.poll_host_samples(shell, stop, on_sample=samples.append)
+        self.assertEqual([s["uptimeMs"] for s in samples], [1000, 2010])
 
     def test_online_list_includes_actual_ids_and_rejects_bad_ranges(self):
         self.assertEqual(daily.cpu_ids("0-1,4,6-7"), [0, 1, 4, 6, 7])
@@ -108,7 +124,9 @@ class MeasurementTest(unittest.TestCase):
     def test_interleaved_schedule_rejects_monotonic_bias(self):
         self.assertEqual(host.validate_schedule([2, 4, 4, 2]), (2, 4, 4, 2))
         self.assertEqual(host.validate_schedule([4, 2, 2, 4]), (4, 2, 2, 4))
-        for bad in ([2, 4], [2, 2, 4, 4], [4, 4, 2, 2], [2, 4, 2, 4], [2, 2, 2, 2]):
+        self.assertEqual(host.validate_schedule([2, 4, 4, 2, 2, 4]), (2, 4, 4, 2, 2, 4))
+        for bad in ([2, 4], [2, 2, 4, 4], [4, 4, 2, 2], [2, 4, 2, 4], [2, 2, 2, 2],
+                    [2, 4, 2, 4, 2, 4]):
             with self.subTest(order=bad), self.assertRaises(ValueError):
                 host.validate_schedule(bad)
 
@@ -149,11 +167,15 @@ class MeasurementTest(unittest.TestCase):
             ("s3_4", 4, [[1450, 1500], [1550, 1540], [1650, 1600]], 1360000, t_warm),
             ("s4_2", 2, [[2100, 1420], [2300, 1460], [2500, 1520]], 1390000, t_warm),
         ]
-        slots = [
-            {"label": label, "jobs": jobs, "summary": host.summarize_run(
-                *make_pair(jobs, timings, avail, hs), host_ncpus_arg=jobs)}
-            for label, jobs, timings, avail, hs in entries
-        ]
+        slots = []
+        for index, (label, jobs, timings, avail, hs) in enumerate(entries):
+            measured, resumed, _ = make_pair(jobs, timings, avail, hs)
+            for receipt in (measured, resumed):
+                receipt.update(runId=f"{index:032x}", seal=f"{index:064x}")
+            samples = [dict(hs[0], uptimeMs=t)
+                       for t in range(hs[0]["uptimeMs"], hs[1]["uptimeMs"], 1000)] + [hs[1]]
+            slots.append(dict(label=label, jobs=jobs, hostNcpusArg=jobs, measured=measured,
+                              resumed=resumed, hostSamples=samples))
         out = host.summarize_interleaved(slots)
         self.assertEqual(out["schedule"], [2, 4, 4, 2])
         self.assertEqual(out["guestPageBytes"], 16384)
@@ -170,19 +192,28 @@ class MeasurementTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             inp = Path(td) / "manifest.json"
             out_path = Path(td) / "summary.json"
-            manifest = {"slots": [
-                {"label": label, "jobs": jobs, "hostNcpusArg": jobs,
-                 "measured": make_pair(jobs, timings, avail, hs)[0],
-                 "resumed": make_pair(jobs, timings, avail, hs)[1],
-                 "hostSamples": hs}
-                for label, jobs, timings, avail, hs in entries
-            ]}
+            manifest = {"slots": slots}
             inp.write_text(json.dumps(manifest), encoding="utf-8")
             self.assertEqual(host.main(["summarize", "--input", str(inp), "--output", str(out_path)]), 0)
             parsed = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(parsed["schedule"], [2, 4, 4, 2])
+            for change in (dict(summary=parsed["slots"][0], resumed=None),
+                           dict(requireReboot=False, resumed=None), dict(allowAffinitySubset=True),
+                           dict(hostSamples=None), dict(hostNcpusArg=None), dict(hostSamples=t_base),
+                           dict(hostSamples=slots[0]["hostSamples"][:2]), dict(resumed=None),
+                           dict(measured=dict(slots[0]["measured"], status="failed"))):
+                with self.subTest(keys=list(change)), self.assertRaises(ValueError):
+                    bad = {"slots": [dict(slots[0], **change), *slots[1:]]}
+                    inp.write_text(json.dumps(bad), encoding="utf-8")
+                    host.main(["summarize", "--input", str(inp), "--output", str(out_path)])
+            with self.assertRaises(ValueError):
+                host.summarize_interleaved([dict(s, summary={}) for s in slots])
+            with self.assertRaises(ValueError):
+                host.summarize_interleaved([slots[0], slots[1], slots[1], slots[3]])
         # Reject mismatched host/guest ncpus or missing reboot.
-        bad_m, bad_r, bad_hs = make_pair(2, [[2000, 1400]], 1400000, t_base)
+        bad_m, bad_r, bad_hs = make_pair(2, [[2000, 1400]], 1400000, slots[0]["hostSamples"])
+        with self.assertRaisesRegex(ValueError, "resume"):
+            host.summarize_run(bad_m)
         with self.assertRaises(ValueError):
             host.summarize_run(bad_m, bad_r, bad_hs, host_ncpus_arg=4)
         with self.assertRaises(ValueError):
@@ -201,7 +232,7 @@ class MeasurementTest(unittest.TestCase):
         self.assertEqual(host.MAX_HOST_SAMPLE_INTERVAL_S, 1.0)
         self.assertEqual(host.validate_sample_interval(0.5), 0.5)
         self.assertEqual(host.validate_sample_interval(1.0), 1.0)
-        for bad in (0, -0.5, 1.01, 4.0):
+        for bad in (0, -0.5, 1.01, 4.0, float("nan"), True):
             with self.subTest(interval=bad), self.assertRaises(ValueError):
                 host.validate_sample_interval(bad)
         # Simulate adb shell latency of 150 ms per sample at 0.5 s cadence.
