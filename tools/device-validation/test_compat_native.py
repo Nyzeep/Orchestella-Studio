@@ -57,7 +57,7 @@ class CompatSourceTest(unittest.TestCase):
         selected = re.findall(r'"([^"]*)"', entries)
         reviewed = {
             "CompatAppCheck", "CompatChunkedStream", "CompatCliIo", "CompatConsoleActivity",
-            "CompatFileDialog", "CompatFiles", "CompatLineEditor", "CompatLinuxApps",
+            "CompatExport", "CompatFileDialog", "CompatFiles", "CompatLineEditor", "CompatLinuxApps",
             "CompatLinuxImages", "CompatPhone", "CompatProjectTarget", "CompatScript",
             "CompatSession", "CompatTerminalBuffer", "CompatVulkanActivity", "CompatWayland",
             "VulkanPlot", "VulkanSeries",

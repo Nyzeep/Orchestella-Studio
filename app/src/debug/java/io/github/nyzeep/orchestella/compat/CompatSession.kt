@@ -111,9 +111,13 @@ class CompatSession(context: Context) : Closeable {
         }
     }
 
-    @Synchronized
     @Throws(IOException::class)
-    fun execute(command: String): CompatResult {
+    fun execute(command: String): CompatResult = executeForConsole(command, null)
+
+    internal fun connected() = !closed.get() && process.get()?.isAlive == true
+
+    @Synchronized
+    internal fun executeForConsole(command: String, offerHtml: ((CompatExport) -> Unit)?): CompatResult {
         val child = process.get() ?: throw IOException("No active session")
         val startNs = System.nanoTime()
         val bytes = CompatProtocol.encode(command)
@@ -126,7 +130,7 @@ class CompatSession(context: Context) : Closeable {
                 is CompatStreamRequest.ParseResult.Invalid ->
                     CompatResult(2, streamParse.message, (System.nanoTime() - startNs) / 1000, cwd)
                 is CompatStreamRequest.ParseResult.Valid ->
-                    executeChunkedStream(child, streamParse.request, startNs)
+                    executeChunkedStream(child, streamParse.request, startNs, offerHtml)
                 CompatStreamRequest.ParseResult.NotStream -> error("unreachable")
             }
         }
@@ -449,6 +453,7 @@ class CompatSession(context: Context) : Closeable {
         broker: Process,
         streamRequest: CompatStreamRequest,
         started: Long,
+        offerHtml: ((CompatExport) -> Unit)?,
     ): CompatResult {
         val source = if (streamRequest.fromPhone) phoneInput.current() else null
         fun result(code: Int, text: String) = CompatResult(code, text, (System.nanoTime() - started) / 1000, cwd)
@@ -478,6 +483,7 @@ class CompatSession(context: Context) : Closeable {
                     onCwd = { cwd = it },
                     phone = source,
                     cwd = cwd,
+                    offerHtml = offerHtml,
                 )
             } finally {
                 toolProcess.getAndSet(null)?.let { if (it.isAlive) it.destroyForcibly() }

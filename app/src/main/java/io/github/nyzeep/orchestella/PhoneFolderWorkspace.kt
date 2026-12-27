@@ -232,8 +232,8 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
     private fun confirmLite(s: Session, name: String, input: PhoneInput) {
         if (session !== s || !s.target.current()) return
         host.show(OeDialogSpec("允许当前轻量终端只读访问？",
-            "终端可按需读取「$name」及子目录中的非隐藏文件。不会挂载或复制整个目录。工具只在工作区新建结果，手机原件保持不变。" +
-                "离开终端、重连或 30 分钟后断开。",
+            "仅当前终端可按需读取「$name」及子目录中的非隐藏文件。手机原件保持不变。" +
+                "保存到 /home 的结果对其他轻量终端可见。终端进入后台、重连或 30 分钟后断开。",
             positive = OeDialogAction("开始只读共享") {
                 if (session !== s || !s.target.current()) return@OeDialogAction
                 val end = android.os.SystemClock.elapsedRealtime() + 30 * 60_000L
@@ -348,7 +348,7 @@ internal class PhoneFolderWorkspace(private val activity: ComponentActivity) : D
             host.show(OeDialogSpec("轻量终端 · 按需只读",
                 "列目录或查看文本（最多 64 KiB）\nphone ls\nphone cat README.md\n\n" +
                     "直接处理手机文件（输入和输出各限 4 MiB）\nphone --stream md2html < README.md > page.html\n\n" +
-                    "每次从手机读取。仅在轻量工作区新建结果。同名时请换名重试。输入 phone 查看帮助。",
+                    "工作区只新建文件，同名时请换名重试。转换后点「保存到手机」可另存新文件。输入 phone 查看帮助。",
                 positive = OeDialogAction("返回终端"),
                 negative = OeDialogAction("断开") { if (session === s) stop() }, modal = true))
             return
