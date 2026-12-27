@@ -212,7 +212,17 @@ void main() {
         left ? Brightness.light : Brightness.dark,
       );
       final theme = OpticalTheme.of(t.element(_dock));
+      final scaffold = t.widget<Scaffold>(find.byType(Scaffold).first);
+      expect(theme.fieldStart, theme.background);
+      expect(scaffold.backgroundColor, theme.background);
       if (left) expect(theme.fieldStart.computeLuminance(), greaterThan(.001));
+      final gradient =
+          (t.widget<AnimatedContainer>(_key('optical_tonal_light')).decoration!
+                      as BoxDecoration)
+                  .gradient!
+              as LinearGradient;
+      expect(gradient.stops, const [0, .83, 1]);
+      expect(gradient.colors.first, scaffold.backgroundColor);
       for (final target in [
         _key('workstation_tools_btn'),
         _key('primary_cta_btn'),
@@ -930,4 +940,70 @@ void main() {
       }
     });
   }
+
+  testWidgets(
+    'portrait and low-RAM keep continuous backdrop without OLED drift',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(412, 915);
+      t.view.padding = t.view.viewPadding = const FakeViewPadding(
+        top: 32,
+        bottom: 24,
+      );
+      addTearDown(t.view.reset);
+
+      for (final (pureBlack, lowRam) in [
+        (false, false),
+        (false, true),
+        (true, false),
+      ]) {
+        final snapshot = buildSampleSnapshot(
+          isDark: true,
+          pureBlack: pureBlack,
+          lowRamDevice: lowRam,
+          reduceMotion: true,
+        );
+        await t.pumpWidget(
+          OrchestellaFlutterApp(
+            key: ValueKey((pureBlack, lowRam)),
+            bridgeService: FakeWorkspaceBridgeService(
+              initialSnapshot: snapshot,
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        final theme = OpticalTheme.of(t.element(_dock));
+        final scaffold = t.widget<Scaffold>(find.byType(Scaffold).first);
+        expect(
+          t.getRect(find.byType(OpticalWorkbenchBackdrop)),
+          Offset.zero & t.view.physicalSize,
+        );
+        expect(theme.fieldStart, theme.background);
+        expect(scaffold.backgroundColor, theme.background);
+        if (pureBlack) {
+          expect(_key('optical_tonal_light'), findsNothing);
+          expect(theme.background, const Color(0xFF000000));
+        } else {
+          final gradient =
+              (t
+                              .widget<AnimatedContainer>(
+                                _key('optical_tonal_light'),
+                              )
+                              .decoration!
+                          as BoxDecoration)
+                      .gradient!
+                  as LinearGradient;
+          expect(gradient.stops, const [0, .83, 1]);
+          expect(gradient.colors.first, theme.background);
+          expect(theme.background.computeLuminance(), greaterThan(0.001));
+          if (lowRam) {
+            expect(
+              find.descendant(of: _dock, matching: _key('optical_solid')),
+              findsOneWidget,
+            );
+          }
+        }
+      }
+    },
+  );
 }

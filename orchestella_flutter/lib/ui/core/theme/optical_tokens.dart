@@ -329,8 +329,9 @@ class OpticalThemeData {
   final String? backgroundFilePath;
   final String? fontFamily;
 
-  // Keep the header neutral. One vertical blend picks up the active
-  // theme at the chart baseline, with no wallpaper or painted motifs.
+  // Start the vertical tonal ramp at the theme background so Scaffold,
+  // overscroll edges, and full-bleed cutouts never show a near-black or
+  // bleached band. One continuous [0, .83, 1] blend avoids a y=.22 shelf.
   Color get fieldStart => background;
   late final Color fieldEnd = _field(primary, 4, isDark ? .12 : .13);
   late final Color fieldLight = _field(primary, -5, isDark ? .26 : .24);
