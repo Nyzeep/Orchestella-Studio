@@ -22,6 +22,29 @@ import '../helpers/workspace_finder.dart';
 final _dock = workspaceTarget('floating_glass_dock_pane');
 Finder _key(String id) => workspaceTarget(id);
 
+class _MixedCatalog extends FakeWorkspaceBridgeService {
+  _MixedCatalog()
+    : super(
+        initialSnapshot: buildSampleSnapshot(
+          primaryStatus: InstanceStatus.stopped,
+          reduceMotion: true,
+        ),
+      );
+
+  @override
+  Future<List<DistroCatalogEntryData>> listDistroCatalog() async {
+    final entries = await super.listDistroCatalog();
+    // Force a secondary notice on one side without depending on the live
+    // distro policy or a particular release going out of support.
+    entries[1]
+      ..supportsUml = false
+      ..supportsQemu = false
+      ..localAssetReady = false
+      ..localAssetSummary = '额外镜像说明，请核对配置。';
+    return entries;
+  }
+}
+
 Future<GlobalKey> _show(
   WidgetTester t, {
   bool left = true,
@@ -165,6 +188,85 @@ void main() {
     TestWidgetsFlutterBinding.ensureInitialized();
     await ensureReadableTestFonts();
   });
+
+  testWidgets(
+    'catalog actions share the lower edge with uneven copy and reflow on rotation',
+    (t) async {
+      final bridge = _MixedCatalog();
+      final boundary = GlobalKey();
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+      t.view.physicalSize = const Size(800, 360);
+      t.view.padding = t.view.viewPadding = const FakeViewPadding(
+        left: 30,
+        top: 30,
+      );
+      await t.pumpWidget(
+        RepaintBoundary(
+          key: boundary,
+          child: OrchestellaFlutterApp(bridgeService: bridge),
+        ),
+      );
+      await t.pumpAndSettle();
+      await _select(t, 'distros');
+      final a = _key('distro_card_ubuntu');
+      final b = _key('distro_card_debian');
+      final first = _key('distro_install_ubuntu');
+      final second = _key('distro_install_debian');
+      for (final (width, height, scale, paired) in [
+        (800.0, 360.0, 1.0, true),
+        (360.0, 800.0, 1.0, false),
+        (320.0, 680.0, 2.0, false),
+        (800.0, 360.0, 1.0, true),
+      ]) {
+        t.view.physicalSize = Size(width, height);
+        t.view.padding = t.view.viewPadding = FakeViewPadding(
+          top: 30,
+          left: paired ? 30 : 0,
+        );
+        t.platformDispatcher.textScaleFactorTestValue = scale;
+        await t.pumpAndSettle();
+        final list = find
+            .descendant(
+              of: _key('distros_scroll_view'),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final position = t.state<ScrollableState>(list).position;
+        position.jumpTo(position.minScrollExtent);
+        await t.pumpAndSettle();
+        await t.scrollUntilVisible(second, 120, scrollable: list);
+        await Scrollable.ensureVisible(t.element(second), alignment: .45);
+        await t.pumpAndSettle();
+        expect(t.takeException(), isNull);
+        final tip = find.text('额外镜像说明，请核对配置。');
+        expect(tip, findsOneWidget);
+        final action = t.getRect(second);
+        expect(t.getBottomRight(tip).dy, lessThanOrEqualTo(action.top));
+        expect(action.shortestSide, greaterThanOrEqualTo(48));
+        expect(action.bottom, lessThanOrEqualTo(t.getRect(_dock).top));
+        expect(second.hitTestable(), findsOneWidget);
+        expect(
+          find.descendant(of: b, matching: find.byTooltip('镜像详情')),
+          findsOneWidget,
+        );
+        debugPrint(
+          'catalog ${width}x$height scale=$scale first=${t.getRect(first)} second=$action',
+        );
+        if (paired) {
+          _level(t.getRect(a), t.getRect(b));
+          _level(t.getRect(first), action);
+          expect(first.hitTestable(), findsOneWidget);
+          expect(t.getRect(b).bottom - action.bottom, closeTo(9, .1));
+        } else {
+          expect(t.getRect(a).bottom, lessThan(t.getRect(b).top));
+        }
+      }
+      await _capture(t, boundary, 'catalog-actions');
+      expect(bridge.nativeInstallRequests, isEmpty);
+    },
+  );
 
   for (final left in [true, false]) {
     testWidgets('level session, meters and labeled dock, left cutout=$left', (

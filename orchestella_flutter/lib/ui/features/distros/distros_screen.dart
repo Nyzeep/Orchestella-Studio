@@ -397,7 +397,10 @@ class _DistroCatalogCard extends StatelessWidget {
   final VoidCallback onInstall;
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildCard);
+
+  Widget _buildCard(BuildContext context, BoxConstraints box) {
+    const padding = EdgeInsets.symmetric(horizontal: 12, vertical: 9);
     final theme = OpticalTheme.of(context);
     final ink = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
     final accent = OpticalSurfaceCard.inkOnCard(context, theme.primary);
@@ -409,7 +412,7 @@ class _DistroCatalogCard extends StatelessWidget {
     return OpticalSurfaceCard(
       flat: true,
       hasBackdropArtwork: theme.hasWallpaper,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+      padding: padding,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -457,9 +460,9 @@ class _DistroCatalogCard extends StatelessWidget {
           ),
           const SizedBox(width: 10),
           Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
+            child: _details(
+              minHeight: box.deflate(padding).minHeight,
+              description: [
                 Wrap(
                   spacing: 10,
                   runSpacing: 4,
@@ -503,6 +506,8 @@ class _DistroCatalogCard extends StatelessWidget {
                     entry.localAssetSummary,
                     style: type.bodySmall?.copyWith(color: ink),
                   ),
+              ],
+              actions: [
                 Wrap(
                   spacing: 12,
                   runSpacing: 4,
@@ -554,4 +559,27 @@ class _DistroCatalogCard extends StatelessWidget {
       ),
     );
   }
+
+  // Row loosens the height for each column. Forward the measured minimum
+  // so only spare space goes above the action group, never between labels.
+  Widget _details({
+    required double minHeight,
+    required List<Widget> description,
+    required List<Widget> actions,
+  }) => ConstrainedBox(
+    constraints: BoxConstraints(minHeight: minHeight),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisAlignment: entry.creatable
+          ? MainAxisAlignment.spaceBetween
+          : MainAxisAlignment.start,
+      children: [
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: description,
+        ),
+        ...actions,
+      ],
+    ),
+  );
 }
