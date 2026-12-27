@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -442,8 +443,54 @@ static void check_host_entry(const char *label, const char *path, int want_write
     putchar('\n');
 }
 
+static void observe_syscall(const char *label, long nr) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        printf("seccomp_obs %s=fork_err:%d\n", label, errno);
+        return;
+    }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        long rc = 0;
+        long list_head[3] = {0, 0, 0};
+        unsigned cpu = 0, node = 0;
+        unsigned long mask = 0;
+        int tid = 0;
+        switch (nr) {
+            case 96: rc = syscall(96, &tid); break;
+            case 99: rc = syscall(99, list_head, 24L); break;
+            case 123: rc = syscall(123, 0, sizeof(mask), &mask); break;
+            case 168: rc = syscall(168, &cpu, &node, NULL); break;
+            case 293: rc = syscall(293, NULL, 0, 0, 0); break;
+            default: _exit(99);
+        }
+        if (rc >= 0) _exit(0);
+        _exit(100 + (errno > 0 && errno < 120 ? errno : 120));
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFSIGNALED(status)) {
+        printf("seccomp_obs %s nr=%ld signal=%d\n", label, nr, WTERMSIG(status));
+    } else if (WIFEXITED(status)) {
+        int c = WEXITSTATUS(status);
+        if (c == 0) printf("seccomp_obs %s nr=%ld allowed=1 errno=0\n", label, nr);
+        else printf("seccomp_obs %s nr=%ld allowed=1 errno=%d\n", label, nr, c - 100);
+    } else {
+        printf("seccomp_obs %s nr=%ld unknown\n", label, nr);
+    }
+}
+
 static int diagnose(const char *root, const char *proot, const char *loader, int alpine) {
     puts("diag=begin");
+    if (!alpine) {
+        // Observe Android seccomp-bpf disposition for glibc 2.41 startup syscalls
+        // in disposable forked children without relaxing seccomp or targetSdk.
+        observe_syscall("set_tid_address", 96);
+        observe_syscall("set_robust_list", 99);
+        observe_syscall("sched_getaffinity", 123);
+        observe_syscall("getcpu", 168);
+        observe_syscall("rseq", 293);
+    }
     check_host_entry("proot", proot, 0);
     check_host_entry("loader", loader, 0);
     check_host_entry("tmp", g_work, 1);
@@ -518,6 +565,22 @@ static int diagnose(const char *root, const char *proot, const char *loader, int
             "/usr/bin/id", "-u", NULL
         };
         all_ok &= run_argv("diag_direct_id", direct_id, NULL, NULL, 15000, 0, 1);
+
+        // Read-only hypothesis probe: isolate glibc 2.41 rseq (syscall 293) under
+        // Android seccomp-bpf without relaxing seccomp or lowering targetSdk.
+        char *rseq0_dash[] = {
+            (char *)proot, "-v", "9", "-0", "-r", (char *)root, "-b", "/dev/null", "-w", "/",
+            "/usr/bin/dash", "-c", "echo RSEQ0_OK", NULL
+        };
+        int rseq0_ok = run_argv("diag_rseq0_dash", rseq0_dash, "GLIBC_TUNABLES", "glibc.pthread.rseq=0", 15000, 1, 0);
+        all_ok &= rseq0_ok;
+        if (rseq0_ok) {
+            char *rseq0_os[] = {
+                (char *)proot, "-0", "-r", (char *)root, "-b", "/dev/null", "-w", "/",
+                "/bin/sh", "-ec", ". /etc/os-release; echo OS=$ID:$VERSION_ID; test \"$(id -u)\" = 0", NULL
+            };
+            all_ok &= run_argv("diag_rseq0_shell", rseq0_os, "GLIBC_TUNABLES", "glibc.pthread.rseq=0", 15000, 0, 1);
+        }
     }
 
     char *osrel[] = {
