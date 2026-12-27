@@ -84,6 +84,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   final TextEditingController _hostPortCtrl = TextEditingController();
   final TextEditingController _guestPortCtrl = TextEditingController();
   final TextEditingController _pfDescCtrl = TextEditingController();
+  // In a short IME viewport reserve more of the caret margin above the
+  // editor for its floating label, while keeping the bottom border visible.
+  static const _portScrollPadding = EdgeInsets.fromLTRB(20, 32, 20, 10);
   PortProtocolValue _pfProtocol = PortProtocolValue.tcp;
   String _pfBindAddress = '127.0.0.1';
 
@@ -407,6 +410,104 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     final theme = OpticalTheme.of(context);
     final detail = _detail;
 
+    final header = OpticalPageBar(
+      backKey: const ValueKey('instance_detail_back_btn'),
+      onBack: widget.onClose,
+      title: detail?.summary.name ?? '实例详情',
+      backLabel: widget.openOnServices ? '返回工作站' : '返回实例列表',
+      subtitle: detail == null
+          ? null
+          : '${detail.summary.hostname} · ${detail.summary.engineLabel}',
+      leading: detail == null
+          ? null
+          : DistroEmblemBadge(
+              distroId: detail.summary.distroId,
+              boxSize: 36,
+              iconSize: 28,
+              emphasized: true,
+            ),
+      bottom: CatalogFilterBar(
+        children: [
+          for (final tab in const [
+            (_DetailSection.overview, '概览', 'overview'),
+            (_DetailSection.hardware, '配额', 'hardware'),
+            (_DetailSection.network, '服务与端口', 'network'),
+            (_DetailSection.diagnostics, '诊断', 'diagnostics'),
+          ])
+            CatalogFilter(
+              key: ValueKey('detail_tab_${tab.$3}'),
+              label: tab.$2,
+              selected: _section == tab.$1,
+              onTap: () {
+                setState(() => _section = tab.$1);
+                if (_section == _DetailSection.hardware) {
+                  unawaited(_readGraphics());
+                }
+              },
+            ),
+        ],
+      ),
+    );
+    final body = _loading
+        ? const Padding(
+            padding: EdgeInsets.all(24),
+            child: Center(child: prism.ActivityIndicator(semanticLabel: '加载中')),
+          )
+        : detail == null
+        ? OpticalEmptyState(
+            iconAsset: OrchestellaIconAssets.icSymWarning,
+            title: '未找到指定实例',
+            description: '实例可能已被删除或存储路径不可用。',
+            actionLabel: '返回',
+            onAction: widget.onClose,
+          )
+        : Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 880),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (_statusMessage != null) ...[
+                    if (_statusIsError)
+                      OpticalErrorBanner(
+                        key: const ValueKey('detail_error_banner'),
+                        message: _statusMessage!,
+                        onDismiss: () => setState(() {
+                          _statusMessage = null;
+                          _statusLifecycleAction = null;
+                        }),
+                      )
+                    else
+                      OpticalInfoBanner(
+                        key: const ValueKey('detail_info_banner'),
+                        message: _statusMessage!,
+                      ),
+                    const SizedBox(height: 12),
+                  ],
+                  _buildHeaderActionCard(detail, theme),
+                  const SizedBox(height: 12),
+                  switch (_section) {
+                    _DetailSection.overview => _buildOverviewSection(
+                      detail,
+                      theme,
+                    ),
+                    _DetailSection.hardware => _buildHardwareSection(
+                      detail,
+                      theme,
+                    ),
+                    _DetailSection.network => _buildNetworkSection(
+                      detail,
+                      theme,
+                    ),
+                    _DetailSection.diagnostics => _buildDiagnosticsSection(
+                      detail,
+                      theme,
+                    ),
+                  },
+                ],
+              ),
+            ),
+          );
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -420,114 +521,35 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
             wallpaperBlurSigma: widget.viewModel.wallpaperBlurSigma,
           ),
           SafeArea(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Top App Bar
-                OpticalPageBar(
-                  backKey: const ValueKey('instance_detail_back_btn'),
-                  onBack: widget.onClose,
-                  title: detail?.summary.name ?? '实例详情',
-                  backLabel: widget.openOnServices ? '返回工作站' : '返回实例列表',
-                  subtitle: detail == null
-                      ? null
-                      : '${detail.summary.hostname} · ${detail.summary.engineLabel}',
-                  leading: detail == null
-                      ? null
-                      : DistroEmblemBadge(
-                          distroId: detail.summary.distroId,
-                          boxSize: 36,
-                          iconSize: 28,
-                          emphasized: true,
-                        ),
-                  bottom: CatalogFilterBar(
-                    children: [
-                      for (final tab in const [
-                        (_DetailSection.overview, '概览', 'overview'),
-                        (_DetailSection.hardware, '配额', 'hardware'),
-                        (_DetailSection.network, '服务与端口', 'network'),
-                        (_DetailSection.diagnostics, '诊断', 'diagnostics'),
-                      ])
-                        CatalogFilter(
-                          key: ValueKey('detail_tab_${tab.$3}'),
-                          label: tab.$2,
-                          selected: _section == tab.$1,
-                          onTap: () {
-                            setState(() => _section = tab.$1);
-                            if (_section == _DetailSection.hardware) {
-                              unawaited(_readGraphics());
-                            }
-                          },
-                        ),
-                    ],
-                  ),
-                ),
-
-                Expanded(
-                  child: _loading
-                      ? const Center(
-                          child: prism.ActivityIndicator(semanticLabel: '加载中'),
-                        )
-                      : detail == null
-                      ? Padding(
-                          padding: const EdgeInsets.all(16),
-                          child: OpticalEmptyState(
-                            iconAsset: OrchestellaIconAssets.icSymWarning,
-                            title: '未找到指定实例',
-                            description: '实例可能已被删除或存储路径不可用。',
-                            actionLabel: '返回',
-                            onAction: widget.onClose,
-                          ),
-                        )
-                      : SingleChildScrollView(
-                          key: const ValueKey('instance_detail_scroll_view'),
-                          padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                          child: Center(
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 880),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  if (_statusMessage != null) ...[
-                                    if (_statusIsError)
-                                      OpticalErrorBanner(
-                                        key: const ValueKey(
-                                          'detail_error_banner',
-                                        ),
-                                        message: _statusMessage!,
-                                        onDismiss: () => setState(() {
-                                          _statusMessage = null;
-                                          _statusLifecycleAction = null;
-                                        }),
-                                      )
-                                    else
-                                      OpticalInfoBanner(
-                                        key: const ValueKey(
-                                          'detail_info_banner',
-                                        ),
-                                        message: _statusMessage!,
-                                      ),
-                                    const SizedBox(height: 12),
-                                  ],
-                                  _buildHeaderActionCard(detail, theme),
-                                  const SizedBox(height: 12),
-                                  switch (_section) {
-                                    _DetailSection.overview =>
-                                      _buildOverviewSection(detail, theme),
-                                    _DetailSection.hardware =>
-                                      _buildHardwareSection(detail, theme),
-                                    _DetailSection.network =>
-                                      _buildNetworkSection(detail, theme),
-                                    _DetailSection.diagnostics =>
-                                      _buildDiagnosticsSection(detail, theme),
-                                  },
-                                ],
-                              ),
+            child: LayoutBuilder(
+              builder: (context, box) {
+                // Prism already subtracts the IME. Only pin both header rows
+                // when the remaining viewport can still reveal a scaled field.
+                final pin =
+                    box.maxHeight >=
+                    144 + 4 * MediaQuery.textScalerOf(context).scale(14);
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (pin) header,
+                    Expanded(
+                      child: SingleChildScrollView(
+                        key: const ValueKey('instance_detail_scroll_view'),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            if (!pin) header,
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                              child: body,
                             ),
-                          ),
+                          ],
                         ),
-                ),
-              ],
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ],
@@ -607,7 +629,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
               Text(
                 '${instanceStatusGlyph(summary.status)} ${instanceStatusLabel(summary.status)}',
                 style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  fontSize: summary.status == InstanceStatus.stopped ? 16 : null,
+                  fontSize: summary.status == InstanceStatus.stopped
+                      ? 16
+                      : null,
                   color: OpticalSurfaceCard.inkOnCard(
                     context,
                     statusColor,
@@ -1429,6 +1453,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     ),
                     child: TextField(
                       key: const ValueKey('detail_pf_host_input'),
+                      scrollPadding: _portScrollPadding,
                       controller: _hostPortCtrl,
                       keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
@@ -1444,6 +1469,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     ),
                     child: TextField(
                       key: const ValueKey('detail_pf_guest_input'),
+                      scrollPadding: _portScrollPadding,
                       controller: _guestPortCtrl,
                       keyboardType: TextInputType.number,
                       decoration: const InputDecoration(
@@ -1459,6 +1485,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     ),
                     child: TextField(
                       key: const ValueKey('detail_pf_desc_input'),
+                      scrollPadding: _portScrollPadding,
                       controller: _pfDescCtrl,
                       decoration: const InputDecoration(
                         labelText: '用途备注（可选）',
@@ -1645,14 +1672,10 @@ class _KeyValueRow extends StatelessWidget {
     final theme = OpticalTheme.of(context);
     final labelInk = OpticalSurfaceCard.inkOnCard(context, theme.textDim);
     final valueInk = OpticalSurfaceCard.inkOnCard(context, theme.text);
-    final labelStyle = Theme.of(context).textTheme.titleSmall?.copyWith(
-      color: labelInk,
-      fontWeight: FontWeight.w600,
-    );
-    final valueStyle = Theme.of(context).textTheme.bodyMedium?.copyWith(
-      color: valueInk,
-      fontWeight: FontWeight.w500,
-    );
+    final labelStyle = Theme.of(context).textTheme.titleSmall
+        ?.copyWith(color: labelInk, fontWeight: FontWeight.w600);
+    final valueStyle = Theme.of(context).textTheme.bodyMedium
+        ?.copyWith(color: valueInk, fontWeight: FontWeight.w500);
     final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1678,9 +1701,7 @@ class _KeyValueRow extends StatelessWidget {
                 width: (constraints.maxWidth * .36).clamp(112, 140),
                 child: Text(label, style: labelStyle),
               ),
-              Expanded(
-                child: Text(value, style: valueStyle),
-              ),
+              Expanded(child: Text(value, style: valueStyle)),
             ],
           ),
         );

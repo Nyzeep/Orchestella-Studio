@@ -359,6 +359,7 @@ class OpticalConfirmDialog extends StatefulWidget {
 
 class _OpticalConfirmDialogState extends State<OpticalConfirmDialog> {
   final TextEditingController _phraseController = TextEditingController();
+  final _errorKey = GlobalKey();
   String? _mismatchError;
 
   @override
@@ -375,6 +376,15 @@ class _OpticalConfirmDialogState extends State<OpticalConfirmDialog> {
         setState(() {
           _mismatchError = '请输入精确口令「$requiredPhrase」';
         });
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final error = _errorKey.currentContext;
+          if (error != null) {
+            Scrollable.ensureVisible(
+              error,
+              alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+            );
+          }
+        });
         return;
       }
       Navigator.of(context).pop(typed);
@@ -388,101 +398,177 @@ class _OpticalConfirmDialogState extends State<OpticalConfirmDialog> {
     final theme = OpticalTheme.of(context);
     final phrase = widget.requiredPhrase;
     final danger = widget.destructive;
-    final dialog = prism.AlertDialog(
-      title: widget.title,
-      destructive: danger,
-      hasFields: phrase != null,
-      actions: [
-        prism.TextButton(
-          key: const ValueKey('confirm_dialog_cancel_btn'),
-          onPressed: () => Navigator.of(context).pop(null),
-          child: Text(widget.cancelLabel),
+    final largeField =
+        phrase != null && MediaQuery.textScalerOf(context).scale(16) > 24;
+    final actions = <Widget>[
+      prism.TextButton(
+        key: const ValueKey('confirm_dialog_cancel_btn'),
+        onPressed: () => Navigator.of(context).pop(null),
+        child: Text(widget.cancelLabel),
+      ),
+      prism.FilledButton(
+        key: const ValueKey('confirm_dialog_confirm_btn'),
+        onPressed: _submit,
+        style: prism.ButtonStyle.from(
+          backgroundColor: danger ? theme.statusError : theme.signal,
+          foregroundColor: danger
+              ? (theme.isDark ? const Color(0xff410e0b) : Colors.white)
+              : theme.signalInk,
+          minimumSize: const Size(76, 48),
+          padding: largeField
+              ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+              : null,
         ),
-        prism.FilledButton(
-          key: const ValueKey('confirm_dialog_confirm_btn'),
-          onPressed: _submit,
-          style: prism.ButtonStyle.from(
-            backgroundColor: danger ? theme.statusError : theme.signal,
-            foregroundColor: danger
-                ? (theme.isDark ? const Color(0xff410e0b) : Colors.white)
-                : theme.signalInk,
-            minimumSize: const Size(76, 48),
-          ),
-          child: Text(widget.confirmLabel),
-        ),
-      ],
-      child: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          mainAxisSize: MainAxisSize.min,
-          spacing: 12,
-          children: [
-            if (danger)
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: theme.caution.withValues(alpha: .09),
-                  border: Border.all(
-                    color: theme.caution.withValues(alpha: .68),
+        child: Text(widget.confirmLabel),
+      ),
+    ];
+    final message = danger
+        ? DecoratedBox(
+            decoration: BoxDecoration(
+              color: theme.caution.withValues(alpha: .09),
+              border: Border.all(color: theme.caution.withValues(alpha: .68)),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 10,
+                children: [
+                  OrchestellaIcon(
+                    OrchestellaIconAssets.icSymWarning,
+                    size: 18,
+                    color: theme.caution,
                   ),
-                  borderRadius: BorderRadius.circular(14),
-                ),
+                  Expanded(
+                    child: Text(
+                      widget.message,
+                      style: TextStyle(color: theme.text),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          )
+        : Text(widget.message, style: TextStyle(color: theme.text));
+    if (phrase == null) {
+      return prism.AlertDialog(
+        title: widget.title,
+        destructive: danger,
+        actions: actions,
+        child: SingleChildScrollView(child: message),
+      );
+    }
+
+    // Prism's alert fixes the title and actions outside its scroll viewport.
+    // A short IME window can be smaller than those two rows alone. Keep one
+    // scroll surface and the same editor mounted across every inset change.
+    final editor = prism.FilledInputTheme(
+      contentPadding: EdgeInsets.symmetric(
+        horizontal: 12,
+        vertical: largeField ? 4 : 12,
+      ),
+      child: prism.TextField(
+        key: const ValueKey('confirm_dialog_phrase_field'),
+        controller: _phraseController,
+        onChanged: (_) {
+          if (_mismatchError != null) {
+            setState(() => _mismatchError = null);
+          }
+        },
+        onSubmitted: (_) => _submit(),
+        decoration: prism.InputDecoration(hintText: phrase),
+      ),
+    );
+    final buttons = prism.AlertActions(actions: actions, destructive: danger);
+    return prism.LiquidGlassScope(
+      enabled: false,
+      child: Padding(
+        padding: MediaQuery.viewInsetsOf(context),
+        child: MediaQuery.removeViewInsets(
+          context: context,
+          removeBottom: true,
+          child: LayoutBuilder(
+            builder: (context, box) {
+              final short = box.maxHeight < 420;
+              final inline =
+                  short &&
+                  box.maxWidth >=
+                      400 + 8 * MediaQuery.textScalerOf(context).scale(16);
+              final fit = inline ? FlexFit.tight : FlexFit.loose;
+              return Center(
                 child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: 10,
-                    children: [
-                      OrchestellaIcon(
-                        OrchestellaIconAssets.icSymWarning,
-                        size: 18,
-                        color: theme.caution,
-                      ),
-                      Expanded(
-                        child: Text(
-                          widget.message,
-                          style: TextStyle(color: theme.text),
+                  padding: EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: short ? 2 : 24,
+                  ),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: inline ? 680 : 348),
+                    child: prism.Surface(
+                      color: theme.surfaceFloating,
+                      shape: prism.AppShape.all(prism.AppCorner.alert),
+                      child: SingleChildScrollView(
+                        primary: false,
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          spacing: short ? 6 : 12,
+                          children: [
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                widget.title,
+                                textAlign: TextAlign.center,
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(color: theme.text),
+                              ),
+                            ),
+                            message,
+                            Text(
+                              widget.phraseHint ?? '输入「$phrase」确认',
+                              style: TextStyle(color: theme.textDim),
+                            ),
+                            Flex(
+                              direction: inline
+                                  ? Axis.horizontal
+                                  : Axis.vertical,
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: inline
+                                  ? CrossAxisAlignment.center
+                                  : CrossAxisAlignment.stretch,
+                              spacing: 12,
+                              children: [
+                                Flexible(fit: fit, child: editor),
+                                Flexible(fit: fit, child: buttons),
+                              ],
+                            ),
+                            if (_mismatchError != null)
+                              Semantics(
+                                key: _errorKey,
+                                liveRegion: true,
+                                child: Text(
+                                  _mismatchError!,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: theme.statusError,
+                                    fontSize: 14,
+                                    height: 1.15,
+                                  ),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
-                    ],
+                    ),
                   ),
                 ),
-              )
-            else
-              Text(widget.message, style: TextStyle(color: theme.text)),
-            if (phrase != null) ...[
-              Text(
-                widget.phraseHint ?? '输入「$phrase」确认',
-                style: TextStyle(color: theme.textDim),
-              ),
-              prism.TextField(
-                key: const ValueKey('confirm_dialog_phrase_field'),
-                controller: _phraseController,
-                onChanged: (_) {
-                  if (_mismatchError != null) {
-                    setState(() => _mismatchError = null);
-                  }
-                },
-                onSubmitted: (_) => _submit(),
-                decoration: prism.InputDecoration(hintText: phrase),
-              ),
-              if (_mismatchError != null)
-                Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    _mismatchError!,
-                    style: TextStyle(color: theme.statusError),
-                  ),
-                ),
-            ],
-          ],
+              );
+            },
+          ),
         ),
       ),
     );
-    // Prism inserts/removes a glass wrapper as the IME opens and closes.
-    // Keep the field in the same subtree for the lifetime of the dialog.
-    return phrase == null
-        ? dialog
-        : prism.LiquidGlassScope(enabled: false, child: dialog);
   }
 }
 

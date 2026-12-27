@@ -826,7 +826,6 @@ class _InstanceListCard extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 7),
           SessionCommands(
             primary: prism.FilledButton.icon(
               key: ValueKey('instance_primary_${instance.id}'),

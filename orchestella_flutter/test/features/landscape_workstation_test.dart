@@ -8,6 +8,7 @@ import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_tier.dart';
+import 'package:orchestella_flutter/ui/core/overlays/optical_overlays.dart';
 import 'package:orchestella_flutter/ui/core/surfaces/optical_surface_card.dart';
 import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
 import 'package:orchestella_flutter/ui/features/workstation/widgets/floating_glass_dock.dart';
@@ -114,6 +115,49 @@ Future<void> _select(WidgetTester t, String tab) async {
   await t.pumpAndSettle();
   expect(t.widget<Semantics>(target).properties.selected, isTrue);
   expect(t.takeException(), isNull);
+}
+
+Future<void> _openKeyboard(WidgetTester t, Finder field) async {
+  await t.ensureVisible(field);
+  await t.pumpAndSettle();
+  await t.tap(field);
+  await t.pump();
+  const editing = TextEditingValue(
+    text: '确认',
+    selection: TextSelection.collapsed(offset: 1),
+    composing: TextRange(start: 0, end: 2),
+  );
+  t.testTextInput.updateEditingValue(editing);
+  await t.pump();
+  final focus = FocusManager.instance.primaryFocus!;
+  final editor = find.descendant(
+    of: field,
+    matching: find.byType(EditableText),
+  );
+  final original = t.state<EditableTextState>(editor);
+  final padding = t.view.padding;
+  t.view.padding = FakeViewPadding(
+    left: padding.left,
+    top: 30,
+    right: padding.right,
+  );
+  for (final bottom in [90.0, 231.0, 160.0, 0.0, 231.0]) {
+    t.view.viewInsets = FakeViewPadding(bottom: bottom);
+    await t.pumpAndSettle();
+    final rect = t.getRect(field);
+    debugPrint('IME=$bottom field=$rect');
+    expect(t.takeException(), isNull);
+    expect(t.state<EditableTextState>(editor), same(original));
+    expect(FocusManager.instance.primaryFocus, same(focus));
+    expect(t.testTextInput.hasAnyClients, isTrue);
+    expect(original.widget.controller.value, editing);
+    expect(rect.height, greaterThanOrEqualTo(48));
+    expect(rect.top, greaterThanOrEqualTo(30));
+    expect(rect.bottom, lessThanOrEqualTo(360 - bottom));
+    expect(rect.left, greaterThanOrEqualTo(padding.left));
+    expect(rect.right, lessThanOrEqualTo(800 - padding.right));
+    expect(field.hitTestable(), findsOneWidget);
+  }
 }
 
 void main() {
@@ -262,6 +306,17 @@ void main() {
         t.getRect(_key('instance_primary_inst-ubuntu')),
         t.getRect(_key('instance_primary_inst-debian')),
       );
+      final status = find
+          .ancestor(
+            of: find.textContaining('磁盘尚未就绪'),
+            matching: find.byType(Wrap),
+          )
+          .first;
+      expect(
+        t.getRect(_key('instance_primary_inst-debian')).top -
+            t.getRect(status).bottom,
+        closeTo(7, .1),
+      );
       await bottom('instances_scroll_view', 'instance_card_inst-alpine');
       expect(
         _key('instance_primary_inst-alpine').hitTestable(),
@@ -290,6 +345,126 @@ void main() {
   );
 
   for (final scale in [1.0, 2.0]) {
+    final dark = scale == 1;
+    testWidgets(
+      'short IME preserves phrase, cursor and confirmation at ${scale}x',
+      (t) async {
+        final boundary = await _show(t, left: dark, dark: dark, scale: scale);
+        final results = <String?>[];
+        const hint = '输入「确认删除」以确认';
+        // Exercise the actual dialog route without binding a deletion command.
+        OpticalConfirmDialog.show(
+          t.element(_key('workstation_tools_btn')),
+          title: '永久删除实例',
+          message: '将永久删除「测试环境」及其根文件系统卷，无法撤销。',
+          destructive: true,
+          requiredPhrase: '确认删除',
+          confirmLabel: '确认删除',
+          phraseHint: hint,
+        ).then(results.add);
+        await t.pumpAndSettle();
+        final field = _key('confirm_dialog_phrase_field');
+        await _openKeyboard(t, field);
+        expect(results, isEmpty);
+        await _capture(t, boundary, 'phrase-$scale');
+        Future<void> reveal(Finder target) async {
+          await t.ensureVisible(target);
+          await t.pumpAndSettle();
+          final rect = t.getRect(target);
+          expect(rect.top, greaterThanOrEqualTo(30));
+          expect(rect.bottom, lessThanOrEqualTo(129));
+          expect(target.hitTestable(), findsOneWidget);
+        }
+
+        await reveal(find.text('永久删除实例'));
+        await reveal(find.text(hint));
+        final confirm = _key('confirm_dialog_confirm_btn');
+        final cancel = _key('confirm_dialog_cancel_btn');
+        await reveal(confirm);
+        expect(t.getSize(confirm).shortestSide, greaterThanOrEqualTo(48));
+        await t.tap(confirm);
+        await t.pumpAndSettle();
+        expect(results, isEmpty);
+        final mismatch = find.text('请输入精确口令「确认删除」');
+        expect(mismatch.hitTestable(), findsOneWidget);
+        expect(t.getBottomRight(mismatch).dy, lessThanOrEqualTo(129));
+        for (final target in [field, confirm, cancel]) {
+          expect(t.getTopLeft(target).dy, greaterThanOrEqualTo(32));
+          expect(target.hitTestable(), findsOneWidget);
+        }
+        await _capture(t, boundary, 'mismatch-$scale');
+        await reveal(mismatch);
+        await reveal(field);
+        await t.enterText(field, ' 确认删除 ');
+        await t.pumpAndSettle();
+        expect(find.textContaining('请输入精确口令'), findsNothing);
+        expect(results, isEmpty);
+        // A scroll starting on the destructive button is not a confirmation.
+        await reveal(confirm);
+        final before = t.getRect(confirm);
+        expect(before.overlaps(t.getRect(cancel)), isFalse);
+        expect(before.overlaps(t.getRect(field)), isFalse);
+        await t.drag(confirm, const Offset(0, 60));
+        await t.pumpAndSettle();
+        expect(results, isEmpty);
+        expect(t.getRect(confirm).top, greaterThan(before.top));
+        final action = dark ? cancel : confirm;
+        await reveal(action);
+        expect(t.getSize(action).shortestSide, greaterThanOrEqualTo(48));
+        await t.tap(action);
+        await t.pumpAndSettle();
+        expect(results, [dark ? null : '确认删除']);
+      },
+    );
+
+    testWidgets(
+      'short IME preserves detail port note and cursor at ${scale}x',
+      (t) async {
+        final boundary = await _show(t, left: !dark, dark: dark, scale: scale);
+        await _select(t, 'instances');
+        final details = _key('instance_detail_btn_inst-debian');
+        await t.scrollUntilVisible(
+          details,
+          160,
+          scrollable: find
+              .descendant(
+                of: _key('instances_scroll_view'),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await Scrollable.ensureVisible(t.element(details), alignment: .5);
+        await t.pumpAndSettle();
+        await t.tap(details);
+        await t.pumpAndSettle();
+        await t.tap(_key('detail_tab_network'));
+        await t.pumpAndSettle();
+        final field = _key('detail_pf_desc_input');
+        await _openKeyboard(t, field);
+        expect(
+          t.getTopLeft(find.text('用途备注（可选）')).dy,
+          greaterThanOrEqualTo(30),
+        );
+        await _capture(t, boundary, 'port-note-$scale');
+        expect(_key('instance_detail_back_btn').hitTestable(), findsNothing);
+        await t.ensureVisible(_key('detail_pf_add_btn'));
+        await t.pumpAndSettle();
+        expect(_key('detail_pf_add_btn').hitTestable(), findsOneWidget);
+        await t.ensureVisible(_key('instance_detail_back_btn'));
+        await t.pumpAndSettle();
+        expect(_key('instance_detail_back_btn').hitTestable(), findsOneWidget);
+        await t.ensureVisible(field);
+        await t.pumpAndSettle();
+        expect(field.hitTestable(), findsOneWidget);
+        t.view.resetViewInsets();
+        await t.pumpAndSettle();
+        expect(t.widget<TextField>(field).controller!.text, '确认');
+        await t.tap(_key('instance_detail_back_btn'));
+        await t.pumpAndSettle();
+        expect(_key('shell_instances_screen'), findsOneWidget);
+      },
+    );
+
     testWidgets('search remains reachable with a 231 dp IME at ${scale}x', (
       t,
     ) async {
