@@ -52,8 +52,9 @@ static uint32_t (*g_proxy_id)(void *);
 static void *(*g_proxy_display)(void *);
 static int (*g_listen)(void *, void (**)(void), void *);
 static const void *g_cb_if, *g_reg_if, *g_comp_if, *g_surf_if, *g_shm_if, *g_pool_if, *g_buf_if;
-static pthread_once_t g_once = PTHREAD_ONCE_INIT;
-static bool g_loaded;
+static pthread_once_t g_wl_once = PTHREAD_ONCE_INIT;
+static pthread_once_t g_egl_once = PTHREAD_ONCE_INIT;
+static bool g_wl_loaded, g_egl_loaded;
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -66,12 +67,9 @@ static bool present_mode(void) {
     return m && strcmp(m, "present") == 0;
 }
 
-static void load_all(void) {
-    g_egl = dlopen(SYSTEM_LIB "libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+static void load_wl(void) {
     g_wl = dlopen("libwayland-client.so.0", RTLD_NOW | RTLD_LOCAL);
-    if (!g_egl || !g_wl) return;
-    g_get_proc = dlsym(g_egl, "eglGetProcAddress");
-    if (!g_get_proc) return;
+    if (!g_wl) return;
 #define LOAD(dst, sym) if (!(dst = dlsym(g_wl, #sym))) return
     LOAD(g_marshal, wl_proxy_marshal_flags);
     LOAD(g_new_queue, wl_display_create_queue);
@@ -94,12 +92,31 @@ static void load_all(void) {
     LOAD(g_pool_if, wl_shm_pool_interface);
     LOAD(g_buf_if, wl_buffer_interface);
 #undef LOAD
-    g_loaded = true;
+    g_wl_loaded = true;
+}
+
+/* Load the real system libEGL.so.1 ONLY from egl* entrypoints (never from
+ * wl_egl_window_create). Opening SYSTEM_LIB/libEGL.so.1 earlier registers
+ * SONAME "libEGL.so.1" in glibc's link map before GLFW calls dlopen("libEGL.so.1"),
+ * causing GLFW to bypass our eglSwapBuffers and eglSwapInterval(0) hooks and
+ * deadlock frame 2 on wl_callback.done (the S2-R01 w1 120s timeout root cause). */
+static void load_egl(void) {
+    g_egl = dlopen(SYSTEM_LIB "libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!g_egl) return;
+    g_get_proc = dlsym(g_egl, "eglGetProcAddress");
+    if (!g_get_proc) return;
+    g_egl_loaded = true;
+}
+
+static bool init_wl(void) {
+    pthread_once(&g_wl_once, load_wl);
+    return g_wl_loaded;
 }
 
 static bool init(void) {
-    pthread_once(&g_once, load_all);
-    return g_loaded;
+    if (!init_wl()) return false;
+    pthread_once(&g_egl_once, load_egl);
+    return g_egl_loaded;
 }
 
 typedef struct {
@@ -241,7 +258,7 @@ static bool read_argb_buffer(int w, int h, uint8_t *dst, uint64_t *hash_out, int
 }
 
 void *wl_egl_window_create(void *target, int width, int height) {
-    if (!init() || !target) return NULL;
+    if (!init_wl() || !target) return NULL;
     if (!g_wegl) g_wegl = dlopen(SYSTEM_LIB "libwayland-egl.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!g_wegl) return NULL;
     void *(*create)(void *, int, int) = dlsym(g_wegl, "wl_egl_window_create");
