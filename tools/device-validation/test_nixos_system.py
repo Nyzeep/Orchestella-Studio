@@ -241,7 +241,7 @@ class NixOSSystemTest(unittest.TestCase):
         cases = [
             ("user_scope", dict(good, generation_scope="user")),
             ("user_profile_used", dict(good, user_profile_used=True)),
-            ("bad_profile_path", dict(good, system_profile_path="/home/oecheck/.nix-profile")),
+            ("bad_profile_path", dict(good, system_profile_path="/root/.nix-profile")),
             ("sqlite_bad", dict(good, sqlite_integrity="corrupt")),
             ("bare_gen2_hash", dict(good, generation_2=dict(good["generation_2"], path=lock["expected_gen2_hash"]))),
             ("missing_drv", dict(good, generation_2=dict(good["generation_2"], derivation=None))),
