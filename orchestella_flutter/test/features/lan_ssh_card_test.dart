@@ -302,7 +302,8 @@ void main() {
       );
       await tap(tester, 'lan_ssh_prepare');
       await tap(tester, 'confirm_dialog_confirm_btn');
-      expect(find.text('测试：端口已被占用'), findsOneWidget);
+      expect(find.textContaining('端口已被占用，请换一个端口'), findsOneWidget);
+      expect(find.text('测试：端口已被占用'), findsNothing);
       expect(workspaceTarget('lan_ssh_copy_ssh'), findsNothing);
       expect(workspaceTarget('lan_ssh_stop'), findsNothing);
     },

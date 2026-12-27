@@ -846,6 +846,35 @@ void main() {
     ]);
   });
 
+  testWidgets('clipboard gets counts for the current filter without log text', (
+    tester,
+  ) async {
+    await launch(tester);
+    await tap(tester, 'dock_item_config');
+    await tap(tester, 'settings_nav_logs');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    String? copied;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData')
+        copied = call.arguments['text'] as String;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    expect(find.textContaining('UML fast kernel'), findsOneWidget);
+    await tap(tester, 'log_copy_btn');
+    expect(copied, contains('已省略原文'));
+    expect(copied, isNot(contains('UML fast kernel')));
+    await tester.enterText(
+      workspaceTarget('log_search_field'),
+      'no matching row',
+    );
+    await tester.pumpAndSettle();
+    await tap(tester, 'log_copy_btn');
+    expect(copied, '共 0 行日志，已省略原文 · E 0 · W 0 · I 0 · D 0');
+  });
+
   testWidgets('a failed or late log read cannot act on a different source', (
     tester,
   ) async {
@@ -855,9 +884,10 @@ void main() {
     bridge.pendingAppRead = Completer<void>();
     await tester.tap(workspaceTarget('log_kind_app'));
     await tester.pump();
-    bridge.pendingAppRead!.completeError(StateError('offline'));
+    bridge.pendingAppRead!.completeError(StateError('offline private.zip'));
     await tester.pumpAndSettle();
     expect(find.textContaining('读取日志失败'), findsOneWidget);
+    expect(find.textContaining('private.zip'), findsNothing);
     expect(find.textContaining('UML fast kernel'), findsNothing);
     expect(
       tester.widget<IconButton>(workspaceTarget('log_clear_btn')).onPressed,

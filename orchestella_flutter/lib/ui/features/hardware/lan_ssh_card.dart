@@ -326,7 +326,11 @@ class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
         await _refresh(
           onFailure: known
               ? _guestPrerequisite(instance, reason: reason as String)
-              : e.message ?? '无法开启 SSH',
+              : switch (e.code) {
+                  'BUSY' => '局域网地址不可用或端口已被占用，请换一个端口',
+                  'PERMISSION' => '系统未允许此应用访问局域网，请检查网络权限',
+                  _ => '无法开启 SSH，请检查实例和网络后重试',
+                },
           preferFailure: known,
         );
       }

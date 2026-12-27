@@ -6,6 +6,8 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../data/services/secondary_page_service.dart';
+import '../../../data/services/workspace_bridge_service.dart'
+    show workspaceFailureMessage;
 import '../../../data/repositories/workspace_repository.dart'
     show CommandFeedbackPhase;
 import '../../core/backdrop/workbench_backdrop.dart';
@@ -206,7 +208,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
         _loading = false;
         if (!background || _detail == null) {
           _statusLifecycleAction = null;
-          _statusMessage = '读取实例详情失败：$e';
+          _statusMessage = workspaceFailureMessage('读取实例详情失败', e);
           _statusIsError = true;
         }
       });

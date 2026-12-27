@@ -418,7 +418,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             val refreshed = try {
                 settingsManager.replaceLastActiveInstanceIfUnchanged(previousSelection, imported.id())
                 bridgeController?.buildAndPublishSnapshot() != null
-            } catch (_: Exception) {
+            } catch (ex: Exception) {
+                android.util.Log.w(TAG, WorkspaceFailure.ARCHIVE_REFRESH_FAILED.logLine(ex))
                 false
             }
             val detail = if (migrateUmlFullToQemu) {
@@ -659,6 +660,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         val controller = FlutterWorkspaceController(
             hostPort = port,
             nativeInstaller = ::openInstaller,
+            onDiagnostic = { android.util.Log.w(TAG, it) },
             settingsManager = settingsManager,
             themeStore = themeStore,
             onSnapshotUpdated = { snapshot ->
@@ -830,9 +832,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 } else {
                     importArchiveLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
                 }
-            } catch (_: RuntimeException) {
+            } catch (ex: RuntimeException) {
                 picker = null
-                pickerResult(request.requestId, "ARCHIVE_LAUNCH_FAILED", "无法打开系统文档选择器")
+                val issue = WorkspaceFailure.ARCHIVE_LAUNCH_FAILED
+                android.util.Log.w(TAG, issue.logLine(ex))
+                pickerResult(request.requestId, issue.name, issue.copy)
             }
         }
         return HostActionOutcome(accepted = true)
@@ -982,7 +986,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 android.util.Log.w(TAG, mapped.logLine())
                 mainHandler.post {
                     if (isFinishing || isDestroyed || bridgeController !== controller) return@post
-                    val failed = controller.failStop(instanceId, request, mapped.userMessage) ?: return@post
+                    val failed = controller.failStop(instanceId, request, mapped.userMessage, mapped.retryable)
+                        ?: return@post
                     flutterApi?.onCommandEvent(failed) { }
                     scheduleBackgroundRefresh()
                 }
@@ -1042,8 +1047,9 @@ internal object FlutterLifecycleDelegation {
                 OfflineInstanceStopReset.Outcome.REJECTED_INVALID_STATE ->
                     HostActionOutcome(false, errorCode = "NO_LIVE_SESSION", message = "当前实例状态不支持复位")
             }
-        } catch (_: Exception) {
-            HostActionOutcome(false, errorCode = "RESET_STOPPED_FAILED", message = "无法复位离线实例状态", retryable = true)
+        } catch (ex: Exception) {
+            android.util.Log.w("FlutterLifecycle", WorkspaceFailure.RESET_STOPPED_FAILED.logLine(ex))
+            WorkspaceFailure.RESET_STOPPED_FAILED.outcome()
         }
     }
 

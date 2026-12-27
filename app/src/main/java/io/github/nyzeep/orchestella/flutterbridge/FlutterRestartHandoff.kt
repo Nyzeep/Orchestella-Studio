@@ -56,7 +56,7 @@ internal object FlutterRestartHandoff {
                     }
                 }
             } catch (blocked: ArchPowerGuard.Blocked) {
-                return blocked.message ?: ArchPowerGuard.UNKNOWN
+                return FlutterHostErrorCopy.archBlockReason(blocked)
             } catch (_: IOException) {
                 return "未能确认 Linux 接受关机请求，已取消重启。请检查控制连接。"
             }

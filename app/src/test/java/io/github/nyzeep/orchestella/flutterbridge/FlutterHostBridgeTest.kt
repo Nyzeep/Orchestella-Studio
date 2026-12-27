@@ -524,6 +524,50 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun hostInvocationFailuresNeverPublishExceptionTextAndClearPendingState() {
+        val raw = "private notes.zip content://example/unsafe"
+        val port = object : WorkspaceHostPort by FakeHostPort() {
+            override fun requestStartInstance(instanceId: String): HostActionOutcome = throw java.io.IOException(raw)
+            override fun requestRestartInstance(instanceId: String): HostActionOutcome = throw IllegalStateException(raw)
+            override fun requestStopInstance(instanceId: String, force: Boolean): HostActionOutcome =
+                throw java.net.SocketTimeoutException(raw)
+        }
+        val logs = mutableListOf<String>()
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+            onDiagnostic = { logs.add(it) },
+        )
+        val start = controller.startInstance(CommandRequest("start", "inst-debian", 0, false))
+        val restart = controller.restartInstance(CommandRequest("restart", "inst-ubuntu", 0, false))
+        val stop = controller.stopInstance(CommandRequest("stop", "inst-ubuntu", 0, false))
+        assertEquals("START_EXCEPTION", start.errorCode)
+        assertEquals("RESTART_EXCEPTION", restart.errorCode)
+        assertEquals("STOP_FAILED", stop.errorCode)
+        assertTrue(stop.message.orEmpty().contains("STOP_TIMEOUT"))
+        assertEquals(3, logs.size)
+        assertTrue(logs.first().endsWith("IOException"))
+        assertTrue(logs.last().endsWith("SocketTimeoutException"))
+        assertTrue(logs.none { it.contains("private") })
+        for (result in listOf(start, restart, stop)) {
+            assertEquals(CommandStatus.FAILED, result.status)
+            assertFalse(result.message.orEmpty().contains("private"))
+        }
+        assertNull(controller.refreshWorkspace().pendingCommand)
+        assertEquals(stop.message, controller.getWorkspaceSnapshot().lastError?.message)
+    }
+
+    @Test
+    fun malformedThemeNeverEchoesTheParserInput() {
+        val store = ThemeStore(InMemorySharedPreferences())
+        val before = ThemeJsonCodec.exportJson(store)
+        val malformed = ThemeJsonCodec.importJson(store, """{"schemaVersion":1,"x":"\uZZZZ"}""")
+        assertEquals("INVALID_JSON", malformed.errorCode)
+        assertFalse(malformed.applied)
+        assertFalse(malformed.message.orEmpty().contains("ZZZZ"))
+        assertEquals(before, ThemeJsonCodec.exportJson(store))
+    }
+
+    @Test
     fun staleReconciliationDoesNotClearConcurrentExplicitSelection() {
         val settings = SettingsManager(InMemorySharedPreferences())
         settings.lastActiveInstanceId = "gone"

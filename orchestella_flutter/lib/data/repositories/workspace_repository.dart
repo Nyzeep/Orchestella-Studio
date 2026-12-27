@@ -103,7 +103,7 @@ class WorkspaceRepository extends ChangeNotifier {
       );
     } catch (e) {
       _bridgeDisconnected = true;
-      _connectionError = '无法连接 Android 宿主状态源：$e';
+      _connectionError = workspaceFailureMessage('无法连接 Android 宿主状态源', e);
       backups.connectionLost();
     } finally {
       _loading = false;
@@ -125,7 +125,7 @@ class WorkspaceRepository extends ChangeNotifier {
       );
     } catch (e) {
       _bridgeDisconnected = true;
-      _connectionError = '刷新宿主状态失败：$e';
+      _connectionError = workspaceFailureMessage('刷新宿主状态失败', e);
       backups.connectionLost();
     } finally {
       _loading = false;
@@ -208,7 +208,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setThemeId(themeId);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '切换主题预设失败：$e';
+      _connectionError = workspaceFailureMessage('切换主题预设失败', e);
       notifyListeners();
     }
   }
@@ -218,7 +218,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setThemeMode(mode);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新明暗模式失败：$e';
+      _connectionError = workspaceFailureMessage('更新明暗模式失败', e);
       notifyListeners();
     }
   }
@@ -228,7 +228,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setGlassMode(mode);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新玻璃档位失败：$e';
+      _connectionError = workspaceFailureMessage('更新玻璃档位失败', e);
       notifyListeners();
     }
   }
@@ -238,7 +238,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setPureBlack(enabled);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新 OLED 纯黑失败：$e';
+      _connectionError = workspaceFailureMessage('更新 OLED 纯黑失败', e);
       notifyListeners();
     }
   }
@@ -248,7 +248,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setCustomAccent(argb);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新强调色失败：$e';
+      _connectionError = workspaceFailureMessage('更新强调色失败', e);
       notifyListeners();
     }
   }
@@ -259,7 +259,7 @@ class WorkspaceRepository extends ChangeNotifier {
       _applySnapshot(snap);
       return true;
     } catch (e) {
-      _connectionError = '更新终端字体颜色失败：$e';
+      _connectionError = workspaceFailureMessage('更新终端字体颜色失败', e);
       notifyListeners();
       return false;
     }
@@ -271,7 +271,7 @@ class WorkspaceRepository extends ChangeNotifier {
       _applySnapshot(snap);
       return true;
     } catch (e) {
-      _connectionError = '更新终端符号颜色失败：$e';
+      _connectionError = workspaceFailureMessage('更新终端符号颜色失败', e);
       notifyListeners();
       return false;
     }
@@ -283,7 +283,7 @@ class WorkspaceRepository extends ChangeNotifier {
       _applySnapshot(snap);
       return true;
     } catch (e) {
-      _connectionError = '更新遥测发光色失败：$e';
+      _connectionError = workspaceFailureMessage('更新遥测发光色失败', e);
       notifyListeners();
       return false;
     }
@@ -294,7 +294,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setSurfaceOpacityPercent(percent);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新表面不透明度失败：$e';
+      _connectionError = workspaceFailureMessage('更新表面不透明度失败', e);
       notifyListeners();
     }
   }
@@ -304,7 +304,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setCornerRadiusDp(dp);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新圆角半径失败：$e';
+      _connectionError = workspaceFailureMessage('更新圆角半径失败', e);
       notifyListeners();
     }
   }
@@ -314,7 +314,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setFontChoice(choice);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新界面字体失败：$e';
+      _connectionError = workspaceFailureMessage('更新界面字体失败', e);
       notifyListeners();
     }
   }
@@ -324,7 +324,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setTerminalScrimAlpha(alpha);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新壁纸压暗失败：$e';
+      _connectionError = workspaceFailureMessage('更新壁纸压暗失败', e);
       notifyListeners();
     }
   }
@@ -334,7 +334,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.setCursorBlink(enabled);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '更新终端光标闪烁失败：$e';
+      _connectionError = workspaceFailureMessage('更新终端光标闪烁失败', e);
       notifyListeners();
     }
   }
@@ -347,7 +347,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.saveCustomSlot(slot, applyImmediately);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '保存自定义主题槽位失败：$e';
+      _connectionError = workspaceFailureMessage('保存自定义主题槽位失败', e);
       notifyListeners();
     }
   }
@@ -357,7 +357,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.clearCustomSlot(slotIndex);
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '清除自定义主题槽位失败：$e';
+      _connectionError = workspaceFailureMessage('清除自定义主题槽位失败', e);
       notifyListeners();
     }
   }
@@ -370,7 +370,7 @@ class WorkspaceRepository extends ChangeNotifier {
       final snap = await _bridge.clearBackgroundWallpaper();
       _applySnapshot(snap);
     } catch (e) {
-      _connectionError = '清除壁纸失败：$e';
+      _connectionError = workspaceFailureMessage('清除壁纸失败', e);
       notifyListeners();
     }
   }
@@ -709,7 +709,7 @@ class WorkspaceRepository extends ChangeNotifier {
         status: CommandStatus.failed,
         resultingVersion: _snapshot?.version ?? currentVersion,
         errorCode: 'BRIDGE_EXCEPTION',
-        message: '指令执行异常：$e',
+        message: workspaceFailureMessage('指令执行异常', e),
         retryable: true,
       );
       _handleCommandEvent(failure, instanceId: instanceId, action: action);

@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/services/workspace_bridge_service.dart'
+    show workspaceFailureMessage;
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
@@ -98,7 +100,7 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
       if (!mounted || loadId != _loadId) return;
       setState(() {
         _loading = false;
-        _feedback = '读取日志失败：$e';
+        _feedback = workspaceFailureMessage('读取日志失败', e);
       });
     }
   }
@@ -139,10 +141,21 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
     setState(() => _feedback = res.message ?? '已分享日志');
   }
 
-  void _copyLogs(List<LogEntryData> entries) {
-    final text = entries.map((e) => e.message).join('\n');
-    Clipboard.setData(ClipboardData(text: text));
-    setState(() => _feedback = '已复制 ${entries.length} 行日志');
+  Future<void> _copyLogs(List<LogEntryData> entries) async {
+    final source = _snapshot;
+    final counts = [
+      for (final level in ['E', 'W', 'I', 'D'])
+        '$level ${entries.where((entry) => entry.level == level).length}',
+    ];
+    final text = '共 ${entries.length} 行日志，已省略原文 · ${counts.join(' · ')}';
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted || !identical(source, _snapshot)) return;
+      setState(() => _feedback = '已复制 ${entries.length} 行日志的级别统计');
+    } catch (error) {
+      if (!mounted || !identical(source, _snapshot)) return;
+      setState(() => _feedback = workspaceFailureMessage('复制摘要失败', error));
+    }
   }
 
   @override
@@ -253,7 +266,7 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                   size: 16,
                   color: theme.text,
                 ),
-                label: Text('复制', style: TextStyle(color: theme.text)),
+                label: Text('复制统计', style: TextStyle(color: theme.text)),
               ),
             ),
             ConstrainedBox(
@@ -266,7 +279,7 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                   size: 16,
                   color: theme.onPrimary,
                 ),
-                label: Text('导出日志', style: TextStyle(color: theme.onPrimary)),
+                label: Text('分享摘要', style: TextStyle(color: theme.onPrimary)),
               ),
             ),
             IconButton(

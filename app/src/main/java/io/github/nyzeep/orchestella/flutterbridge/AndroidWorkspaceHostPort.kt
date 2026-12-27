@@ -235,7 +235,7 @@ class AndroidWorkspaceHostPort(
         val instances = try {
             instanceStore.list()
         } catch (error: IOException) {
-            Log.w(TAG, "Failed to list instances from store", error)
+            Log.w(TAG, WorkspaceFailure.INSTANCE_LIST_FAILED.logLine(error))
             return emptyList()
         }
         return instances.map { instance ->
@@ -562,8 +562,7 @@ class AndroidWorkspaceHostPort(
         val launchDiag = LaunchDiagnosticStore.latest(instance.id())
         val recovery = launchDiag?.recoveryGuidance()?.takeIf { it.isNotBlank() }
         val crashSummary = instance.crashDiagnostic()?.let { diag ->
-            val msg = diag.message()?.takeIf { it.isNotBlank() } ?: "运行异常退出"
-            "$msg（退出码 ${diag.exitCode()}）"
+            "上次运行异常退出（退出码 ${diag.exitCode()}），请检查实例日志"
         }
         val canExport = ColdBackupGuard.canExport(
             instance.state(),
@@ -618,12 +617,7 @@ class AndroidWorkspaceHostPort(
                 message = "已克隆新实例：${cloned.hostname()}（${cloned.id().take(8)}）",
             )
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "CLONE_FAILED",
-                message = ex.message ?: "克隆实例失败",
-                retryable = true,
-            )
+            failed(WorkspaceFailure.CLONE_FAILED, ex)
         }
     }
 
@@ -639,12 +633,7 @@ class AndroidWorkspaceHostPort(
             runCatching { io.github.nyzeep.orchestella.ProjectLinks(appContext).deleted(instanceId) }
             HostActionOutcome(accepted = true, completed = true, message = "实例及磁盘卷已永久删除")
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "DELETE_FAILED",
-                message = ex.message ?: "删除实例失败",
-                retryable = false,
-            )
+            failed(WorkspaceFailure.DELETE_FAILED, ex)
         }
     }
 
@@ -681,12 +670,7 @@ class AndroidWorkspaceHostPort(
                 message = res.noticeMessage,
             )
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "HARDWARE_UPDATE_REJECTED",
-                message = ex.message ?: "硬件配额更新失败",
-                retryable = false,
-            )
+            failed(WorkspaceFailure.HARDWARE_UPDATE_REJECTED, ex)
         }
     }
 
@@ -701,12 +685,7 @@ class AndroidWorkspaceHostPort(
             activity.startActivity(intent)
             HostActionOutcome(accepted = true, completed = true, message = "已打开原生本地编辑器")
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "EDITOR_LAUNCH_FAILED",
-                message = ex.message ?: "无法打开本地编辑器",
-                retryable = true,
-            )
+            failed(WorkspaceFailure.EDITOR_LAUNCH_FAILED, ex)
         }
     }
 
@@ -802,7 +781,7 @@ class AndroidWorkspaceHostPort(
             sshProfileStore.saveOrUpdate(model)
             HostActionOutcome(accepted = true, completed = true, message = "SSH 配置已保存")
         } catch (ex: Exception) {
-            HostActionOutcome(false, errorCode = "SSH_SAVE_FAILED", message = ex.message ?: "保存 SSH 配置失败")
+            failed(WorkspaceFailure.SSH_SAVE_FAILED, ex)
         }
     }
 
@@ -811,7 +790,7 @@ class AndroidWorkspaceHostPort(
             sshProfileStore.deleteProfile(profileId)
             HostActionOutcome(accepted = true, completed = true, message = "SSH 配置已删除")
         } catch (ex: Exception) {
-            HostActionOutcome(false, errorCode = "SSH_DELETE_FAILED", message = ex.message ?: "删除 SSH 配置失败")
+            failed(WorkspaceFailure.SSH_DELETE_FAILED, ex)
         }
     }
 
@@ -899,12 +878,7 @@ class AndroidWorkspaceHostPort(
         } catch (_: BindException) {
             portBindFailure()
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "PORT_FORWARD_ADD_FAILED",
-                message = ex.message ?: "添加端口转发规则失败",
-                retryable = false,
-            )
+            failed(WorkspaceFailure.PORT_FORWARD_ADD_FAILED, ex)
         }
     }
 
@@ -935,12 +909,7 @@ class AndroidWorkspaceHostPort(
         } catch (_: BindException) {
             portBindFailure()
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "PORT_FORWARD_TOGGLE_FAILED",
-                message = ex.message ?: "切换端口转发状态失败",
-                retryable = true,
-            )
+            failed(WorkspaceFailure.PORT_FORWARD_TOGGLE_FAILED, ex)
         }
     }
 
@@ -967,12 +936,7 @@ class AndroidWorkspaceHostPort(
                 message = if (removed) "端口转发规则已删除" else "规则不存在",
             )
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "PORT_FORWARD_DELETE_FAILED",
-                message = ex.message ?: "删除端口转发规则失败",
-                retryable = true,
-            )
+            failed(WorkspaceFailure.PORT_FORWARD_DELETE_FAILED, ex)
         }
     }
 
@@ -1377,7 +1341,9 @@ class AndroidWorkspaceHostPort(
                     val text = String(bytes, StandardCharsets.UTF_8)
                     if (text.length > MAX_LOG_CHARS) text.takeLast(MAX_LOG_CHARS) else text
                 } catch (ex: IOException) {
-                    "读取 Linux 控制台日志失败：${ex.message}"
+                    report(WorkspaceFailure.CONSOLE_READ_FAILED, ex)
+                } catch (ex: SecurityException) {
+                    report(WorkspaceFailure.CONSOLE_READ_FAILED, ex)
                 }
             } else {
                 ""
@@ -1414,7 +1380,7 @@ class AndroidWorkspaceHostPort(
                 }
             }
         } catch (ex: Exception) {
-            sb.append("当前环境无法读取 logcat：").append(ex.message)
+            return report(WorkspaceFailure.LOGCAT_READ_FAILED, ex)
         }
         return sb.toString()
     }
@@ -1433,10 +1399,11 @@ class AndroidWorkspaceHostPort(
     override fun clearLogs(kind: String, instanceId: String?): HostActionOutcome {
         return try {
             if (kind == "app") {
-                try {
-                    Runtime.getRuntime().exec(arrayOf("logcat", "-c"))
-                } catch (_: Exception) {
-                    // Best-effort on restricted ROMs.
+                val process = Runtime.getRuntime().exec(arrayOf("logcat", "-c"))
+                // A live process only proves submission. Do not wait on the platform thread.
+                if (process.isAlive) return HostActionOutcome(true, message = "已请求清空应用日志，请刷新核对")
+                if (process.exitValue() != 0) {
+                    return failed(WorkspaceFailure.LOG_CLEAR_FAILED, IOException())
                 }
             } else {
                 val file = GuestConsoleLogWriter.logFile(File(appContext.filesDir, "logs"), instanceId)
@@ -1447,23 +1414,23 @@ class AndroidWorkspaceHostPort(
             }
             HostActionOutcome(accepted = true, completed = true, message = "日志已清空")
         } catch (ex: Exception) {
-            HostActionOutcome(false, errorCode = "LOG_CLEAR_FAILED", message = ex.message ?: "清空日志失败")
+            failed(WorkspaceFailure.LOG_CLEAR_FAILED, ex)
         }
     }
 
     override fun exportLogs(kind: String, instanceId: String?): HostActionOutcome {
         return try {
             val snap = readLogs(kind, instanceId)
-            val content = snap.rawText.ifEmpty { "（暂无日志内容）" }
+            val content = WorkspaceLogSummary.share(snap)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, snap.sourceLabel)
+                putExtra(Intent.EXTRA_SUBJECT, if (kind == "app") "应用日志摘要" else "Linux 控制台日志摘要")
                 putExtra(Intent.EXTRA_TEXT, content)
             }
-            activity.startActivity(Intent.createChooser(send, "分享诊断日志"))
-            HostActionOutcome(accepted = true, completed = true, message = "已打开系统日志分享面板")
+            activity.startActivity(Intent.createChooser(send, "分享诊断摘要"))
+            HostActionOutcome(accepted = true, completed = true, message = "已打开系统分享面板，仅分享诊断摘要")
         } catch (ex: Exception) {
-            HostActionOutcome(false, errorCode = "LOG_EXPORT_FAILED", message = ex.message ?: "导出日志失败")
+            failed(WorkspaceFailure.LOG_EXPORT_FAILED, ex)
         }
     }
 
@@ -1493,11 +1460,7 @@ class AndroidWorkspaceHostPort(
                 message = "已打开系统电池优化设置",
             )
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "BATTERY_SETTINGS_OPEN_FAILED",
-                message = ex.message ?: "无法打开系统电池优化设置",
-            )
+            failed(WorkspaceFailure.BATTERY_SETTINGS_OPEN_FAILED, ex)
         }
     }
 
@@ -1514,7 +1477,9 @@ class AndroidWorkspaceHostPort(
             attemptCount = status.attemptCount().toLong(),
             maxAttempts = status.maxAttempts().toLong(),
             nextRetryAtMillis = status.nextRetryAtMillis(),
-            lastError = status.lastError(),
+            lastError = status.lastError()?.takeIf { it.isNotBlank() }?.let {
+                "未能自动重启实例，请检查运行状态和可用资源（错误码：WATCHDOG_RESTART_FAILED）"
+            },
         )
     }
 
@@ -1529,11 +1494,7 @@ class AndroidWorkspaceHostPort(
                 message = if (enabled) "已开启该实例的开机自启" else "已关闭该实例的开机自启",
             )
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "BOOT_AUTO_START_UPDATE_FAILED",
-                message = ex.message ?: "更新实例开机自启状态失败",
-            )
+            failed(WorkspaceFailure.BOOT_AUTO_START_UPDATE_FAILED, ex)
         }
     }
 
@@ -1549,12 +1510,19 @@ class AndroidWorkspaceHostPort(
                 message = if (enabled) "已开启崩溃自动拉起看门狗" else "已关闭崩溃自动拉起看门狗",
             )
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = "WATCHDOG_UPDATE_FAILED",
-                message = ex.message ?: "更新崩溃看门狗状态失败",
-            )
+            failed(WorkspaceFailure.WATCHDOG_UPDATE_FAILED, ex)
         }
+    }
+
+    private fun report(issue: WorkspaceFailure, error: Exception): String {
+        if (error is InterruptedException) Thread.currentThread().interrupt()
+        Log.w(TAG, issue.logLine(error))
+        return issue.copy
+    }
+
+    private fun failed(issue: WorkspaceFailure, error: Exception): HostActionOutcome {
+        report(issue, error)
+        return issue.outcome()
     }
 
     internal data class EngineCapabilityProjection(

@@ -4,6 +4,8 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../data/services/secondary_page_service.dart';
+import '../../../data/services/workspace_bridge_service.dart'
+    show workspaceFailureMessage;
 import '../../core/glass/traveling_glass_tabs.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
@@ -123,7 +125,7 @@ class _HardwareScreenState extends State<HardwareScreen> {
       if (!mounted || revision != _dataRevision) return;
       setState(() {
         _loading = false;
-        _feedback = '采集宿主硬件与连接状态失败：$e';
+        _feedback = workspaceFailureMessage('采集宿主硬件与连接状态失败', e);
         _feedbackError = true;
       });
     }

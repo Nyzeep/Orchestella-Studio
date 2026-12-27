@@ -1,19 +1,25 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import io.github.nyzeep.orchestella.ArchPowerGuard
 import io.github.nyzeep.orchestella.flutterbridge.FlutterHostErrorCopy.Operation
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
+import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.file.NoSuchFileException
 import java.security.NoSuchAlgorithmException
 import java.util.concurrent.TimeoutException
+import java.util.zip.ZipEntry
 import java.util.zip.ZipException
+import java.util.zip.ZipOutputStream
 
 class FlutterHostErrorCopyTest {
 
@@ -334,15 +340,116 @@ class FlutterHostErrorCopyTest {
     }
 
     @Test
-    fun unknownEnglishExceptionNeverLeaksAndSanitizesLogLine() {
-        val error = IOException(
-            "Unexpected native failure at content://com.example.doc/99 and /data/user/0/io.github.nyzeep/files/x",
+    fun diagnosticsContainOnlyCodesAndBoundedTypesEvenForNestedUnknownFailures() {
+        val raw = "private notes.zip\ncontent://example/1 /opt/private name 'report' 任意原文"
+        val failure = IOException(raw, IllegalStateException(raw)).apply {
+            stackTrace = arrayOf(StackTraceElement("SecretClass", "privateMethod", raw, 42))
+        }
+        for (operation in Operation.entries) {
+            val mapped = FlutterHostErrorCopy.map(operation, failure)
+            assertCleanChinese(mapped, "private", "report", "任意原文")
+            assertEquals("IOException <- IllegalStateException", mapped.diagnosticDetail)
+            assertEquals(
+                "${operation.name} failed [code=${mapped.code}, detail=${mapped.detailCode}]: IOException <- IllegalStateException",
+                mapped.logLine(),
+            )
+        }
+        assertEquals("RECENTS_IO failed [code=RECENTS_IO]: IOException <- IllegalStateException",
+            FlutterHostErrorCopy.recentsLogLine(failure))
+        val cycle = IOException(raw)
+        cycle.initCause(IllegalArgumentException(raw, cycle))
+        assertEquals("IOException <- IllegalArgumentException", FlutterHostErrorCopy.map(Operation.IMPORT, cycle).diagnosticDetail)
+    }
+
+    @Test
+    fun untrustedEntryNamesNeverCancelImportOrOverrideEntryErrors() {
+        val bytes = ByteArrayOutputStream()
+        ZipOutputStream(bytes).use { zip ->
+            zip.putNextEntry(ZipEntry("../archive import cancelled 中.zip"))
+            zip.closeEntry()
+        }
+        val failure = runCatching {
+            InstanceStorageManager.inspectArchiveMetadata(bytes.toByteArray().inputStream())
+        }.exceptionOrNull()
+        val inspected = FlutterHostErrorCopy.map(Operation.IMPORT_INSPECT, failure)
+        assertEquals("ARCHIVE_ENTRY_UNSAFE", inspected.detailCode)
+        assertFalse(inspected.logLine().contains("cancelled"))
+        assertFalse(inspected.logLine().contains(".zip"))
+        for (operation in listOf(Operation.IMPORT_INSPECT, Operation.IMPORT)) {
+            for (name in listOf("archive import cancelled", "archive export cancelled", "ENOSPC checksum mismatch")) {
+                val nested = IOException("unsafe archive entry name: ../$name")
+                val mapped = FlutterHostErrorCopy.map(operation, IOException("provider", nested))
+                assertEquals("IMPORT_FAILED", mapped.code)
+                assertEquals("ARCHIVE_ENTRY_UNSAFE", mapped.detailCode)
+                assertFalse(mapped.isCancelled)
+                assertFalse(mapped.logLine().contains(name))
+            }
+        }
+        assertFalse(FlutterHostErrorCopy.map(Operation.IMPORT, IOException("archive export cancelled")).isCancelled)
+        assertFalse(FlutterHostErrorCopy.map(Operation.EXPORT, IOException("archive import cancelled")).isCancelled)
+        assertFalse(FlutterHostErrorCopy.map(Operation.IMPORT, FileNotFoundException("archive import cancelled")).isCancelled)
+        assertFalse(FlutterHostErrorCopy.map(Operation.IMPORT, IOException("prefix archive import cancelled")).isCancelled)
+    }
+
+    @Test
+    fun archStopUsesOnlyKnownGuardMessagesAndDoesNotSuggestAnUnsafeRetry() {
+        val cases = mapOf(
+            ArchPowerGuard.BUSY to "STOP_ARCH_BUSY",
+            ArchPowerGuard.RECOVER to "STOP_ARCH_RECOVERY",
+            "Arch 升级 private.zip" to "STOP_ARCH_UNCONFIRMED",
         )
-        val mapped = FlutterHostErrorCopy.map(Operation.IMPORT, error)
-        assertEquals("IMPORT_FAILED", mapped.code)
-        assertEquals("IMPORT_FAILED", mapped.detailCode)
-        assertCleanChinese(mapped, "Unexpected native failure", "io.github.nyzeep")
-        assertTrue(mapped.logLine().contains("[uri]"))
-        assertTrue(mapped.logLine().contains("[path]"))
+        for ((raw, code) in cases) {
+            val mapped = FlutterHostErrorCopy.map(Operation.STOP_INSTANCE, ArchPowerGuard.Blocked(raw))
+            assertEquals(code, mapped.detailCode)
+            assertFalse(mapped.retryable)
+            assertCleanChinese(mapped, "private.zip")
+        }
+    }
+
+    @Test
+    fun sharingOnlyExposesAllowedCodesTypesAndCounts() {
+        val raw = "private note.zip /opt/example content://example/1"
+        val error = IOException(raw, SecurityException(raw))
+        for (issue in WorkspaceFailure.entries) {
+            assertEquals("${issue.name} failed [code=${issue.name}]: IOException <- SecurityException", issue.logLine(error))
+            assertEquals(issue.name, issue.outcome().errorCode)
+            assertFalse(issue.outcome().accepted)
+            assertTrue(hasCjk(issue.outcome().message.orEmpty()))
+        }
+        val entries = listOf(
+            LogEntryData(raw, "E", raw),
+            LogEntryData(raw, "W", WorkspaceFailure.SSH_SAVE_FAILED.logLine(error)),
+            LogEntryData(raw, "W", FlutterHostErrorCopy.map(Operation.IMPORT, error).logLine()),
+            LogEntryData(raw, raw, "forged failed [code=PRIVATE]: SecretName"),
+        )
+        val app = LogSnapshotData("app", raw, raw, entries, 4L)
+        val summary = WorkspaceLogSummary.share(app)
+        assertTrue(summary.contains("SSH_SAVE_FAILED · SecurityException"))
+        assertTrue(summary.contains("IMPORT_FAILED · SecurityException"))
+        assertFalse(summary.contains("private", ignoreCase = true))
+        assertFalse(summary.contains("SecretName"))
+        assertFalse(summary.contains("content:"))
+        val console = WorkspaceLogSummary.share(app.copy(kind = "guest"))
+        assertEquals("共 4 行日志，已省略原文 · E 1 · W 2 · I 0 · D 0", console)
+    }
+
+    @Test
+    fun typedTimeoutPermissionAndInterruptionOutrankProviderMessages() {
+        for (operation in listOf(Operation.IMPORT_INSPECT, Operation.IMPORT, Operation.EXPORT, Operation.STOP_INSTANCE)) {
+            val prefix = when (operation) {
+                Operation.EXPORT -> "EXPORT"
+                Operation.STOP_INSTANCE -> "STOP"
+                else -> "IMPORT"
+            }
+            for (cause in listOf(SocketTimeoutException("private"), TimeoutException("private"))) {
+                val error = IOException("Failed to open input stream for SAF URI: content://example/1", cause)
+                assertEquals("${prefix}_TIMEOUT", FlutterHostErrorCopy.map(operation, error).detailCode)
+            }
+            for (cause in listOf(InterruptedException(), InterruptedIOException("private"))) {
+                assertEquals("${prefix}_INTERRUPTED", FlutterHostErrorCopy.map(operation, cause).detailCode)
+            }
+        }
+        val denied = IOException("Failed to open input stream for SAF URI: content://example/1", SecurityException())
+        assertEquals("SAF_READ_PERMISSION_DENIED", FlutterHostErrorCopy.map(Operation.IMPORT, denied).detailCode)
     }
 }

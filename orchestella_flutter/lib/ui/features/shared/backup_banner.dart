@@ -41,6 +41,7 @@ class BackupBanner extends StatelessWidget {
       final action = id == null ? '导入' : '导出';
       final result = notice.result;
       final cancelled =
+          result?.status == CommandStatus.rejected &&
           result?.errorCode == '${id == null ? 'IMPORT' : 'EXPORT'}_CANCELLED';
       final failed =
           result != null &&
@@ -76,10 +77,14 @@ final RegExp _rawUriPattern = RegExp(
   r'(?:content|file)://\S+',
   caseSensitive: false,
 );
-final RegExp _privatePathPattern = RegExp(
-  r'/(?:data|storage|sdcard|mnt|Users|home|tmp)(?:/[^\s"'
-  "'"
-  r',;:\])]*)?',
+final RegExp _hostCode = RegExp(
+  r'（错误码：(?:ARCHIVE|SAF|EXPORT|IMPORT|COLD_BACKUP)_[A-Z0-9_]{1,72}）$',
+);
+final RegExp _hostTerm = RegExp(r'\b(?:ZIP|QEMU|UML|SHA-256|SAF|ID)\b');
+final RegExp _hostBody = RegExp(r'^[\u4e00-\u9fff ，。：；、（）【】\[\]！]+$');
+final RegExp _importSuccess = RegExp(
+  r'^已(?:成功导入实例|按 QEMU 策略导入副本)：[a-zA-Z0-9\u4e00-\u9fff-]{1,63}'
+  r'(?:。首次启动时会检查根盘兼容性。?)?(?:。列表未能刷新，请核对实例，勿重复导入。)?$',
 );
 
 /// Defense-in-depth sanitizer: keeps natural Chinese host messages intact,
@@ -98,15 +103,28 @@ String sanitizeBackupBannerMessage(
       ? '备份$action未完成'
       : '备份$action完成';
   final trimmed = raw?.trim() ?? '';
-  if (trimmed.isEmpty) return fallback;
-  if (_cjkPattern.hasMatch(trimmed)) {
-    return trimmed
-        .replaceAll(_rawUriPattern, '[文件位置]')
-        .replaceAll(_privatePathPattern, '[本地路径]');
+  if (cancelled) {
+    if (isImport && trimmed == '已取消重复导入') return trimmed;
+    return '已取消$action实例备份';
   }
+  if (trimmed.isEmpty) return fallback;
+  if (!failed && isImport && _importSuccess.hasMatch(trimmed)) return trimmed;
+  // Inspect the entire body. A CJK character in a filename is not proof
+  // that the surrounding provider error is localized or safe to display.
+  final redacted = trimmed.replaceAll(_rawUriPattern, '[文件位置]');
+  final body = redacted.replaceFirst(_hostCode, '').replaceAll(_hostTerm, '');
+  if (redacted.length <= 240 &&
+      _cjkPattern.hasMatch(body) &&
+      _hostBody.hasMatch(body) &&
+      !body.contains('已取消')) {
+    return redacted;
+  }
+  if (!failed) return fallback;
   final lower = trimmed.toLowerCase();
-  if (lower.contains('cancel')) {
-    return isImport ? '已取消导入实例备份' : '已取消导出实例备份';
+  if (lower.startsWith('unsafe archive entry name:') ||
+      lower.startsWith('invalid archive entry name:') ||
+      lower == 'archive contains an entry with an empty name') {
+    return '备份归档包含不安全的文件路径，已拒绝导入，请重新导出备份（错误码：ARCHIVE_ENTRY_UNSAFE）';
   }
   if (lower.contains('truncated') || lower.contains('too small to be a zip')) {
     return '所选文件不完整或过小，请重新选择有效的备份 ZIP 文件（错误码：ARCHIVE_TRUNCATED）';
