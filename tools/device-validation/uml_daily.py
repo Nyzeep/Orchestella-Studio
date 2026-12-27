@@ -132,6 +132,7 @@ def service(root, run_id, report, new=False):
     api = root / "project/api.py" if new else SOURCE / "api.py"
     cmd = [python, "-I", "-B", api, "new" if new else "read", run_id]
     report["listenerClosed"] = False
+    port = None
     with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
             require(select.select([child.stdout], [], [], 30)[0], "api_timeout")
@@ -147,11 +148,12 @@ def service(root, run_id, report, new=False):
                 child.kill()
                 child.wait()
                 raise Failure("api_shutdown")
+            if port is not None:
+                with socket.socket() as check:
+                    check.settimeout(2)
+                    report["listenerClosed"] = check.connect_ex((HOST, port)) == errno.ECONNREFUSED
         require(child.returncode == 0, "api_exit")
-    with socket.socket() as check:
-        check.settimeout(2)
-        require(check.connect_ex((HOST, port)) == errno.ECONNREFUSED, "listener_close_unconfirmed")
-    report["listenerClosed"] = True
+    require(report["listenerClosed"], "listener_close_unconfirmed")
 
 
 @contextmanager
@@ -166,11 +168,12 @@ def monitor(port, run_id, report, events):
                 ok = request(port, run_id) >= 0
             except (OSError, http.client.HTTPException, ValueError, KeyError, Failure):
                 ok = False
-            samples.add(time.monotonic(), ok)
+            completed = time.monotonic()
+            samples.add(completed, ok)
             available[0] = min(available[0], memory()["memAvailableKiB"])
             if events:
                 print(json.dumps(dict(event="health", ok=ok, sample=samples.attempts,
-                                      elapsedMs=round((time.monotonic() - samples.start) * 1000))),
+                                      elapsedMs=round((completed - samples.start) * 1000, 3))),
                       file=sys.stderr, flush=True)
             if stop.wait(1):
                 return
@@ -241,6 +244,14 @@ def build_round(root, jobs, result):
     price = src / "price.c"
     original = price.read_text()
     price.write_text(original.replace("percent = 5", "percent = 10"))
+    # A fast build and edit can share one filesystem tick. Wait for a real
+    # timestamp change before timing Ninja, without assigning a future mtime.
+    previous = (objdir / "price.c.o").stat().st_mtime_ns
+    deadline = time.monotonic() + 3
+    while price.stat().st_mtime_ns <= previous:
+        require(time.monotonic() < deadline, "source_timestamp_stalled")
+        time.sleep(0.01)
+        os.utime(price)
     # Ninja may otherwise compact the log during a long series and invalidate
     # the offset for the next incremental build.
     execute(build, "ninja", "-t", "recompact")
@@ -251,10 +262,13 @@ def build_round(root, jobs, result):
         built = [Path(row.split("\t")[3]).name for row in stream.read().decode().splitlines()
                  if len(row.split("\t")) >= 4]
     result["incrementalObjects"] = [name for name in built if name.endswith(".o")]
-    require(result["incrementalObjects"] == ["price.c.o"] and "orders" in built
-            and before.keys() == after.keys()
-            and [k for k in before if before[k] != after[k]] == ["price.c.o"]
-            and result["fullSha256"] != result["incrementalSha256"], "incremental_rebuild")
+    changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+    if (result["incrementalObjects"] != ["price.c.o"] or "orders" not in built
+            or before.keys() != after.keys() or changed != ["price.c.o"]
+            or result["fullSha256"] == result["incrementalSha256"]):
+        result.update(changedObjects=changed, linked="orders" in built,
+                      editDeltaNs=price.stat().st_mtime_ns - previous)
+        raise Failure("incremental_rebuild")
     execute(src, "git", "checkout", "--", "price.c")
     require(not execute(src, "git", "status", "--porcelain"), "dirty_checkout")
 
@@ -335,7 +349,11 @@ def run(args, report):
             while report["rounds"] < args.rounds or time.monotonic() < until:
                 check_observer()
                 result = {}
-                build_round(root, args.jobs, result)
+                try:
+                    build_round(root, args.jobs, result)
+                except (Failure, OSError, subprocess.SubprocessError):
+                    report["failedBuild"] = dict(round=report["rounds"] + 1, **result)
+                    raise
                 check_observer()
                 seq = report["rounds"] + 1
                 count = None

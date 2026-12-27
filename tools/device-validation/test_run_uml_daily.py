@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -16,6 +17,28 @@ import uml_daily_host as host
 
 
 class MeasurementTest(unittest.TestCase):
+    def test_event_and_gap_use_http_completion_before_memory_sampling(self):
+        clock = Mock()
+        clock.monotonic.return_value = 100
+        received = threading.Event()
+        report = {"guest": {"memAvailableKiB": 100}}
+
+        def request(*_):
+            clock.monotonic.return_value = 100.125
+            return 0
+
+        def slow_memory_read():
+            clock.monotonic.return_value = 100.175
+            return {"memAvailableKiB": 99}
+
+        with patch.object(daily, "time", clock), patch.object(daily, "request", request), \
+                patch.object(daily, "memory", slow_memory_read), \
+                patch("builtins.print", side_effect=lambda *a, **kw: received.set()) as emit:
+            with daily.monitor(1, "fixture", report, events=True):
+                self.assertTrue(received.wait(5))
+        self.assertEqual(report["health"]["maxGapMs"], 125)
+        self.assertEqual(json.loads(emit.call_args.args[0])["elapsedMs"], 125)
+
     def test_thermal_status_requires_a_real_sample_and_is_not_battery_temperature(self):
         shell = Mock(return_value="154.72 600.00\n4096\n  Thermal Status: 2\n"
                                   "  temperature: 365\nMemAvailable: 10000 kB\n")
@@ -121,10 +144,28 @@ class ProjectTest(unittest.TestCase):
         self.assertFalse(self.root.exists())
 
     @unittest.skipUnless(TOOLS, "build tools required")
+    def test_edit_in_same_filesystem_tick_still_rebuilds(self):
+        daily.setup(self.root, {})
+        write = Path.write_text
+
+        def same_tick(path, data):
+            n = write(path, data)
+            obj = self.root / "build/CMakeFiles/orders.dir/price.c.o"
+            stamp = obj.stat().st_mtime_ns
+            os.utime(path, ns=(stamp, stamp))
+            return n
+
+        result = {}
+        with patch.object(Path, "write_text", same_tick):
+            daily.build_round(self.root, 4, result)
+        self.assertEqual(result["incrementalObjects"], ["price.c.o"])
+
+    @unittest.skipUnless(TOOLS, "build tools required")
     def test_build_failure_still_accounts_for_the_unobserved_tail(self):
-        def fail_build(*_):
+        def fail_build(root, jobs, result):
+            result["incrementalObjects"] = ["price.c.o", "order.c.o"]
             time.sleep(0.02)
-            raise daily.Failure("interrupted")
+            raise daily.Failure("incremental_rebuild")
 
         with patch.object(daily, "build_round", side_effect=fail_build), \
                 patch.object(sys, "argv", ["daily", "run", str(self.root)]), \
@@ -132,6 +173,8 @@ class ProjectTest(unittest.TestCase):
             self.assertEqual(daily.main(), 1)
         report = json.loads(output.call_args.args[0])
         self.assertEqual(report["writes"]["attempts"], 0)
+        self.assertTrue(report["listenerClosed"])
+        self.assertEqual(report["failedBuild"], dict(round=1, incrementalObjects=["price.c.o", "order.c.o"]))
         self.assertIsNone(report["writes"]["errorRate"])
         self.assertGreaterEqual(report["writes"]["maxGapMs"], 20)
         self.assertFalse((self.root / "receipt.json").exists())
