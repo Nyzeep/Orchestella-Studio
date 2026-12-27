@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Offline compliance verifier, SBOM template emitter, and archive plan for proot-static 5.4.0-r2.
-
-Standard library only. Never modifies the input APK, never disables checksums,
-and never pretends pending upstream source archives are complete.
-"""
+"""Offline checks for the isolated proot-static QA payload and its source archive."""
 from __future__ import annotations
 
 import argparse
 import hashlib
 import io
 import json
+import re
+import shlex
 import struct
+import subprocess
 import sys
 import tarfile
+import tempfile
 import zlib
 from pathlib import Path
 from typing import Any
@@ -237,7 +237,7 @@ def _verify_apk(apk_path: Path, manifest: dict[str, Any], lock_path: Path | None
     pkg = manifest["pinned_package"]
     errors: list[str] = []
 
-    if lock_path and lock_path.is_file():
+    if lock_path:
         lock_pin = json.loads(lock_path.read_text(encoding="utf-8"))["artifacts"]["proot-static"]
         if lock_pin["sha256"] != pkg["sha256"] or lock_pin["bytes"] != pkg["bytes"] or lock_pin["url"] != pkg["url"]:
             errors.append("manifest disagrees with tools.lock.json")
@@ -318,57 +318,147 @@ def _verify_apk(apk_path: Path, manifest: dict[str, Any], lock_path: Path | None
     }
 
 
-def resolve_pending_archives(manifest: dict[str, Any]) -> list[dict[str, Any]]:
-    sig = manifest["pinned_package"]["signature"]
-    resolved: list[dict[str, Any]] = []
-    for item in manifest["pending_offline_archives"]:
-        copy = dict(item)
-        if copy.get("url") is None and copy.get("url_resolved_from") == "pinned_package.signature":
-            copy["url"] = signature_key_url(sig)
-            copy["expected_filename"] = signature_member_name(sig).removeprefix(".SIGN.RSA.")
-        resolved.append(copy)
-    return resolved
+def archive_items(manifest):
+    return {a["id"]: {**a, "url": a["url"] or signature_key_url(manifest["pinned_package"]["signature"])}
+            for a in manifest["archives"]}
 
 
-def emit_plan(manifest: dict[str, Any], out_dir: str) -> str:
-    lines = [
-        "# proot-static 5.4.0-r2 offline compliance archival plan (RELEASE_BLOCKED until completed)",
-        "# Run in an approved networked environment, then record exact SHA-256 digests into",
-        "# tools/native-lane/proot_compliance_manifest.json and verify the APK RSA signature offline.",
-        f"OUT_DIR={out_dir!r}",
-        "mkdir -p \"$OUT_DIR\"",
-    ]
-    for item in resolve_pending_archives(manifest):
-        target = f"\"$OUT_DIR/{item['expected_filename']}\""
-        lines.append(f"# [{item['id']}] {item['role']} ({item['status']})")
-        lines.append(f"curl -fL --retry 3 -o {target} '{item['url']}'")
-        lines.append(f"sha256sum {target}")
-    lines.append("# After archiving, inspect community/proot/APKBUILD and lock exact talloc/musl/libgcc versions in SBOM.")
-    lines.append("# Verify APK signature against official Alpine public key (key id 616ae350) using openssl/abuild.")
+def emit_plan(manifest, out_dir):
+    lines = ["# Isolated QA only. RELEASE_BLOCKED", f"OUT_DIR={shlex.quote(out_dir)}",
+             'mkdir -p "$OUT_DIR"', 'cd "$OUT_DIR" || exit 1']
+    for item in archive_items(manifest).values():
+        name = shlex.quote(item["filename"])
+        lines.append(f"curl -fL --proto '=https' --retry 3 -o {name} {shlex.quote(item['url'])} || exit 1")
+        lines.append(f"echo '{item['sha256']}  {name}' | sha256sum -c - || exit 1")
     return "\n".join(lines) + "\n"
 
 
-def emit_sbom_template(manifest: dict[str, Any]) -> dict[str, Any]:
+def digest_file(path, algorithm="sha256"):
+    digest = hashlib.new(algorithm)
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_archive(apk_path, folder, manifest, lock=DEFAULT_LOCK):
+    """Validate locally held materials only. A positive QA result cannot open release."""
+    result = verify_apk(apk_path, manifest, lock)
+    result["signature_verified"] = False
+    if not result["ok"]:
+        return result
+    items = archive_items(manifest)
+    files = {key: folder / item["filename"] for key, item in items.items()}
+    try:
+        if set(files) != {"aports", "key", "buildlog", "proot", "talloc", "uthash", "musl", "gcc"}:
+            raise ValueError("missing archive pin")
+        for key, path in files.items():
+            if not path.is_file() or digest_file(path) != items[key]["sha256"]:
+                raise ValueError(f"missing or changed archive: {key}")
+
+        pkg = manifest["pinned_package"]
+        # apk-tools apk-v2(5): .SIGN.RSA covers the compressed control stream.
+        # Its signed .PKGINFO binds the compressed data stream by SHA-256.
+        raw = apk_path.read_bytes()
+        if sha256_hex(raw) != pkg["sha256"] or not result["datahash_verified"]:
+            raise ValueError("changed APK")
+        control = pkg["gzip_streams"][1]
+        start = control["offset"]
+        with tempfile.TemporaryDirectory() as temp, tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz",
+                                                                 ignore_zeros=True) as tf:
+            sig = Path(temp) / "signature"
+            sig.write_bytes(tf.extractfile(signature_member_name(pkg["signature"])).read())
+            subprocess.run(["openssl", "dgst", "-sha1", "-verify", files["key"], "-signature", sig],
+                           input=raw[start:start + control["compressed_bytes"]], capture_output=True,
+                           timeout=15, check=True)
+        result["signature_verified"] = True
+
+        prefix = "aports-" + pkg["aports_commit"] + "/"
+        sources = {key: item["recipe"] for key, item in items.items() if "recipe" in item}
+        wanted = {path + "/APKBUILD" for path in sources.values()}
+        recipes = {}
+        with tarfile.open(files["aports"], mode="r|gz") as archive:
+            for member in archive:
+                path = member.name.removeprefix(prefix)
+                if member.isfile() and (path in wanted or path.startswith("community/proot/")):
+                    recipes[path] = archive.extractfile(member).read()
+        for key, path in sources.items():
+            text = recipes[path + "/APKBUILD"].decode()
+            sums = dict((name, sha) for sha, name in re.findall(r'([0-9a-f]{128})  ([^"\s]+)', text))
+            if sums.get(files[key].name) != digest_file(files[key], "sha512"):
+                raise ValueError(f"wrong upstream source: {key}")
+            if key == "proot":
+                patches = sorted(name for name in sums if name.endswith(".patch"))
+                if len(patches) != 6 or any(
+                    hashlib.sha512(recipes[path + "/" + name]).hexdigest() != sums[name] for name in patches
+                ):
+                    raise ValueError("wrong patch set")
+                result["patches_verified"] = patches
+        log = files["buildlog"].read_text(encoding="utf-8")
+        if not all(token in log for token in ("Installing talloc-static (2.4.3-r0)",
+                                               "Installing uthash-dev (2.3.0-r0)", "-static -ltalloc")):
+            raise ValueError("incomplete build log")
+        result["archives_sha256"] = {key: item["sha256"] for key, item in items.items()}
+    except (OSError, EOFError, KeyError, tarfile.TarError, ValueError, subprocess.SubprocessError) as exc:
+        result["ok"] = False
+        result["errors"].append(str(exc) if type(exc) is ValueError else "archive or RSA verification failed")
+    return result
+
+
+def emit_sbom(manifest):
     pkg = manifest["pinned_package"]
+    items = archive_items(manifest)
+    packages = []
+    relations = [{"spdxElementId": "SPDXRef-DOCUMENT", "relationshipType": "DESCRIBES",
+                  "relatedSpdxElement": "SPDXRef-proot"}]
+    for component in manifest["components"]:
+        source = component["source"]
+        ref = "SPDXRef-" + source
+        confirmed = bool(component["version"])
+        entry = {
+            "SPDXID": ref, "name": component["name"], "filesAnalyzed": False,
+            "licenseDeclared": component["license"] if confirmed else "NOASSERTION",
+            "licenseConcluded": "NOASSERTION", "copyrightText": "NOASSERTION",
+            "downloadLocation": pkg["url"] if source == "proot" else "NOASSERTION",
+            "comment": component["evidence"] + " Source reference: " + items[source]["url"] +
+                       " SHA-256 " + items[source]["sha256"] + " (" + component["license"] + ")",
+        }
+        if confirmed:
+            entry["versionInfo"] = component["version"]
+        if source == "proot":
+            entry["name"] = pkg["pkgname"]
+            entry["checksums"] = [{"algorithm": "SHA256", "checksumValue": pkg["sha256"]}]
+        else:
+            relations.append({"spdxElementId": "SPDXRef-proot", "relatedSpdxElement": ref,
+                              "relationshipType": "STATIC_LINK" if source == "talloc" else
+                              "DEPENDS_ON" if confirmed else "OTHER", "comment": component["evidence"]})
+        packages.append(entry)
+    identity = sha256_hex(json.dumps(manifest, sort_keys=True).encode())
     return {
-        "spdxVersion": "SPDX-2.3",
-        "dataLicense": "CC0-1.0",
-        "SPDXID": "SPDXRef-DOCUMENT",
-        "name": f"proot-static-{pkg['pkgver']}-isolated-qa-sbom-template",
-        "comment": "TEMPLATE ONLY — RELEASE_BLOCKED until upstream source archives and APKBUILD static dependencies are locked.",
-        "packages": [
-            {
-                "name": item["name"],
-                "versionInfo": item["version"],
-                "licenseDeclared": item["license_declared"],
-                "comment": f"{item['status']} | {item['evidence_in_binary']}",
-                "downloadLocation": "NOASSERTION" if item["status"] != "VERSION_FROM_PKGINFO_SOURCE_PENDING" else resolve_pending_archives(manifest)[0]["url"],
-            }
-            for item in manifest["static_library_sbom_template"]
-        ],
-        "releaseGate": manifest["release_gate"],
-        "releaseBlockers": manifest["release_blockers"],
+        "spdxVersion": "SPDX-2.3", "dataLicense": "CC0-1.0", "SPDXID": "SPDXRef-DOCUMENT",
+        "name": "proot-static-" + pkg["pkgver"] + "-isolated-qa",
+        "documentNamespace": "https://github.com/Nyzeep/Orchestella-Studio/spdx/" + identity,
+        "creationInfo": {"creators": ["Tool: orchestella-proot-compliance-2"],
+                         "created": "2026-12-27T16:13:00Z"},
+        "comment": "Isolated QA inventory. RELEASE_BLOCKED. The OTHER relationships are unconfirmed candidates.",
+        "packages": packages, "relationships": relations,
     }
+
+
+def qa_notice(folder, manifest):
+    """For a previously verified source directory. Preserve original license texts."""
+    items = archive_items(manifest)
+    sections = [(HERE / "PROOT-COMPLIANCE.md").read_bytes()]
+    for key, name in (("proot", "proot-5.4.0/COPYING"), ("talloc", "talloc-2.4.3/LICENSE"),
+                      ("uthash", "uthash-2.3.0/LICENSE"), ("musl", "musl-1.2.5/COPYRIGHT")):
+        data = (folder / items[key]["filename"]).read_bytes()
+        if sha256_hex(data) != items[key]["sha256"]:
+            raise ValueError("changed license archive")
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            sections.append(name.encode() + b"\n" + tf.extractfile(name).read())
+    for name in ("GPL-3.0.txt", "GCC-Runtime-Exception-3.1.txt"):
+        sections.append((HERE.parents[1] / "app/src/main/assets/licenses" / name).read_bytes())
+    return b"\n\n".join(sections)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -380,24 +470,28 @@ def main(argv: list[str] | None = None) -> int:
     p_verify = sub.add_parser("verify-apk", help="verify cached proot-static.apk read-only")
     p_verify.add_argument("--apk", type=Path, required=True)
 
+    p_archive = sub.add_parser("verify-archive", help="check pinned sources and official APK signature with OpenSSL")
+    p_archive.add_argument("--apk", type=Path, required=True)
+    p_archive.add_argument("--archive-dir", type=Path, required=True)
     p_plan = sub.add_parser("plan", help="print exact offline archival shell commands")
     p_plan.add_argument("--out-dir", default="./proot-compliance-archive")
 
-    sub.add_parser("sbom-template", help="print SPDX-2.3 template JSON with honest PENDING fields")
+    sub.add_parser("sbom", aliases=["sbom-template"], help="print isolated QA SPDX-2.3 JSON")
     sub.add_parser("status", help="print release gate status and blockers")
 
     args = parser.parse_args(argv)
     manifest = load_manifest(args.manifest)
 
-    if args.cmd == "verify-apk":
-        result = verify_apk(args.apk, manifest, args.lock)
+    if args.cmd in {"verify-apk", "verify-archive"}:
+        result = (verify_archive(args.apk, args.archive_dir, manifest, args.lock) if args.cmd == "verify-archive"
+                  else verify_apk(args.apk, manifest, args.lock))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["ok"] else 1
     if args.cmd == "plan":
         print(emit_plan(manifest, args.out_dir), end="")
         return 0
-    if args.cmd == "sbom-template":
-        print(json.dumps(emit_sbom_template(manifest), ensure_ascii=False, indent=2))
+    if args.cmd in {"sbom", "sbom-template"}:
+        print(json.dumps(emit_sbom(manifest), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "status":
         print(
@@ -406,7 +500,7 @@ def main(argv: list[str] | None = None) -> int:
                     "component": manifest["component"],
                     "scope": manifest["scope"],
                     "release_gate": manifest["release_gate"],
-                    "pending_archives": len(manifest["pending_offline_archives"]),
+                    "pinned_archives": len(manifest["archives"]),
                     "release_blockers": manifest["release_blockers"],
                     "in_app_license_targets": [t["path"] for t in manifest["in_app_license_integration_targets"]],
                 },

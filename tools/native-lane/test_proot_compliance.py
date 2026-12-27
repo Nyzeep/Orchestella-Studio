@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import struct
 import tarfile
 import tempfile
@@ -64,11 +65,11 @@ class ProotComplianceTest(unittest.TestCase):
         self.assertEqual(pkg["member"], lock["member"])
         self.assertEqual(pkg["datahash"], pkg["gzip_streams"][2]["sha256"])
         self.assertEqual(self.manifest["release_gate"], "RELEASE_BLOCKED")
-        self.assertFalse(pkg["signature"]["verified_against_keyring"])
+        self.assertTrue(pkg["signature"]["verified_against_keyring"])
         self.assertGreaterEqual(len(self.manifest["release_blockers"]), 5)
-        for item in self.manifest["pending_offline_archives"]:
-            self.assertEqual(item["status"], "PENDING_OFFLINE_ARCHIVE")
-            self.assertIsNone(item["sha256"])
+        self.assertEqual(len(self.manifest["archives"]), 8)
+        for item in self.manifest["archives"]:
+            self.assertRegex(item["sha256"], "^[a-f0-9]{64}$")
 
     def test_plan_resolves_exact_upstream_urls_and_alpine_key_id(self) -> None:
         plan = pc.emit_plan(self.manifest, "./archive")
@@ -78,15 +79,19 @@ class ProotComplianceTest(unittest.TestCase):
         self.assertIn("https://alpinelinux.org/keys/", plan)
         self.assertIn("RELEASE_BLOCKED", plan)
 
-    def test_sbom_template_keeps_unconfirmed_versions_honest(self) -> None:
-        sbom = pc.emit_sbom_template(self.manifest)
+    def test_sbom_keeps_unconfirmed_versions_honest(self) -> None:
+        sbom = pc.emit_sbom(self.manifest)
         self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
-        self.assertEqual(sbom["releaseGate"], "RELEASE_BLOCKED")
+        self.assertIn("RELEASE_BLOCKED", sbom["comment"])
         by_name = {p["name"]: p for p in sbom["packages"]}
-        self.assertEqual(by_name["proot"]["versionInfo"], "5.4.0-r2")
-        self.assertIn("PENDING", by_name["talloc"]["versionInfo"])
-        self.assertIn("PENDING", by_name["musl"]["versionInfo"])
-        self.assertEqual(by_name["libgcc_runtime"]["versionInfo"], "15.2.0 (compiler .comment)")
+        self.assertEqual(by_name["proot-static"]["versionInfo"], "5.4.0-r2")
+        self.assertEqual(by_name["talloc-static"]["versionInfo"], "2.4.3-r0")
+        self.assertEqual(by_name["uthash-dev"]["versionInfo"], "2.3.0-r0")
+        for name in ("musl", "libgcc"):
+            self.assertNotIn("versionInfo", by_name[name])
+            self.assertEqual(by_name[name]["licenseDeclared"], "NOASSERTION")
+        ids = {p["SPDXID"] for p in sbom["packages"]}
+        self.assertEqual(ids, {r["relatedSpdxElement"] for r in sbom["relationships"]})
 
     def test_status_exits_nonzero_while_blocked(self) -> None:
         self.assertEqual(pc.main(["status"]), 2)
@@ -148,7 +153,7 @@ class ProotComplianceTest(unittest.TestCase):
             self.assertEqual(res["release_gate"], "RELEASE_BLOCKED")
             self.assertTrue(any("apk bytes" in e or "apk sha256" in e for e in res["errors"]))
 
-        cached = HERE.parents[3] / "Orchestella_dev/tools/native-lane/cache/proot-static.apk"
+        cached = Path(os.environ.get("PROOT_QA_APK", HERE / "cache/proot-static.apk"))
         if cached.is_file():
             res = pc.verify_apk(cached, self.manifest)
             self.assertTrue(res["ok"], res["errors"])
@@ -156,6 +161,19 @@ class ProotComplianceTest(unittest.TestCase):
             self.assertEqual(res["apk_sha256"], hashlib.sha256(cached.read_bytes()).hexdigest())
             self.assertEqual(res["binaries"]["libproot.so"]["min_pt_load_align"], 65536)
             self.assertEqual(res["binaries"]["libloader.so"]["min_pt_load_align"], 65536)
+            with tempfile.TemporaryDirectory() as td:
+                result = pc.verify_archive(cached, Path(td), self.manifest)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["signature_verified"])
+            if os.environ.get("PROOT_QA_ARCHIVE"):
+                folder = Path(os.environ["PROOT_QA_ARCHIVE"])
+                result = pc.verify_archive(cached, folder, self.manifest)
+                self.assertTrue(result["ok"], result["errors"])
+                self.assertTrue(result["signature_verified"])
+                self.assertEqual(len(result["patches_verified"]), 6)
+                self.assertIn(b"GNU LESSER GENERAL PUBLIC LICENSE", pc.qa_notice(folder, self.manifest))
+                self.manifest["archives"][2]["sha256"] = "0" * 64
+                self.assertFalse(pc.verify_archive(cached, folder, self.manifest)["ok"])
             self.assertEqual(res["binaries"]["libproot.so"]["gnu_build_id_sha1"], "e1e25d5798098f7fd346b0e37a630cd4512a291f")
 
 
