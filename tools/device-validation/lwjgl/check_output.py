@@ -5,7 +5,9 @@ import argparse
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
+import re
 
 WIDTH, HEIGHT = 960, 540
 WL_SHM_FORMAT_ARGB8888 = 0
@@ -134,101 +136,223 @@ def _problem(layer, reason, gen=None, missing=False):
 
 
 def check_transport(records):
-    """Require both generations. Java and native streams need not interleave."""
+    """Check observed failures before classifying missing evidence, across both streams."""
+    phases = ("render_start", "render_done", "gl_finish", "swap_start", "swap_done", "poll_done")
     layers = ("backbuffer", "wl_shm_precommit", "swap_wait", "wl_shm_commit",
               "wl_callback_done", "wl_buffer_release")
-    by_layer = {name: [] for name in layers}
+    layout = ("format", "width", "height", "stride", "offset", "bytes")
+    frames = {1: {}, 2: {}}
+    missing = []
     lifecycle = []
+    pending = {}
+    surface = None
     for pos, rec in enumerate(records):
         if not isinstance(rec, dict) or not isinstance(rec.get("layer"), str):
             return _problem("invalid_record", "expected a named layer")
-        layer, gen = rec.get("layer"), rec.get("gen")
-        if layer == "window_lifecycle":
-            if type(gen) is not int:
-                return _problem(layer, "invalid window generation")
-            lifecycle.append((gen, rec.get("phase")))
-        if layer not in by_layer:
+        layer, gen = rec["layer"], rec.get("gen")
+        if layer not in layers and layer != "window_lifecycle":
             continue
         if type(gen) is not int or gen not in (1, 2):
             return _problem("generation_invalid", f"invalid {layer} generation")
-        if layer == "swap_wait" and rec.get("timedOut"):
-            return _problem(layer, "swap wait timed out", gen)
-        by_layer[layer].append((pos, rec))
-
-    # Async events may be interleaved with a later frame. Never borrow its release.
-    frames = {1: {}, 2: {}}
-    for layer, items in by_layer.items():
-        expected = [(1, None), (2, None)]
+        if layer == "window_lifecycle":
+            lifecycle.append((gen, rec.get("phase")))
+            continue
+        event = layer
         if layer == "swap_wait":
-            expected = [(g, phase) for g in (1, 2) for phase in ("enter", "exit")]
-        keys = [(r["gen"], r.get("phase")) for _, r in items]
-        point = "generation_invalid" if layer == "backbuffer" else layer
-        if len(keys) > len(expected) or any(k not in expected or keys.count(k) != 1 for k in keys):
-            return _problem(point, f"unexpected or duplicate {layer} event")
-        for gen, phase in expected:
-            if (gen, phase) not in keys:
-                return _problem(point, f"missing {layer} {phase or 'event'}", gen, missing=True)
-        if layer not in ("wl_buffer_release", "wl_callback_done") and keys != expected:
-            return _problem(point, f"out-of-order {layer}")
-        for pos, rec in items:
-            gen = rec["gen"]
-            frames[gen][rec.get("phase") or layer] = (pos, rec)
-            if layer == "wl_shm_precommit":
+            event = rec.get("phase")
+            if event not in ("enter", "exit") or rec.get("timedOut"):
+                return _problem(layer, "invalid or timed-out swap", gen)
+        elif rec.get("phase") is not None:
+            return _problem(layer, "unexpected phase", gen)
+        if event in frames[gen]:
+            point = "generation_invalid" if layer == "backbuffer" else layer
+            return _problem(point, f"duplicate {event}", gen)
+        frames[gen][event] = (pos, rec)
+
+        checks = {}
+        if layer in ("backbuffer", "wl_shm_precommit"):
+            checks.update(mismatches=0, allBlack=False, width=WIDTH, height=HEIGHT)
+        if layer == "backbuffer":
+            checks.update(format="RGBA8", offset=0, stride=WIDTH * 4, bytes=WIDTH * HEIGHT * 4)
+        if layer == "wl_shm_precommit" or event == "exit":
+            checks["ok"] = True
+        if layer == "wl_shm_commit":
+            checks["flushOk"] = True
+        for key, expected in checks.items():
+            if key not in rec:
+                missing.append((layer, f"missing {key}", gen))
+            elif type(rec[key]) is not type(expected) or rec[key] != expected:
+                return _problem(layer, f"invalid {key}", gen)
+        if layer == "backbuffer":
+            continue
+        if layer in ("wl_shm_precommit", "wl_shm_commit"):
+            if all(k in rec for k in layout):
                 try:
-                    validate_shm_layout(*(rec.get(k) for k in ("format", "width", "height", "stride", "offset", "bytes")))
+                    validate_shm_layout(*(rec[k] for k in layout))
                 except ValueError as err:
                     return _problem("shm_layout_invalid", str(err), gen)
-            if layer in ("backbuffer", "wl_shm_precommit"):
-                if not _mismatches_zero(rec):
-                    return _problem(layer, "black or mismatched pixels", gen,
-                                    "allBlack" not in rec or "mismatches" not in rec)
-                if (type(rec.get("width")) is not int or type(rec.get("height")) is not int
-                        or rec["width"] != WIDTH or rec["height"] != HEIGHT):
-                    return _problem(layer, "unexpected frame dimensions", gen)
-                if layer == "backbuffer":
-                    for key, value in (("format", "RGBA8"), ("offset", 0), ("stride", WIDTH * 4),
-                                       ("bytes", WIDTH * HEIGHT * 4)):
-                        if type(rec.get(key)) is not type(value) or rec[key] != value:
-                            return _problem(layer, f"invalid {key}", gen, key not in rec)
-            if layer == "wl_shm_precommit" or rec.get("phase") == "exit":
-                if rec.get("ok") is not True:
-                    return _problem(layer, "operation not confirmed", gen, "ok" not in rec)
-            if layer == "wl_shm_commit" and rec.get("flushOk") is not True:
-                return _problem(layer, "flush not confirmed", gen, "flushOk" not in rec)
+            else:
+                missing.append((layer, "incomplete SHM layout", gen))
+        if "surface" not in rec:
+            missing.append((layer, "missing surface", gen))
+        elif (type(rec["surface"]) is not int or rec["surface"] <= 0
+              or (surface is not None and rec["surface"] != surface)):
+            return _problem(layer, "wrong surface", gen)
+        else:
+            surface = rec["surface"]
 
-    surface = frames[1]["wl_shm_precommit"][1].get("surface")
-    previous_commit = -1
-    for gen, events in frames.items():
-        pre_pos, pre = events["wl_shm_precommit"]
-        commit_pos, commit = events["wl_shm_commit"]
-        if not previous_commit < pre_pos < events["enter"][0] < events["exit"][0] < commit_pos:
-            return _problem("swap_wait", "invalid submit sequence", gen)
-        previous_commit = commit_pos
-        for name, (pos, rec) in events.items():
-            if name == "backbuffer":
+        if layer in ("wl_shm_commit", "wl_buffer_release"):
+            if "buffer" not in rec:
+                missing.append((layer, "missing buffer", gen))
                 continue
-            if type(rec.get("surface")) is not int or rec["surface"] != surface or surface <= 0:
-                return _problem(rec["layer"], "wrong surface", gen, "surface" not in rec)
-            if name in ("wl_callback_done", "wl_buffer_release") and pos < commit_pos:
-                return _problem(name, "event before commit", gen)
-        for key in ("format", "width", "height", "stride", "offset", "bytes"):
-            if type(commit.get(key)) is not type(pre[key]) or commit[key] != pre[key]:
-                return _problem("wl_shm_commit", f"inconsistent {key}", gen, key not in commit)
-        buffer = commit.get("buffer")
-        release = events["wl_buffer_release"][1].get("buffer")
-        if type(buffer) is not int or buffer <= 0 or type(release) is not int or buffer != release:
-            return _problem("wl_buffer_release", "wrong buffer", gen, None in (buffer, release))
-    phases = ("render_start", "render_done", "gl_finish", "swap_start", "swap_done", "poll_done")
-    expected = [(g, p) for g in (1, 2) for p in phases]
-    if lifecycle != expected:
-        return _problem("window_lifecycle", "incomplete or out-of-order Java trace",
-                        missing=len(lifecycle) < len(expected))
+            buf = rec["buffer"]
+            if type(buf) is not int or buf <= 0:
+                return _problem(layer, "invalid buffer", gen)
+            if layer == "wl_shm_commit":
+                if buf in pending:
+                    return _problem("buffer_in_use", f"still held by generation {pending[buf]}", gen)
+                pending[buf] = gen
+            elif buf in pending and pending[buf] == gen:
+                del pending[buf]
+            elif buf in pending or ("wl_shm_commit" in frames[gen] and "buffer" in frames[gen]["wl_shm_commit"][1]):
+                return _problem(layer, "release does not match commit", gen)
+
+    # Record order is meaningful within each stream. A callback or release
+    # may arrive during the next frame, but never before its own commit.
+    previous = -1
+    for gen, events in frames.items():
+        for event in ("wl_shm_precommit", "enter", "exit", "wl_shm_commit"):
+            if event in events:
+                pos = events[event][0]
+                if pos <= previous:
+                    return _problem("swap_wait", "invalid submit sequence", gen)
+                previous = pos
+        if "wl_shm_commit" in events:
+            commit_pos, commit = events["wl_shm_commit"]
+            for name in ("wl_callback_done", "wl_buffer_release"):
+                if name in events and events[name][0] < commit_pos:
+                    return _problem(name, "event before commit", gen)
+            if "wl_shm_precommit" in events:
+                pre = events["wl_shm_precommit"][1]
+                for key in layout:
+                    if key in pre and key in commit and pre[key] != commit[key]:
+                        return _problem("wl_shm_commit", f"inconsistent {key}", gen)
+    if ("backbuffer" in frames[1] and "backbuffer" in frames[2]
+            and frames[1]["backbuffer"][0] > frames[2]["backbuffer"][0]):
+        return _problem("generation_invalid", "out-of-order backbuffers")
+    ordered = [(g, p) for g in (1, 2) for p in phases]
+    if lifecycle != [key for key in ordered if key in lifecycle]:
+        return _problem("window_lifecycle", "invalid or out-of-order Java trace")
+    if missing:
+        return _problem(*missing[0], missing=True)
+    for layer in layers:
+        for gen in (1, 2):
+            for event in (("enter", "exit") if layer == "swap_wait" else (layer,)):
+                if event not in frames[gen]:
+                    point = "generation_invalid" if layer == "backbuffer" else layer
+                    return _problem(point, f"missing {event}", gen, missing=True)
+    if lifecycle != ordered:
+        return _problem("window_lifecycle", "incomplete Java trace", missing=True)
     return None
 
 
-def diagnose_layers(records, compositor=None, android=None):
+def _session_receipts(root, layers):
+    """Corroborate the local live receiver and guest run, independently of pixel equality."""
+    def read(name):
+        path = root / name
+        if path.is_symlink() or path.stat().st_nlink != 1:
+            raise ValueError("aliased evidence")
+        return path.read_bytes()
+
+    log = read("receiver.log").decode("utf-8").splitlines()
+    events = [re.fullmatch(r"I/OEFrameQA\(\s*([1-9]\d*)\): (.+)", line) for line in log]
+    if (len(events) != 3 or not all(events) or len({m[1] for m in events}) != 1
+            or [m[2] for m in events] != ["receiver_ready", "committed gen=1", "committed gen=2"]):
+        raise ValueError("missing or inconsistent receiver commits")
+    result = json.loads(read("result.json"))
+    window = result["window"]
+    if (result["requireInput"] is not True or result["traceLayers"] is not True
+            or type(result["returncode"]) is not int or result["returncode"] != 0
+            or result["layers"] != layers or window["stage"] != "done" or window["cleanup"] != "complete"
+            or window["verifiedFrames"] != "2" or window["verifiedPixels"] != str(2 * WIDTH * HEIGHT)
+            or window["firstCorrectFrame"] != "0" or window["input"] != "complete"
+            or any(window[k] != "true" for k in ("left", "right", "relative", "scroll", "wPressed",
+                                                   "wReleased", "escape"))
+            or read("inputs.txt").strip() != b"Wayland isolated seat events dispatched"):
+        raise ValueError("guest input or trace does not match the receiver batch")
+
+    previous = 0
+    for gen, key in enumerate(("first", "actual"), 1):
+        receipt = json.loads(read(f"stream-{gen}.json"))
+        source = read(key + ".png")
+        screen = read("screen-" + key + ".png")
+        if (type(receipt["gen"]) is not int or receipt["gen"] != gen or source == screen
+                or source != read("fresh-" + key + ".png")
+                or receipt["sha256"] != hashlib.sha256(source).hexdigest()):
+            raise ValueError("source or generation does not match the receiver batch")
+        start = float(receipt["readyPhoneUptimeS"])
+        received, committed = receipt["receiverNs"], receipt["commitNs"]
+        end = receipt["afterScreencapS"]
+        if (type(received) is not int or type(committed) is not int or type(end) not in (int, float)
+                or not math.isfinite(end) or not previous < start <= received / 1e9 <= committed / 1e9 <= end):
+            raise ValueError("invalid receiver timeline")
+        previous = end
+        yield gen, source, screen, receipt["display"]
+
+
+def verify_android_session(capture, screen, layers, gen):
+    """A matching image alone never establishes Android provenance.
+
+    Check the original batch layout and both receiver receipts. This is
+    consistency checking of externally collected evidence, not attestation.
+    """
+    from PIL import Image
+    root = capture.parent
+    key = "first" if gen == 1 else "actual"
+    if (capture.name != key + ".png" or screen.name != "screen-" + key + ".png"
+            or layers.name != "layers.jsonl" or layers.is_symlink()
+            or screen.parent.resolve() != root.resolve() or layers.parent.resolve() != root.resolve()):
+        return dict(status="failed", reason="expected distinct files from the same receiver session")
+    try:
+        records = load_layer_log(layers)
+        if problem := check_transport(records):
+            return problem
+        for number, source, screenshot, receipt in _session_receipts(root, records):
+            with Image.open(io.BytesIO(source), formats=["PNG"]) as image:
+                if (image.size != (1280, 720) or image.is_animated
+                        or image.convert("RGBA").getchannel("A").getextrema() != (255, 255)):
+                    raise ValueError("invalid live compositor frame")
+                rgb = image.crop((160, 90, 1120, 630)).convert("RGB").tobytes()
+            with Image.open(io.BytesIO(screenshot), formats=["PNG"]) as image:
+                if image.size != (WIDTH, HEIGHT):
+                    raise ValueError("expected the original client crop")
+                frame = android_frame(image, (0, 0), rgb, number)
+                frame["rawSrgbMismatches"] = mismatches_frame(image.convert("RGB").tobytes(), number)
+            # The receiver records the on-screen origin. The saved crop starts at zero.
+            origin = receipt["origin"]
+            if (not isinstance(origin, list) or len(origin) != 2
+                    or any(type(v) is not int or not 0 <= v <= 4096 for v in origin)):
+                raise ValueError("invalid display origin")
+            frame["origin"] = origin
+            if (frame["mismatches"] or any(type(receipt[k]) is not type(v) or receipt[k] != v
+                                          for k, v in frame.items())):
+                raise ValueError("display receipt mismatch")
+    except (FileNotFoundError, KeyError):
+        return dict(status="incomplete", reason="missing receiver or guest evidence")
+    except (OSError, ValueError, TypeError, OverflowError):
+        return dict(status="failed", reason="inconsistent receiver or guest evidence")
+    return dict(status="corroborated", source="live_receiver", generations=[1, 2])
+
+
+def diagnose_layers(records, compositor=None, android=None, *, evidence=None):
     problem = check_transport(records)
     if problem:
+        if problem["status"] == "incomplete":
+            # A missing earlier observation limits attribution, not the fact
+            # that an independently measured image already failed.
+            for name, frame in (("compositor", compositor), ("android_output", android)):
+                if frame and (frame.get("allBlack") is True or frame.get("mismatches", 0) != 0):
+                    return dict(problem, status="failed", observedFailure=name)
         return problem
     if compositor is None:
         return _problem("compositor_unmeasured", "no compositor capture", missing=True)
@@ -242,7 +366,11 @@ def diagnose_layers(records, compositor=None, android=None):
     if (type(android.get("gen")) is not int or android["gen"] not in (1, 2)
             or android["gen"] != compositor.get("gen") or not _mismatches_zero(android)):
         return _problem("android_output", "Android frame mismatched", android.get("gen"))
-    return dict(status="passed", breakPoint="none", android="pass")
+    if not evidence or evidence.get("status") != "corroborated":
+        result = _problem("android_evidence", (evidence or {}).get("reason", "no receiver evidence"),
+                          android["gen"], missing=not evidence or evidence.get("status") == "incomplete")
+        return dict(result, android="unverified")
+    return dict(status="passed", breakPoint="none", android="pass", source="live_receiver")
 
 
 def load_layer_log(path):
@@ -271,7 +399,8 @@ def main():
                         help="expected frame generation (1=green, 2=red, default=2)")
     parser.add_argument("--layers", type=Path, default=None,
                         help="optional JSONL layer trace from WindowProbe/shm_layer_trace")
-    parser.add_argument("--android", type=Path, help="unscaled PNG screenshot of this generation")
+    parser.add_argument("--android", type=Path,
+                        help="compare a client PNG and verify the live receiver batch beside the capture")
     parser.add_argument("--android-origin", nargs=2, type=int, metavar=("X", "Y"))
     args = parser.parse_args()
     if args.android and not args.layers:
@@ -297,7 +426,10 @@ def main():
             with Image.open(args.android, formats=["PNG"]) as image:
                 origin = args.android_origin or ((image.width - WIDTH) // 2, (image.height - HEIGHT) // 2)
                 out["android"] = android_frame(image, origin, rgb, args.gen)
-        out["diagnosis"] = diagnose_layers(load_layer_log(args.layers), compositor=out, android=out.get("android"))
+            out["pixelMatch"] = _mismatches_zero(out["android"])
+            out["androidEvidence"] = verify_android_session(args.capture, args.android, args.layers, args.gen)
+        out["diagnosis"] = diagnose_layers(load_layer_log(args.layers), compositor=out,
+                                           android=out.get("android"), evidence=out.get("androidEvidence"))
     print(json.dumps(out))
     return int(count != 0 or (args.layers is not None and out["diagnosis"]["status"] != "passed"))
 

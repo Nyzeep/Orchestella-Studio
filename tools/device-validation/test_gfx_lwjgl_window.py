@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Guest-only LWJGL checks. These fixtures do not create device evidence."""
+import hashlib
 import json
 from pathlib import Path
 import struct
@@ -163,6 +164,34 @@ class CompositorTest(unittest.TestCase):
         self.assertEqual(probe.infer_hang_point([dict(gen=1, layer="swap_wait", phase="enter"),
                                                  dict(gen=2, layer="swap_wait", phase="exit")]), "gen1_swap")
 
+    def test_buffer_cannot_be_reused_until_release(self):
+        trace = complete_trace()
+        for event in trace:
+            if "buffer" in event:
+                event["buffer"] = 37
+        self.assertIsNone(check_output.check_transport(trace))
+        release = trace.pop(6)
+        trace.insert(11, release)  # gen 2 commit precedes gen 1 release
+        result = check_output.check_transport(trace)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["breakPoint"], "buffer_in_use")
+        self.assertEqual(result["gen"], 2)
+        trace.remove(release)
+        self.assertEqual(check_output.check_transport(trace)["breakPoint"], "buffer_in_use")
+
+    def test_observed_failure_wins_over_missing_generation(self):
+        for index, field, value, point in (
+            (4, "flushOk", False, "wl_shm_commit"), (1, "ok", False, "wl_shm_precommit"),
+            (3, "ok", False, "swap_wait"), (0, "mismatches", 3, "backbuffer"),
+            (1, "allBlack", True, "wl_shm_precommit"), (6, "buffer", 99, "wl_buffer_release"),
+        ):
+            with self.subTest(field=field):
+                trace = complete_trace()[:7]
+                trace[index][field] = value
+                problem = check_output.check_transport(trace)
+                self.assertEqual((problem["status"], problem["breakPoint"]), ("failed", point))
+        self.assertEqual(check_output.check_transport(complete_trace()[:7])["status"], "incomplete")
+
     def test_java_completion_cannot_replace_native_exit(self):
         trace = [event for event in complete_trace() if event["layer"] != "window_lifecycle"]
         java = [event for event in complete_trace() if event["layer"] == "window_lifecycle"]
@@ -207,12 +236,75 @@ class CompositorTest(unittest.TestCase):
         frame = check_output.android_frame(image, (0, 0), source, 1)
         self.assertEqual(frame["mismatches"], 0)
         self.assertEqual(frame["fnv1a64"], frame["referenceFnv1a64"])
+        comparison = check_output.diagnose_layers(complete_trace(), frame, frame)
+        self.assertEqual(comparison["status"], "incomplete")
+        self.assertNotEqual(comparison.get("android"), "pass")
         result = check_output.diagnose_layers(complete_trace(), frame, dict(frame, gen=2))
         self.assertEqual(result["breakPoint"], "android_output")
         image.putpixel((959, 539), (0, 0, 254))
         self.assertEqual(check_output.android_frame(image, (0, 0), source, 1)["mismatches"], 1)
         with self.assertRaises(ValueError):
             check_output.android_frame(image, (0, 0), source, 2)
+
+    def test_screen_receipts_and_input_belong_to_one_session(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            layers = root / "layers.jsonl"
+            trace = complete_trace()
+            layers.write_text("".join(json.dumps(r) + "\n" for r in trace))
+            for gen, key in enumerate(("first", "actual"), 1):
+                source = check_output.expected_frame(gen)
+                crop = Image.frombytes("RGB", (960, 540), source)
+                im = Image.new("RGB", (1280, 720))
+                im.paste(crop, (160, 90))
+                capture, screen = root / (key + ".png"), root / ("screen-" + key + ".png")
+                im.save(capture)
+                crop.save(screen)
+                (root / ("fresh-" + key + ".png")).write_bytes(capture.read_bytes())
+                display = check_output.android_frame(crop, (0, 0), source, gen)
+                display["origin"] = [60, 930]
+                receipt = dict(gen=gen, sha256=hashlib.sha256(capture.read_bytes()).hexdigest(),
+                               display=dict(display, rawSrgbMismatches=0), readyPhoneUptimeS=str(gen),
+                               receiverNs=gen*10**9+100, commitNs=gen*10**9+200, afterScreencapS=gen+0.5)
+                (root / f"stream-{gen}.json").write_text(json.dumps(receipt))
+            window = dict(stage="done", input="complete", firstCorrectFrame="0",
+                          verifiedFrames="2", verifiedPixels="1036800", cleanup="complete",
+                          **{k: "true" for k in ("left", "right", "relative", "scroll", "wPressed", "wReleased", "escape")})
+            data = dict(layers=trace, window=window, requireInput=True, traceLayers=True, returncode=0)
+            report = root / "result.json"
+            report.write_text(json.dumps(data))
+            (root / "inputs.txt").write_text("Wayland isolated seat events dispatched\n")
+            logs = root / "receiver.log"
+            lines = ["receiver_ready", "committed gen=1", "committed gen=2"]
+            logs.write_text("".join("I/OEFrameQA(123): " + line + "\n" for line in lines))
+
+            def evidence(image=screen):
+                return check_output.verify_android_session(capture, image, layers, 2)
+
+            self.assertEqual(evidence()["status"], "corroborated")
+            self.assertEqual(evidence(capture)["status"], "failed")
+            previous = root / "previous"
+            previous.mkdir()
+            other = previous / screen.name
+            other.write_bytes(screen.read_bytes())
+            self.assertEqual(evidence(other)["status"], "failed")
+            window["left"] = "false"
+            report.write_text(json.dumps(data))
+            self.assertEqual(evidence()["status"], "failed")
+            window["left"] = "true"
+            data["layers"] = trace[:-1]
+            report.write_text(json.dumps(data))
+            self.assertEqual(evidence()["status"], "failed")
+            data["layers"] = trace
+            report.write_text(json.dumps(data))
+            logs.unlink()
+            self.assertEqual(evidence()["status"], "incomplete")
+            logs.write_text("W/OEFrameQA(123): receiver_incomplete\n")
+            self.assertEqual(evidence()["status"], "failed")
     def test_full_output(self):
         red, blue = b"\xff\0\0", b"\0\0\xff"
         rows = []
@@ -266,7 +358,8 @@ class CompositorTest(unittest.TestCase):
         # Backbuffer ok, compositor all black (v1/v2 symptom).
         diag = check_output.diagnose_layers(bb, compositor=dict(gen=2, allBlack=True, mismatches=518400))
         self.assertEqual(diag["breakPoint"], "wl_shm_precommit")
-        self.assertEqual(diag["status"], "incomplete")
+        self.assertEqual(diag["status"], "failed")
+        self.assertEqual(diag["observedFailure"], "compositor")
         # wl_shm precommit black frame caught before compositor.
         pre_black = [
             dict(layer="wl_shm_precommit", gen=1, format=0, width=960, height=540,
@@ -300,13 +393,14 @@ class CompositorTest(unittest.TestCase):
         self.assertEqual(ok_diag["breakPoint"], "none_headless_only")
         self.assertEqual(ok_diag["android"], "unmeasured")
         # Missing or boolean mismatches field MUST fail closed (never pass as 0).
-        pre_missing = [dict(pre_ok[0]), dict(pre_ok[1])]
-        del pre_missing[0]["mismatches"]
-        self.assertEqual(check_output.diagnose_layers(bb + pre_missing + commits)["breakPoint"], "wl_shm_precommit")
-        pre_bool = [dict(pre_ok[0], mismatches=False), dict(pre_ok[1])]
-        self.assertEqual(check_output.diagnose_layers(bb + pre_bool + commits)["breakPoint"], "wl_shm_precommit")
-        pre_mismatch = [dict(pre_ok[0], mismatches=17), dict(pre_ok[1])]
-        self.assertEqual(check_output.diagnose_layers(bb + pre_mismatch + commits)["breakPoint"], "wl_shm_precommit")
+        trace = complete_trace()
+        del trace[1]["mismatches"]
+        self.assertEqual(check_output.check_transport(trace)["breakPoint"], "wl_shm_precommit")
+        self.assertEqual(check_output.check_transport(trace)["status"], "incomplete")
+        for value in (False, 17):
+            trace[1]["mismatches"] = value
+            self.assertEqual(check_output.check_transport(trace)["breakPoint"], "wl_shm_precommit")
+            self.assertEqual(check_output.check_transport(trace)["status"], "failed")
 
         # WindowProbe layer parsing and hang-point inference.
         log = (

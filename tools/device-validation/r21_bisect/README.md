@@ -54,4 +54,6 @@ Android 端改用 NDK 的 AArch64 API 30 编译器，链接平台 Vulkan 库。�
 
 针对 R21 完整实图，执行 `python3 -B ../r21_oracle.py overview.png --reference software-overview.png`。两张 1280×720 未缩放 PNG 必须保留同一客户区和阴影。先检查全客户区色度及底边梯度，再逐像素比较 884376 个客户区像素。输出包含有符号灰阶差、峰值和完整 16×4 差异块计数。像素有差异时退出非零。完整初始、概览和恢复三张外层帧仍要另行对照。
 
+正式检查固定使用仓外 llvmpipe 参考，先核原始 PNG 摘要，再核解码后的 RGB 客户区摘要。只要参考不符就拒绝，包括把同一张错误图作为两端的情况。单纯查看两份任意样本的差距时另加 `--compare-only`，此模式只提供差异指标，没有验收结论。
+
 只有在 `--isolated-diagnostics` 和 `ORCHESTELLA_VK_LEGACY_ZINK=1` 同时启用时，宿主才对实测的 Adreno 730 Vulkan 1.1.128 驱动版本隐藏 `VK_EXT_extended_dynamic_state` 及相关特性，让 Zink 创建静态管线。设 `ORCHESTELLA_VK_LEGACY_ALLOW_DYNAMIC_STATE=1` 可恢复原协商行为。此开关独立于 SPIR-V 零值规范化。对照时保持二进制、七笔绘制、颜色存取边界及其他开关相同。

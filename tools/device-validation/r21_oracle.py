@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 from dataclasses import asdict
 import hashlib
+import io
 import json
 from pathlib import Path
 
@@ -14,6 +15,9 @@ from gfx_layered_harness import evaluate_visual_oracle
 CLIENT = (1, 27, 1279, 719)
 BOTTOM = (297, 520, 982, 546)
 WIDTH, HEIGHT = 1278, 692
+# Pinned external llvmpipe overview. No device image is distributed with this tool.
+REFERENCE_PNG_SHA256 = "59c1201f8483760e8b9601a4a5ce6d878ee0ec720aafeb2238de7f110b146c19"
+REFERENCE_RGB_SHA256 = "144be3b36670d6ec172f5fe6985cb872274437a99c44a931d6d13d744a027985"
 
 
 def measure(rgb):
@@ -51,9 +55,12 @@ def compare_rgb(actual, reference):
 
 
 def score_overview(actual, reference):
+    """Require the pinned decoded client even when called outside the PNG CLI."""
     diff = compare_rgb(actual, reference)
     frame, ref = measure(actual), measure(reference)
     failures = list(frame["failures"])
+    if hashlib.sha256(reference).hexdigest() != REFERENCE_RGB_SHA256:
+        failures.append("reference_digest_mismatch")
     if not ref["passed"] or ref["distinct_shadow_levels"] < 4:
         failures.append("invalid_shadow_reference")
     if frame["distinct_shadow_levels"] < ref["distinct_shadow_levels"]:
@@ -73,15 +80,30 @@ def read_png(path):
         return image.crop(CLIENT).convert("RGB").tobytes()
 
 
+def score_files(capture, reference, *, compare_only=False):
+    # Bind the digest and decoded pixels to the same read, including PNG metadata.
+    source = capture.read_bytes()
+    ref = reference.read_bytes()
+    hashes = dict(capture=hashlib.sha256(source).hexdigest(), reference=hashlib.sha256(ref).hexdigest())
+    if not compare_only and hashes["reference"] != REFERENCE_PNG_SHA256:
+        return dict(mode="r21", sha256=hashes, passed=False, failures=["reference_digest_mismatch"])
+    actual, baseline = read_png(io.BytesIO(source)), read_png(io.BytesIO(ref))
+    if compare_only:
+        return dict(mode="comparison", sha256=hashes, difference=compare_rgb(actual, baseline))
+    return dict(mode="r21", sha256=hashes, **score_overview(actual, baseline))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path)
     parser.add_argument("--reference", required=True, type=Path)
+    parser.add_argument("--compare-only", action="store_true",
+                        help="report differences to an arbitrary image without an R21 verdict")
     args = parser.parse_args()
-    report = score_overview(read_png(args.capture), read_png(args.reference))
-    report["sha256"] = {key: hashlib.sha256(path.read_bytes()).hexdigest()
-                        for key, path in vars(args).items()}
+    report = score_files(args.capture, args.reference, compare_only=args.compare_only)
     print(json.dumps(report, sort_keys=True))
+    if args.compare_only:
+        return int(report["difference"]["changed"] != 0)
     return int(not report["passed"])
 
 

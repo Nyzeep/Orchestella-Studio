@@ -73,9 +73,11 @@ java -cp 'classes:jars/*' WindowProbeInputTest
 
 - 文件回放用 `FrameActivity` 和不同任务的 `FrameActivity$Peer`。私有 `files/first.png`、`files/actual.png` 必须是同次 1280×720 合成器输出。整数参数 `gen` 取 1 或 2，`orientation` 取 1、0、8，分别为竖屏、横屏和反向横屏。由日志确认窗口焦点和实际客户区原点，切换任务与系统分屏分开记录。
 - 在线模式用 Android 10 以上的 `LiveActivity`。字符串参数 `socket` 为 `oeqa` 加 16 个随机小写十六进制字符。通过临时本地 ADB 转发连接同名抽象套接字，接收器只接受 shell UID。每次从正在运行的隔离合成器取得新 PNG 后立即发送，按网络字节序写入两个 32 位整数（代次、长度）和 PNG 内容，长度上限 4 MiB。只接收递增的两代帧。每代回执包含三个 32 位整数（代次、屏幕原点 x、y）和两个 64 位整数（收齐数据和 HWUI 提交时的 elapsedRealtimeNanos）。提交后另取实屏截图验证可见性。临时 PNG 中继的时延与吞吐不能代表 W04 实装桌面或游戏。
-- 分别运行以下两次检查。使用同代截图的实际原点替换示例变量。原始 PNG 须保留 ICC 配置，若截图为 Display P3，检查器将已验证的 sRGB 参考单向转换至截图编码，再逐像素精确比较。保留原始字节差异与参考转换摘要。没有实屏时只记录 `android=unmeasured`。
+- 两帧都要留存合成器图、转发时的原件和实屏客户区裁片。仅检查图片可调用 `android_frame`，其中零差异只表明像素相符。命令行的 `pixelMatch` 与 `androidEvidence` 分开报告。相同图片、上次回放的文件或缺少接收凭证不能作为同会话实屏通过。没有提供截图时只记录 `android=unmeasured`。
+- 在线复核用同一隔离目录的原始文件，禁止链接和跨批拼接。每代的 `first.png` 或 `actual.png` 都应与 `fresh-同名文件` 的内容和接收回执摘要一致。`screen-first.png` 与 `screen-actual.png` 保存保留 ICC 配置的 960×540 实屏客户区。若截图为 Display P3，检查器将已验证的 sRGB 参考单向转换至截图编码，再逐像素精确比较。
+- `receiver.log` 应保留同进程的 ready 和两代 committed 记录。`stream-1.json`、`stream-2.json` 含代次 gen、源图 sha256、readyPhoneUptimeS、receiverNs、commitNs、afterScreencapS 及 display。display 采用 `android_frame` 输出，加上实际屏幕原点和原始字节差异数 rawSrgbMismatches。时间线来自同一手机开机时钟。`result.json` 内的两代 layers 必须与 `layers.jsonl` 一致，来宾需启用输入验证，留下按键、相对位移、左右点击、滚轮、退出、清理及虚拟席位 `inputs.txt`。上述检查只确认本地证据一致性，无法证明文件未被人为替换。GL 版本、输入来源和持续性能仍需各自判定。
 
 ```sh
-python3 -B lwjgl/check_output.py first.png --layers layers.jsonl --gen 1 --android green.png --android-origin "$x1" "$y1"
-python3 -B lwjgl/check_output.py actual.png --layers layers.jsonl --gen 2 --android red.png --android-origin "$x2" "$y2"
+python3 -B lwjgl/check_output.py first.png --layers layers.jsonl --gen 1 --android screen-first.png
+python3 -B lwjgl/check_output.py actual.png --layers layers.jsonl --gen 2 --android screen-actual.png
 ```

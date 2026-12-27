@@ -41,6 +41,34 @@ class ShadowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             oracle.compare_rgb(blue[:-1], ref)
 
+    def test_two_identical_wrong_shadows_are_not_a_reference(self):
+        wrong = self.reference()
+        wrong[0:3] = bytes([31, 31, 31])
+        self.assertEqual(oracle.compare_rgb(wrong, wrong)["changed"], 0)
+        result = oracle.score_overview(wrong, wrong)
+        self.assertFalse(result["passed"])
+        self.assertIn("reference_digest_mismatch", result["failures"])
+
+    def test_equal_png_reencoded_reference_is_comparison_only(self):
+        from pathlib import Path
+        import tempfile
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = (Path(tmp) / name for name in ("a.png", "b.png"))
+            frame = Image.new("RGB", (1280, 720))
+            frame.paste(Image.frombytes("RGB", (1278, 692), bytes(self.reference())), (1, 27))
+            frame.save(a)
+            frame.save(b, compress_level=1)
+            result = oracle.score_files(a, b)
+            self.assertFalse(result["passed"])
+            self.assertIn("reference_digest_mismatch", result["failures"])
+            generic = oracle.score_files(a, b, compare_only=True)
+            self.assertEqual(generic["difference"]["changed"], 0)
+            self.assertNotIn("passed", generic)
+
     def test_flat_reference_is_not_evidence(self):
         blank = bytes([38]) * (oracle.WIDTH * oracle.HEIGHT * 3)
         score = oracle.score_overview(blank, blank)
