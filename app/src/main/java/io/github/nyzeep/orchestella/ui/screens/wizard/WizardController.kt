@@ -1357,15 +1357,6 @@ class WizardController internal constructor(
     private fun manifest(): DistroManifest? =
         resolveEffectiveManifest(model.distroId, state.value.hardware.executionStrategy, model.distroVersion)
 
-    private fun applyInstallDefaults(target: InstanceCreationWizardModel) {
-        val entry = VersionedInstall.resolve(target.distroId, target.distroVersion) ?: return
-        target.setOptionalProfiles(false, false, false)
-        target.setAutoUpdateOnFirstBoot(false)
-        if (publicFullProfileEnabled && target.guestUsernameDraft == "root") {
-            target.updateGuestIdentityDraft("orchdev", target.guestHostnameDraft, entry == VersionedInstall.RESOLUTE)
-        }
-    }
-
     private fun createInitialModel(distroId: String): InstanceCreationWizardModel {
         val normalized = distroId.trim().lowercase(Locale.ROOT)
         val targetManifest = baseManifestFor(normalized)
@@ -1476,6 +1467,23 @@ class WizardController internal constructor(
             !BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
         private val umlFastProfileEnabled =
             BuildConfig.UML_BUNDLED_FAST_PROFILE && BuildConfig.UML_ROOTFS_DOWNLOAD_ENABLED
+
+        internal fun applyInstallDefaults(
+            target: InstanceCreationWizardModel,
+            publicProfile: Boolean = publicFullProfileEnabled,
+            isolatedQa: Boolean = isolatedQaFullProfileEnabled,
+        ) {
+            val entry = VersionedInstall.resolve(target.distroId, target.distroVersion) ?: return
+            target.setOptionalProfiles(false, false, false)
+            target.setAutoUpdateOnFirstBoot(false)
+            if (entry == VersionedInstall.VOID_MUSL && isolatedQa) {
+                // Never inherit the previous distribution's passwordless sudo default.
+                val user = target.guestUsernameDraft.let { if (it == "root") "orchdev" else it }
+                target.updateGuestIdentityDraft(user, target.guestHostnameDraft, false)
+            } else if (publicProfile && target.guestUsernameDraft == "root") {
+                target.updateGuestIdentityDraft("orchdev", target.guestHostnameDraft, entry == VersionedInstall.RESOLUTE)
+            }
+        }
 
         /** Authoritative check for distro IDs accepted by the native creation wizard. */
         @JvmStatic

@@ -1136,11 +1136,14 @@ public final class W0105FullValidationProbe extends Instrumentation {
             String instanceId, String stagePrefix) throws Exception {
         UmlInstanceLauncher.Session session = openDetailAndStartUi(target, ui, store, instanceId, stagePrefix);
         // Keep the long digest lines intact on both seedless boots as well.
-        BridgeClient bridge = ensureBridgeReady(session, store.load(instanceId).bridgeToken());
+        InstanceLifecycle.Instance instance = store.load(instanceId);
+        BridgeClient bridge = ensureBridgeReady(session, instance.bridgeToken());
         require(bridge.resize(104, 32).accepted(), "Arch bridge PTY resize failed");
         require(session.resizeTerminalHost(116, 34), "Arch host terminal resize failed");
+        // runit opened stdin before dropping privileges. Do not reopen the root-owned console.
+        String size = "void".equals(instance.distro().id()) ? "stty size" : "stty size </dev/tty0";
         String tty = runGuestCmd(ExecutionSessionRegistry.getLiveSession(instanceId),
-                "printf 'TTY=%s\\n' \"$(stty size </dev/tty0)\"", "__W0207_TTY__", 15_000L);
+                "printf 'TTY=%s\\n' \"$(" + size + ")\"", "__W0207_TTY__", 15_000L);
         require(tty.contains("TTY=34 116"), "Arch PTY size did not change: " + tty);
         return session;
     }
@@ -1157,6 +1160,9 @@ public final class W0105FullValidationProbe extends Instrumentation {
                 "instance is not USER_MODE_KERNEL: " + inst.executionIdentity());
         require("full-smp-arm64".equals(inst.kernelProfile()),
                 "instance kernelProfile is not full-smp-arm64: " + inst.kernelProfile());
+        if ("void".equals(inst.distro().id())) {
+            require(inst.hasSudo(), "Void management checks require an explicitly sudo-enabled QA account");
+        }
 
         ExecutionSession existing = ExecutionSessionRegistry.get(instanceId);
         if (existing == null) {
@@ -3462,6 +3468,10 @@ public final class W0105FullValidationProbe extends Instrumentation {
                         "check.sh " + token + " " + suite, "W0211", distro,
                         variant, "ORC_W0211_" + distro.toUpperCase(java.util.Locale.ROOT) + "_OK", 900_000L, evidence, null);
                 require(token.equals(fields.getString("RUN_TOKEN")), "wrong sample token");
+                if ("void".equals(distro)) {
+                    require(W0204_USERNAME.equals(fields.getString("CONSOLE_USER")),
+                            "Void QA did not start as the configured user");
+                }
             }, () -> {
                 stopViaDetailUi(target, ui, store, guest.id(), stage + "stop");
                 assertZeroState(guest.id(), guest.rootVolume());
@@ -4009,9 +4019,12 @@ public final class W0105FullValidationProbe extends Instrumentation {
             org.json.JSONObject receipt, org.json.JSONArray stages, boolean acceptsUrlValues) throws Exception {
         String script = "sh " + probeDir + "/" + scriptName + " " + action + " </dev/null";
         if ("W0207".equals(tag)) script += "; printf '\\nW0207_RC=%s\\n' \"$?\"";
+        boolean voidUser = "W0211".equals(tag) && "void".equals(label);
+        String identity = voidUser ? "[ \"$(id -un)\" = orchdev ] && [ \"$(id -u)\" -ge 1000 ]"
+                : "[ \"$(id -u)\" = 0 ]";
         String captured = runGuestCmd(live,
-                "if [ \"$(id -u)\" = 0 ]; then " + script + "; else echo 'ORC_" + tag
-                        + "_FAILURE=QA guest root console unavailable'; fi",
+                "if " + identity + "; then " + script + "; else echo 'ORC_" + tag
+                        + "_FAILURE=unexpected QA console identity'; fi",
                 "__" + tag + "_" + action.toUpperCase(java.util.Locale.ROOT) + "__", timeout);
         List<String> lines = ANSI_ESCAPE_PATTERN.matcher(captured).replaceAll("").lines().map(String::strip)
                 .collect(Collectors.toList());

@@ -13,6 +13,9 @@ prepare = runner.preparation
 
 class TrialTest(unittest.TestCase):
     def setUp(self):
+        transport = patch.object(runner.Phone, "call", side_effect=AssertionError("unexpected transport"))
+        transport.start()
+        self.addCleanup(transport.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name)
@@ -38,7 +41,7 @@ class TrialTest(unittest.TestCase):
                     self.assertTrue(row["verification"] and row["trust"])
         for unsupported in ("", "w04.debug", "public", "w04;echo"):
             with self.assertRaises(ValueError):
-                runner.Phone("adb", unsupported)
+                runner.Phone("no-device-transport", unsupported)
 
     def test_input_length_and_bytes_checked_before_preparation(self):
         f = self.path / "root"
@@ -49,6 +52,78 @@ class TrialTest(unittest.TestCase):
             f.write_bytes(data)
             with self.assertRaises(ValueError):
                 prepare.check_source(f, meta)
+
+    def test_void_uses_the_dated_release_and_recovery_is_explicit(self):
+        spec = prepare.profiles()["void"]
+        self.assertEqual("https://repo-default.voidlinux.org/live/20250202/"
+                         "void-aarch64-musl-ROOTFS-20250202.tar.xz", spec["url"])
+        self.assertEqual((1, 2), runner.passes(spec, False))
+        with patch.object(prepare, "check_source"):
+            for name, repo, agent in (("nixos", self.path, self.path),
+                                      ("void", self.path, None), ("void", None, self.path)):
+                with self.assertRaises(ValueError):
+                    prepare.build(name, self.path, self.path / "result",
+                                  void_repo=repo, void_agent=agent)
+            self.assertFalse((self.path / "result").exists())
+
+    def test_recovery_disk_is_bound_to_the_rebuilt_agent_and_source(self):
+        import build_void_agent
+        inputs = prepare.recovery_inputs()
+        self.assertEqual(build_void_agent.AGENT_SHA256, inputs.get("agent"))
+        self.assertEqual(runner.digest(build_void_agent.SOURCE), inputs.get("agent_source"))
+        disk = self.path / "root.ext4.gz"
+        disk.write_bytes(b"fixture")
+        record = dict(profile="void", input=prepare.profiles()["void"]["sha256"], size=42,
+                      image="a" * 64, gzip=runner.digest(disk),
+                      probe=runner.digest(runner.SOURCE / "uml_trial_init.c"))
+        for field in ("agent", "agent_source"):
+            for change in (None, "0" * 64):
+                stale = dict(inputs)
+                if change is None:
+                    del stale[field]
+                else:
+                    stale[field] = change
+                (self.path / "trial.json").write_text(json.dumps(dict(record, void_recovery=stale)))
+                with self.assertRaisesRegex(ValueError, "Rebuild"):
+                    runner.validate(self.path)
+
+    def test_void_fixture_only_publishes_the_bytes_that_were_verified(self):
+        source, target = self.path / "source", self.path / "agent"
+        source.write_bytes(b"fixture")
+        expected = runner.digest(source)
+        for digest, size in (("0" * 64, 7), (expected, 8)):
+            with self.assertRaises(ValueError):
+                prepare.copy_checked(source, target, digest, size)
+            self.assertFalse(target.exists())
+        prepare.copy_checked(source, target, expected, 7)
+        source.write_bytes(b"changed")
+        self.assertEqual(b"fixture", target.read_bytes())
+        with self.assertRaises(FileExistsError):
+            prepare.copy_checked(source, target, runner.digest(source), 7)
+
+    def test_void_recovery_needs_three_boots_a_real_cut_and_agent_ack(self):
+        spec = dict(prepare.profiles()["void"], recovery=True)
+        rows = []
+        for number, version in enumerate(("0.59.2_3", "0.60.7_1", "0.60.7_1"), 1):
+            stage = ("OE_XBPS_INTERRUPTED", "OE_XBPS_RETRIED offset=32768", "")[number - 1]
+            output = ("OE_TRIAL_GUEST id=void version=rolling init=runit arch=aarch64 uid=1101 euid=1101 "
+                      "online=0 affinity=0 page_bytes=16384 total_kib=1450000 available_kib=590120\n"
+                      f"{stage}\nOE_VOID_RECOVERY nonce={self.nonce} pass={number} "
+                      f"boot={number:032x} uid=1101 xbps=xbps-{version}\n"
+                      "ORCHESTELLA/READY 1\nORCHESTELLA/OK power\n")
+            self.assertTrue(runner.check_output(output, spec, self.nonce, number, False))
+            for key in ("uid=1101", "OK power", self.nonce, version):
+                self.assertFalse(runner.check_output(output.replace(key, "x"), spec, self.nonce, number, False))
+            if stage:
+                self.assertFalse(runner.check_output(output.replace(stage, ""), spec, self.nonce, number, False))
+            if number == 2:
+                self.assertFalse(runner.check_output(output.replace("offset=32768", "offset=0"),
+                                                     spec, self.nonce, number, False))
+            rows.append(dict(passed=True, recovery=runner.recovery_receipt(output, self.nonce, number)))
+        self.assertFalse(runner.complete(spec, rows[:2], False))
+        self.assertTrue(runner.complete(spec, rows, False))
+        rows[2]["recovery"] = rows[1]["recovery"]
+        self.assertFalse(runner.complete(spec, rows, False))
 
     def test_host_paths_are_never_followed_for_guest_installation(self):
         for invalid in ("../test", "/etc/init"):
@@ -89,7 +164,7 @@ class TrialTest(unittest.TestCase):
                 runner.validate(self.path)
 
     def test_standalone_console_routes_native_receipt_without_interactive_input(self):
-        phone = runner.Phone("adb", "w04")
+        phone = runner.Phone("no-device-transport", "w04")
         marker = "OE_TRIAL_RESULT id=ubuntu init=systemd mode=native pass=1 tools=1 disk=1 nonce=" + self.nonce
         with patch.object(phone, "idle") as idle, patch.object(phone, "private", return_value=marker) as call:
             self.assertTrue(phone.boot("/qa/", self.ubuntu, self.nonce, 1, False)["passed"])
@@ -98,6 +173,20 @@ class TrialTest(unittest.TestCase):
         for option in ("console=tty0", "con0=fd:0,fd:1", "ncpus=1", "systemd.unit=oe-trial.service"):
             self.assertIn(option, command.split())
         self.assertTrue(command.endswith("< /dev/null"))
+
+    def test_stage_collision_never_releases_an_unowned_directory(self):
+        phone = runner.Phone("no-device-transport", "w04")
+        with patch.object(phone, "private", side_effect=RuntimeError("exists")) as call:
+            with self.assertRaises(RuntimeError):
+                phone.stage(self.path, {})
+            phone.release()
+        self.assertEqual(1, call.call_count)
+        self.assertNotIn("rm ", call.call_args.args[0])
+
+    def test_android_and_offline_require_the_same_pinned_full_profile(self):
+        for name in ("kernel", "stub"):
+            with self.assertRaises(ValueError):
+                runner.verify_full_payload(name, "0" * 64)
 
     def test_native_receipt_requires_exact_mode_and_second_disk_read(self):
         marker = "OE_TRIAL_RESULT id=ubuntu init=systemd mode=native pass=2 tools=1 disk=1 nonce=" + self.nonce
@@ -162,7 +251,7 @@ class TrialTest(unittest.TestCase):
             "service_timed_out",
             "stage2_init",
         ])
-        phone = runner.Phone("adb", "w04")
+        phone = runner.Phone("no-device-transport", "w04")
         with patch.object(phone, "idle"), patch.object(phone, "private", return_value=output):
             obs = phone.boot("/qa/", chimera, self.nonce, 1, False)
         self.assertTrue(obs["passed"])

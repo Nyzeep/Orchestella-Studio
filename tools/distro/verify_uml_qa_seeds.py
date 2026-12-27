@@ -57,6 +57,8 @@ def verify_void(cache):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     spec = json.loads((HERE / "uml-trials-v1.json").read_text("utf8"))["profiles"]["void"]
     name = "void-aarch64-musl-ROOTFS-20250202.tar.xz"
+    require(spec["url"] == "https://repo-default.voidlinux.org/live/20250202/" + name,
+            "Expected a dated Void release")
     verification = cache / "verification"
     key = checked_file(verification / "vkey", VOID_KEY).read_bytes().splitlines()
     index = checked_file(verification / "vsha", VOID_INDEX).read_bytes()
@@ -74,7 +76,7 @@ def verify_void(cache):
     source = checked_file(cache / name, spec["sha256"], spec["size"])
     required = {"usr/bin/" + executable for executable in (
         "xbps-query", "xbps-install", "runit", "runit-init", "runsvdir", "sv", "setsid", "chpasswd",
-        "usermod", "useradd", "bash", "tar", "visudo", "sudo", "su")}
+        "usermod", "useradd", "bash", "tar", "visudo", "sudo", "su", "setpriv", "id", "xbps-pkgdb")}
     required |= {"etc/runit/2", "etc/runit/3", "usr/lib/libc.so", "etc/ssl/certs/ca-certificates.crt"}
     keys = 0
     lib_bytes = 0
@@ -98,7 +100,7 @@ def verify_void(cache):
     require(links.get("usr/bin/init") == "runit-init" and links.get("sbin") == "usr/bin"
             and links.get("usr/lib64") == "lib" and lib_bytes < 192 * 1024 * 1024, "Unexpected bootstrap layout")
     return {"name": name, "sha256": spec["sha256"], "signer": VOID_KEY, "xbps_keys": keys,
-            "repo": repository, "library_bytes": lib_bytes, "url": "https://repo-default.voidlinux.org/live/20250202/" + name}
+            "repo": repository, "library_bytes": lib_bytes, "url": spec["url"]}
 
 
 if __name__ == "__main__":

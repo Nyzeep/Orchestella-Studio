@@ -39,6 +39,9 @@ import org.junit.rules.TemporaryFolder;
 public final class UmlInstanceRootfsProvisionerTest {
     @Test
     public void voidStagesSupervisedRunitServicesAndNativeAccountWithoutSystemdOrApt() {
+        assertTrue(UmlDistroCapabilityCatalog.VersionedInstall.VOID_MUSL.usesUserConsole(true));
+        assertFalse(UmlDistroCapabilityCatalog.VersionedInstall.FEDORA_45.usesUserConsole(true));
+        assertFalse(UmlDistroCapabilityCatalog.VersionedInstall.RESOLUTE.usesUserConsole(true));
         var profile = UmlDistroCapabilityCatalog.resolveRuntimeProfile("void", "20250202-musl",
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
         var guest = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
@@ -49,7 +52,8 @@ public final class UmlInstanceRootfsProvisionerTest {
         for (String expected : List.of("xzcat", "check_decomp", "musl_loader", "verify_xbps",
                 "/etc/runit/runsvdir/default", "setup-creds.sh", "guest-agent-launcher.sh",
                 "setsid -c", "uml-network.sh", "runit-stopped", "usermod -p '!' root",
-                "useradd -m -s /bin/bash 'orchdev'", "chpasswd", "visudo", "verify_init")) {
+                "useradd -m -s /bin/bash 'orchdev'", "chpasswd", "visudo", "verify_init",
+                "00-00-orchestella-user.sh", "fail_prov login_tools", "fail_prov exchange_verify")) {
             assertTrue(expected, script.contains(expected));
         }
         assertFalse(script.contains("temporary-value"));

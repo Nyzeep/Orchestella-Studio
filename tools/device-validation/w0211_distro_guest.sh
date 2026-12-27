@@ -11,26 +11,39 @@ else
     test "$#" = 3
 fi
 
+admin() {
+    # The W0211 management fixture requires an explicitly sudo-enabled test
+    # account. Never prompt, grant sudo or run a user-writable script as root.
+    sudo -n "$@"
+}
+
 install_void_tree() {
-    if plan=$(timeout 60 xbps-install -n tree 2>&1); then
+    if plan=$(admin timeout 60 xbps-install -n tree 2>&1); then
         echo XBPS_SELF_UPDATE=unneeded
     else
         printf '%s\n' "$plan"
         printf '%s\n' "$plan" | grep -Fq "The 'xbps' package must be updated" || exit 33
         before=$(xbps-query -p pkgver xbps)
         test -n "$before"
-        timeout 60 xbps-install -un xbps
+        admin timeout 60 xbps-install -un xbps
         [ "$allow_xbps" = yes ] || { echo XBPS_SELF_UPDATE=approval_required; exit 34; }
-        timeout 180 xbps-install -uy xbps
+        # Interruptions before unpacking are safe to re-plan on the same disk.
+        # Do not retry an ambiguous installation or weaken signature checking.
+        if ! admin timeout 180 xbps-install -Duy xbps; then
+            test "$(xbps-query -p pkgver xbps)" = "$before" || exit 37
+            echo XBPS_SELF_UPDATE=download_failed
+            exit 36
+        fi
+        test "$(xbps-query -p pkgver xbps)" = "$before" || exit 37
+        admin timeout 180 xbps-install -uy xbps
         after=$(xbps-query -p pkgver xbps)
         test -n "$after" && test "$before" != "$after" || exit 35
         printf 'XBPS_SELF_UPDATE=%s\n' "$after"
     fi
-    timeout 240 xbps-install -y tree
+    admin timeout 240 xbps-install -y tree
 }
 case "$token" in *[!a-f0-9]*|'') exit 10 ;; esac
 test "${#token}" = 32
-test "$(id -u)" = 0
 test "$(uname -n)" = "w0211-$(printf '%.12s' "$token")"
 test "$(uname -m)" = aarch64
 . /etc/os-release
@@ -38,15 +51,22 @@ test "$ID" = "$distro"
 case "$sample" in first|online|reboot|restore) ;; *) exit 11 ;; esac
 case "$distro" in
     void)
+        test "$(id -un)" = orchdev
+        test "$(id -u)" -ge 1000
+        test "$(id -ru)" = "$(id -u)"
+        test "$HOME" = ~orchdev
+        test "$(stat -c %u:%g:%a /mnt/exchange)" = "$(id -u):$(id -g):700"
+        test -w /mnt/exchange
+        echo CONSOLE_USER=orchdev
         test "$(cat /proc/1/comm)" = runit
         test "$(xbps-uhelper arch)" = aarch64-musl
         test -s /usr/lib/libc.so
         test -s /etc/ssl/certs/ca-certificates.crt
-        test "$(awk -F: '$1=="root"{print $2}' /etc/shadow)" = '!'
+        test "$(admin awk -F: '$1=="root"{print $2}' /etc/shadow)" = '!'
         test "$(sha256sum /usr/bin/orchestella-guest-agent | cut -d' ' -f1)" = 35d6643224662495d60ed3ac6dd59a32b2e0455c86445869bd9d6b1d6c312893
         for svc in agent console network; do
             path=/etc/runit/runsvdir/default/orchestella-$svc
-            status=$(sv status "$path")
+            status=$(admin sv status "$path")
             printf '%s\n' "$status" | grep -Eq "^run: $path: \\(pid [1-9][0-9]*\\) "
         done
         source=/usr/share/xbps.d/00-repository-main.conf
@@ -56,12 +76,13 @@ case "$distro" in
         xbps-query -p pkgver xbps
         echo PID1=runit
         if [ "$sample" != first ]; then
-            cmp /var/lib/orchestella/provision/last-qa-boot /var/lib/orchestella/provision/runit-stopped
+            admin cmp /var/lib/orchestella/provision/last-qa-boot /var/lib/orchestella/provision/runit-stopped
             echo PREVIOUS_STAGE3=verified
         fi
-        cp /proc/sys/kernel/random/boot_id /var/lib/orchestella/provision/last-qa-boot
+        admin cp /proc/sys/kernel/random/boot_id /var/lib/orchestella/provision/last-qa-boot
         ;;
     fedora)
+        test "$(id -u)" = 0
         test "$VERSION_ID" = 45
         test "$(cat /proc/1/comm)" = systemd
         systemctl is-active --quiet orchestella-guest-agent.service
@@ -76,26 +97,40 @@ case "$distro" in
     *) exit 12 ;;
 esac
 test "$(id -u orchdev)" -ge 1000
-test "$(cat /etc/orchestella/instance-user)" = orchdev
+if [ "$distro" = void ]; then
+    test "$(admin cat /etc/orchestella/instance-user)" = orchdev
+else
+    test "$(cat /etc/orchestella/instance-user)" = orchdev
+fi
 printf 'RUN_TOKEN=%s\nUSER_UID=%s\nAGENT=active\n' "$token" "$(id -u orchdev)"
 printf 'BOOT_SHA256=%s\n' "$(sha256sum /proc/sys/kernel/random/boot_id | cut -d' ' -f1)"
 printf 'SOURCE_SHA256=%s\n' "$(sha256sum "$source" | cut -d' ' -f1)"
-if [ "$sample" = first ]; then
+if [ "$distro" = void ]; then
+    cd "$HOME"
+    if [ "$sample" = first ]; then
+        mkdir .w0211
+        echo "$token-$distro" > .w0211/proof
+    fi
+    test "$(stat -c %u:%a .w0211/proof)" = "$(id -u):600"
+    test "$(cat .w0211/proof)" = "$token-$distro"
+elif [ "$sample" = first ]; then
     su -s /bin/sh orchdev -c "cd && umask 077 && mkdir .w0211 && echo '$token-$distro' > .w0211/proof"
 fi
-test "$(su -s /bin/sh orchdev -c 'cd && cat .w0211/proof')" = "$token-$distro"
+if [ "$distro" = fedora ]; then
+    test "$(su -s /bin/sh orchdev -c 'cd && cat .w0211/proof')" = "$token-$distro"
+fi
 echo USER_RW=verified
 if [ "$sample" = online ]; then
     case "$distro" in
         void)
             if xbps-query tree >/dev/null 2>&1; then exit 30; fi
-            timeout 240 xbps-install -S
+            admin timeout 240 xbps-install -S
             repos=$(xbps-query -L)
             printf '%s\n' "$repos" | grep -F 'https://repo-default.voidlinux.org/current/aarch64 (RSA signed)'
             install_void_tree
             xbps-query -p pkgver tree
-            su -s /bin/sh orchdev -c 'cd && tree -a .w0211 | grep -q proof'
-            timeout 120 xbps-remove -y tree
+            tree -a .w0211 | grep -q proof
+            admin timeout 120 xbps-remove -y tree
             if xbps-query tree >/dev/null 2>&1; then exit 31; fi
             test ! -e /usr/bin/tree
             echo TOOL_REMOVED=tree

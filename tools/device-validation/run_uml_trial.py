@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Cold-boot a prepared image twice using a matching isolated Android QA build.
+"""Cold-boot a prepared image with a matching isolated Android QA build.
 
 The image is private to this test. It is never installed as a normal instance.
 Only use your own output of prepare_uml_trial.py on an idle, authorized phone.
 The default tests the distribution's init. Pass --userspace for a separate,
-less demanding shell and package-manager check. Neither grants public support.
+less demanding shell and package-manager check. Native NixOS runs three boots
+to check selection and rollback. Neither mode grants public support.
 """
 import argparse
 import hashlib
@@ -34,6 +35,12 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def verify_full_payload(name, value):
+    lock = SOURCE.parents[1] / "app/src/main/assets/UML-BUILD-INPUTS"
+    if f"full_profile_{name}_sha256={value}" not in lock.read_text("utf8").splitlines():
+        raise ValueError("Unexpected full UML " + name)
+
+
 def validate(directory):
     record = json.loads((directory / "trial.json").read_text(encoding="utf8"))
     image = directory / "root.ext4.gz"
@@ -44,17 +51,100 @@ def validate(directory):
             type(record.get("size")) is not int or not 0 < record["size"] <= 3 * 1024**3 or
             image.is_symlink() or not image.is_file() or record.get("gzip") != digest(image)):
         raise ValueError("Local trial receipt mismatch")
+    if spec["os"] == "nixos" and (record.get("signer") != spec["trust"]
+                                  or record.get("nixos") != preparation.nixos_inputs()):
+        raise ValueError("Rebuild the signed NixOS system trial")
+    if "void_recovery" in record:
+        if spec["os"] != "void" or record["void_recovery"] != preparation.recovery_inputs():
+            raise ValueError("Rebuild the Void recovery trial")
+        spec = dict(spec, recovery=True)
     return spec, record
 
 
+def recovery_receipt(output, nonce, number):
+    lines = output.splitlines()
+    records = [line for line in lines if line.startswith("OE_VOID_RECOVERY ")]
+    if (number not in (1, 2, 3) or len(records) != 1 or "OE_VOID_ERROR" in output
+            or lines.count("ORCHESTELLA/READY 1") != 1 or lines.count("ORCHESTELLA/OK power") != 1
+            or lines.count("OE_XBPS_INTERRUPTED") != int(number == 1)
+            or lines.count("OE_XBPS_RETRIED offset=32768") != int(number == 2)):
+        return None
+    expected = "0.59.2_3" if number == 1 else "0.60.7_1"
+    match = re.fullmatch(
+        rf"OE_VOID_RECOVERY nonce={re.escape(nonce)} pass={number} boot=(?P<boot>[a-f0-9]{{32}}) "
+        rf"uid=1101 xbps=xbps-(?P<version>{re.escape(expected)})", records[0])
+    return match.groupdict() if match else None
+
+
+def system_receipt(output, nonce, number, backend="uml"):
+    lines = [line for line in output.splitlines() if line.startswith("OE_NIXOS_SYSTEM ")]
+    if len(lines) != 1 or number not in (1, 2, 3):
+        return None
+    match = re.fullmatch(
+        rf"OE_NIXOS_SYSTEM nonce={re.escape(nonce)} backend={backend} pass={number} "
+        r"boot=(?P<boot>[0-9a-f]{32}) running=(?P<running>[a-z0-9]{32}) "
+        rf"selected=(?P<selected>[a-z0-9]{{32}}) uid=1101 daemon=active "
+        rf"service={int(number == 2)} persisted=1", lines[0])
+    if not match or (match["running"] == match["selected"]) != (number == 3):
+        return None
+    return match.groupdict()
+
+
+def passes(spec, userspace):
+    if not userspace and (spec["os"] == "nixos" or spec.get("recovery")):
+        return (1, 2, 3)
+    return (1, 2)
+
+
+def guest_facts(output, spec):
+    lines = [line for line in output.splitlines() if line.startswith("OE_TRIAL_GUEST ")]
+    if len(lines) != 1:
+        return None
+    match = re.fullmatch(
+        r"OE_TRIAL_GUEST id=(?P<id>\w+) version=(?P<version>[\w.-]+) init=(?P<init>\w+) "
+        r"arch=(?P<arch>aarch64) uid=(?P<uid>1101) euid=(?P<euid>1101) "
+        r"online=(?P<online>[\d,-]+) affinity=(?P<affinity>[\d,-]+) "
+        r"page_bytes=(?P<page_bytes>4096|16384|65536) total_kib=(?P<total_kib>[1-9]\d*) "
+        r"available_kib=(?P<available_kib>\d+)", lines[0])
+    if (not match or match["id"] != spec["os"] or match["init"] != spec["init"]
+            or (spec["os"] == "nixos" and match["version"] != "26.11")):
+        return None
+    return match.groupdict()
+
+
+def complete(spec, rows, userspace):
+    if not all(row["passed"] for row in rows):
+        return False
+    if len(rows) != len(passes(spec, userspace)):
+        return False
+    if not userspace and spec.get("recovery"):
+        return len({row["recovery"]["boot"] for row in rows if row.get("recovery")}) == 3
+    if userspace or spec["os"] != "nixos":
+        return True
+    if any(not row.get("system") for row in rows):
+        return False
+    first, second, last = (row["system"] for row in rows)
+    return (len({row["system"]["boot"] for row in rows}) == 3
+            and first["running"] == second["selected"] == last["running"] == last["selected"]
+            and first["selected"] == second["running"] != first["running"])
+
+
 def check_output(output, spec, nonce, number, userspace):
+    if "Kernel panic" in output or "UM_INIT_ERROR" in output:
+        return False
+    if not userspace and (spec.get("recovery") or spec["os"] == "nixos") and not guest_facts(output, spec):
+        return False
+    if not userspace and spec.get("recovery"):
+        return recovery_receipt(output, nonce, number) is not None
+    if not userspace and spec["os"] == "nixos":
+        return (system_receipt(output, nonce, number) is not None and "OE_NIXOS_ERROR" not in output
+                and "missing_dev_fd" not in extract_diagnostics(output))
     expected = "oe-trial" if userspace else spec["init"]
     mode = "userspace" if userspace else "native"
     marker = (f"OE_TRIAL_RESULT id={spec['os']} init={expected} mode={mode} "
               f"pass={number} tools=1 disk=1 nonce={nonce}")
     lines = output.splitlines()
-    return lines.count(marker) == 1 and not any(
-        "Kernel panic" in line or "UM_INIT_ERROR" in line for line in lines)
+    return lines.count(marker) == 1
 
 
 DIAGNOSTIC_TOKENS = (
@@ -110,6 +200,7 @@ class Phone:
         self.adb = adb
         self.package = QA + purpose
         self.leaf = "cache/trial-" + secrets.token_hex(6)
+        self.owned = False
 
     def call(self, *args, timeout=30):
         raw = sp.run([self.adb, "-d", *args], stdout=sp.PIPE, stderr=sp.STDOUT,
@@ -143,6 +234,7 @@ class Phone:
             for name in (KERNEL, STUB):
                 with package.open("lib/arm64-v8a/" + name) as library:
                     wanted = hashlib.file_digest(library, "sha256").hexdigest()
+                verify_full_payload("kernel" if name == KERNEL else "stub", wanted)
                 if self.private("sha256sum " + base + name).split()[0] != wanted:
                     raise RuntimeError("UML payload differs")
         self.idle()
@@ -150,7 +242,9 @@ class Phone:
 
     def stage(self, directory, record):
         name = self.leaf + "/disk.gz"
-        self.private("umask 077; mkdir " + self.leaf + " && mkdir " + self.leaf + "/tmp")
+        self.private("umask 077; mkdir " + self.leaf)
+        self.owned = True
+        self.private("umask 077; mkdir " + self.leaf + "/tmp")
         with (directory / "root.ext4.gz").open("rb") as source:
             sp.run([self.adb, "-d", "exec-in", "run-as", self.package,
                     "dd", "of=" + name, "bs=65536"], stdin=source, stdout=sp.DEVNULL,
@@ -167,17 +261,21 @@ class Phone:
     def boot(self, base, spec, nonce, number, userspace):
         self.idle()
         init = "/oe-trial" if userspace else "/sbin/init"
+        system = spec["os"] == "nixos" and not userspace
+        if system:
+            init = "/oe-nixos-init"
+        limit = 270 if system or spec.get("recovery") else 180
         target = "systemd.unit=oe-trial.service" if spec["init"] == "systemd" and not userspace else ""
         # Keep the standalone probe deterministic. ADB is noninteractive and
         # init writes the receipt through /dev/console, which must reach fd 1.
         command = (f"cd {self.leaf} && export TMPDIR=$PWD/tmp HOME=$PWD && "
-                   f"exec timeout -k 8 180 {base}{KERNEL} mem=1536M ncpus=1 rw console=tty0 loglevel=4 "
+                   f"exec timeout -k 8 {limit} {base}{KERNEL} mem=1536M ncpus=1 rw console=tty0 loglevel=4 "
                    f"con=null ssl=null con0=fd:0,fd:1 seccomp=on panic=1 stub_exe={base}{STUB} "
                    f"ubd0=$PWD/disk umroot=/dev/ubda umrootfstype=ext4 uminit={init} "
                    f"um.standalone=1 orchestella.gpu=0 oe.trial={nonce} oe.pass={number} {target} < /dev/null")
         before = time.monotonic()
         try:
-            text = self.private(command, 225)
+            text = self.private(command, limit + 45)
             code = 0
         except sp.CalledProcessError as error:
             text = error.stdout.decode("utf8", "replace")
@@ -191,16 +289,26 @@ class Phone:
         timing = parse_timing(text, spec, number, userspace, elapsed)
         diagnostics = extract_diagnostics(text)
         self.idle()
-        return dict(boot=number, returncode=code, seconds=elapsed,
-                    markers=reasons, timing=timing, diagnostics=diagnostics,
-                    passed=booted and code == 0)
+        row = dict(boot=number, returncode=code, seconds=elapsed,
+                   markers=reasons, timing=timing, diagnostics=diagnostics,
+                   passed=booted and code == 0, requested_cpus=1, guest=guest_facts(text, spec))
+        if system:
+            row["system"] = system_receipt(text, nonce, number)
+        if not userspace and spec.get("recovery"):
+            row["recovery"] = recovery_receipt(text, nonce, number)
+        return row
 
     def release(self):
+        if not self.owned:
+            return
         self.idle()
         # Never remove an instance or parent directory, only the two files
         # and empty folders of this run.
-        self.private(f"rm -f {self.leaf}/disk.gz {self.leaf}/disk")
-        self.private(f"rmdir {self.leaf}/tmp {self.leaf} 2>/dev/null || true")
+        self.private(f"test ! -L {self.leaf} && cd {self.leaf} || exit 1; "
+                     "rm -f disk.gz disk || exit 1; "
+                     "for d in tmp .uml; do if test -d \"$d\"; then rmdir \"$d\" || exit 1; fi; done")
+        self.private(f"rmdir {self.leaf} && test ! -e {self.leaf}")
+        self.owned = False
 
 
 def main():
@@ -215,17 +323,19 @@ def main():
     phone = Phone(args.adb, args.purpose)
     result = dict(profile=record["profile"], userspace_only=args.userspace, boots=[], passed=False)
     base = phone.preflight(args.app_apk)
+    result["host_page_bytes"] = 4096
     nonce = secrets.token_hex(16)
     try:
         phone.stage(args.trial, record)
-        for number in (1, 2):
+        for number in passes(spec, args.userspace):
             observation = phone.boot(base, spec, nonce, number, args.userspace)
             result["boots"].append(observation)
             if not observation["passed"]:
                 break
-        result["passed"] = len(result["boots"]) == 2 and all(b["passed"] for b in result["boots"])
+        result["passed"] = complete(spec, result["boots"], args.userspace)
     finally:
         phone.release()
+        result["released"] = True
     print(json.dumps(result))
     return 0 if result["passed"] else 1
 

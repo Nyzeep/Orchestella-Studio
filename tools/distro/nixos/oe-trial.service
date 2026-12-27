@@ -1,0 +1,15 @@
+[Unit]
+Description=Offline NixOS system generation trial
+DefaultDependencies=no
+Wants=register-nix-paths.service nix-daemon.socket
+After=register-nix-paths.service nix-daemon.socket systemd-remount-fs.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /oe-nixos/guest.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+TimeoutStartSec=210

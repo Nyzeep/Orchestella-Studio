@@ -34,6 +34,11 @@ research/uml-full/defconfig-full text eol=lf
 research/uml-full/defconfig-full.fragment text eol=lf
 research/uml-full/initramfs/init text eol=lf
 
+# The Linux builder and the Android QA driver hash these same guest inputs.
+tools/distro/nixos/** text eol=lf
+tools/distro/void/** text eol=lf
+tools/distro/uml_trial_init.c text eol=lf
+
 # Unified diff files represent blank context lines as a single space; that is
 # wire format, not trailing whitespace in the change itself.
 tools/fastlane-build/*.patch whitespace=-trailing-space

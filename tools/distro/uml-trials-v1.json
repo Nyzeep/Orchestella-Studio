@@ -19,7 +19,7 @@
       "init": "runit",
       "size": 35854920,
       "sha256": "8f66e05401a953d151b3e82d132437840e0b24a51edff27f13202c9010dfa27d",
-      "url": "https://repo-default.voidlinux.org/live/current/void-aarch64-musl-ROOTFS-20250202.tar.xz",
+      "url": "https://repo-default.voidlinux.org/live/20250202/void-aarch64-musl-ROOTFS-20250202.tar.xz",
       "verification": "Void release 20250202 sha256sum.sig",
       "trust": "https://raw.githubusercontent.com/void-linux/void-packages/master/srcpkgs/void-release-keys/files/void-release-20250202.pub"
     },

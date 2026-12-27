@@ -1197,9 +1197,9 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlPersistentGuestScripts.debianForwardConnectionScript(),
                     0755,
                     true);
-            // Keep the historical QA command console and already assembled volumes unchanged.
-            boolean loginAsUser = !request.candidateValidationAllowed()
-                    && UmlDistroCapabilityCatalog.versionedSeed(distroId, runtimeProfile.version()) != null
+            // This runs only on new disks. Both console paths must use the same identity.
+            var install = UmlDistroCapabilityCatalog.VersionedInstall.resolve(distroId, runtimeProfile.version());
+            boolean loginAsUser = install != null && install.usesUserConsole(request.candidateValidationAllowed())
                     && request.guestProvisionSpec() != null && request.guestProvisionSpec().hasOrdinaryUser();
             if (loginAsUser) {
                 writeUtf8(profileD.resolve("00-00-orchestella-user.sh"),
@@ -1767,7 +1767,7 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("):$(id -g ").append(user).append(")\" /home/").append(user)
                     .append("' || fail_prov userhome $?\n")
                     .append("fi\n");
-            if (ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
+            if (runit || ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
                 sb.append(prepareUserConsole(user));
             }
             if (guestSpec.hasSudo()) {

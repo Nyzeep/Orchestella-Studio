@@ -1,0 +1,115 @@
+# ARM64 UML system trials
+
+These commands create disposable ext4 images. They never import a workstation
+volume. A successful trial grants no wizard or release eligibility. Keep disks,
+signing evidence, APKs and raw logs outside the checkout. Use Python 3.11+,
+GNU tar, squashfs-tools, e2fsprogs, gpgv, python3-cryptography and an ARM64
+cross compiler on Linux. Build under a new directory on a Linux filesystem
+with support for Unix owners, modes and symlinks. Run preparation as root in
+an isolated build environment to preserve the original ownership.
+
+## NixOS 26.11
+
+Use the Linux Containers ARM64 image, signed catalog and detached signature
+from the same build as [the trial registry](uml-trials-v1.json). The moving
+image server may retire dated artifacts. Preserve the original signed inputs.
+Supply a binary OpenPGP public keyring. Preparation requires both signatures
+from the pinned fingerprint and checks the signed URL, size and SHA-256.
+
+```sh
+python3 -B tools/distro/prepare_uml_trial.py nixos "$SQUASHFS" "$OUT/nixos" \
+  --index "$SIGNED_IMAGES" --signature "$SQUASHFS_ASC" --keyring "$LXC_KEYRING"
+```
+
+Stage 1 mounts the early filesystems and stages a temporary systemd unit in
+/run. The distribution manages /etc and registers the store. The first boot
+uses the vendor init. Later boots resolve the selected
+[NixOS system profile](https://nixos.org/manual/nixos/stable/index.html#sec-rollback).
+The offline [derivation](nixos/system.nix) builds a second top-level system
+from the pinned store, reusing the original packages and adding one systemd
+unit. There is no channel fetch, full nixpkgs rebuild, live switch or kernel
+upgrade. The trial deliberately skips a full multi-user boot and networking.
+
+1. Check PID 1, the active configuration, the daemon, the read-only store and
+   UID 1101. Have the user persist a private marker. Build and select generation 2.
+2. Activate generation 2 at cold boot. Start its service as UID 1101 and check
+   the file it wrote. Roll back /nix/var/nix/profiles/system using nix-env.
+3. Boot generation 1 again. Verify both files, the absence of the service and
+   the retained second store path. Require distinct boot IDs, the exact chain
+   of running and selected configurations, and successful shutdown.
+
+A Nix executable, a user profile rollback or an older two-boot image cannot
+satisfy these checks.
+
+## Void musl
+
+Use the 20250202 ARM64 musl ROOTFS with its signed release files. Retain
+the original filename and a verification subdirectory containing vkey
+(release public key), vsha (checksums) and vsig (signature). Rebuild the QA
+agent using the Ubuntu 24.04 toolchain versions in [build_void_agent.py](build_void_agent.py).
+The source and executable hashes are checked independently. The object and
+build receipt remain local. Only the executable is selected in the isolated
+wizard. There is no signed binary distribution or change to the bundled
+initramfs.
+
+```sh
+python3 -B tools/distro/build_void_agent.py "$OUT/agent"
+(cd "$XBPS_CACHE" && sha256sum -c "$LOCK")
+python3 -B tools/distro/prepare_uml_trial.py void "$VOID_ROOTFS" "$OUT/void" \
+  --void-agent "$OUT/agent/void-runit-agent" --void-repo "$XBPS_CACHE"
+```
+
+Set LOCK to the absolute path of [void/xbps.sha256](void/xbps.sha256).
+Cache its named artifacts from the
+[Void ARM64 repository](https://repo-default.voidlinux.org/current/aarch64/).
+The index is mutable. A mismatch requires a matching snapshot or a separately
+reviewed lock update. Do not accept a new key or substitute an unsigned index.
+
+The optional recovery fixture serves only those files inside the guest on
+loopback. XBPS uses the ROOTFS keys. The first boot checks refusal without
+approval and cuts a package response at 32 KiB during the
+[download-only phase](https://man.voidlinux.org/xbps-install.1). The installed
+version must stay unchanged. The next boot must request the remaining bytes
+from offset 32768, complete the self-update and use tree as an ordinary user.
+The third verifies the installed packages, user
+file and previous runit shutdown marker. Each shutdown uses the rebuilt agent.
+This covers transport failure before unpacking. It does not simulate a torn
+package database or a mirror which lacks support for byte ranges.
+
+The wizard defaults new Void instances to an ordinary account with sudo off.
+Existing volumes retain their login path. The W0211 management suite needs
+a separate disposable orchdev instance with sudo explicitly enabled. Its
+console still starts as orchdev. XBPS self-update additionally requires
+w0211_update_xbps=true for the online sample. Do not run that suite on a
+personal volume. The loopback fixture runs independently of the wizard.
+
+## Execute the trial
+
+For local checks use QEMU system ARM64 and cpio. The outer Linux machine has
+no NIC. Its unprivileged UID 1000 runs the pinned full UML kernel, which boots
+the actual distribution. Set FULL to the directory containing linux-full and
+stub_exe_full. IMAGE is the matching ARM64 Linux host kernel. TRIAL names
+the prepared directory. Add --restore to boot the final pass from a verified
+local cold copy. The offline test does not exercise Android or SAF.
+
+```sh
+python3 -B tools/device-validation/run_uml_offline.py "$TRIAL" "$FULL" "$IMAGE" "$RESULTS" --restore
+```
+
+Only during an authorized physical-device window, verify the idle 4 KiB ARM64
+device and matching installed QA build first. The command below performs no
+install. Use w0211 for the corresponding isolated purpose. It checks the APK
+and full payload, stages a private random copy, verifies both disk hashes and
+releases only that trial's files. Keep normal instances stopped throughout.
+
+```sh
+python3 -B tools/device-validation/run_uml_trial.py --purpose w04 --app-apk "$APK" --trial "$TRIAL"
+```
+
+Run the host regression tests without a phone.
+
+```sh
+for name in test_nixos_system test_uml_trial test_w0211_void; do
+  python3 -B -m unittest discover -s tools/device-validation -p "$name.py" || exit 1
+done
+```

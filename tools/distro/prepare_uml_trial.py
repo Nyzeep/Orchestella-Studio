@@ -13,10 +13,13 @@ from pathlib import Path
 import re
 import subprocess as sp
 import tempfile
+from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "uml-trials-v1.json"
 MiB = 1024 * 1024
+NIXOS_FILES = {"init.sh": "oe-nixos-init", "guest.sh": "oe-nixos/guest.sh",
+               "system.nix": "oe-nixos/system.nix", "oe-trial.service": "oe-nixos/oe-trial.service"}
 
 
 def sha(file):
@@ -50,6 +53,86 @@ def check_source(file, spec):
     if (file.is_symlink() or not file.is_file() or file.stat().st_size != spec["size"]
             or sha(file) != spec["sha256"]):
         raise ValueError("The input is not the pinned root filesystem")
+
+
+def nixos_inputs():
+    return {**{name: sha(HERE / "nixos" / name) for name in NIXOS_FILES},
+            "identity": sha(HERE / "uml_trial_identity.sh")}
+
+
+VOID_CHECK = HERE.parent / "device-validation/w0211_distro_guest.sh"
+
+
+def recovery_inputs():
+    import build_void_agent as agent
+    if agent.SOURCE.is_symlink() or sha(agent.SOURCE) != agent.SOURCE_SHA256:
+        raise ValueError("Void agent source lock changed")
+    files = (VOID_CHECK, HERE / "uml_trial_identity.sh", HERE / "void/recovery.sh",
+             HERE / "void/loopback.c", HERE / "void/xbps.sha256")
+    return dict({f.name: sha(f) for f in files},
+                agent=agent.AGENT_SHA256, agent_source=agent.SOURCE_SHA256)
+
+
+def void_transaction():
+    check = VOID_CHECK.read_text("utf8")
+    start = check.index("install_void_tree() {")
+    return check[start:check.index("\n}", start) + 2]
+
+
+def copy_checked(source, target, digest, size=None):
+    if source.is_symlink() or not source.is_file():
+        raise ValueError("Expected a regular fixture file")
+    data = source.read_bytes()
+    if (size is not None and len(data) != size) or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Invalid Void fixture: " + source.name)
+    with target.open("xb") as output:
+        output.write(data)
+
+
+def prepare_void_recovery(root, repo, agent):
+    inputs = recovery_inputs()
+    dest = inside(root, "oe-void")
+    dest.mkdir()
+    copy_checked(agent, dest / "agent", inputs["agent"], 663560)
+    (dest / "agent").chmod(0o755)
+    (dest / "repo").mkdir()
+    for line in (HERE / "void/xbps.sha256").read_text().splitlines():
+        digest, name = line.split()
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._+-]+", name):
+            raise ValueError("Invalid XBPS fixture name")
+        copy_checked(repo / name, dest / "repo" / name, digest)
+    sp.run(["aarch64-linux-gnu-gcc", "-static", "-Os", "-s", "-Wall", "-Wextra", "-Werror",
+            HERE / "void/loopback.c", "-o", dest / "server"], check=True)
+    # Exercise the same self-update approval, download and install steps as W0211.
+    install_file(root, "oe-void/transaction", 'set -eu\nallow_xbps=$1\nadmin() { "$@"; }\n'
+                 + void_transaction() + "\ninstall_void_tree\n")
+    install_file(root, "etc/xbps.d/00-repository-main.conf", "repository=http://127.0.0.1:19223\n")
+    install_file(root, "etc/runit/shutdown.d/00-oe-trial.sh",
+                 "cat /proc/sys/kernel/random/boot_id > /oe-void/stopped\n")
+    install_file(root, "etc/runit/runsvdir/default/oe-trial/run",
+                 (HERE / "void/recovery.sh").read_text("utf8"), 0o755)
+    return inputs
+
+
+def verify_nixos(source, spec, index, signature, keyring):
+    """Authenticate the signed catalog entry and the detached image separately."""
+    if not all((index, signature, keyring)):
+        raise ValueError("NixOS requires --index, --signature and --keyring")
+    with tempfile.TemporaryDirectory() as home:
+        gpg = ["gpgv", "--homedir", home, "--keyring", keyring.resolve(), "--status-fd", "1"]
+        for files in (["--output", str(Path(home) / "index"), index], [signature, source]):
+            status = sp.check_output([*gpg, *files], text=True)
+            signers = [line.split()[2] for line in status.splitlines()
+                       if line.startswith("[GNUPG:] VALIDSIG ")]
+            if signers != [spec["trust"]]:
+                raise ValueError("Unexpected Linux Containers signing key")
+        catalog = json.loads((Path(home) / "index").read_bytes())
+    rows = [item for product in catalog["products"].values()
+            for version in product["versions"].values() for item in version["items"].values()
+            if item.get("sha256") == spec["sha256"]]
+    if (len(rows) != 1 or rows[0]["size"] != spec["size"]
+            or "https://images.linuxcontainers.org/" + rows[0]["path"] != unquote(spec["url"])):
+        raise ValueError("Signed NixOS catalog does not match the trial registry")
 
 
 def inside(root, relative):
@@ -87,7 +170,13 @@ def commands(root, name):
 
 def prepare_service(root, spec):
     manager = spec["init"]
-    if manager == "systemd":
+    if spec["os"] == "nixos":
+        # Activation owns /etc/systemd/system. Install the QA unit on tmpfs at boot.
+        for name, dest in NIXOS_FILES.items():
+            install_file(root, dest, (HERE / "nixos" / name).read_text("utf8"),
+                         0o755 if name.endswith(".sh") else 0o644)
+        inside(root, "oe-nixos").chmod(0o755)
+    elif manager == "systemd":
         install_file(root, "etc/systemd/system/oe-trial.service", """[Unit]
 Description=Orchestella offline userspace check
 DefaultDependencies=no
@@ -112,9 +201,17 @@ TimeoutStartSec=90
         raise ValueError("No native trial service for this init system")
 
 
-def build(name, source, dest):
+def build(name, source, dest, *, index=None, signature=None, keyring=None,
+          void_repo=None, void_agent=None):
     spec = profiles()[name]
     check_source(source, spec)
+    if void_repo or void_agent:
+        if name != "void" or not (void_repo and void_agent):
+            raise ValueError("Void recovery requires both --void-repo and --void-agent")
+        from verify_uml_qa_seeds import verify_void
+        verify_void(source.parent)
+    if name == "nixos":
+        verify_nixos(source, spec, index, signature, keyring)
     dest.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         temp = Path(tmp)
@@ -123,7 +220,8 @@ def build(name, source, dest):
             sp.run(["unsquashfs", "-processors", "2", "-no-progress", "-d", root, source], check=True)
         else:
             root.mkdir()
-            sp.run(["bsdtar", "--numeric-owner", "-xpf", source, "-C", root], check=True)
+            tar = ["tar", "--numeric-owner", "-xJpf"] if name == "void" else ["bsdtar", "--numeric-owner", "-xpf"]
+            sp.run([*tar, source, "-C", root], check=True)
         for folder in ("dev/pts", "proc", "sys/fs/cgroup", "run", "root"):
             inside(root, folder).mkdir(parents=True, exist_ok=True)
         search, release = commands(root, name)
@@ -134,7 +232,12 @@ def build(name, source, dest):
                 "-Wall", "-Wextra", "-Werror", '-DOS_ID="' + spec["os"] + '"',
                 '-DINIT_NAME="' + spec["init"] + '"', '-DTRIAL_PATH="' + search + '"',
                 '-DRELEASE_FILE="' + release + '"', HERE / "uml_trial_init.c", "-o", exe], check=True)
-        prepare_service(root, spec)
+        if name == "nixos" or void_repo:
+            install_file(root, "oe-identity", (HERE / "uml_trial_identity.sh").read_text("utf8"))
+        if void_repo:
+            recovery = prepare_void_recovery(root, void_repo, void_agent)
+        else:
+            prepare_service(root, spec)
         size = {"void": 768, "chimera": 1280}.get(name, 2304) * MiB
         disk = temp / "root.ext4"
         with disk.open("xb") as f:
@@ -147,6 +250,11 @@ def build(name, source, dest):
             sp.run(["gzip", "-1nc", disk], stdout=wr, check=True)
         record = {"profile": name, "input": spec["sha256"], "size": size,
                   "image": sha(disk), "gzip": sha(packed), "probe": sha(HERE / "uml_trial_init.c")}
+        if name == "nixos":
+            record["nixos"] = nixos_inputs()
+            record["signer"] = spec["trust"]
+        if void_repo:
+            record["void_recovery"] = recovery
         (dest / "trial.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf8")
         print("UML_TRIAL_PREPARED", name, packed.stat().st_size)
 
@@ -156,5 +264,11 @@ if __name__ == "__main__":
     parser.add_argument("profile", choices=profiles())
     parser.add_argument("source", type=Path)
     parser.add_argument("dest", type=Path)
+    parser.add_argument("--index", type=Path, help="Linux Containers signed images.sjson")
+    parser.add_argument("--signature", type=Path, help="rootfs.squashfs.asc")
+    parser.add_argument("--keyring", type=Path, help="Linux Containers public keyring")
+    parser.add_argument("--void-repo", type=Path, help="Pinned signed XBPS repository fixture")
+    parser.add_argument("--void-agent", type=Path, help="Rebuilt isolated runit agent")
     args = parser.parse_args()
-    build(args.profile, args.source, args.dest)
+    build(args.profile, args.source, args.dest, index=args.index,
+          signature=args.signature, keyring=args.keyring, void_repo=args.void_repo, void_agent=args.void_agent)

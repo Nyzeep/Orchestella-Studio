@@ -515,6 +515,11 @@ public final class UmlDistroCapabilityCatalog {
             return fullBundled && (isolatedQa ? qaAllowed : verdict().isCreatable());
         }
 
+        /** The older Ubuntu and Fedora QA suites still require their root console. */
+        public boolean usesUserConsole(boolean isolatedQa) {
+            return !isolatedQa || this == VOID_MUSL;
+        }
+
         public static VersionedInstall resolve(String id, String version) {
             if (OfficialUbuntuCatalog.isUbuntu2604(id, version)) return RESOLUTE;
             for (VersionedInstall entry : values()) {

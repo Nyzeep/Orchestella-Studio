@@ -7,7 +7,11 @@ import org.junit.Test;
 
 public class W0211RunitTest {
     @Test public void onlyOneCurrentCompleteFrameCounts() {
-        String echo = "root# " + W0211Runit.command("a12b") + "\r\nrunit\r\n";
+        String command = W0211Runit.command("a12b");
+        assertTrue(command.contains("id -un") && command.contains("id -u"));
+        assertTrue(command.contains("sudo -n sv status"));
+        assertTrue(command.contains("orchdev") && command.indexOf("orchdev") < command.indexOf("sudo -n"));
+        String echo = "orchdev$ " + command + "\r\nrunit\r\n";
         String frame = "ORC_a12b=runit,18,23,37\r\n";
         assertFalse(W0211Runit.valid(echo, "a12b"));
         assertTrue(W0211Runit.valid(echo + "\033[?2004l\033[32m" + frame + "\033[0m", "a12b"));

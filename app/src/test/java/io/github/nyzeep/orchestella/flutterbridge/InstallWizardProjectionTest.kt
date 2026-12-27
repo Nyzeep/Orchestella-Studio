@@ -9,6 +9,7 @@ import io.github.nyzeep.orchestella.runtime.capability.GpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator
 import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.ui.screens.wizard.WizardController
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardController.AuthDialog
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardQualifiedQaFixture
 import io.github.nyzeep.orchestella.ui.screens.wizard.WizardUiState
@@ -100,6 +101,25 @@ class InstallWizardProjectionTest {
         assertEquals(false, legacy24Snapshot["umlCandidateCacheReady"])
     }
 
+    @Test fun voidInitialSelectionAndDistroSwitchDropInheritedSudo() {
+        val model = io.github.nyzeep.orchestella.InstanceCreationWizardModel(
+            distroId = "void",
+            distroVersion = "20250202-musl",
+            hardwareProfile = WizardQualifiedQaFixture.model().hardwareProfile,
+            initialStep = CreationStep.STEP_STARTUP_TASKS,
+        )
+        for ((previous, expected) in listOf("root" to "orchdev", "voiddev" to "voiddev")) {
+            model.updateGuestIdentityDraft(previous, "work", true)
+            WizardController.applyInstallDefaults(model, publicProfile = false, isolatedQa = true)
+            assertEquals(expected, model.guestUsernameDraft)
+            assertFalse(model.guestSudoDraft)
+            assertEquals("work", model.guestHostnameDraft)
+        }
+        // Management is still an explicit choice after selecting a new disk.
+        model.updateGuestIdentityDraft("voiddev", "work", true)
+        assertTrue(model.guestSudoDraft)
+    }
+
     @Test fun voidMuslIsUmlOnlyWithNativeRepositoryAndIndependentCache() {
         val model = io.github.nyzeep.orchestella.InstanceCreationWizardModel(
             distroId = "void",
@@ -108,9 +128,12 @@ class InstallWizardProjectionTest {
             initialStep = CreationStep.STEP_STARTUP_TASKS,
         )
         val facts = WizardQualifiedQaFixture.facts.copy(distroCandidateValidationEnabled = true)
+        model.updateGuestIdentityDraft("voiddev", "work", false)
         val state = WizardUiState.of(model, facts)
         val snapshot = state.snapshot()
         assertEquals("void", snapshot["distro"])
+        assertEquals("voiddev", snapshot["terminalUser"])
+        assertEquals(false, snapshot["sudo"])
         assertEquals("USER_MODE_KERNEL", snapshot["strategy"])
         assertEquals(listOf("USER_MODE_KERNEL"), snapshot["strategies"])
         assertEquals("Void XBPS (musl)", snapshot["manager"])
