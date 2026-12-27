@@ -56,7 +56,7 @@ def parse(log):
     return fields
 
 
-def failure(fields, rc, requested, require_input):
+def failure(fields, rc, requested, require_input, require_focus_recovery=False):
     if fields.get("stage") != "done":
         return fields.get("stage") or "incomplete"
     if rc != 0:
@@ -78,8 +78,12 @@ def failure(fields, rc, requested, require_input):
         return "pixels"
     if fields.get("firstCorrectFrame") != "0" or fields.get("verifiedFrames") != "2":
         return "frames"
-    if require_input and fields.get("input") != "complete":
+    if (require_input or require_focus_recovery) and fields.get("input") != "complete":
         return "input"
+    if require_focus_recovery and (fields.get("focusRecovery") != "complete"
+                                   or not re.fullmatch(r"[1-9][0-9]*", fields.get("focusLoss", ""))
+                                   or fields.get("focusRegain") != fields["focusLoss"]):
+        return "focus-recovery"
     return None
 
 
@@ -168,7 +172,7 @@ def run(args, report):
             native = report["libraries"][module + "-3.3.3-natives-linux-arm64.jar"]
             if fields.get(name) != native["nativeSha256"]:
                 return "native-mismatch"
-    return failure(fields, result.returncode, args.driver, args.input)
+    return failure(fields, result.returncode, args.driver, args.input, args.require_focus_recovery)
 
 
 def main():
@@ -178,8 +182,12 @@ def main():
     parser.add_argument("--classes", type=Path, required=True)
     parser.add_argument("--driver", choices=("software", "zink"), required=True)
     parser.add_argument("--input", action="store_true", help="require pointer, buttons, wheel and keys")
+    parser.add_argument("--require-focus-recovery", action="store_true",
+                        help="require a fresh input sequence after losing focus during capture (implies --input)")
     args = parser.parse_args()
-    report = dict(requested=args.driver, requireInput=args.input, failure="guest")
+    args.input = args.input or args.require_focus_recovery
+    report = dict(requested=args.driver, requireInput=args.input,
+                  requireFocusRecovery=args.require_focus_recovery, failure="guest")
     try:
         report["failure"] = run(args, report)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as error:

@@ -27,6 +27,10 @@ python3 -IB lwjgl_window.py --jars jars --classes classes --driver software --in
 python3 -IB lwjgl_window.py --jars jars --classes classes --driver zink --input > zink.json
 ```
 
+失焦恢复另做一轮，使用 `--require-focus-recovery`，该选项包含 `--input` 的全部检查。看到 `OE_WINDOW_INPUT_READY` 后，按下并松开 W，在指针抓取期间让探针窗口失焦，再切回探针。重新按下并松开 W，完成上述整套鼠标动作和 Esc。失焦或重新抓取都会清除上一段输入。只在隔离的测试会话内切换窗口。
+
+`focusLoss` 和 `focusRegain` 分别记录失焦及随后重获焦点的次数。`focusRecovery=complete` 要求最近一次失焦打断了抓取、光标恢复正常、重新获焦且新一次抓取完成了全部动作。未失焦时记录 `unmeasured`，失焦后缺少上述任一证据时记录 `incomplete`。单独的 `--input` 仍只要求完成一套输入。
+
 - 退出码 0 表示所选路径的检查通过。先请求桌面 OpenGL 3.2 核心上下文。失败时再以桌面 GL 3.0 为最低要求读取驱动实际版本并尝试渲染，保留 `strictError`。诊断窗口成功也不会将严格检查改为通过。不会将 GLES 当作桌面 GL，也不会强制报告版本。
 - `libraries` 记录八组原生库的 ELF、加载段对齐和摘要。实际执行仅要求核心、GLFW 和 OpenGL 三个库在 JVM 中存在可执行映射，且摘要匹配。其他库只做静态检查。窗口绕开 libdecor，直接使用 GLFW Wayland 后端。
 - 两帧分别绘制绿色和红色三角形，后绘制的远处白色三角形应被深度测试遮住。逐帧检查两个颜色附件和深度纹理的中心，再采样到窗口，按三角形几何和最近邻采样逐像素比对整个后缓冲区。建议使用整数缩放，避免纹理采样恰好落在两个像素之间。另检查着色器、GL 对象释放、上下文解绑和子进程退出。单窗口读回无法证明合成器或 Android 已经正确显示，需另取输出帧及进程回收证据。
@@ -44,3 +48,10 @@ python3 -B tools/device-validation/lwjgl/check_output.py actual.png
 默认检查居中的 960×540 不透明客户区，按实际窗口位置可附加 `--origin X Y`。使用 1 倍缩放，不叠加鼠标指针。脚本按第二帧预期图案逐像素检查，差异非零即失败。缺图记未测。图像通过也不能抵消窗口、上下文、输入或退出失败。
 
 本地检查可用 `python3 -B -m unittest discover -s tools/device-validation -p 'test_gfx_lwjgl_window.py'`。测试数据不作为设备成绩。
+
+也可使用准备好的 JAR 在开发机复查输入状态。测试无需加载原生库或打开窗口。
+
+```sh
+javac --release 17 -encoding UTF-8 -cp 'jars/*' -d classes tools/device-validation/lwjgl/*.java tools/device-validation/lwjgl/tests/WindowProbeInputTest.java
+java -cp 'classes:jars/*' WindowProbeInputTest
+```

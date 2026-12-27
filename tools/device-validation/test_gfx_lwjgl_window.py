@@ -72,6 +72,17 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(probe.failure(self.good, 0, "software", False), None)
         self.assertEqual(probe.failure(self.good, 0, "software", True), "input")
 
+    def test_input_and_focus_recovery_are_independent(self):
+        for fields in (self.good, dict(self.good, focusLoss="0", focusRegain="0", focusRecovery="unmeasured")):
+            self.assertIsNone(probe.failure(fields, 0, "zink", True))
+            self.assertEqual(probe.failure(fields, 0, "zink", True, True), "focus-recovery")
+        recovered = dict(self.good, focusLoss="2", focusRegain="2", focusRecovery="complete")
+        self.assertIsNone(probe.failure(recovered, 0, "zink", True, True))
+        for change in (dict(focusLoss="0", focusRegain="0"), dict(focusRegain="1"),
+                       dict(focusLoss="-1", focusRegain="-1"), dict(focusRecovery="incomplete")):
+            self.assertEqual(probe.failure({**recovered, **change}, 0, "zink", True, True), "focus-recovery")
+        self.assertEqual(probe.failure(dict(recovered, input="incomplete"), 0, "zink", True, True), "input")
+
     def test_fail_closed(self):
         for key, value in (("platform", "x11"), ("api", "gles"), ("profile", "compat"),
                            ("version", "3.1"), ("version", "OpenGL ES 3.2"),

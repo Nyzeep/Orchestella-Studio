@@ -99,38 +99,75 @@ public final class WindowProbe {
         field("mesa32NotListed", String.join(",", absent));
     }
 
-    private static final class Input {
+    static final class Input {
         boolean down, up, left, right, scroll, relative, released, captured;
-        boolean leftDown, rightDown;
-        int focusLoss;
+        boolean leftDown, rightDown, focused, interruptedCapture;
+        int focusLoss, focusRegain;
         double x, y;
 
+        private void resetSequence() {
+            down = up = captured = released = false;
+            leftDown = rightDown = left = right = scroll = relative = false;
+        }
+
+        void focus(boolean active) {
+            if (active == focused) return;
+            focused = active;
+            if (!active) {
+                focusLoss++;
+                interruptedCapture = captured;
+                resetSequence();
+            } else if (focusRegain < focusLoss) {
+                focusRegain++;
+            }
+        }
+
+        void capture(boolean disabled, double cx, double cy) {
+            resetSequence();
+            if (!focused || !disabled) return;
+            down = captured = true;
+            x = cx;
+            y = cy;
+        }
+
+        void release(boolean normal) {
+            released = captured && normal;
+            captured = false;
+        }
+
+        boolean complete() {
+            return focused && down && up && left && right && scroll && relative && released;
+        }
+
+        String recovery() {
+            // An initial focus event or an idle focus cycle does not test pointer recapture.
+            if (focusLoss == 0) return "unmeasured";
+            return interruptedCapture && focusRegain == focusLoss && complete() ? "complete" : "incomplete";
+        }
+
         void watch(long window) {
-            glfwSetWindowFocusCallback(window, (w, focused) -> {
-                if (!focused) {
-                    focusLoss++;
-                    down = up = leftDown = rightDown = captured = false;
+            focus(glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE);
+            glfwSetWindowFocusCallback(window, (w, active) -> {
+                focus(active);
+                if (!active) {
                     glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+                    if (glfwGetInputMode(w, GLFW_CURSOR) != GLFW_CURSOR_NORMAL) interruptedCapture = false;
                 }
             });
             glfwSetKeyCallback(window, (w, key, code, action, mods) -> {
+                if (!focused || released) return;
                 if (key == GLFW_KEY_W) {
                     if (action == GLFW_PRESS) {
-                        down = true;
-                        up = false;
                         glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-                        captured = glfwGetInputMode(w, GLFW_CURSOR) == GLFW_CURSOR_DISABLED;
                         double[] cx = {0}, cy = {0};
                         glfwGetCursorPos(w, cx, cy);
-                        x = cx[0];
-                        y = cy[0];
+                        capture(glfwGetInputMode(w, GLFW_CURSOR) == GLFW_CURSOR_DISABLED, cx[0], cy[0]);
                     }
-                    if (action == GLFW_RELEASE && down) up = true;
+                    if (action == GLFW_RELEASE && captured) up = true;
                 }
                 if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS && captured) {
                     glfwSetInputMode(w, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-                    released = glfwGetInputMode(w, GLFW_CURSOR) == GLFW_CURSOR_NORMAL;
-                    captured = false;
+                    release(glfwGetInputMode(w, GLFW_CURSOR) == GLFW_CURSOR_NORMAL);
                 }
             });
             glfwSetCursorPosCallback(window, (w, cx, cy) -> {
@@ -153,7 +190,10 @@ public final class WindowProbe {
         }
 
         void collect(long window) {
+            // Discard events from setup and both frames before installing any input callbacks.
+            glfwPollEvents();
             System.err.println("OE_WINDOW_INPUT_READY");
+            watch(window);
             double until = glfwGetTime() + 30;
             while (!released && !glfwWindowShouldClose(window) && glfwGetTime() < until) {
                 glfwWaitEventsTimeout(0.1);
@@ -166,8 +206,9 @@ public final class WindowProbe {
             field("relative", relative);
             field("escape", released);
             field("focusLoss", focusLoss);
-            boolean ok = down && up && left && right && scroll && relative && released;
-            field("input", ok ? "complete" : "incomplete");
+            field("focusRegain", focusRegain);
+            field("focusRecovery", recovery());
+            field("input", complete() ? "complete" : "incomplete");
         }
     }
 
@@ -195,8 +236,6 @@ public final class WindowProbe {
         field("framebuffer", width[0] + "x" + height[0]);
         require(width[0] > 4 && height[0] > 4);
         stage = "shader-fbo";
-        Input events = new Input();
-        if (input) events.watch(window);
         try (FrameCheck frame = new FrameCheck()) {
             frame.prepare(strict);
             for (int i = 0; i < 2; i++) {
@@ -210,8 +249,11 @@ public final class WindowProbe {
             field("verifiedFrames", 2);
             field("verifiedPixels", 2L * width[0] * height[0]);
             stage = "input";
-            if (input) events.collect(window);
-            else field("input", "unmeasured");
+            if (input) new Input().collect(window);
+            else {
+                field("input", "unmeasured");
+                field("focusRecovery", "unmeasured");
+            }
             require(error == 0);
             stage = "release";
         }
