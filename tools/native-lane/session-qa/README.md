@@ -17,7 +17,7 @@ python3 -B build.py --proot-apk "$INPUT/proot-static.apk" --out "$OUT"
 
 1. 按「检查轻量会话」。子进程请求由父进程跟踪，父进程等待停止事件并分离。随后在新 PTY 里运行随包子进程，验证输入、窗口尺寸 96×32、Ctrl+C 和退出回收。
 2. 前一步通过后，PRoot 只运行随包的固定标记程序，测试根为 QA 组件自己的空目录。要求出现 `loader=ok exit=0 signal=0`、`proot=ok reaped=ok` 及探针退出码 0。拒绝、超时、信号退出或遗留子进程都停止该组合。不要将已装工具的成功外推到发行版、其他内核或 16 KiB 真机。
-3. Android 探针不装发行版，不接收用户文件或凭据。PRoot 跟踪的是同 UID 进程，平级目录没有互不信任的安全隔离能力。
+3. 默认 Android 探针不装发行版，不接收用户文件或凭据。PRoot 跟踪的是同 UID 进程，平级目录没有互不信任的安全隔离能力。
 
 ## Linux 离线对照
 
@@ -28,7 +28,7 @@ python3 -B vm_smoke.py --proot-apk "$INPUT/proot-static.apk" --apk "$OUT/session
 python3 -B vm_smoke.py --proot-apk "$INPUT/proot-static.apk" --apk "$OUT/session-unsigned.apk" --roots "$INPUT"
 ```
 
-第二条命令在跟踪、PTY、加载和回收验证通过后启动两份独立根。实验进程的真实 UID 为 1001，`-0` 只在工具里模拟管理员。使用两次独立的 PRoot 进程分别安装与复查，验证同名文件和已安装程序。持久性仅指同一测试根保留到下一次会话。虚拟机关机后销毁全部副本。
+第二条命令在跟踪、PTY、加载和回收验证通过后启动两份独立根。实验进程的真实 UID 为 1001，`-0` 只在工具里模拟管理员。复用 Android 实验的原生监督程序，每套根依次用独立的 PRoot 进程核验 shell、安装与复查，验证同名文件和已安装程序。持久性仅指同一测试根保留到下一次会话。虚拟机关机后销毁全部副本。
 
 | 输入名 | 来源与检查 |
 | --- | --- |
@@ -39,3 +39,24 @@ python3 -B vm_smoke.py --proot-apk "$INPUT/proot-static.apk" --apk "$OUT/session
 | `hello.deb` | [Debian hello 2.10-5 arm64](https://deb.debian.org/debian/pool/main/h/hello/hello_2.10-5_arm64.deb)，按签名索引核对 SHA-256 后交由 dpkg 安装 |
 
 包和根的固定摘要见 [vm_roots.py](vm_roots.py)。不接受未经核对的替代版本。此对照不验证 Android 目录执行、联网更新或系统服务。
+
+## 可选的 Android 双根实验
+
+只有目标设备上的独立探针通过跟踪、PTY、加载和回收检查后才进入本组。使用 Linux 上的 Python 3.11 或更高版本将上表固定输入转换为本地数据文件。脚本调用 gpgv，仅读取已验签正文。下列命令在本目录执行。所用的两个输出路径必须是新的。
+
+```sh
+python3 -B -c 'from pathlib import Path; import sys; from pack_roots import fixture; fixture(Path(sys.argv[1]), Path(sys.argv[2]))' "$INPUT" "$PAIR"
+python3 -B build.py --proot-apk "$INPUT/proot-static.apk" --out "$ROOT_OUT" --roots "$PAIR"
+```
+
+构建脚本对完整数据文件及 APK 内副本再次核对摘要。启用本组选项后，包名为 `io.github.nyzeep.orchestella.qa.litepair`，不复用默认探针或工作站的 UID 和目录。仅在本机使用，禁止把这些第三方二进制或测试包提交入库。
+
+点击「检查轻量会话与双根安装」。组件重新运行前置探针，然后在自己的私有目录展开两个平级根，先写普通文件，最后创建符号链接。每套根先检查 shell 执行权限，通过后才运行固定的启动、离线安装和独立重入命令。无法访问可执行文件、装载失败或安装失败时停止该根，按界面阶段分别记录。再次打开同一 QA 组件可复查先前安装。禁止替换解释器、关闭过滤器或降低 targetSdk 来改变实测结果。
+
+## 本轮结果
+
+在 Android 15、ARM64、4 KiB 页、targetSdk 36 的一次设备窗口，独立 QA 实测自有子进程跟踪、PTY 输入与尺寸调整、Ctrl+C、固定程序加载及退出回收成功。两次全新根试验得到相同结果。
+
+- Alpine 3.24.3 完成 shell、签名包安装及重入。另一次应用进程冷启动仍能运行独立的 tree 2.3.2，核对包登记、标记内容和另一根程序缺席。
+- Debian 13 的 dash 通过执行权限预检。首个失败在 shell 阶段，监督程序返回 5，PRoot 退出 255，直接子进程的终止信号为 0，回收成功。未取得可定位原因的标准错误。该结果不足以判断具体的拒绝策略。没有执行 Debian 安装，应用重开后也未续跑失败事务。
+- ARM64 Linux 对照使用相同监督程序源码和固定命令，两套根均完成安装与重入。未覆盖其他 Android 设备和真实 16 KiB 宿主，不据此开放发行版。

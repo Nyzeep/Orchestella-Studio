@@ -3,6 +3,8 @@ package io.github.nyzeep.orchestella.qa.litesession;
 
 import android.app.Activity;
 import android.os.Bundle;
+import android.view.WindowInsets;
+import android.widget.ScrollView;
 import android.system.Os;
 import android.system.OsConstants;
 import android.widget.Button;
@@ -22,21 +24,31 @@ public final class SessionActivity extends Activity {
         super.onCreate(state);
         var layout = new LinearLayout(this);
         layout.setOrientation(LinearLayout.VERTICAL);
-        layout.setPadding(48, 150, 48, 96);
+        int gap = (int) (16 * getResources().getDisplayMetrics().density);
+        var scroll = new ScrollView(this);
+        scroll.setOnApplyWindowInsetsListener((view, insets) -> {
+            var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            view.setPadding(bars.left + gap, bars.top + gap, bars.right + gap, bars.bottom + gap);
+            return insets;
+        });
+        boolean roots = getPackageName().equals(RootSession.PACKAGE);
         var button = new Button(this);
-        button.setText("检查轻量会话");
+        button.setText(roots ? "检查轻量会话与双根安装" : "检查轻量会话");
         var report = new TextView(this);
         report.setTextSize(16);
         report.setText("独立测试，只运行随包子进程。没有用户数据或目录授权。");
         layout.addView(button);
         layout.addView(report);
-        setContentView(layout);
+        scroll.addView(layout);
+        setContentView(scroll);
         button.setOnClickListener(view -> {
             if (!running.compareAndSet(false, true)) return;
             button.setEnabled(false);
             report.setText("检查中…");
             new Thread(() -> {
-                String result = probe();
+                String control = probe();
+                String result = roots && control.endsWith("proot=ok reaped=ok\nexit=0")
+                    ? control + "\n" + RootSession.run(this) : control;
                 running.set(false);
                 runOnUiThread(() -> {
                     if (!isDestroyed()) {
@@ -50,7 +62,8 @@ public final class SessionActivity extends Activity {
 
     private String probe() {
         var app = getApplicationInfo();
-        if (app.targetSdkVersion != 36 || !getPackageName().equals("io.github.nyzeep.orchestella.qa.litesession"))
+        if (app.targetSdkVersion != 36 || !(getPackageName().equals("io.github.nyzeep.orchestella.qa.litesession")
+            || getPackageName().equals(RootSession.PACKAGE)))
             return "identity=blocked";
         var binary = new File(app.nativeLibraryDir, "libsession.so");
         if (!binary.canExecute() || binary.canWrite()) return "installation=blocked";

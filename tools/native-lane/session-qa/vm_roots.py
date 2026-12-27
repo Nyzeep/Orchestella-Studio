@@ -42,12 +42,15 @@ def verify_debian(inputs, root):
     raise ValueError("hello not found in signed index")
 
 
-def append_roots(inputs: Path, root: Path, ram: Path):
-    work = root / "fixtures"
-    work.mkdir()
+def verify_inputs(inputs):
     for filename, digest in PINS.items():
         path = inputs / filename
         checked(path.read_bytes(), digest)
+
+
+def prepare(inputs, work):
+    verify_inputs(inputs)
+    work.mkdir()
     for name, archive in (("alpine", "alpine.tar.gz"), ("debian", "debian.tar.xz")):
         folder = work / name
         folder.mkdir()
@@ -59,7 +62,13 @@ def append_roots(inputs: Path, root: Path, ram: Path):
         if tmp.is_symlink() or not tmp.is_dir() or (tmp / package).exists():
             raise ValueError("bad fixture temp directory")
         shutil.copyfile(inputs / package, tmp / package)
-    names = subprocess.check_output(["find", "alpine", "debian", "-print0"], cwd=work)
+
+
+def append_roots(inputs: Path, root: Path, ram: Path):
+    work = root / "fixtures"
+    work.mkdir()
+    prepare(inputs, work / "pair")
+    names = subprocess.check_output(["find", "pair", "-print0"], cwd=work)
     with ram.open("ab") as sink, subprocess.Popen(["gzip", "-1"], stdin=subprocess.PIPE, stdout=sink) as gzip:
         subprocess.run(["cpio", "--quiet", "--null", "-o", "-H", "newc", "--owner=1001:1001"],
                        input=names, cwd=work, stdout=gzip.stdin, check=True)

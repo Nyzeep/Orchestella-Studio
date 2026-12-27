@@ -25,6 +25,9 @@ def check_report(report, roots):
     stages = [b"trace=ok", b"pty=ok resize=ok interrupt=ok reaped=ok", b"loader=ok exit=0 signal=0",
               b"proot=ok reaped=ok", b"SESSION_LINUX_CONTROL_OK"]
     if roots:
+        for name in (b"alpine", b"debian"):
+            stages.extend(s + b" exit=0 signal=0 reaped=ok" for s in (b"shell", b"install", b"reentry"))
+            stages.append(b"root=" + name + b" exit=0 signal=0")
         stages += [b"SESSION_ROOTS alpine=1 debian=1 host_uid=1001", b"SESSION_ROOTS_OK"]
     if [line for line in report.splitlines() if line in stages] != stages:
         raise ValueError("Incomplete or inconsistent Linux control report")
@@ -47,7 +50,10 @@ def run(archive, apk, inputs=None):
             path = root / "lib" / name
             path.write_bytes(expected)
             path.chmod(0o755)
-        for source, target in (("session.c", "lib/libsession.so"), ("vm_init.c", "init")):
+        programs = [("session.c", "lib/libsession.so"), ("vm_init.c", "init")]
+        if inputs:
+            programs.append(("root_probe.c", "lib/libroots.so"))
+        for source, target in programs:
             extra = ["-DSESSION_ROOTS", HERE / "roots.c"] if inputs and source == "vm_init.c" else []
             subprocess.run(["aarch64-linux-gnu-gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-static",
                             HERE / source, *extra, "-o", root / target], check=True)
