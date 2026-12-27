@@ -1197,9 +1197,9 @@ public final class UmlInstanceRootfsProvisioner {
                     UmlPersistentGuestScripts.debianForwardConnectionScript(),
                     0755,
                     true);
-            // Keep the historical QA command console and already assembled volumes unchanged.
-            boolean loginAsUser = !request.candidateValidationAllowed()
-                    && UmlDistroCapabilityCatalog.versionedSeed(distroId, runtimeProfile.version()) != null
+            // This runs only on new disks. Both console paths must use the same identity.
+            var install = UmlDistroCapabilityCatalog.VersionedInstall.resolve(distroId, runtimeProfile.version());
+            boolean loginAsUser = install != null && install.usesUserConsole(request.candidateValidationAllowed())
                     && request.guestProvisionSpec() != null && request.guestProvisionSpec().hasOrdinaryUser();
             if (loginAsUser) {
                 writeUtf8(profileD.resolve("00-00-orchestella-user.sh"),
@@ -1767,7 +1767,7 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("):$(id -g ").append(user).append(")\" /home/").append(user)
                     .append("' || fail_prov userhome $?\n")
                     .append("fi\n");
-            if (ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
+            if (runit || ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
                 sb.append(prepareUserConsole(user));
             }
             if (guestSpec.hasSudo()) {
@@ -1863,6 +1863,9 @@ public final class UmlInstanceRootfsProvisioner {
                         [ "$("$BB" stat -c '%u:%g:%a' "$parent")" = 0:0:755 ] || fail_prov exchange_parent 1
                     uid=$("$BB" chroot /mnt/target /usr/bin/id -u @USER@) || fail_prov exchange_uid $?
                     gid=$("$BB" chroot /mnt/target /usr/bin/id -g @USER@) || fail_prov exchange_gid $?
+                    # Runtime provisioning rejects root (uid/gid > 0), matching READ_CONSOLE_USER.
+                    # QA probes (W0211Runit, W0105FullValidationProbe, w0211_distro_guest.sh)
+                    # additionally require uid >= 1000 for the ordinary orchdev account.
                     [ "$uid" -gt 0 ] && [ "$gid" -gt 0 ] || fail_prov exchange_owner 1
                     # Plain mkdir rejects any existing entry, including a dangling link.
                     "$BB" mkdir -m 0700 "$parent/exchange" || fail_prov exchange_create $?

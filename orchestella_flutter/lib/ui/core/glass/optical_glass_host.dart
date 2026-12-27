@@ -3,6 +3,7 @@ import 'dart:ui' as ui;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../theme/optical_tokens.dart';
@@ -115,17 +116,50 @@ class PrismWorkbench extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
-    // Native operation feedback still uses ScaffoldMessenger.
-    return Scaffold(
-      backgroundColor: theme.background,
-      resizeToAvoidBottomInset: false,
-      body: prism.PrismScaffold(
+    final media = MediaQuery.of(context);
+    final bars = theme.isDark
+        ? SystemUiOverlayStyle.light
+        : SystemUiOverlayStyle.dark;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: bars.copyWith(
+        statusBarColor: Colors.transparent,
+        systemNavigationBarColor: Colors.transparent,
+        systemNavigationBarDividerColor: Colors.transparent,
+        systemStatusBarContrastEnforced: false,
+        systemNavigationBarContrastEnforced: false,
+      ),
+      // Native operation feedback still uses ScaffoldMessenger.
+      child: Scaffold(
         backgroundColor: theme.background,
-        bar: const PreferredSize(
-          preferredSize: Size.zero,
-          child: SizedBox.shrink(),
+        resizeToAvoidBottomInset: false,
+        // PrismScaffold wraps its entire body in a horizontal SafeArea.
+        // Defer those insets to the controls inside each full-bleed backdrop.
+        body: MediaQuery(
+          data: media.copyWith(
+            padding: media.padding.copyWith(left: 0, right: 0),
+          ),
+          child: prism.PrismScaffold(
+            backgroundColor: theme.background,
+            bar: const PreferredSize(
+              preferredSize: Size.zero,
+              child: SizedBox.shrink(),
+            ),
+            body: Builder(
+              builder: (context) {
+                final page = MediaQuery.of(context);
+                return MediaQuery(
+                  data: page.copyWith(
+                    padding: page.padding.copyWith(
+                      left: media.padding.left,
+                      right: media.padding.right,
+                    ),
+                  ),
+                  child: body,
+                );
+              },
+            ),
+          ),
         ),
-        body: body,
       ),
     );
   }

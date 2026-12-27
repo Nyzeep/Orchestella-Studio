@@ -331,6 +331,7 @@ internal object CompatChunkedStream {
         onCwd: (String) -> Unit,
         phone: PhoneInput.Lease? = null,
         cwd: String = CompatFiles.HOME,
+        offerHtml: ((CompatExport) -> Unit)? = null,
     ): CompatResult {
         val startNs = System.nanoTime()
         fun finish(code: Int, text: String, cwd: String) =
@@ -458,6 +459,14 @@ internal object CompatChunkedStream {
             onCwd(currentCwd)
             if (writeResult.exitCode != 0) {
                 return finish(writeResult.exitCode, "未新建文件 · ${writeResult.message}", currentCwd)
+            }
+            if (source != null && request.app == UpstreamCliApp.MD2HTML && offerHtml != null && !stopped()) {
+                val snapshot = try {
+                    CompatExport.html(request.output, spool, outBytes)
+                } catch (_: IOException) {
+                    return finish(0, "已保存 ${request.output}。无法暂存手机副本，请用项目菜单另存。", currentCwd)
+                }
+                offerHtml(snapshot)
             }
             val inBytes = brokerRead.bytes
             val inChunks = brokerRead.chunks

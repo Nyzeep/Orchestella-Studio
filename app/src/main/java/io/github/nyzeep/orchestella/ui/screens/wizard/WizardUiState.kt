@@ -104,7 +104,9 @@ data class WizardUiState(
                 distroVersion = manifestOrNull(model, strategyProjection.strategyUi)?.version() ?: model.distroVersion,
                 localArchiveVerified = UmlDistroCapabilityCatalog.versionedSeed(model.distroId, model.distroVersion)
                     ?.let { facts.inputs[it.rootfsFileName()] == VerificationState.VERIFIED_READY } == true,
-                userConsole = facts.publicFullProfileEnabled && !facts.isolatedQaFullProfileEnabled,
+                userConsole = (facts.publicFullProfileEnabled || facts.isolatedQaFullProfileEnabled) &&
+                    VersionedInstall.resolve(model.distroId, model.distroVersion)
+                        ?.usesUserConsole(facts.isolatedQaFullProfileEnabled) == true,
                 voidAgentRequired = model.distroId == "void" && facts.distroCandidateValidationEnabled &&
                     facts.isolatedQaFullProfileEnabled && facts.umlPreflight?.hostPageSizeBytes() == 4096 &&
                     facts.inputs[io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog.AGENT] ==

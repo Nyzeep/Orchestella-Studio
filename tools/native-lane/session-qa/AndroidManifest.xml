@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.nyzeep.orchestella.qa.litesession"
+    android:versionCode="1" android:versionName="0.0.1-qa.litesession">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <application android:allowBackup="false" android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:label="Orchestella 轻量会话 QA" android:usesCleartextTraffic="false">
+        <activity android:name="io.github.nyzeep.orchestella.qa.litesession.SessionActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

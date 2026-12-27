@@ -3,10 +3,12 @@ package io.github.nyzeep.orchestella.flutterbridge
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.WindowManager
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -137,13 +139,15 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 )
             } catch (ex: Exception) {
                 runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver, uri) }
+                val mapped = FlutterHostErrorCopy.map(FlutterHostErrorCopy.Operation.EXPORT, ex)
+                android.util.Log.w(TAG, mapped.logLine())
                 CommandResult(
                     requestId = request.requestId,
-                    status = CommandStatus.FAILED,
+                    status = if (mapped.isCancelled) CommandStatus.REJECTED else CommandStatus.FAILED,
                     resultingVersion = archiveVersion(),
-                    errorCode = "EXPORT_FAILED",
-                    message = ex.message ?: "实例冷备份导出失败",
-                    retryable = true,
+                    errorCode = mapped.code,
+                    message = mapped.userMessage,
+                    retryable = mapped.retryable,
                 )
             }
             dispatchArchiveOutcome(outcome)
@@ -230,10 +234,16 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             try {
                 check()
             } catch (ex: Exception) {
+                val mapped = FlutterHostErrorCopy.map(FlutterHostErrorCopy.Operation.IMPORT_INSPECT, ex)
+                android.util.Log.w(TAG, mapped.logLine())
                 dispatchArchiveOutcome(
                     CommandResult(
-                        requestId, CommandStatus.FAILED, archiveVersion(), "IMPORT_FAILED",
-                        ex.message ?: "无法核对备份归档", true,
+                        requestId = requestId,
+                        status = if (mapped.isCancelled) CommandStatus.REJECTED else CommandStatus.FAILED,
+                        resultingVersion = archiveVersion(),
+                        errorCode = mapped.code,
+                        message = mapped.userMessage,
+                        retryable = mapped.retryable,
                     ),
                 )
             }
@@ -425,13 +435,15 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 retryable = false,
             )
         } catch (ex: Exception) {
+            val mapped = FlutterHostErrorCopy.map(FlutterHostErrorCopy.Operation.IMPORT, ex)
+            android.util.Log.w(TAG, mapped.logLine())
             CommandResult(
                 requestId = requestId,
-                status = CommandStatus.FAILED,
+                status = if (mapped.isCancelled) CommandStatus.REJECTED else CommandStatus.FAILED,
                 resultingVersion = archiveVersion(),
-                errorCode = "IMPORT_FAILED",
-                message = ex.message ?: "导入实例归档失败",
-                retryable = true,
+                errorCode = mapped.code,
+                message = mapped.userMessage,
+                retryable = mapped.retryable,
             )
         }
         dispatchArchiveOutcome(outcome)
@@ -479,11 +491,21 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         restoreHostState(savedInstanceState)
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+        }
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         @Suppress("DEPRECATION")
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
         }
         applySystemBarAppearance()
@@ -588,18 +610,31 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                         "write" -> {
                             val ids = call.arguments as? List<*>
                             if (ids == null || ids.size > 32 || ids.any { it !is String || it.isBlank() }) {
-                                result.error("BAD_RECENTS", "Invalid recent IDs", null)
+                                result.error(
+                                    "BAD_RECENTS",
+                                    FlutterHostErrorCopy.recentsErrorMessage("BAD_RECENTS"),
+                                    null,
+                                )
                             } else {
                                 // Acknowledge clear only after a durable write, never a global clear().
                                 val saved = preferences.edit().putString("ordered_ids", JSONArray(ids).toString()).commit()
                                 if (saved) result.success(null)
-                                else result.error("RECENTS_WRITE", "Could not save recent IDs", null)
+                                else result.error(
+                                    "RECENTS_WRITE",
+                                    FlutterHostErrorCopy.recentsErrorMessage("RECENTS_WRITE"),
+                                    null,
+                                )
                             }
                         }
                         else -> result.notImplemented()
                     }
-                } catch (_: Exception) {
-                    result.error("RECENTS_IO", "Recent IDs unavailable", null)
+                } catch (ex: Exception) {
+                    android.util.Log.w(TAG, FlutterHostErrorCopy.recentsLogLine(ex))
+                    result.error(
+                        "RECENTS_IO",
+                        FlutterHostErrorCopy.recentsErrorMessage("RECENTS_IO"),
+                        null,
+                    )
                 }
             }
         }
@@ -729,11 +764,13 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             }
             HostActionOutcome(accepted = true, completed = false, message = "已打开系统图片选择器")
         } catch (ex: Exception) {
+            val mapped = FlutterHostErrorCopy.map(FlutterHostErrorCopy.Operation.WALLPAPER_PICKER, ex)
+            android.util.Log.w(TAG, mapped.logLine())
             HostActionOutcome(
                 accepted = false,
-                errorCode = "PICKER_LAUNCH_FAILED",
-                message = ex.message ?: "无法打开系统壁纸选择器",
-                retryable = true,
+                errorCode = mapped.code,
+                message = mapped.userMessage,
+                retryable = mapped.retryable,
             )
         }
     }
@@ -747,11 +784,13 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             )
             launchArchivePicker(ArchivePicker(requestId, instanceId))
         } catch (ex: Exception) {
+            val mapped = FlutterHostErrorCopy.map(FlutterHostErrorCopy.Operation.EXPORT_PRECHECK, ex)
+            android.util.Log.w(TAG, mapped.logLine())
             HostActionOutcome(
                 accepted = false,
-                errorCode = "COLD_BACKUP_BLOCKED",
-                message = ex.message ?: "当前实例不可导出冷备份",
-                retryable = false,
+                errorCode = mapped.code,
+                message = mapped.userMessage,
+                retryable = mapped.retryable,
             )
         }
     }
@@ -939,9 +978,11 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 }
                 bridgeController?.buildAndPublishSnapshot()
             } catch (ex: Exception) {
+                val mapped = FlutterHostErrorCopy.map(FlutterHostErrorCopy.Operation.STOP_INSTANCE, ex)
+                android.util.Log.w(TAG, mapped.logLine())
                 mainHandler.post {
                     if (isFinishing || isDestroyed || bridgeController !== controller) return@post
-                    val failed = controller.failStop(instanceId, request, ex.message ?: "停止实例失败") ?: return@post
+                    val failed = controller.failStop(instanceId, request, mapped.userMessage) ?: return@post
                     flutterApi?.onCommandEvent(failed) { }
                     scheduleBackgroundRefresh()
                 }
@@ -959,6 +1000,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     companion object {
+        private const val TAG = "OrchestellaFlutter"
         private const val REFRESH_INTERVAL_MS = 3000L
         private const val STATE_INSTALL_ORIGIN = "flutter_install_origin"
 

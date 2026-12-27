@@ -59,6 +59,10 @@ class PreviewTest(unittest.TestCase):
     def test_standalone_preview(self):
         self.check()
 
+    def test_missing_arm64_gateway_fails_even_with_the_qemu_engine(self):
+        with self.assertRaisesRegex(gate.InvalidPreview, "MISSING_LIBRARY"):
+            self.check(extra={gate.ABI + "libgvproxy.so": b"", "lib/x86_64/libgvproxy.so": b"wrong ABI"})
+
     def test_missing_dynamic_program_or_display_fails_closed(self):
         for tool in ("musl", "sqlite", "sql", "wlshm", "zlib", "zlibio", "gzstream", "gzip", "gunzip", "crc32", "json",
                      "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
@@ -107,6 +111,9 @@ class PreviewTest(unittest.TestCase):
     def test_no_qa_runtime_probe_or_unrestricted_tool(self):
         for extra in ({"classes2.dex": _build_dex(["Lio/github/nyzeep/orchestella/W04AcceptanceProbe;"])},
                       {gate.ABI + "libuml_vk_host.so": b"qa"}, {gate.ABI + "liborchestella_compat.so": b"old"},
+                      {gate.ABI + "libproot.so": b"qa"}, {gate.ABI + "libloader.so": b"qa"},
+                      {gate.ABI + "libroots.so": b"qa"}, {gate.ABI + "libsession.so": b"qa"},
+                      {gate.ABI + "libsample.so": b"qa"},
                       {"assets/uml-gpu-guest/file": b"qa"}, {"assets/liborchestella_lua.so": b"duplicate"}):
             with self.assertRaises(gate.InvalidPreview):
                 self.check(extra)

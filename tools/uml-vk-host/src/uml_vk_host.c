@@ -522,6 +522,7 @@ typedef struct HostDevice {
     uint32_t                         max_uniform_range;
     uint32_t                         uniform_receipts;
     bool                             pack_fragment_split_inputs;
+    bool                             norm_bitcast_zero;
     bool                             push_desc_disabled;
     bool                             composite_enabled;
     bool                             has_external_fence_fd;
@@ -537,6 +538,7 @@ typedef struct HostDevice {
     uint32_t                         spv_dump_count;
     uint32_t                         diag_max_draws;
     uint32_t                         spirv_rewrites;
+    uint32_t                         spirv_bitcast_rewrites;
     pthread_mutex_t                  diag_lock;
     uint32_t                         res_gen_seq;
     uint32_t                         submit_seq;
@@ -3392,6 +3394,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 const char *dsp_env = getenv("ORCHESTELLA_VK_DISABLE_SPIRV_PACK");
                 bool disable_spirv_pack = (dsp_env && strcmp(dsp_env, "1") == 0);
                 hd->pack_fragment_split_inputs = (!disable_spirv_pack && props.vendorID == 0x5143u);
+                hd->norm_bitcast_zero = uml_vk_spirv_bitcast_zero_enabled(props.vendorID);
             }
             if (hd->trace_sync || hd->diag_serialize_submit || hd->diag_force_full_barrier ||
                 hd->diag_force_linear_images || hd->diag_force_load_clear ||
@@ -3402,11 +3405,13 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 const char *dext = host_isolated_env("ORCHESTELLA_VK_DIAG_DISABLE_EXT");
                 fprintf(stderr,
                         "[uml-vk-host] dev_trace trace_sync=%u spirv_pack_enabled=%u "
+                        "spirv_bitcast_zero_enabled=%u "
                         "push_desc_enabled=%u diag_max_draws=%u serialize_submit=%u "
                         "full_barrier=%u force_linear=%u force_load_clear=%u split_batches=%u "
                         "barrier2_to_1=%u disable_ext=%u skip_fs_hash=%016llx dump_spv=%u destroy_timeout_ms=%u\n",
                         hd->trace_sync ? 1u : 0u,
                         hd->pack_fragment_split_inputs ? 1u : 0u,
+                        hd->norm_bitcast_zero ? 1u : 0u,
                         hd->push_desc_disabled ? 0u : 1u,
                         hd->diag_max_draws,
                         hd->diag_serialize_submit ? 1u : 0u,
@@ -4291,6 +4296,26 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             if (hd->trace_sync) {
                 fprintf(stderr, "[uml-vk-host] spirv_pack count=%u in=%u out=%zu\n",
                         rw, code_size, final_code_size);
+            }
+        }
+        if (hd->norm_bitcast_zero) {
+            uint32_t *bz_out = NULL;
+            size_t bz_words = 0u;
+            size_t bz_hits = 0u;
+            if (uml_vk_spirv_normalize_bitcast_pos_zero(
+                    final_code, final_code_size / 4u, VKREM_MAX_SHADER_CODE_BYTES / 4u,
+                    &bz_out, &bz_words, &bz_hits)) {
+                free(rewritten);
+                rewritten = bz_out;
+                final_code = rewritten;
+                final_code_size = bz_words * 4u;
+                pthread_mutex_lock(&hd->diag_lock);
+                uint32_t rw_bz = ++hd->spirv_bitcast_rewrites;
+                pthread_mutex_unlock(&hd->diag_lock);
+                if (hd->trace_sync) {
+                    fprintf(stderr, "[uml-vk-host] spirv_bitcast_zero count=%u hits=%zu in=%u out=%zu\n",
+                            rw_bz, bz_hits, code_size, final_code_size);
+                }
             }
         }
         uint64_t orig_hash = host_fnv1a64(aligned, code_size);

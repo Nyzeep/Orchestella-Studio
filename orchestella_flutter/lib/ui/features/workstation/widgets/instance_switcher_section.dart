@@ -282,7 +282,7 @@ class _InstanceSwitcherSectionState extends State<InstanceSwitcherSection>
 
     if (_inline) {
       return OpticalSurfaceCard(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
         child: Row(
           spacing: 12,
           children: [

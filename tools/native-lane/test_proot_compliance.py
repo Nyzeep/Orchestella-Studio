@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for proot_compliance.py and proot_compliance_manifest.json. Zero device, zero network."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import struct
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+import proot_compliance as pc
+
+HERE = Path(__file__).resolve().parent
+
+
+def _synthetic_elf(*, p_align: int = 65536, relro: bool = True, stack_exec: bool = False, needed: int = 0) -> bytes:
+    ph_count = 3 + (1 if relro else 0) + (1 if needed else 0)
+    ehdr_size = 64
+    phent_size = 56
+    phoff = ehdr_size
+    dyn_off = phoff + ph_count * phent_size
+    dyn_entries = [
+        (pc.DT_FLAGS, pc.DF_BIND_NOW),
+        (pc.DT_FLAGS_1, pc.DF_1_NOW | pc.DF_1_PIE),
+    ]
+    for _ in range(needed):
+        dyn_entries.append((pc.DT_NEEDED, 0))
+    dyn_entries.append((pc.DT_NULL, 0))
+    dyn_bytes = b"".join(struct.pack("<qQ", t, v) for t, v in dyn_entries)
+
+    ehdr = bytearray(ehdr_size)
+    ehdr[0:4] = pc.ELF_MAGIC
+    ehdr[4] = pc.ELFCLASS64
+    ehdr[5] = pc.ELFDATA2LSB
+    struct.pack_into("<HH", ehdr, 16, pc.ET_DYN, pc.EM_AARCH64)
+    struct.pack_into("<Q", ehdr, 32, phoff)
+    struct.pack_into("<HHHHH", ehdr, 54, phent_size, ph_count, 64, 0, 0)
+
+    phdrs = [
+        struct.pack("<IIQQQQQQ", pc.PT_LOAD, 0x5, 0, 0, 0, 0x200, 0x200, p_align),
+        struct.pack("<IIQQQQQQ", pc.PT_DYNAMIC, 0x6, dyn_off, dyn_off, dyn_off, len(dyn_bytes), len(dyn_bytes), 8),
+        struct.pack("<IIQQQQQQ", pc.PT_GNU_STACK, 0x7 if stack_exec else 0x6, 0, 0, 0, 0, 0, 16),
+    ]
+    if relro:
+        phdrs.append(struct.pack("<IIQQQQQQ", pc.PT_GNU_RELRO, 0x4, dyn_off, dyn_off, dyn_off, len(dyn_bytes), len(dyn_bytes), 1))
+    if needed:
+        phdrs.append(struct.pack("<IIQQQQQQ", pc.PT_INTERP, 0x4, 0, 0, 0, 0, 0, 1))
+    return bytes(ehdr) + b"".join(phdrs) + dyn_bytes
+
+
+class ProotComplianceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.manifest = pc.load_manifest()
+
+    def test_manifest_matches_tools_lock_and_stays_release_blocked(self) -> None:
+        lock = json.loads((HERE / "tools.lock.json").read_text(encoding="utf-8"))["artifacts"]["proot-static"]
+        pkg = self.manifest["pinned_package"]
+        self.assertEqual(pkg["sha256"], lock["sha256"])
+        self.assertEqual(pkg["bytes"], lock["bytes"])
+        self.assertEqual(pkg["url"], lock["url"])
+        self.assertEqual(pkg["member"], lock["member"])
+        self.assertEqual(pkg["datahash"], pkg["gzip_streams"][2]["sha256"])
+        self.assertEqual(self.manifest["release_gate"], "RELEASE_BLOCKED")
+        self.assertFalse(pkg["signature"]["verified_against_keyring"])
+        self.assertGreaterEqual(len(self.manifest["release_blockers"]), 5)
+        for item in self.manifest["pending_offline_archives"]:
+            self.assertEqual(item["status"], "PENDING_OFFLINE_ARCHIVE")
+            self.assertIsNone(item["sha256"])
+
+    def test_plan_resolves_exact_upstream_urls_and_alpine_key_id(self) -> None:
+        plan = pc.emit_plan(self.manifest, "./archive")
+        self.assertIn("https://codeload.github.com/proot-me/proot/tar.gz/refs/tags/v5.4.0", plan)
+        self.assertIn("a9e2a2dc46f377eb25884f7fea9834492de7f518", plan)
+        self.assertIn("616ae350.rsa.pub", plan)
+        self.assertIn("https://alpinelinux.org/keys/", plan)
+        self.assertIn("RELEASE_BLOCKED", plan)
+
+    def test_sbom_template_keeps_unconfirmed_versions_honest(self) -> None:
+        sbom = pc.emit_sbom_template(self.manifest)
+        self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
+        self.assertEqual(sbom["releaseGate"], "RELEASE_BLOCKED")
+        by_name = {p["name"]: p for p in sbom["packages"]}
+        self.assertEqual(by_name["proot"]["versionInfo"], "5.4.0-r2")
+        self.assertIn("PENDING", by_name["talloc"]["versionInfo"])
+        self.assertIn("PENDING", by_name["musl"]["versionInfo"])
+        self.assertEqual(by_name["libgcc_runtime"]["versionInfo"], "15.2.0 (compiler .comment)")
+
+    def test_status_exits_nonzero_while_blocked(self) -> None:
+        self.assertEqual(pc.main(["status"]), 2)
+
+    def test_elf_parser_accepts_16k_static_pie_and_rejects_bad_binaries(self) -> None:
+        expected = {
+            "elf_type": "ET_DYN",
+            "machine": "EM_AARCH64",
+            "pt_load_count": 1,
+            "min_pt_load_align": 16384,
+            "has_pt_interp": False,
+            "dt_needed": [],
+            "has_gnu_relro": True,
+            "gnu_stack_executable": False,
+            "dynamic_flags": ["BIND_NOW", "NOW", "PIE"],
+        }
+        good = pc.inspect_elf64_le(_synthetic_elf())
+        self.assertEqual(pc.verify_binary_security("good", good, expected), [])
+
+        low_align = pc.inspect_elf64_le(_synthetic_elf(p_align=4096))
+        self.assertTrue(any("min_pt_load_align" in e for e in pc.verify_binary_security("low", low_align, expected)))
+
+        no_relro = pc.inspect_elf64_le(_synthetic_elf(relro=False))
+        self.assertTrue(any("RELRO" in e for e in pc.verify_binary_security("norelro", no_relro, expected)))
+
+        exec_stack = pc.inspect_elf64_le(_synthetic_elf(stack_exec=True))
+        self.assertTrue(any("GNU_STACK" in e for e in pc.verify_binary_security("execstk", exec_stack, expected)))
+
+        dyn_needed = pc.inspect_elf64_le(_synthetic_elf(needed=1))
+        errs = pc.verify_binary_security("dyn", dyn_needed, expected)
+        self.assertTrue(any("dt_needed_count" in e for e in errs))
+        self.assertTrue(any("has_pt_interp" in e for e in errs))
+
+    def test_verify_apk_rejects_tampered_bytes_and_validates_cached_apk_if_present(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "tampered.apk"
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                payload = b"pkgname = proot-static\n"
+                info = tarfile.TarInfo(".PKGINFO")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            bad.write_bytes(buf.getvalue())
+            res = pc.verify_apk(bad, self.manifest)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["release_gate"], "RELEASE_BLOCKED")
+            self.assertTrue(any("apk bytes" in e or "apk sha256" in e for e in res["errors"]))
+
+        cached = HERE.parents[3] / "Orchestella_dev/tools/native-lane/cache/proot-static.apk"
+        if cached.is_file():
+            res = pc.verify_apk(cached, self.manifest)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertTrue(res["datahash_verified"])
+            self.assertEqual(res["apk_sha256"], hashlib.sha256(cached.read_bytes()).hexdigest())
+            self.assertEqual(res["binaries"]["libproot.so"]["min_pt_load_align"], 65536)
+            self.assertEqual(res["binaries"]["libloader.so"]["min_pt_load_align"], 65536)
+            self.assertEqual(res["binaries"]["libproot.so"]["gnu_build_id_sha1"], "e1e25d5798098f7fd346b0e37a630cd4512a291f")
+
+
+if __name__ == "__main__":
+    unittest.main()

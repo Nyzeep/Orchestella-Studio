@@ -16,7 +16,7 @@ internal object CompatPhone {
         "\nphone --stream md2html < README.md > page.html" +
         "\nphone --stream minigzip < '资料/data 1.csv' > data.gz" +
         "\n从手机按需读取，工作区只新建结果，输入输出各限 4 MiB。" +
-        "\n可先用 mkdir out 建目录，结果写到 out/page.html 后用 projects 另存到手机。"
+        "\nmd2html 成功后可点「保存到手机」，通过系统选择器另存新文件。终端进入后台时会断开只读共享。"
 
     fun path(argument: String): String? {
         val name = UpstreamCliRequest.tokenize(argument)?.singleOrNull() ?: return null

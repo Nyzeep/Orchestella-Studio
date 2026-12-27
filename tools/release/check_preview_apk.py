@@ -29,8 +29,11 @@ GUARDED = {
 }
 ABI = "lib/arm64-v8a/"
 TOOLS = INTERNAL_LIBS
-REQUIRED = TOOLS | {"libapp.so", "libflutter.so", "libdroidlayer_qemu.so", "libuml_kernel.so"}
-INTERNAL = {"libuml_kernel_full.so", "libuml_stub_full.so", "libuml_vk_host.so", "libvulkan_orchestella.so"}
+REQUIRED = TOOLS | {"libapp.so", "libflutter.so", "libdroidlayer_qemu.so", "libgvproxy.so", "libuml_kernel.so"}
+INTERNAL = {
+    "libuml_kernel_full.so", "libuml_stub_full.so", "libuml_vk_host.so", "libvulkan_orchestella.so",
+    "libproot.so", "libloader.so", "libroots.so", "libsession.so", "libsample.so",
+}
 BLOCKED = {"MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "REQUEST_INSTALL_PACKAGES",
            "QUERY_ALL_PACKAGES", "SYSTEM_ALERT_WINDOW", "WRITE_SECURE_SETTINGS"}
 

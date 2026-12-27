@@ -42,6 +42,15 @@ public final class StandaloneUmlPreflightProbeTest {
     }
 
     @Test
+    public void nixosTrialIsNeverAnInstallSeedEvenInDistroQa() {
+        assertFalse(StandaloneUmlPreflightProbe.allowsDistroValidation(
+                true, "io.github.nyzeep.orchestella.qa.w0211", "nixos", "26.11"));
+        assertEquals(null, UmlDistroCapabilityCatalog.versionedSeed("nixos", "26.11"));
+        assertFalse(UmlDistroCapabilityCatalog.evaluate("nixos", "26.11",
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64).isCreatable());
+    }
+
+    @Test
     public void voidRequiresAnIsolatedChannelAndThePinnedRunitAgent() throws Exception {
         String app = "io.github.nyzeep.orchestella.qa.w0211";
         assertTrue(StandaloneUmlPreflightProbe.allowsDistroValidation(true, app, "void", "20250202-musl"));

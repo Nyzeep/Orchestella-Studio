@@ -616,6 +616,8 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         const char *names[] = {
             VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME,
             VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+            VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+            VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,
             VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
             VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME,
             VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME,
@@ -1271,10 +1273,15 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     PFN_vkGetPhysicalDeviceFeatures2 fn_f2 =
         (PFN_vkGetPhysicalDeviceFeatures2)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2");
     VkPhysicalDeviceDynamicRenderingFeatures dr = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
-    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &dr };
+    VkPhysicalDeviceDepthClipControlFeaturesEXT clip = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+        .pNext = &dr, .depthClipControl = VK_TRUE,
+    };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &clip };
     fn_f2(pd, &f2);
     assert(mock.seen_get_phys_feat2 == 1u);
     assert(dr.dynamicRendering == VK_TRUE);
+    assert(clip.depthClipControl == VK_FALSE && clip.pNext == &dr);
 
     PFN_vkGetPhysicalDeviceMemoryProperties2 fn_mp2 =
         (PFN_vkGetPhysicalDeviceMemoryProperties2)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties2");
@@ -1315,18 +1322,20 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         (PFN_vkEnumerateDeviceExtensionProperties)vk_icdGetInstanceProcAddr(inst, "vkEnumerateDeviceExtensionProperties");
     uint32_t dec = 0u;
     assert(fn_dev_exts(pd, NULL, &dec, NULL) == VK_SUCCESS);
-    assert(dec == 2u);
+    assert(dec == 3u);
     VkExtensionProperties dexts[4];
     uint32_t one = 1u;
     assert(fn_dev_exts(pd, NULL, &one, dexts) == VK_INCOMPLETE);
     assert(one == 1u && strcmp(dexts[0].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) == 0);
     assert(fn_dev_exts(pd, NULL, &dec, dexts) == VK_SUCCESS);
-    bool has_swapchain = false, has_dyn_rend = false;
+    bool has_swapchain = false, has_dyn_rend = false, has_clip_enable = false;
     for (uint32_t i = 0; i < dec; ++i) {
+        assert(strcmp(dexts[i].extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) != 0);
+        if (strcmp(dexts[i].extensionName, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) == 0) has_clip_enable = true;
         if (strcmp(dexts[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) has_swapchain = true;
         if (strcmp(dexts[i].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) == 0) has_dyn_rend = true;
     }
-    assert(has_swapchain && has_dyn_rend);
+    assert(has_swapchain && has_dyn_rend && has_clip_enable);
 
     /* CreateDevice MUST strip VK_KHR_swapchain before sending to host */
     PFN_vkCreateDevice fn_create_dev =
@@ -1350,6 +1359,7 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     assert(fn_create_dev(pd, &bad_dci, NULL, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
     assert(dev == VK_NULL_HANDLE);
     const char *unforwarded[] = {
+        VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
         "VK_EXT_inline_uniform_block",
         "VK_EXT_blend_operation_advanced",
         "VK_EXT_sample_locations",
@@ -1359,6 +1369,12 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         assert(fn_create_dev(pd, &bad_dci, NULL, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
         assert(dev == VK_NULL_HANDLE);
     }
+    clip.pNext = NULL;
+    clip.depthClipControl = VK_TRUE;
+    dci.pNext = &clip;
+    assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+    assert(dev == VK_NULL_HANDLE);
+    clip.depthClipControl = VK_FALSE;
     assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_SUCCESS);
     assert(valid_loader_magic_value(dev));
     assert(!mock.saw_wsi_dev_ext);

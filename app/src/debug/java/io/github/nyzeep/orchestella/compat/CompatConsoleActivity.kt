@@ -23,6 +23,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.withResumed
 import io.github.nyzeep.orchestella.CompatTerminalPane
@@ -39,7 +40,9 @@ import io.github.nyzeep.orchestella.ui.screens.theme.rememberTerminalBackground
 import io.github.nyzeep.orchestella.ui.shell.setOe3HostContent
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
@@ -48,12 +51,6 @@ import java.io.IOException
 /** Private activity. Document results are accepted only for an outstanding user action. */
 class CompatConsoleActivity : ComponentActivity() {
     private val console by viewModels<CompatConsoleModel>()
-    private val openDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) {
-        console.documentResult(it, exporting = false)
-    }
-    private val createDocument = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/octet-stream"),
-    ) { console.documentResult(it, exporting = true) }
     private val projects = ProjectWorkspace(this)
 
     internal fun showFiles(directProjects: Boolean = false) {
@@ -72,13 +69,34 @@ class CompatConsoleActivity : ComponentActivity() {
         )
     }
 
-    private fun launchPicker(request: FileStep.Picker) {
-        if (console.fileStep !== request || !request.launchOnce()) return
-        try {
+    @Composable
+    private fun PickDocument(request: FileStep.Picker) {
+        // A stable key for rotation, a different key for every new request (including after process death).
+        DisposableEffect(request) {
             val file = request.export
-            if (file == null) openDocument.launch(arrayOf("*/*")) else createDocument.launch(file.name)
-        } catch (_: RuntimeException) {
-            console.pickerUnavailable()
+            val launcher = activityResultRegistry.register(request.key, ActivityResultContracts.StartActivityForResult()) {
+                console.documentResult(request, if (it.resultCode == RESULT_OK) it.data else null)
+            }
+            val job = lifecycleScope.launch {
+                lifecycle.withResumed {
+                    if (console.fileStep !== request || !request.launchOnce()) return@withResumed
+                    try {
+                        val activity = this@CompatConsoleActivity
+                        val intent = if (file == null) {
+                            ActivityResultContracts.OpenDocument().createIntent(activity, arrayOf("*/*"))
+                        } else {
+                            ActivityResultContracts.CreateDocument(file.mime).createIntent(activity, file.name)
+                        }
+                        launcher.launch(intent)
+                    } catch (_: RuntimeException) {
+                        console.pickerUnavailable(request)
+                    }
+                }
+            }
+            onDispose {
+                job.cancel()
+                launcher.unregister()
+            }
         }
     }
 
@@ -123,10 +141,8 @@ class CompatConsoleActivity : ComponentActivity() {
                         )
                         when (val step = console.fileStep) {
                             null -> Unit
-                            is FileStep.Picker -> LaunchedEffect(step) {
-                                lifecycle.withResumed { launchPicker(step) }
-                            }
-                            else -> FileDialog(step, console::exportFile, console::dismissFiles)
+                            is FileStep.Picker -> PickDocument(step)
+                            else -> FileDialog(step, console::exportFile, console::saveHtml, console::dismissFiles)
                         }
                     }
                 }
@@ -283,11 +299,17 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         transfer("正在读取文件…") { owner ->
             val result = withContext(Dispatchers.IO) { owner.transfer(name) }
             when (result.exitCode) {
-                0 -> FileStep.Picker(owner, PhoneDocuments.Document(name, result.data))
+                0 -> FileStep.Picker(owner, CompatExport.document(PhoneDocuments.Document(name, result.data)))
                 CompatFiles.TOO_LARGE -> FileStep.Message("文件超过 64 KiB", "可将文件移到项目目录，再用 projects 导出项目。单个文件最多 4 MiB。")
                 else -> FileStep.Message("无法读取文件", "请确认文件仍在 /home 中，再重新选择。")
             }
         }
+    }
+
+    fun saveHtml() {
+        val offer = fileStep as? FileStep.Offer ?: return
+        if (session.connected()) fileStep = FileStep.Picker(session, offer.html)
+        else dismissFiles()
     }
 
     fun dismissFiles() {
@@ -299,36 +321,42 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                 return
             }
             is FileStep.Picker -> return
+            is FileStep.Offer -> step.html.close()
             else -> Unit
         }
         fileStep = null
     }
 
-    fun pickerUnavailable() {
+    fun pickerUnavailable(request: FileStep.Picker) {
+        if (fileStep !== request) return
+        request.export?.close()
         fileStep = FileStep.Message("无法打开文件选择器", "请启用系统文件管理器，并允许访问所选文件后重试。")
     }
 
-    fun documentResult(uri: Uri?, exporting: Boolean) {
-        val request = fileStep as? FileStep.Picker
-        if (request == null || !request.takeResult(session, exporting)) {
-            // After process death the launcher may still deliver a result. Its
-            // original session and any in-memory export snapshot are gone.
-            if (fileStep == null || request != null) {
-                fileStep = FileStep.Message("文件选择已失效", "会话已更换，请重新选择文件。")
-            }
+    fun documentResult(request: FileStep.Picker, result: Intent?) {
+        if (fileStep !== request) return
+        val file = request.export
+        val exporting = file != null
+        if (!request.takeResult(session, fileStep) || !session.connected()) {
+            file?.close()
+            fileStep = FileStep.Message("文件选择已失效", "会话已更换，请重新选择文件。")
             return
         }
+        val uri = result?.data
         if (uri == null) {
+            file?.close()
             buffer.notice(if (exporting) "已取消导出" else "已取消导入")
             fileStep = null
             return
         }
-        if (uri.scheme != ContentResolver.SCHEME_CONTENT || uri.authority.isNullOrEmpty()) {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT || uri.authority.isNullOrEmpty() ||
+            result.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0
+        ) {
+            file?.close()
             fileStep = FileStep.Message("无法访问所选位置", "请通过系统文件选择器重新选择。")
             return
         }
-        val file = request.export
-        if (file == null) readDocument(uri) else writeDocument(uri, file)
+        if (file == null) readDocument(uri) else writeDocument(uri, result.flags, file)
     }
 
     private fun readDocument(uri: Uri) {
@@ -364,20 +392,14 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         }
     }
 
-    private fun writeDocument(uri: Uri, file: PhoneDocuments.Document) {
+    private fun writeDocument(uri: Uri, flags: Int, file: CompatExport) {
         val canceled = FileStep.Message("已停止等待", "文件服务可能仍在写入。请检查所选位置，再决定是否重新导出。")
-        transfer("正在导出文件…", canceled) {
-            try {
-                runInterruptible(Dispatchers.IO) { PhoneDocuments.write(getApplication(), uri, file.data) }
-                val path = "${CompatFiles.HOME}/${file.name}"
-                buffer.notice("已导出 $path · ${file.data.size} 字节")
-                FileStep.Message("已导出文件", "$path\n已将 ${file.data.size} 字节保存到所选位置。")
-            } catch (_: PhoneDocuments.Occupied) {
-                FileStep.Message("目标文件已有内容", "请另选文件名。")
-            } catch (_: PhoneDocuments.AccessDenied) {
-                FileStep.Message("没有写入权限", "请重新选择可写入的位置，并授权保存。")
-            } catch (_: IOException) {
-                FileStep.Message("导出未完成", "目标文件可能不完整。请检查可用空间，再重新选择保存位置。")
+        transfer("正在保存并回读文件…", canceled) { owner ->
+            val context = currentCoroutineContext()
+            file.use {
+                runInterruptible(Dispatchers.IO) {
+                    it.save(getApplication(), uri, flags) { context.isActive && owner.connected() }
+                }
             }
         }
     }
@@ -465,6 +487,8 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         if (save || command != null) buffer.begin(command ?: "edit '$path'")
         frame++
         viewModelScope.launch {
+            var snapshot: CompatExport? = null
+            val owner = session
             try {
                 var saved = false
                 val result = withContext(Dispatchers.IO) {
@@ -476,7 +500,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                         saved = true
                         if (command == null) return@withContext receipt.copy(output = "已保存 $path")
                     }
-                    if (command == null) session.start() else session.execute(command)
+                    if (command == null) owner.start() else owner.executeForConsole(command) { snapshot = it }
                 }
                 if (saved) drafts.remove(path)
                 if (command == null && !save) buffer.connected() else {
@@ -496,10 +520,17 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                             "\nclear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result
+                    snapshot?.let {
+                        if (owner === session && owner.connected() && fileStep == null) {
+                            fileStep = FileStep.Offer(it)
+                            snapshot = null
+                        }
+                    }
                 }
             } catch (_: IOException) {
                 disconnect(starting = command == null && !save)
             } finally {
+                snapshot?.close()
                 busy = false
                 redraw()
             }
@@ -508,7 +539,11 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
 
     fun lastResult(): String? = lastCommand?.let { "退出码 " + it.exitCode + " · 往返 " + it.elapsedUs + " µs" }
 
-    override fun onCleared() = session.close()
+    override fun onCleared() {
+        (fileStep as? FileStep.Offer)?.html?.close()
+        (fileStep as? FileStep.Picker)?.export?.close()
+        session.close()
+    }
 }
 
 @Composable

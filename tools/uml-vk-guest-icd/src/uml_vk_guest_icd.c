@@ -247,7 +247,11 @@ static bool dev_is_timeline_sem_locked(IcdDevice *dev, VkSemaphore sem) {
 
 static bool is_supported_device_ext(const char *name) {
     if (!name) return false;
+    /* v2 does not carry VkPipelineViewportDepthClipControlCreateInfoEXT.
+     * Advertising it makes Zink leave clip-space Z in [-w, w] while the
+     * host still clips to [0, w]. Let Zink perform its own conversion. */
     return vkrem_is_device_ext_allowed(name) &&
+           strcmp(name, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) != 0 &&
            strcmp(name, "VK_EXT_inline_uniform_block") != 0 &&
            strcmp(name, "VK_EXT_blend_operation_advanced") != 0 &&
            strcmp(name, "VK_EXT_sample_locations") != 0;
@@ -1253,6 +1257,10 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceFeatures2(
     uint32_t cnt = 0u;
     for (VkBaseOutStructure *p = (VkBaseOutStructure *)pFeatures->pNext;
          p && cnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
+            ((VkPhysicalDeviceDepthClipControlFeaturesEXT *)p)->depthClipControl = VK_FALSE;
+            continue;
+        }
         if (vkrem_feature_struct_size(p->sType) > 0u) {
             types[cnt] = p->sType;
             ptrs[cnt] = p;
@@ -1766,6 +1774,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     uint32_t pcnt = 0u;
     for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext;
          p && pcnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
+        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
+            if (((const VkPhysicalDeviceDepthClipControlFeaturesEXT *)p)->depthClipControl) {
+                rb_free(&req);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            continue;
+        }
         size_t sz = (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
                         ? sizeof(VkPhysicalDeviceFeatures2)
                         : vkrem_feature_struct_size(p->sType);

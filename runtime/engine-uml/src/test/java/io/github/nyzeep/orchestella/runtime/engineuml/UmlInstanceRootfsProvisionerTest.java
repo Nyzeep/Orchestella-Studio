@@ -39,6 +39,9 @@ import org.junit.rules.TemporaryFolder;
 public final class UmlInstanceRootfsProvisionerTest {
     @Test
     public void voidStagesSupervisedRunitServicesAndNativeAccountWithoutSystemdOrApt() {
+        assertTrue(UmlDistroCapabilityCatalog.VersionedInstall.VOID_MUSL.usesUserConsole(true));
+        assertFalse(UmlDistroCapabilityCatalog.VersionedInstall.FEDORA_45.usesUserConsole(true));
+        assertFalse(UmlDistroCapabilityCatalog.VersionedInstall.RESOLUTE.usesUserConsole(true));
         var profile = UmlDistroCapabilityCatalog.resolveRuntimeProfile("void", "20250202-musl",
                 UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
         var guest = new UmlInstanceRootfsProvisioner.GuestProvisionSpec(
@@ -49,7 +52,8 @@ public final class UmlInstanceRootfsProvisionerTest {
         for (String expected : List.of("xzcat", "check_decomp", "musl_loader", "verify_xbps",
                 "/etc/runit/runsvdir/default", "setup-creds.sh", "guest-agent-launcher.sh",
                 "setsid -c", "uml-network.sh", "runit-stopped", "usermod -p '!' root",
-                "useradd -m -s /bin/bash 'orchdev'", "chpasswd", "visudo", "verify_init")) {
+                "useradd -m -s /bin/bash 'orchdev'", "chpasswd", "visudo", "verify_init",
+                "00-00-orchestella-user.sh", "fail_prov login_tools", "fail_prov exchange_verify")) {
             assertTrue(expected, script.contains(expected));
         }
         assertFalse(script.contains("temporary-value"));
@@ -1957,6 +1961,13 @@ public final class UmlInstanceRootfsProvisionerTest {
     }
 
     @Test
+    public void prepareUserConsoleEnforcesNonRootIdentityWhileQaProbesEnforceUid1000() {
+        String console = UmlInstanceRootfsProvisioner.prepareUserConsole("tester");
+        assertTrue(console.contains("[ \"$uid\" -gt 0 ] && [ \"$gid\" -gt 0 ] || fail_prov exchange_owner 1"));
+        assertFalse(console.contains("-ge 1000"));
+    }
+
+    @Test
     public void ordinaryConsoleSetsUpAPrivateExchangeAndRefusesExistingEntries() throws Exception {
         String sh = System.getenv().getOrDefault("ORCHESTELLA_TEST_SH", "/bin/sh");
         assumeTrue(Files.isExecutable(Path.of(sh)) &&
@@ -2006,6 +2017,34 @@ public final class UmlInstanceRootfsProvisionerTest {
         Files.createSymbolicLink(mnt, Path.of("real-mnt"));
         assertEquals(1, check.start().waitFor());
         assertFalse(Files.exists(exchange));
+        // Restore real /mnt and verify root uid/gid=0 is rejected while non-root uid/gid=999 passes.
+        Files.delete(mnt);
+        Files.move(root.resolve("real-mnt"), mnt);
+        Files.writeString(root.resolve("check-uid.sh"), """
+                set -u
+                BB=bb
+                fail_prov() { echo "$1"; exit 1; }
+                bb() {
+                    case "$1" in
+                        chroot) case "$4:$5" in -u:tester) echo "${TEST_UID}";; -g:tester) echo "${TEST_GID}";; *) return 1;; esac;;
+                        chown) [ "$2" = "${TEST_UID}:${TEST_GID}" ] && [ "$3" = ./mnt/exchange ];;
+                        stat) case "$4" in ./mnt) printf 0:0:;; *) printf "${TEST_UID}:${TEST_GID}:";; esac; stat -c %a "$4";;
+                        *) "$@";;
+                    esac
+                }
+                """ + console);
+        for (String[] ids : new String[][] {{"0", "1403", "1"}, {"1102", "0", "1"}, {"999", "999", "0"}}) {
+            ProcessBuilder uidCheck = new ProcessBuilder(sh, "check-uid.sh").directory(root.toFile());
+            uidCheck.environment().put("TEST_UID", ids[0]);
+            uidCheck.environment().put("TEST_GID", ids[1]);
+            assertEquals("uid=" + ids[0] + " gid=" + ids[1], Integer.parseInt(ids[2]), uidCheck.start().waitFor());
+            if ("0".equals(ids[2])) {
+                assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(exchange));
+                Files.delete(exchange);
+            } else {
+                assertFalse(Files.exists(exchange));
+            }
+        }
     }
 
     @Test

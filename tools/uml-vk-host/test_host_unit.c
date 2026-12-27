@@ -561,6 +561,117 @@ static void test_spirv_pack_fragment_inputs(void) {
     CHECK(out == NULL);
 }
 
+static void test_spirv_normalize_bitcast_pos_zero(void) {
+    /* 1. Positive: exact +0.0f (0x00000000u) with existing %uint_0 -> in-place 4-word rewrite. */
+    const uint32_t pos0_with_u0[] = {
+        SPV_MAGIC_NUMBER, 0x00010300u, 0u, 20u, 0u,
+        (6u << 16) | SPV_OP_ENTRY_POINT, SPV_EXEC_MODEL_FRAGMENT, 4u, 0x6E69616Du, 0u, 10u,
+        (4u << 16) | SPV_OP_TYPE_INT, 5u, 32u, 0u,
+        (3u << 16) | SPV_OP_TYPE_FLOAT, 6u, 32u,
+        (4u << 16) | SPV_OP_CONSTANT, 5u, 7u, 0u,
+        (4u << 16) | SPV_OP_CONSTANT, 6u, 8u, 0x00000000u,
+        (5u << 16) | SPV_OP_FUNCTION, 1u, 4u, 0u, 2u,
+        (4u << 16) | SPV_OP_BITCAST, 5u, 12u, 8u,
+        (4u << 16) | SPV_OP_BITCAST, 5u, 13u, 8u,
+        (1u << 16) | 56u, /* OpFunctionEnd */
+    };
+    uint32_t *out = NULL;
+    size_t out_n = 0u, hits = 0u;
+    CHECK(uml_vk_spirv_normalize_bitcast_pos_zero(
+            pos0_with_u0, sizeof(pos0_with_u0) / 4u, 4096u, &out, &out_n, &hits));
+    CHECK(out != NULL && out_n == sizeof(pos0_with_u0) / 4u && hits == 2u);
+    CHECK(out && out[3] == 20u); /* bound unchanged when %uint_0 already exists */
+    uint32_t copy_hits = 0u, bitcast_hits = 0u;
+    for (size_t pos = 5u; out && pos < out_n; ) {
+        uint32_t wc = out[pos] >> 16;
+        uint32_t op = out[pos] & 0xFFFFu;
+        if (op == SPV_OP_COPY_OBJECT && wc == 4u && out[pos + 1u] == 5u && out[pos + 3u] == 7u) copy_hits++;
+        if (op == SPV_OP_BITCAST) bitcast_hits++;
+        pos += wc;
+    }
+    CHECK(copy_hits == 2u && bitcast_hits == 0u);
+    free(out); out = NULL;
+
+    /* 2. Negative: IEEE-754 -0.0f (0x80000000u) MUST be excluded. */
+    uint32_t neg0[sizeof(pos0_with_u0) / 4u];
+    memcpy(neg0, pos0_with_u0, sizeof(pos0_with_u0));
+    neg0[25] = 0x80000000u;
+    CHECK(!uml_vk_spirv_normalize_bitcast_pos_zero(neg0, sizeof(neg0) / 4u, 4096u, &out, &out_n, &hits));
+    CHECK(out == NULL && hits == 0u);
+
+    /* 3. Negative: non-zero float (1.0f and smallest subnormal) MUST be excluded. */
+    neg0[25] = 0x3F800000u;
+    CHECK(!uml_vk_spirv_normalize_bitcast_pos_zero(neg0, sizeof(neg0) / 4u, 4096u, &out, &out_n, &hits));
+    CHECK(out == NULL && hits == 0u);
+    neg0[25] = 0x00000001u;
+    CHECK(!uml_vk_spirv_normalize_bitcast_pos_zero(neg0, sizeof(neg0) / 4u, 4096u, &out, &out_n, &hits));
+    CHECK(out == NULL && hits == 0u);
+
+    /* 4. Negative: dynamic operand, OpSpecConstant +0.0f, and reverse %float bitcast excluded. */
+    const uint32_t dynamic_and_spec[] = {
+        SPV_MAGIC_NUMBER, 0x00010300u, 0u, 20u, 0u,
+        (6u << 16) | SPV_OP_ENTRY_POINT, SPV_EXEC_MODEL_FRAGMENT, 4u, 0x6E69616Du, 0u, 10u,
+        (4u << 16) | SPV_OP_TYPE_INT, 5u, 32u, 0u,
+        (3u << 16) | SPV_OP_TYPE_FLOAT, 6u, 32u,
+        (4u << 16) | SPV_OP_CONSTANT, 5u, 7u, 0u,
+        (4u << 16) | 50u /* OpSpecConstant */, 6u, 8u, 0x00000000u,
+        (5u << 16) | SPV_OP_FUNCTION, 1u, 4u, 0u, 2u,
+        (4u << 16) | SPV_OP_BITCAST, 5u, 12u, 11u, /* dynamic */
+        (4u << 16) | SPV_OP_BITCAST, 5u, 13u, 8u,  /* spec constant */
+        (4u << 16) | SPV_OP_BITCAST, 6u, 14u, 7u,  /* %uint -> %float */
+        (1u << 16) | 56u,
+    };
+    CHECK(!uml_vk_spirv_normalize_bitcast_pos_zero(
+            dynamic_and_spec, sizeof(dynamic_and_spec) / 4u, 4096u, &out, &out_n, &hits));
+    CHECK(out == NULL && hits == 0u);
+
+    /* 5. Positive: missing %uint_0 safely inserts OpConstant %uint 0 right after OpTypeInt 32 0
+     *    and bumps header Bound. */
+    const uint32_t missing_u0[] = {
+        SPV_MAGIC_NUMBER, 0x00010300u, 0u, 20u, 0u,
+        (6u << 16) | SPV_OP_ENTRY_POINT, SPV_EXEC_MODEL_FRAGMENT, 4u, 0x6E69616Du, 0u, 10u,
+        (4u << 16) | SPV_OP_TYPE_INT, 5u, 32u, 0u,
+        (3u << 16) | SPV_OP_TYPE_FLOAT, 6u, 32u,
+        (4u << 16) | SPV_OP_CONSTANT, 6u, 8u, 0x00000000u,
+        (5u << 16) | SPV_OP_FUNCTION, 1u, 4u, 0u, 2u,
+        (4u << 16) | SPV_OP_BITCAST, 5u, 12u, 8u,
+        (1u << 16) | 56u,
+    };
+    CHECK(uml_vk_spirv_normalize_bitcast_pos_zero(
+            missing_u0, sizeof(missing_u0) / 4u, 4096u, &out, &out_n, &hits));
+    CHECK(out != NULL && out_n == (sizeof(missing_u0) / 4u) + 4u && hits == 1u);
+    CHECK(out && out[3] == 21u);
+    /* Inserted constant must sit right after OpTypeInt 32 0 (words 11..14) at words 15..18. */
+    CHECK(out && out[15] == ((4u << 16) | SPV_OP_CONSTANT) && out[16] == 5u && out[17] == 20u && out[18] == 0u);
+    CHECK(out && out[31] == ((4u << 16) | SPV_OP_COPY_OBJECT) && out[32] == 5u && out[33] == 12u && out[34] == 20u);
+    free(out); out = NULL;
+
+    /* 5b. Negative: max_output_words too tight for missing %uint_0 insertion fails safely. */
+    CHECK(!uml_vk_spirv_normalize_bitcast_pos_zero(
+            missing_u0, sizeof(missing_u0) / 4u, (sizeof(missing_u0) / 4u) + 3u, &out, &out_n, &hits));
+    CHECK(out == NULL);
+
+    /* 6. Vendor gate: only Qualcomm (0x5143) enabled; NVIDIA/Intel/SwiftShader skipped. */
+    const char *orig_env = getenv("ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO");
+    char saved_env[64] = {0};
+    bool had_env = (orig_env != NULL);
+    if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", orig_env);
+    unsetenv("ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO");
+    CHECK(uml_vk_spirv_bitcast_zero_enabled(0x5143u));
+    CHECK(!uml_vk_spirv_bitcast_zero_enabled(0x10DEu));
+    CHECK(!uml_vk_spirv_bitcast_zero_enabled(0x8086u));
+    CHECK(!uml_vk_spirv_bitcast_zero_enabled(0x1AE0u));
+
+    /* 7. Env switch: ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO=1 disables even on Qualcomm. */
+    setenv("ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO", "1", 1);
+    CHECK(!uml_vk_spirv_bitcast_zero_enabled(0x5143u));
+    setenv("ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO", "0", 1);
+    CHECK(uml_vk_spirv_bitcast_zero_enabled(0x5143u));
+    if (had_env) setenv("ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO", saved_env, 1);
+    else unsetenv("ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO");
+    printf("PASS test_spirv_normalize_bitcast_pos_zero\n");
+}
+
 static void append_batch_op(RemBuf *batch, uint32_t op, uint32_t flags, const RemBuf *sub) {
     uint32_t slen = sub ? (uint32_t)sub->len : 0u;
     rb_u32(batch, op);
@@ -2732,6 +2843,7 @@ int main(void) {
     test_proto_buffers_overflow_and_ct_eq();
     test_probe_classification();
     test_spirv_pack_fragment_inputs();
+    test_spirv_normalize_bitcast_pos_zero();
     test_host_wait_stall_and_cmd_stats();
     test_host_diag_push_desc_draw_cap_and_sha256();
     test_host_bounded_destroy_device_and_quarantine();

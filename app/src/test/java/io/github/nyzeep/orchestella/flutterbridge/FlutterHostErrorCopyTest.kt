@@ -1,0 +1,348 @@
+package io.github.nyzeep.orchestella.flutterbridge
+
+import io.github.nyzeep.orchestella.flutterbridge.FlutterHostErrorCopy.Operation
+import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.EOFException
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.nio.file.NoSuchFileException
+import java.security.NoSuchAlgorithmException
+import java.util.concurrent.TimeoutException
+import java.util.zip.ZipException
+
+class FlutterHostErrorCopyTest {
+
+    private fun hasCjk(text: String): Boolean = text.any { it in '\u4e00'..'\u9fff' }
+
+    private fun assertCleanChinese(
+        mapped: FlutterHostErrorCopy.MappedError,
+        vararg forbiddenRawFragments: String,
+    ) {
+        val msg = mapped.userMessage
+        assertTrue("Expected CJK text, got: $msg", hasCjk(msg))
+        assertFalse("Must not leak content:// URI: $msg", msg.contains("content://", ignoreCase = true))
+        assertFalse("Must not leak file:// URI: $msg", msg.contains("file://", ignoreCase = true))
+        assertFalse("Must not leak /data/ path: $msg", msg.contains("/data/"))
+        assertFalse("Must not leak /storage/ path: $msg", msg.contains("/storage/"))
+        assertFalse("Must not leak raw Exception class: $msg", msg.contains("IOException"))
+        assertFalse("Must not leak raw Exception class: $msg", msg.contains("SecurityException"))
+        val body = if (mapped.isCancelled) {
+            msg
+        } else {
+            val suffix = "（错误码：${mapped.detailCode}）"
+            assertTrue("Expected sanitized code suffix '$suffix' in: $msg", msg.endsWith(suffix))
+            assertTrue(
+                "detailCode must be uppercase token: ${mapped.detailCode}",
+                mapped.detailCode.matches(Regex("[A-Z][A-Z0-9_]+")),
+            )
+            msg.removeSuffix(suffix)
+        }
+        for (fragment in forbiddenRawFragments) {
+            assertFalse(
+                "Must not leak raw fragment '$fragment' in body: $body",
+                body.contains(fragment, ignoreCase = true),
+            )
+        }
+        val log = mapped.logLine()
+        assertFalse("Log line must redact content:// URI: $log", log.contains("content://", ignoreCase = true))
+        assertFalse("Log line must redact /data/ path: $log", log.contains("/data/"))
+        assertFalse("Log line must redact /storage/ path: $log", log.contains("/storage/"))
+    }
+
+    @Test
+    fun mapsZipStructureErrorsFromInstanceStorageManager() {
+        val cases = listOf(
+            Triple(
+                "Archive is truncated (too small to be a ZIP)",
+                "ARCHIVE_TRUNCATED",
+                "truncated",
+            ),
+            Triple(
+                "Archive is not a valid ZIP (missing EOCD)",
+                "ARCHIVE_NOT_ZIP",
+                "EOCD",
+            ),
+            Triple(
+                "corrupt ZIP local header for metadata",
+                "ARCHIVE_HEADER_CORRUPT",
+                "local header",
+            ),
+            Triple(
+                "unsupported ZIP compression method for metadata: 93",
+                "ARCHIVE_UNSUPPORTED_METHOD",
+                "compression method",
+            ),
+            Triple(
+                "unexpected EOF reading ZIP archive",
+                "ARCHIVE_EOF",
+                "unexpected EOF",
+            ),
+        )
+        for ((raw, expectedCode, forbidden) in cases) {
+            val mapped = FlutterHostErrorCopy.map(Operation.IMPORT_INSPECT, IOException(raw))
+            assertEquals("IMPORT_FAILED", mapped.code)
+            assertEquals(expectedCode, mapped.detailCode)
+            assertFalse(mapped.isCancelled)
+            assertCleanChinese(mapped, forbidden)
+            assertTrue("Log must retain diagnostic summary: ${mapped.logLine()}", mapped.logLine().contains("IOException"))
+        }
+        val eof = FlutterHostErrorCopy.map(Operation.IMPORT, EOFException("stream ended"))
+        assertEquals("ARCHIVE_EOF", eof.detailCode)
+        assertCleanChinese(eof, "stream ended")
+
+        val zipEx = FlutterHostErrorCopy.map(Operation.IMPORT, ZipException("invalid CEN header"))
+        assertEquals("ARCHIVE_CORRUPT_ZIP", zipEx.detailCode)
+        assertCleanChinese(zipEx, "CEN header")
+    }
+
+    @Test
+    fun mapsIntegrityMissingDuplicateUnsafeOversizeAndMetadataErrors() {
+        val cases = listOf(
+            "archive root-volume checksum mismatch: expected abc, got def" to "ARCHIVE_CHECKSUM_MISMATCH",
+            "archive metadata sha256RootVolume mismatch" to "ARCHIVE_CHECKSUM_MISMATCH",
+            "metadata sha256RootVolume does not match volume hash" to "ARCHIVE_CHECKSUM_MISMATCH",
+            "Archive is missing root-volume.raw" to "ARCHIVE_MISSING_ENTRY",
+            "archive is missing instance-metadata.json" to "ARCHIVE_MISSING_ENTRY",
+            "missing exported checksum manifest: /data/user/0/app/SHA256SUMS" to "ARCHIVE_MISSING_ENTRY",
+            "SHA256SUMS does not include root-volume.raw" to "ARCHIVE_MISSING_ENTRY",
+            "archive contains duplicate entry: root-volume.raw" to "ARCHIVE_DUPLICATE_ENTRY",
+            "archive contains an entry with an empty name" to "ARCHIVE_ENTRY_UNSAFE",
+            "unsafe archive entry name: ../evil" to "ARCHIVE_ENTRY_UNSAFE",
+            "invalid archive entry name: foo\u0000bar" to "ARCHIVE_ENTRY_UNSAFE",
+            "archive metadata entry exceeds limit" to "ARCHIVE_ENTRY_TOO_LARGE",
+            "archive root volume exceeds maximum supported size of 68719476736 bytes" to "ARCHIVE_ENTRY_TOO_LARGE",
+            "archive entry 'instance-metadata.json' exceeds 1048576 bytes" to "ARCHIVE_ENTRY_TOO_LARGE",
+            "Invalid SHA256SUMS manifest: bad line" to "ARCHIVE_METADATA_INVALID",
+            "Invalid instance metadata format: missing field" to "ARCHIVE_METADATA_INVALID",
+            "Invalid runtime class in instance metadata: UNKNOWN_VM" to "ARCHIVE_METADATA_INVALID",
+            "refusing to overwrite existing root volume: /data/user/0/app/x.raw" to "ARCHIVE_TARGET_EXISTS",
+            "instance already exists: 1234" to "ARCHIVE_INSTANCE_EXISTS",
+            "invalid target instance id: not-a-uuid" to "ARCHIVE_INVALID_INSTANCE_ID",
+            "root volume file does not exist: /data/user/0/app/root.raw" to "ARCHIVE_VOLUME_MISSING",
+        )
+        for ((raw, expectedDetailCode) in cases) {
+            val mapped = FlutterHostErrorCopy.map(Operation.IMPORT, IOException(raw))
+            assertEquals("For raw '$raw'", expectedDetailCode, mapped.detailCode)
+            assertCleanChinese(mapped, "mismatch", "missing", "duplicate", "unsafe", "exceeds", "Invalid", "refusing")
+        }
+    }
+
+    @Test
+    fun mapsMigrationAndPolicyErrorsPreservingKnownPreflightCode() {
+        val noQemu = FlutterHostErrorCopy.map(
+            Operation.IMPORT,
+            IOException("此发行版版本没有匹配的 QEMU 镜像，请保留原 UML 策略。"),
+        )
+        assertEquals("ARCHIVE_MIGRATION_NO_QEMU", noQemu.detailCode)
+        assertFalse(noQemu.retryable)
+        assertCleanChinese(noQemu)
+
+        val badMig = FlutterHostErrorCopy.map(
+            Operation.IMPORT,
+            IOException("UML full-profile volume is neither ext4 nor an unprovisioned v2 volume; refusing migration"),
+        )
+        assertEquals("ARCHIVE_MIGRATION_REJECTED", badMig.detailCode)
+        assertFalse(badMig.retryable)
+        assertCleanChinese(badMig, "ext4", "refusing migration")
+
+        val policyCode = ExecutionPolicyContract.PreflightCode.UNKNOWN_EXECUTION_STRATEGY.name
+        val policy = FlutterHostErrorCopy.map(
+            Operation.IMPORT,
+            IOException("Unsupported execution strategy in archive metadata [$policyCode]: FUTURE_VM"),
+        )
+        assertEquals("ARCHIVE_POLICY_$policyCode", policy.detailCode)
+        assertFalse(policy.retryable)
+        assertCleanChinese(policy, "Unsupported execution strategy", "FUTURE_VM")
+
+        val volConflict = FlutterHostErrorCopy.map(
+            Operation.IMPORT,
+            IOException("Archive root volume format conflict [VOLUME_FORMAT_CONFLICT]: bad magic"),
+        )
+        assertEquals("ARCHIVE_POLICY_VOLUME_FORMAT_CONFLICT", volConflict.detailCode)
+        assertCleanChinese(volConflict, "bad magic")
+    }
+
+    @Test
+    fun mapsCancellationSpaceAndSafAdapterFailures() {
+        val cancelImport = FlutterHostErrorCopy.map(Operation.IMPORT, IOException("archive import cancelled"))
+        assertEquals("IMPORT_CANCELLED", cancelImport.code)
+        assertTrue(cancelImport.isCancelled)
+        assertFalse(cancelImport.retryable)
+        assertEquals("已取消导入实例备份", cancelImport.userMessage)
+
+        val cancelExport = FlutterHostErrorCopy.map(Operation.EXPORT, IOException("archive export cancelled"))
+        assertEquals("EXPORT_CANCELLED", cancelExport.code)
+        assertTrue(cancelExport.isCancelled)
+        assertFalse(cancelExport.retryable)
+        assertEquals("已取消导出实例备份", cancelExport.userMessage)
+
+        val importFull = FlutterHostErrorCopy.map(
+            Operation.IMPORT,
+            IOException("insufficient disk space for archive import: usable=1024 bytes, required>=67108864 bytes"),
+        )
+        assertEquals("ARCHIVE_SPACE_FULL", importFull.detailCode)
+        assertCleanChinese(importFull, "insufficient disk space", "usable=")
+
+        val exportFull = FlutterHostErrorCopy.map(
+            Operation.EXPORT,
+            IOException("write failed: No space left on device (ENOSPC)"),
+        )
+        assertEquals("EXPORT_SPACE_FULL", exportFull.detailCode)
+        assertCleanChinese(exportFull, "No space left", "ENOSPC")
+
+        val safRead = listOf(
+            "Failed to open input stream for SAF URI: content://com.android.providers.downloads/document/42",
+            "Cannot open input stream for SAF URI: content://com.android.externalstorage/doc/9",
+        )
+        for (raw in safRead) {
+            val mapped = FlutterHostErrorCopy.map(Operation.IMPORT_INSPECT, IOException(raw))
+            assertEquals("SAF_READ_OPEN_FAILED", mapped.detailCode)
+            assertCleanChinese(mapped, "SAF URI", "open input stream")
+        }
+
+        val safWrite = listOf(
+            "Failed to open stream for URI: content://provider/export/1",
+            "Failed to open stream for created document: content://provider/export/2",
+            "Cannot open output stream for SAF URI: content://provider/export/3",
+            "无法打开目标备份文件",
+        )
+        for (raw in safWrite) {
+            val mapped = FlutterHostErrorCopy.map(Operation.EXPORT, IOException(raw))
+            assertEquals("SAF_WRITE_OPEN_FAILED", mapped.detailCode)
+            assertCleanChinese(mapped, "SAF URI", "open stream", "created document")
+        }
+
+        val safCreate = listOf(
+            "Failed to create document in SAF tree: root-volume.raw",
+            "Cannot create root-volume in SAF tree: content://tree/1",
+            "Cannot create metadata in SAF tree: content://tree/1",
+            "Cannot create checksums in SAF tree: content://tree/1",
+        )
+        for (raw in safCreate) {
+            val mapped = FlutterHostErrorCopy.map(Operation.EXPORT, IOException(raw))
+            assertEquals("SAF_CREATE_FAILED", mapped.detailCode)
+            assertCleanChinese(mapped, "SAF tree", "create document")
+        }
+
+        val treeUnsupported = FlutterHostErrorCopy.map(
+            Operation.EXPORT,
+            UnsupportedOperationException("TreeDirectoryWriter is not configured"),
+        )
+        assertEquals("SAF_TREE_UNSUPPORTED", treeUnsupported.detailCode)
+        assertCleanChinese(treeUnsupported, "TreeDirectoryWriter")
+
+        val crypto = FlutterHostErrorCopy.map(
+            Operation.EXPORT,
+            IllegalStateException(NoSuchAlgorithmException("SHA-256")),
+        )
+        assertEquals("ARCHIVE_CRYPTO_UNAVAILABLE", crypto.detailCode)
+        assertCleanChinese(crypto, "NoSuchAlgorithmException")
+    }
+
+    @Test
+    fun mapsPermissionMissingInterruptedPrecheckWallpaperStopAndRecents() {
+        val importPerm = FlutterHostErrorCopy.map(
+            Operation.IMPORT,
+            SecurityException("Permission Denial: reading content://provider/doc/1"),
+        )
+        assertEquals("SAF_READ_PERMISSION_DENIED", importPerm.detailCode)
+        assertCleanChinese(importPerm, "Permission Denial")
+
+        val exportPerm = FlutterHostErrorCopy.map(
+            Operation.EXPORT,
+            SecurityException("Permission Denial: writing content://provider/doc/2"),
+        )
+        assertEquals("SAF_WRITE_PERMISSION_DENIED", exportPerm.detailCode)
+        assertCleanChinese(exportPerm, "Permission Denial")
+
+        val missingFile = FlutterHostErrorCopy.map(Operation.IMPORT, FileNotFoundException("/storage/emulated/0/missing.zip"))
+        assertEquals("SAF_NOT_FOUND", missingFile.detailCode)
+        assertCleanChinese(missingFile, "missing.zip")
+
+        val noSuch = FlutterHostErrorCopy.map(Operation.EXPORT, NoSuchFileException("/data/user/0/app/out.zip"))
+        assertEquals("SAF_NOT_FOUND", noSuch.detailCode)
+        assertCleanChinese(noSuch, "out.zip")
+
+        val interrupted = FlutterHostErrorCopy.map(Operation.EXPORT, InterruptedIOException("broken pipe"))
+        assertEquals("EXPORT_INTERRUPTED", interrupted.detailCode)
+        assertCleanChinese(interrupted, "broken pipe")
+
+        val running = FlutterHostErrorCopy.map(
+            Operation.EXPORT_PRECHECK,
+            IOException("请先完全关机后再导出完整冷备份"),
+        )
+        assertEquals("COLD_BACKUP_BLOCKED", running.code)
+        assertEquals("EXPORT_INSTANCE_RUNNING", running.detailCode)
+        assertFalse(running.retryable)
+        assertCleanChinese(running)
+
+        val provisioning = FlutterHostErrorCopy.map(
+            Operation.EXPORT,
+            IllegalStateException("cannot export a PROVISIONING instance"),
+        )
+        assertEquals("EXPORT_INSTANCE_PROVISIONING", provisioning.detailCode)
+        assertCleanChinese(provisioning, "PROVISIONING")
+
+        val absent = FlutterHostErrorCopy.map(Operation.EXPORT_PRECHECK, IOException("实例已不存在"))
+        assertEquals("EXPORT_INSTANCE_NOT_FOUND", absent.detailCode)
+        assertCleanChinese(absent)
+
+        val wallpaperPerm = FlutterHostErrorCopy.map(Operation.WALLPAPER_PICKER, SecurityException("denied"))
+        assertEquals("PICKER_LAUNCH_FAILED", wallpaperPerm.code)
+        assertEquals("WALLPAPER_PERMISSION_DENIED", wallpaperPerm.detailCode)
+        assertCleanChinese(wallpaperPerm, "denied")
+
+        val wallpaperState = FlutterHostErrorCopy.map(Operation.WALLPAPER_PICKER, IllegalStateException("detached"))
+        assertEquals("WALLPAPER_STATE_INVALID", wallpaperState.detailCode)
+        assertCleanChinese(wallpaperState, "detached")
+
+        val wallpaperFallback = FlutterHostErrorCopy.map(Operation.WALLPAPER_PICKER, RuntimeException("boom"))
+        assertEquals("WALLPAPER_LAUNCH_FAILED", wallpaperFallback.detailCode)
+        assertCleanChinese(wallpaperFallback, "boom")
+
+        val stopPerm = FlutterHostErrorCopy.map(Operation.STOP_INSTANCE, SecurityException("not allowed"))
+        assertEquals("STOP_FAILED", stopPerm.code)
+        assertEquals("STOP_PERMISSION_DENIED", stopPerm.detailCode)
+        assertCleanChinese(stopPerm, "not allowed")
+
+        val stopTimeout = FlutterHostErrorCopy.map(Operation.STOP_INSTANCE, TimeoutException("deadline exceeded"))
+        assertEquals("STOP_TIMEOUT", stopTimeout.detailCode)
+        assertCleanChinese(stopTimeout, "deadline exceeded")
+
+        val stopState = FlutterHostErrorCopy.map(Operation.STOP_INSTANCE, IllegalStateException("bad state"))
+        assertEquals("STOP_INVALID_STATE", stopState.detailCode)
+        assertCleanChinese(stopState, "bad state")
+
+        val stopIo = FlutterHostErrorCopy.map(Operation.STOP_INSTANCE, IOException("socket closed"))
+        assertEquals("STOP_IO", stopIo.detailCode)
+        assertCleanChinese(stopIo, "socket closed")
+
+        val stopFallback = FlutterHostErrorCopy.map(Operation.STOP_INSTANCE, RuntimeException("raw stop error"))
+        assertEquals("STOP_FAILED", stopFallback.detailCode)
+        assertCleanChinese(stopFallback, "raw stop error")
+
+        for (code in listOf("BAD_RECENTS", "RECENTS_WRITE", "RECENTS_IO", "UNKNOWN")) {
+            val text = FlutterHostErrorCopy.recentsErrorMessage(code)
+            assertTrue("Expected Chinese recents message for $code: $text", hasCjk(text))
+            assertFalse(text.contains("recent", ignoreCase = true))
+        }
+    }
+
+    @Test
+    fun unknownEnglishExceptionNeverLeaksAndSanitizesLogLine() {
+        val error = IOException(
+            "Unexpected native failure at content://com.example.doc/99 and /data/user/0/io.github.nyzeep/files/x",
+        )
+        val mapped = FlutterHostErrorCopy.map(Operation.IMPORT, error)
+        assertEquals("IMPORT_FAILED", mapped.code)
+        assertEquals("IMPORT_FAILED", mapped.detailCode)
+        assertCleanChinese(mapped, "Unexpected native failure", "io.github.nyzeep")
+        assertTrue(mapped.logLine().contains("[uri]"))
+        assertTrue(mapped.logLine().contains("[path]"))
+    }
+}

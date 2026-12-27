@@ -187,6 +187,24 @@ class CompatPhoneTest {
         assertEquals(0, execute(lease, ack(0) + ack(0)).first.exitCode)
     }
 
+    @Test(timeout = 15000) fun onlyACommittedPhoneConversionOffersItsOwnUnlinkedSnapshot() {
+        val lease = slot.connect({ true }) { _, _ -> "HTML".byteInputStream() }
+        var offered = 0
+        val offer: (CompatExport) -> Unit = { file ->
+            file.use {
+                assertEquals("text/html", it.mime)
+                assertEquals("out.html", it.name)
+                assertEquals(4L, it.size)
+                offered++
+            }
+        }
+        val failed = execute(lease, ack(CompatFiles.EXISTS), offer)
+        assertEquals(CompatFiles.EXISTS, failed.first.exitCode)
+        assertEquals(0, offered)
+        assertEquals(0, execute(lease, ack(0) + ack(0), offer).first.exitCode)
+        assertEquals(1, offered)
+    }
+
     private fun request() = (CompatStreamRequest.parse(
         "phone --stream md2html --github < '资料/read me.md' > out.html", cwd,
     ) as CompatStreamRequest.ParseResult.Valid).request
@@ -202,6 +220,7 @@ class CompatPhoneTest {
     }.toByteArray()
 
     private fun execute(lease: PhoneInput.Lease?, responses: ByteArray,
+                        offer: ((CompatExport) -> Unit)? = null,
                         launch: () -> Process = { CompatPipeFixture.start("echo") }): Pair<CompatResult, ByteArray> {
         val temp = Files.createTempDirectory("compat-phone").toFile()
         val sent = ByteArrayOutputStream()
@@ -209,7 +228,7 @@ class CompatPhoneTest {
         try {
             val receipt = CompatChunkedStream.execute(
                 DataInputStream(responses.inputStream()), DataOutputStream(sent), request(), temp,
-                { false }, { _, _ -> launch().also { child = it } }, {}, lease, cwd,
+                { false }, { _, _ -> launch().also { child = it } }, {}, lease, cwd, offer,
             )
             assertFalse(child?.isAlive == true)
             assertTrue(temp.listFiles()!!.isEmpty())

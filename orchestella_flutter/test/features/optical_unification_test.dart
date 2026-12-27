@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/ui/core/backdrop/workbench_backdrop.dart';
 import 'package:orchestella_flutter/ui/core/surfaces/optical_page_bar.dart';
 import 'package:orchestella_flutter/ui/core/theme/optical_tokens.dart';
 import 'package:orchestella_flutter/ui/core/theme/theme_catalog.dart';
@@ -75,6 +76,114 @@ void main() {
       expect(style.side!.resolve({WidgetState.focused})!.width, greaterThan(0));
     }
   });
+
+  test('non-OLED presets preserve theme background at fieldStart and across [0, .83, 1] ramp', () {
+    var darkNonBlack = 0;
+    var lightCount = 0;
+    for (final preset in OrchestellaThemeCatalog.presets) {
+      final theme = OpticalThemeData.fromPreset(preset);
+      expect(theme.fieldStart, theme.background, reason: preset.id);
+      if (theme.isDark) {
+        if (theme.background.computeLuminance() > 0.001) {
+          darkNonBlack++;
+          expect(
+            theme.fieldStart.computeLuminance(),
+            greaterThan(0.001),
+            reason:
+                '${preset.id}: fieldStart must not crush to near-OLED black',
+          );
+        }
+      } else {
+        lightCount++;
+        expect(
+          theme.fieldStart.toARGB32(),
+          theme.background.toARGB32(),
+          reason: '${preset.id}: light header must not bleach toward white',
+        );
+      }
+      Color sampleRamp(double y) {
+        if (y <= 0.83) {
+          return Color.lerp(theme.fieldStart, theme.fieldLight, y / 0.83)!;
+        }
+        return Color.lerp(theme.fieldLight, theme.fieldEnd, (y - 0.83) / 0.17)!;
+      }
+
+      for (final y in [0.0, 0.10, 0.22, 0.50, 0.83, 1.0]) {
+        final plate = sampleRamp(y);
+        for (final ink in [
+          theme.text,
+          theme.textDim,
+          theme.canvasInk(theme.primary),
+        ]) {
+          expect(
+            OpticalThemeData.contrastRatio(ink, plate),
+            greaterThanOrEqualTo(4.5),
+            reason: '${preset.id} @ y=$y',
+          );
+        }
+      }
+    }
+    expect(darkNonBlack, 20);
+    expect(lightCount, 21);
+  });
+
+  testWidgets(
+    'tonal backdrop uses continuous [0, .83, 1] stops without changing OLED or plain modes',
+    (tester) async {
+      final dark = OpticalThemeData.darkDefault();
+      final light = OpticalThemeData.lightDefault();
+      for (final theme in [dark, light]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OpticalTheme(
+              data: theme,
+              child: const OpticalWorkbenchBackdrop(
+                mode: OpticalBackdropMode.tonal,
+              ),
+            ),
+          ),
+        );
+        final plane = tester.widget<AnimatedContainer>(
+          byId('optical_tonal_light'),
+        );
+        final gradient =
+            (plane.decoration! as BoxDecoration).gradient! as LinearGradient;
+        expect(gradient.colors, [
+          theme.background,
+          theme.fieldLight,
+          theme.fieldEnd,
+        ]);
+        expect(gradient.stops, const [0, .83, 1]);
+      }
+
+      for (final (theme, mode, plain) in [
+        (OpticalThemeData.oledDefault(), OpticalBackdropMode.tonal, false),
+        (dark, OpticalBackdropMode.tonal, true),
+        (dark, OpticalBackdropMode.solid, false),
+        (dark, OpticalBackdropMode.wallpaper, false),
+      ]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: OpticalTheme(
+              data: theme,
+              preferPlainSurfaces: plain,
+              child: OpticalWorkbenchBackdrop(mode: mode),
+            ),
+          ),
+        );
+        expect(byId('optical_tonal_light'), findsNothing);
+        final base = tester.widget<ColoredBox>(
+          find
+              .descendant(
+                of: find.byType(OpticalWorkbenchBackdrop),
+                matching: find.byType(ColoredBox),
+              )
+              .first,
+        );
+        expect(base.color, theme.background);
+      }
+    },
+  );
 
   test('raised and resting Prism styles separate light from focus', () {
     for (final theme in [

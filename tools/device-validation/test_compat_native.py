@@ -41,6 +41,33 @@ def editor_request(name, source=None):
 
 
 class CompatSourceTest(unittest.TestCase):
+    def test_preview_copies_only_reviewed_console_sources(self):
+        app = Path(__file__).resolve().parents[2] / "app"
+        gradle = (app / "build.gradle.kts").read_text(encoding="utf-8")
+        sync = gradle.split('tasks.register<Sync>("preparePreviewCompat") {', 1)[1].split("into(trialSources)", 1)[0]
+        package = "io/github/nyzeep/orchestella"
+        # Pin the two include patterns as well as the list. A debug directory
+        # wildcard would silently admit future probes and instrumentation.
+        self.assertEqual(re.findall(r'from\((.*?)\)', sync), ['"src/debug/java"'])
+        self.assertEqual(re.findall(r'include\((.*?)\)', sync), [
+            f'"{package}/CompatTerminalPane.kt"', f'"{package}/compat/$entry.kt"',
+        ])
+        entries = sync.split("val entries = listOf(", 1)[1].split(")", 1)[0]
+        self.assertRegex(entries, r'^\s*"\w+"(?:\s*,\s*"\w+")*\s*,?\s*$')
+        selected = re.findall(r'"([^"]*)"', entries)
+        reviewed = {
+            "CompatAppCheck", "CompatChunkedStream", "CompatCliIo", "CompatConsoleActivity",
+            "CompatExport", "CompatFileDialog", "CompatFiles", "CompatLineEditor", "CompatLinuxApps",
+            "CompatLinuxImages", "CompatPhone", "CompatProjectTarget", "CompatScript",
+            "CompatSession", "CompatTerminalBuffer", "CompatVulkanActivity", "CompatWayland",
+            "VulkanPlot", "VulkanSeries",
+        }
+        self.assertCountEqual(selected, reviewed)
+        src = app / "src/debug/java" / package
+        self.assertTrue((src / "CompatTerminalPane.kt").is_file())
+        for entry in selected:
+            self.assertTrue((src / "compat" / (entry + ".kt")).is_file(), entry)
+
     def test_new_native_sources_carry_the_project_license(self):
         cpp = Path(__file__).resolve().parents[2] / "app/src/debug/cpp"
         for name in ("compat_loader.c", "compat_interp.c", "compat_sql.c", "compat_app.c", "compat_app.h", "compat_crc32.c",

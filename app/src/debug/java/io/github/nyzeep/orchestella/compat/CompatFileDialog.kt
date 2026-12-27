@@ -19,16 +19,17 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import io.github.nyzeep.orchestella.PhoneDocuments
 import io.github.nyzeep.orchestella.ui.design.tokens.OeFonts
 import io.github.nyzeep.orchestella.ui.design.tokens.OeShape
 import io.github.nyzeep.orchestella.ui.design.tokens.OeSpacing
 import io.github.nyzeep.orchestella.ui.oe3.components.Oe3DialogButton
 import io.github.nyzeep.orchestella.ui.oe3.tokens.Oe3Sizes
+import java.util.UUID
 import kotlinx.coroutines.Job
 
 internal sealed interface FileStep {
     class Choose(val names: List<String>) : FileStep
+    class Offer(val html: CompatExport) : FileStep
     class Working(val label: String, val onCancel: Message? = null) : FileStep {
         var job: Job? = null
     }
@@ -36,7 +37,8 @@ internal sealed interface FileStep {
 
     // The snapshot lives only in the session's ViewModel. Rotation must not
     // launch a second picker or switch the bytes after the user chose a file.
-    class Picker(private val owner: CompatSession, val export: PhoneDocuments.Document? = null) : FileStep {
+    class Picker(private val owner: CompatSession, val export: CompatExport? = null) : FileStep {
+        val key = "lite-document-" + UUID.randomUUID()
         private enum class State { READY, LAUNCHED, FINISHED }
         private var state = State.READY
 
@@ -46,16 +48,16 @@ internal sealed interface FileStep {
             return true
         }
 
-        fun takeResult(session: CompatSession, exporting: Boolean): Boolean {
+        fun takeResult(session: CompatSession, current: FileStep?): Boolean {
             if (state != State.LAUNCHED) return false
             state = State.FINISHED
-            return session === owner && exporting == (export != null)
+            return session === owner && current === this
         }
     }
 }
 
 @Composable
-internal fun FileDialog(step: FileStep, onPick: (String) -> Unit, dismiss: () -> Unit) {
+internal fun FileDialog(step: FileStep, onPick: (String) -> Unit, saveHtml: () -> Unit, dismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = dismiss,
         shape = RoundedCornerShape(OeShape.alert),
@@ -63,11 +65,16 @@ internal fun FileDialog(step: FileStep, onPick: (String) -> Unit, dismiss: () ->
             Text(when (step) {
                 is FileStep.Message -> step.title
                 is FileStep.Choose -> "从 /home 导出"
+                is FileStep.Offer -> "HTML 已在工作区生成"
                 else -> "文件交换"
             })
         },
         text = {
             when (step) {
+                is FileStep.Offer -> Text(
+                    "${step.html.name} · ${step.html.size} 字节\n\n可用系统选择器另存为新文件。终端进入后台时将断开手机目录的只读共享。",
+                    Modifier.verticalScroll(rememberScrollState()),
+                )
                 is FileStep.Choose -> LazyColumn(Modifier.fillMaxWidth()) {
                     item {
                         val hint = if (step.names.isEmpty()) "还没有可导出的文件。可先点「文件」导入。"
@@ -97,6 +104,10 @@ internal fun FileDialog(step: FileStep, onPick: (String) -> Unit, dismiss: () ->
             }
         },
         confirmButton = {
+            if (step is FileStep.Offer) {
+                Oe3DialogButton("保存到手机", onClick = saveHtml)
+                return@AlertDialog
+            }
             val label = when (step) {
                 is FileStep.Working -> if (step.onCancel != null) "停止等待" else null
                 is FileStep.Choose -> if (step.names.isEmpty()) "返回终端" else "取消"
@@ -104,5 +115,8 @@ internal fun FileDialog(step: FileStep, onPick: (String) -> Unit, dismiss: () ->
             }
             if (label != null) Oe3DialogButton(label, onClick = dismiss)
         },
+        dismissButton = if (step is FileStep.Offer) {
+            { Oe3DialogButton("返回终端", onClick = dismiss) }
+        } else null,
     )
 }
