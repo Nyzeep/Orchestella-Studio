@@ -110,9 +110,10 @@ class TrialTest(unittest.TestCase):
                       "online=0 affinity=0 page_bytes=16384 total_kib=1450000 available_kib=590120\n"
                       f"{stage}\nOE_VOID_RECOVERY nonce={self.nonce} pass={number} "
                       f"boot={number:032x} uid=1101 xbps=xbps-{version}\n"
-                      "ORCHESTELLA/READY 1\nORCHESTELLA/OK power\n")
+                      "ORCHESTELLA/READY 1\nORCHESTELLA/OK power\n"
+                      "[   78.420000] reboot: Power down\n")
             self.assertTrue(runner.check_output(output, spec, self.nonce, number, False))
-            for key in ("uid=1101", "OK power", self.nonce, version):
+            for key in ("uid=1101", "OK power", self.nonce, version, "reboot: Power down"):
                 self.assertFalse(runner.check_output(output.replace(key, "x"), spec, self.nonce, number, False))
             if stage:
                 self.assertFalse(runner.check_output(output.replace(stage, ""), spec, self.nonce, number, False))

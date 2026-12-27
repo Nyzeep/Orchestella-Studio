@@ -24,7 +24,18 @@ class NixOSSystemTest(unittest.TestCase):
                 "online=0 affinity=0 page_bytes=16384 total_kib=1450000 available_kib=590120\n"
                 f"OE_NIXOS_SYSTEM nonce={self.nonce} backend=uml pass={number} "
                 f"boot={number:032x} running={running} selected={selected} "
-                f"uid=1101 daemon=active service={int(number == 2)} persisted=1")
+                f"uid=1101 daemon=active service={int(number == 2)} persisted=1\n"
+                "[   76.470000] reboot: Power down\n")
+
+    def test_requires_guest_shutdown_after_receipt_before_host_exit(self):
+        full = self.receipt(1)
+        receipt, power = full.rstrip("\n").rsplit("\n", 1)
+        receipt += "\n"
+        power += "\n"
+        outer = "OE_UML_EXIT status=0\n[   79.000000] reboot: Power down\n"
+        self.assertTrue(runner.check_output(full + outer, self.spec, self.nonce, 1, False))
+        for incomplete in (receipt, power + receipt, receipt + outer, receipt + "Power down\n"):
+            self.assertFalse(runner.check_output(incomplete, self.spec, self.nonce, 1, False))
 
     def test_ordinary_two_boot_or_profile_only_receipt_is_insufficient(self):
         generic = ("OE_TRIAL_RESULT id=nixos init=systemd mode=native pass=1 "

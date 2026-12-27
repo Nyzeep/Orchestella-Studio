@@ -132,8 +132,17 @@ def complete(spec, rows, userspace):
 def check_output(output, spec, nonce, number, userspace):
     if "Kernel panic" in output or "UM_INIT_ERROR" in output:
         return False
-    if not userspace and (spec.get("recovery") or spec["os"] == "nixos") and not guest_facts(output, spec):
-        return False
+    if not userspace and (spec.get("recovery") or spec["os"] == "nixos"):
+        # The offline host prints its own power-down line after UML exits.
+        # Only count a guest shutdown after the final in-guest acknowledgement.
+        guest = output.partition("OE_UML_EXIT ")[0]
+        marker = "ORCHESTELLA/OK power" if spec.get("recovery") else "OE_NIXOS_SYSTEM "
+        _, found, tail = guest.rpartition(marker)
+        if not found or not re.search(r"\[\s*\d+\.\d+\] reboot: Power down\r?$", tail, re.M):
+            return False
+        if not guest_facts(guest, spec):
+            return False
+        output = guest
     if not userspace and spec.get("recovery"):
         return recovery_receipt(output, nonce, number) is not None
     if not userspace and spec["os"] == "nixos":

@@ -82,6 +82,9 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest discover -s tools/device-validation -p 'test_w04_server.py'
           python3 -B -m unittest discover -s tools/device-validation -p 'test_gfx_*.py'
+          python3 -B -m unittest discover -s tools/device-validation -p 'test_uml_trial.py'
+          python3 -B -m unittest discover -s tools/device-validation -p 'test_nixos_system.py'
+          python3 -B -m unittest discover -s tools/device-validation -p 'test_w0211_void.py'
           python3 -B tools/device-validation/test_compat_native.py CompatSourceTest
           cc -std=c11 -Wall -Wextra -Werror tools/uml-vk-guest-icd/test_qa_window.c -o "$RUNNER_TEMP/qa-window"
           "$RUNNER_TEMP/qa-window"
