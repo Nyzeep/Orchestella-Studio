@@ -14,6 +14,8 @@ class Ledger(BaseHTTPRequestHandler):
 
     def reply(self):
         count, = db.execute("SELECT count(*) FROM builds").fetchone()
+        if db.execute("SELECT committed FROM identity").fetchone() != (count,):
+            return self.send_error(500)
         data = json.dumps({"rows": count, "run": run}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -37,8 +39,14 @@ class Ledger(BaseHTTPRequestHandler):
                 raise ValueError
             record = json.loads(self.rfile.read(length))
             with db:
+                # A rejected sequence must roll back the counter as well as the row.
+                db.execute("UPDATE identity SET committed = committed + 1")
+                if db.execute("SELECT committed FROM identity").fetchone() != (record["seq"],):
+                    raise sqlite3.IntegrityError("sequence")
                 db.execute("INSERT INTO builds VALUES (?,?,?)",
                            (record["seq"], record["full"], record["incremental"]))
+        except sqlite3.IntegrityError:
+            return self.send_error(409)
         except (KeyError, TypeError, ValueError, sqlite3.Error):
             return self.send_error(400)
         self.reply()
@@ -49,11 +57,12 @@ if __name__ == "__main__":
     if mode == "new":
         db = sqlite3.connect("orders.db")
         with db:
-            db.execute("CREATE TABLE identity(run TEXT PRIMARY KEY)")
-            db.execute("INSERT INTO identity VALUES (?)", (run,))
-            db.execute("CREATE TABLE builds(seq INTEGER PRIMARY KEY, full TEXT, incremental TEXT)")
+            db.execute("CREATE TABLE identity(run TEXT PRIMARY KEY, committed INTEGER NOT NULL)")
+            db.execute("INSERT INTO identity VALUES (?, 0)", (run,))
+            db.execute("CREATE TABLE builds(seq INTEGER PRIMARY KEY, full TEXT NOT NULL, incremental TEXT NOT NULL)")
     else:
-        db = sqlite3.connect("file:orders.db?mode=ro", uri=True)
+        name = {"read": "orders.db", "restored": "restored.db"}[mode]
+        db = sqlite3.connect(f"file:{name}?mode=ro", uri=True)
         if db.execute("SELECT run FROM identity").fetchall() != [(run,)]:
             raise ValueError("wrong ledger")
     with HTTPServer(("127.0.0.1", 0), Ledger) as server:

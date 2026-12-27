@@ -16,7 +16,42 @@ import uml_daily as daily
 import uml_daily_host as host
 
 
+def build_details(measured):
+    before = {f"{name}.c.o": str(i) * 64 for i, name in enumerate(("main", "price", "order", "report"))}
+    after = dict(before, **{"price.c.o": "f" * 64})
+    measured.update(rollbackVerified=True, backupRestored=True, restoredRows=measured["rows"],
+                    runId="e" * 32, seal="d" * 64,
+                    versions=dict.fromkeys(("cc", "cmake", "ninja", "git", "python", "sqlite"), "fixture"))
+    if "roundSummaries" not in measured:
+        measured["roundSummaries"] = [
+            dict(round=i, fullMs=full, incrementalMs=inc, wallMinusMonoDriftMs=0, tickWaitLoops=0,
+                 editDeltaNs=5, minPositiveMtimeDiffNs=1, portStatus="listening")
+            for i, (full, inc) in enumerate(measured["timings"], 1)
+        ]
+    for r in measured["roundSummaries"]:
+        r.update(objectsBefore=before, objectsAfter=after, builtEntries=["price.c.o", "orders"],
+                 ninjaExplain="price.c.o is dirty",
+                 incrementalObjects=["price.c.o"], fullSha256="a" * 64, incrementalSha256="b" * 64)
+    for field, interval in (("health", 1500), ("writes", 4500)):
+        block = measured[field]
+        end = block["attempts"] * interval
+        elapsed = max(end, 4500 * measured["rounds"])
+        block.update(maxGapMs=max(interval, elapsed - end), elapsedMs=elapsed,
+                     requests=[[interval * i, i, True] for i in range(1, block["attempts"] + 1)])
+    return measured
+
+
 class MeasurementTest(unittest.TestCase):
+    def test_command_timeout_cannot_inherit_previous_success(self):
+        trace = dict(exitCode=0, stderrTail="previous")
+        timeout = subprocess.TimeoutExpired("git", 1, output=b"partial")
+        with patch.object(daily.subprocess, "run", side_effect=timeout), self.assertRaises(subprocess.TimeoutExpired):
+            daily.execute(Path.cwd(), "git", "status", trace=trace)
+        self.assertNotIn("exitCode", trace)
+        self.assertEqual(trace["cmd"], ["git", "status"])
+        self.assertEqual(trace["stdoutTail"], "partial")
+        self.assertEqual(trace["stderrTail"], "")
+
     def test_event_and_gap_use_http_completion_before_memory_sampling(self):
         clock = Mock()
         clock.monotonic.return_value = 100
@@ -38,6 +73,21 @@ class MeasurementTest(unittest.TestCase):
                 self.assertTrue(received.wait(5))
         self.assertEqual(report["health"]["maxGapMs"], 125)
         self.assertEqual(json.loads(emit.call_args.args[0])["elapsedMs"], 125)
+        self.assertEqual(json.loads(emit.call_args.args[0])["requestMs"], 125)
+        self.assertEqual(report["health"]["requests"], [[125, 125, True]])
+
+    def test_failed_health_preserves_first_request_and_tail(self):
+        report = {"guest": {"memAvailableKiB": 100}}
+        seen = threading.Event()
+        with patch.object(daily, "request", side_effect=TimeoutError), \
+                patch.object(daily, "memory", return_value={"memAvailableKiB": 50}), \
+                patch.object(daily, "event", side_effect=lambda **kw: seen.set()):
+            with self.assertRaisesRegex(daily.Failure, "health_checks"):
+                with daily.monitor(1, "fixture", report, events=True):
+                    self.assertTrue(seen.wait(5))
+        self.assertEqual(report["failedHealth"]["reason"], "TimeoutError")
+        self.assertFalse(report["health"]["requests"][0][2])
+        self.assertEqual(report["health"]["elapsedMs"], report["health"]["maxGapMs"])
 
     def test_thermal_status_requires_a_real_sample_and_is_not_battery_temperature(self):
         shell = Mock(return_value="154.72 600.00\n4096\n  Thermal Status: 2\n"
@@ -98,9 +148,10 @@ class MeasurementTest(unittest.TestCase):
     def test_max_gap_includes_start_failures_and_tail(self):
         samples = daily.Samples(10)
         for at, ok in [(11, False), (13, True), (14, False), (17, True), (20, False)]:
-            samples.add(at, ok)
+            samples.add(at, ok, at - 0.125)
         result = samples.report(23)
         self.assertEqual(result["maxGapMs"], 6000)
+        self.assertEqual(result["requests"][-1], [10000, 125, False])
         self.assertEqual(result["errorRate"], 0.6)
         self.assertEqual(result["attempts"], 5)
         self.assertEqual(result["successes"], 2)
@@ -109,7 +160,7 @@ class MeasurementTest(unittest.TestCase):
     def test_missing_samples_are_not_a_success(self):
         samples = daily.Samples(0)
         self.assertIsNone(samples.report(8)["errorRate"])
-        samples.add(2, False)
+        samples.add(2, False, 1)
         self.assertEqual(samples.report(8)["errorRate"], 1.0)
         self.assertEqual(samples.report(8)["maxGapMs"], 8000)
 
@@ -148,10 +199,11 @@ class MeasurementTest(unittest.TestCase):
             )
             resumed = dict(
                 command="resume", status="passed", storageIntegrity="passed", listenerClosed=True,
-                bootChanged=True, seal="s" * 64, runId="r" + str(jobs), rows=len(timings),
+                bootChanged=True, backupRestored=True, restoredRows=len(timings),
+                seal="d" * 64, runId="e" * 32, rows=len(timings),
                 sourceCommit="c" * 40, requestedVcpus=jobs, guest=guest, endGuest=guest,
             )
-            return measured, resumed, host_samples
+            return build_details(measured), resumed, host_samples
 
         t_base = [
             dict(uptimeMs=1000, hostPageBytes=4096, thermalStatus=0, batteryDeciC=300, memAvailableKiB=6000000),
@@ -172,10 +224,12 @@ class MeasurementTest(unittest.TestCase):
             measured, resumed, _ = make_pair(jobs, timings, avail, hs)
             for receipt in (measured, resumed):
                 receipt.update(runId=f"{index:032x}", seal=f"{index:064x}")
-            samples = [dict(hs[0], uptimeMs=t)
-                       for t in range(hs[0]["uptimeMs"], hs[1]["uptimeMs"], 1000)] + [hs[1]]
+            start = index * 20000 + 1000
+            samples = [dict(hs[0], uptimeMs=t) for t in range(start, start + 15000, 1000)]
+            samples.append(dict(hs[1], uptimeMs=start + 15000))
             slots.append(dict(label=label, jobs=jobs, hostNcpusArg=jobs, measured=measured,
-                              resumed=resumed, hostSamples=samples))
+                              resumed=resumed, hostSamples=samples,
+                              resumeSamples=[dict(hs[1], uptimeMs=start + n) for n in (16000, 16500)]))
         out = host.summarize_interleaved(slots)
         self.assertEqual(out["schedule"], [2, 4, 4, 2])
         self.assertEqual(out["guestPageBytes"], 16384)
@@ -183,6 +237,9 @@ class MeasurementTest(unittest.TestCase):
         self.assertEqual(out["groups"]["2"]["fullP50Ms"], 2250.0)
         self.assertEqual(out["groups"]["4"]["fullP50Ms"], 1525.0)
         self.assertEqual(out["groups"]["4"]["peakThermalStatus"], 1)
+        self.assertEqual(out["groups"]["4"]["healthRequestP50Ms"], 5.5)
+        self.assertEqual(out["groups"]["4"]["writeRequestP95Ms"], 3)
+        self.assertEqual(out["groups"]["4"]["maxHealthGapMs"], 1500)
         self.assertEqual(out["groups"]["2"]["slotDrift"]["fullP50Ms"], 100.0)
         self.assertEqual(out["groups"]["2"]["slotDrift"]["peakBatteryDeciC"], 25)
         self.assertLess(out["comparison4vs2"]["fullP50DeltaPct"], 0)
@@ -197,15 +254,29 @@ class MeasurementTest(unittest.TestCase):
             self.assertEqual(host.main(["summarize", "--input", str(inp), "--output", str(out_path)]), 0)
             parsed = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(parsed["schedule"], [2, 4, 4, 2])
+            for target in (inp, out_path):
+                with self.assertRaisesRegex(ValueError, "new output"):
+                    host.main(["summarize", "--input", str(inp), "--output", str(target)])
+            repo = Path(td) / "worktree"
+            repo.mkdir()
+            (repo / ".git").touch()
+            with self.assertRaisesRegex(ValueError, "outside Git"):
+                host.main(["summarize", "--input", str(inp), "--output", str(repo / "result")])
+            with self.assertRaisesRegex(ValueError, "overlapping"):
+                host.summarize_interleaved([slots[0], slots[2], slots[1], slots[3]])
             for change in (dict(summary=parsed["slots"][0], resumed=None),
                            dict(requireReboot=False, resumed=None), dict(allowAffinitySubset=True),
                            dict(hostSamples=None), dict(hostNcpusArg=None), dict(hostSamples=t_base),
+                           dict(resumeSamples=t_warm), dict(resumeSamples=slots[0]["hostSamples"]),
+                           dict(measured=dict(slots[0]["measured"], versions={})),
+                           dict(measured=dict(slots[0]["measured"], rollbackVerified=False)),
+                           dict(resumed=dict(slots[0]["resumed"], backupRestored=False)),
                            dict(hostSamples=slots[0]["hostSamples"][:2]), dict(resumed=None),
                            dict(measured=dict(slots[0]["measured"], status="failed"))):
                 with self.subTest(keys=list(change)), self.assertRaises(ValueError):
                     bad = {"slots": [dict(slots[0], **change), *slots[1:]]}
                     inp.write_text(json.dumps(bad), encoding="utf-8")
-                    host.main(["summarize", "--input", str(inp), "--output", str(out_path)])
+                    host.main(["summarize", "--input", str(inp), "--output", str(Path(td) / "invalid")])
             with self.assertRaises(ValueError):
                 host.summarize_interleaved([dict(s, summary={}) for s in slots])
             with self.assertRaises(ValueError):
@@ -290,7 +361,15 @@ class MeasurementTest(unittest.TestCase):
                      portStatus="listening"),
             ],
         )
+        build_details(measured)
         summary = host.summarize_run(measured, require_reboot=False)
+        self.assertEqual(summary["healthRequestP95Ms"], 3.85)
+        self.assertEqual(summary["writeRequestP50Ms"], 1.5)
+        self.assertEqual(summary["writesMaxGapMs"], 4500)
+        for changes in (dict(elapsedMs=10000), dict(requests=[[3000, 1, True], [7500, 2, True]])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                host.summarize_run(dict(measured, writes=dict(measured["writes"], **changes)),
+                                   require_reboot=False)
         self.assertEqual(summary["roundTelemetry"], {
             "count": 2,
             "maxAbsWallMinusMonoDriftMs": 1.25,
@@ -302,6 +381,18 @@ class MeasurementTest(unittest.TestCase):
         bad = dict(measured, roundSummaries=measured["roundSummaries"][:1])
         with self.assertRaises(ValueError):
             host.summarize_run(bad, require_reboot=False)
+        first, last = measured["roundSummaries"]
+        for diff in (dict(objectsAfter=first["objectsBefore"]), dict(objectsBefore={}),
+                     dict(portStatus="unknown"), dict(builtEntries=[]), dict(incrementalMs=1),
+                     dict(wallMinusMonoDriftMs=float("nan"))):
+            with self.subTest(diff=diff), self.assertRaises(ValueError):
+                host.summarize_run(dict(measured, roundSummaries=[dict(first, **diff), last]),
+                                   require_reboot=False)
+        for diff in (dict(requests=[]), dict(maxGapMs=1), dict(elapsedMs=float("nan")),
+                     dict(requests=[[1000, 1, False], *measured["health"]["requests"][1:]])):
+            with self.subTest(diff=diff), self.assertRaises(ValueError):
+                host.summarize_run(dict(measured, health=dict(measured["health"], **diff)),
+                                   require_reboot=False)
 
     def test_min_positive_mtime_diff_includes_source_entries(self):
         same_obj = {"exists": True, "mtimeNs": 10_000_000}
@@ -421,14 +512,13 @@ class ProjectTest(unittest.TestCase):
                     return n
 
                 result = {}
-                started = time.monotonic()
                 with patch.object(daily.time, "time_ns", side_effect=fake_time_ns), \
+                        patch.object(daily.time, "sleep") as sleep, \
                         patch.object(Path, "write_text", jump_during_edit):
                     with self.assertRaises(daily.Failure) as ctx:
                         daily.build_round(sub_root, 2, result)
-                elapsed = time.monotonic() - started
                 self.assertEqual(str(ctx.exception), "clock_skew")
-                self.assertLess(elapsed, 1.0)
+                sleep.assert_not_called()
                 diag = result["diagnostic"]
                 self.assertEqual(diag["stage"], "edit")
                 self.assertTrue(diag["time"]["clockSkewDetected"])
@@ -486,6 +576,11 @@ class ProjectTest(unittest.TestCase):
             self.assertIsNotNone(entry["minPositiveMtimeDiffNs"])
             self.assertGreater(entry["minPositiveMtimeDiffNs"], 0)
             self.assertEqual(entry["portStatus"], "listening")
+            self.assertEqual(set(entry["objectsBefore"]), {"main.c.o", "order.c.o", "price.c.o", "report.c.o"})
+            self.assertEqual([k for k, v in entry["objectsBefore"].items()
+                              if entry["objectsAfter"][k] != v], ["price.c.o"])
+            self.assertEqual(entry["builtEntries"], ["price.c.o", "orders"])
+            self.assertIn("price.c", entry["ninjaExplain"])
         for key in ("wallMinusMonoDriftMs", "tickWaitLoops", "editDeltaNs", "minPositiveMtimeDiffNs"):
             self.assertIn(key, report)
         self.assertEqual(report["portStatus"], "listening")
@@ -563,6 +658,48 @@ class ProjectTest(unittest.TestCase):
         self.assertFalse((self.root / "receipt.json").exists())
 
     @unittest.skipUnless(TOOLS, "build tools required")
+    def test_stop_after_incremental_keeps_pending_build_out_of_committed_rounds(self):
+        marker = self.root.parent / "stop"
+
+        def stop_before_write(root, jobs, result, port=None):
+            result["objectsAfter"] = {"price.c.o": "f" * 64}
+            marker.touch()
+
+        with patch.object(daily, "build_round", side_effect=stop_before_write), \
+                patch.object(sys, "argv", ["daily", "run", str(self.root), "--stop-file", str(marker)]), \
+                patch("builtins.print") as output:
+            self.assertEqual(daily.main(), 1)
+        report = json.loads(output.call_args.args[0])
+        self.assertEqual(report["failure"], "stop_requested")
+        self.assertEqual(report["uncommittedBuild"], dict(round=1, objectsAfter={"price.c.o": "f" * 64}))
+        self.assertEqual(report["rounds"], 0)
+        self.assertEqual(report["writes"]["attempts"], 0)
+        self.assertTrue(report["listenerClosed"])
+        self.assertNotIn("seal", report)
+
+    @unittest.skipUnless(TOOLS, "build tools required")
+    def test_failed_write_retains_build_and_unpublished_state(self):
+        original = daily.request
+
+        def fail_post(port, run_id, record=None, **kwargs):
+            if record and record["seq"] == 1:
+                raise TimeoutError
+            return original(port, run_id, record, **kwargs)
+
+        with patch.object(daily, "request", side_effect=fail_post), \
+                patch.object(sys, "argv", ["daily", "run", str(self.root)]), \
+                patch("builtins.print") as output:
+            self.assertEqual(daily.main(), 1)
+        report = json.loads(output.call_args.args[0])
+        self.assertEqual(report["failedWrite"]["round"], 1)
+        self.assertEqual(report["failedWrite"]["reason"], "TimeoutError")
+        self.assertIn("price.c.o", report["failedWrite"]["build"]["objectsAfter"])
+        self.assertEqual(report["writes"]["successes"], 0)
+        self.assertFalse(report["writes"]["requests"][0][2])
+        self.assertTrue(report["listenerClosed"])
+        self.assertFalse((self.root / "receipt.json").exists())
+
+    @unittest.skipUnless(TOOLS, "build tools required")
     def test_failed_final_cpu_check_cannot_leave_a_valid_receipt(self):
         guest = daily.probe()
         pair = dict(guest, online=[0, 1], onlineVcpus=2, sysconfVcpus=2, affinity=[0, 1], ncpus=2)
@@ -586,6 +723,10 @@ class ProjectTest(unittest.TestCase):
         self.assertGreater(report["health"]["attempts"], 0)
         self.assertTrue(report["listenerClosed"])
         self.assertTrue(report["serviceRestarted"])
+        self.assertTrue(report["rollbackVerified"])
+        self.assertTrue(report["backupRestored"])
+        self.assertEqual(report["restoredRows"], 16)
+        self.assertEqual(len(report["writes"]["requests"]), 16)
         self.assertEqual(report["incrementalObjects"], ["price.c.o"])
         self.assertEqual(report["rows"], 16)
         self.assertNotEqual(report["fullSha256"], report["incrementalSha256"])
@@ -594,7 +735,8 @@ class ProjectTest(unittest.TestCase):
         self.cli(*resume, "--require-reboot", ok=False)
         self.cli(*resume[:-1], "0" * 64, ok=False)
         for rel in ("project/price.c", "project/.git/HEAD", "venv/pyvenv.cfg",
-                    "venv/bin/python", "build/orders"):
+                    "venv/bin/python", "build/orders", "build/CMakeFiles/orders.dir/price.c.o",
+                    "restored.db"):
             with self.subTest(rel=rel):
                 path = self.root / rel
                 saved = path.with_name("saved")
@@ -625,6 +767,10 @@ class ProjectTest(unittest.TestCase):
         self.cli(*resume, ok=False)
         shutil.copyfile(self.root / "snapshot.db", self.root / "orders.db")
         self.assertEqual(self.cli(*resume)["rows"], 16)
+        with sqlite3.connect(self.root / "restored.db") as db:
+            db.execute("UPDATE builds SET full = 'bad' WHERE seq = 7")
+        self.assertEqual(self.cli(*resume, ok=False)["failure"], "row_mismatch")
+        shutil.copyfile(self.root / "snapshot.db", self.root / "restored.db")
         (self.root / "snapshot.db").write_bytes(b"damaged")
         self.cli(*resume, ok=False)
 

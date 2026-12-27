@@ -27,6 +27,8 @@ FULL = "6,1375,1306"
 INCREMENTAL = "6,1375,1238"
 HOST = "127.0.0.1"
 CLOCK_SKEW_THRESHOLD_NS = 250_000_000
+DATABASES = ("orders.db", "snapshot.db", "restored.db")
+EVENT_LOCK = threading.Lock()
 
 
 class Failure(Exception):
@@ -202,28 +204,33 @@ class Samples:
     def __init__(self, start):
         self.start = self.last = start
         self.attempts = self.successes = self.gap = 0
+        self.requests = []
 
-    def add(self, at, ok):
+    def add(self, at, ok, started):
         self.attempts += 1
+        self.requests.append([round(1000 * (at - self.start), 3), round(1000 * (at - started), 3), ok])
         if ok:
             self.successes += 1
             self.gap = max(self.gap, at - self.last)
             self.last = at
 
     def report(self, end):
-        return dict(attempts=self.attempts, successes=self.successes,
+        return dict(attempts=self.attempts, successes=self.successes, requests=self.requests,
                     errorRate=(self.attempts - self.successes) / self.attempts if self.attempts else None,
                     maxGapMs=round(1000 * max(self.gap, end - self.last), 3),
                     elapsedMs=round(1000 * (end - self.start), 3))
 
 
-def request(port, run_id, record=None):
+def request(port, run_id, record=None, *, expect_conflict=False):
     with closing(http.client.HTTPConnection(HOST, port, timeout=4)) as client:
         if record is None:
             client.request("GET", "/health")
         else:
             client.request("POST", "/build", json.dumps(record), {"X-Run": run_id})
         response = client.getresponse()
+        if expect_conflict:
+            require(response.status == 409, "transaction_not_rejected")
+            return
         require(response.status == 200, "http_status")
         data = json.loads(response.read(256))
         require(data["run"] == run_id, "wrong_service")
@@ -231,18 +238,18 @@ def request(port, run_id, record=None):
 
 
 @contextmanager
-def service(root, run_id, report, new=False):
+def service(root, run_id, report, mode="read"):
     # A resumed workspace supplies data only. Never launch its scripts, Git or venv.
-    python = root / "venv/bin/python" if new else sys.executable
-    api = root / "project/api.py" if new else SOURCE / "api.py"
-    cmd = [python, "-I", "-B", api, "new" if new else "read", run_id]
+    python = root / "venv/bin/python" if mode == "new" else sys.executable
+    api = root / "project/api.py" if mode == "new" else SOURCE / "api.py"
+    cmd = [python, "-I", "-B", api, mode, run_id]
     report["listenerClosed"] = False
     port = None
     with subprocess.Popen(cmd, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
             require(select.select([child.stdout], [], [], 30)[0], "api_timeout")
             hello = json.loads(child.stdout.readline())
-            require(not new or hello["venv"], "missing_venv")
+            require(mode != "new" or hello["venv"], "missing_venv")
             port = hello["port"]
             yield port
         finally:
@@ -261,6 +268,18 @@ def service(root, run_id, report, new=False):
     require(report["listenerClosed"], "listener_close_unconfirmed")
 
 
+def event(**fields):
+    with EVENT_LOCK:
+        print(json.dumps(fields, separators=(",", ":")), file=sys.stderr, flush=True)
+
+
+def request_failure(error, port, samples):
+    return dict(reason=str(error) if isinstance(error, Failure) else type(error).__name__,
+                sample=samples.attempts, elapsedMs=samples.requests[-1][0],
+                requestMs=samples.requests[-1][1], portStatus=port_status(port),
+                meminfo=memory_safe(), fdCount=fd_count())
+
+
 @contextmanager
 def monitor(port, run_id, report, events):
     stop = threading.Event()
@@ -269,17 +288,24 @@ def monitor(port, run_id, report, events):
 
     def observe():
         while True:
+            started = time.monotonic()
             try:
-                ok = request(port, run_id) >= 0
-            except (OSError, http.client.HTTPException, ValueError, KeyError, Failure):
-                ok = False
-            completed = time.monotonic()
-            samples.add(completed, ok)
-            available[0] = min(available[0], memory()["memAvailableKiB"])
+                require(request(port, run_id) >= 0, "invalid_row_count")
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, Failure) as error:
+                samples.add(time.monotonic(), False, started)
+                if "failedHealth" not in report:
+                    report["failedHealth"] = request_failure(error, port, samples)
+            else:
+                samples.add(time.monotonic(), True, started)
+            info = memory_safe()
+            if info is None:
+                report["monitorFailure"] = "memory_unavailable"
+                return
+            available[0] = min(available[0], info["memAvailableKiB"])
             if events:
-                print(json.dumps(dict(event="health", ok=ok, sample=samples.attempts,
-                                      elapsedMs=round((completed - samples.start) * 1000, 3))),
-                      file=sys.stderr, flush=True)
+                elapsed, latency, ok = samples.requests[-1]
+                event(event="health", ok=ok, sample=samples.attempts, elapsedMs=elapsed,
+                      requestMs=latency, memAvailableKiB=info["memAvailableKiB"])
             if stop.wait(1):
                 return
 
@@ -293,18 +319,30 @@ def monitor(port, run_id, report, events):
         worker.join()
         report["health"] = samples.report(time.monotonic())
         report["minAvailableKiB"] = available[0]
-    require(report["health"]["errorRate"] == 0, "health_checks")
+    require("monitorFailure" not in report and report["health"]["errorRate"] == 0, "health_checks")
 
 
 def execute(cwd, *args, stdin=None, trace=None):
     # Ignore user Git identity, signing, hooks, wrappers and build flags.
+    if trace is not None:
+        trace.clear()
     env = dict(PATH=os.environ["PATH"], HOME=str(cwd), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_DATE="2000-01-01T00:00:00Z",
                GIT_COMMITTER_DATE="2000-01-01T00:00:00Z", TMPDIR=str(cwd.parent))
     wall_start = time.time_ns()
     mono_start = time.monotonic_ns()
-    result = subprocess.run(args, input=stdin, cwd=cwd, env=env, timeout=120,
-                            capture_output=True, text=True)
+    try:
+        result = subprocess.run(args, input=stdin, cwd=cwd, env=env, timeout=120,
+                                capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError) as error:
+        if trace is not None:
+            trace.update(cmd=list(map(str, args)), error=type(error).__name__,
+                         wallStartNs=wall_start, wallEndNs=time.time_ns(),
+                         monoStartNs=mono_start, monoEndNs=time.monotonic_ns())
+            if isinstance(error, subprocess.TimeoutExpired):
+                trace["stdoutTail"] = (error.stdout or b"")[-1600:].decode(errors="replace")
+                trace["stderrTail"] = (error.stderr or b"")[-2400:].decode(errors="replace")
+        raise
     wall_end = time.time_ns()
     mono_end = time.monotonic_ns()
     if trace is not None:
@@ -508,6 +546,8 @@ def build_round(root, jobs, result, port=None):
             result.update(changedObjects=changed, linked="orders" in built, editDeltaNs=edit_delta_ns)
             raise Failure("incremental_rebuild")
         stage = "restore"
+        # The last Ninja trace is still needed if checkout or status fails.
+        last_trace = {}
         execute(src, "git", "checkout", "--", "price.c", trace=last_trace)
         require(not execute(src, "git", "status", "--porcelain", trace=last_trace), "dirty_checkout")
         _, _, drift_ns, skewed = sample_clock()
@@ -516,6 +556,8 @@ def build_round(root, jobs, result, port=None):
         objects_after = snapshot_files(sorted(objdir.glob("*.c.o")), include_hash=False)
         binary_after = file_stat_entry(binary, include_hash=False)
         result.update(
+            objectsBefore=before, objectsAfter=after,
+            builtEntries=built, ninjaExplain=inc_trace["stderrTail"],
             wallMinusMonoDriftMs=round(drift_ns / 1_000_000, 3),
             tickWaitLoops=tick_wait_loops,
             editDeltaNs=edit_delta_ns,
@@ -551,14 +593,25 @@ def project_digest(root):
     return hashlib.sha256(json.dumps(entries).encode()).hexdigest()
 
 
+def copy_database(root, source, target):
+    # Never overwrite a database. Use SQLite's backup API in both directions.
+    (root / target).touch(mode=0o600, exist_ok=False)
+    with closing(sqlite3.connect((root / source).as_uri() + "?mode=ro", uri=True)) as db, \
+            closing(sqlite3.connect(root / target)) as dest:
+        db.backup(dest)
+
+
 def verify_data(root, manifest):
-    require(not (root / "orders.db").samefile(root / "snapshot.db"), "snapshot_alias")
     rows = manifest["rows"]
-    for name in ("orders.db", "snapshot.db"):
+    files = set()
+    for name in DATABASES:
         require((root / name).is_file() and not (root / name).is_symlink(), "not_a_database_file")
+        st = (root / name).stat()
+        require((st.st_dev, st.st_ino) not in files, "snapshot_alias")
+        files.add((st.st_dev, st.st_ino))
         with closing(sqlite3.connect((root / name).as_uri() + "?mode=ro", uri=True)) as db:
             require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "sqlite_integrity")
-            require(db.execute("SELECT run FROM identity").fetchall() == [(manifest["run"],)],
+            require(db.execute("SELECT run,committed FROM identity").fetchall() == [(manifest["run"], rows)],
                     "wrong_ledger")
             records = db.execute("SELECT seq,full,incremental FROM builds ORDER BY seq")
             for index in range(1, rows + 1):
@@ -567,7 +620,18 @@ def verify_data(root, manifest):
     binary = root / "build/orders"
     require(binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK)
             and sha(binary) == manifest["binary"], "binary_drift")
+    objects = root / "build/CMakeFiles/orders.dir"
+    require({p.name: sha(p) for p in objects.glob("*.c.o") if p.is_file() and not p.is_symlink()}
+            == manifest["objects"], "object_drift")
     require(project_digest(root) == manifest["project"], "project_drift")
+
+
+def reopen(root, manifest, report):
+    verify_data(root, manifest)
+    for mode in ("read", "restored"):
+        with service(root, manifest["run"], report, mode=mode) as port:
+            require(request(port, manifest["run"]) == manifest["rows"], "reopen_" + mode)
+    report.update(backupRestored=True, restoredRows=manifest["rows"], storageIntegrity="passed")
 
 
 def boot_marker(run_id):
@@ -587,6 +651,7 @@ def write_window(report):
 
 def run(args, report):
     def check_observer():
+        require("failedHealth" not in report and "monitorFailure" not in report, "health_checks")
         if args.stop_file is not None:
             try:
                 args.stop_file.lstat()
@@ -599,8 +664,11 @@ def run(args, report):
     report.update(runId=secrets.token_hex(16), jobs=args.jobs, rounds=0, timings=[], roundSummaries=[])
     setup(root, report)
     run_id = report["runId"]
-    with service(root, run_id, report, new=True) as port:
+    with service(root, run_id, report, mode="new") as port:
         require(request(port, run_id) == 0, "initial_ledger")
+        request(port, run_id, dict(seq=2, full=FULL, incremental=INCREMENTAL), expect_conflict=True)
+        require(request(port, run_id) == 0, "transaction_rollback")
+        report["rollbackVerified"] = True
         with monitor(port, run_id, report, args.events), write_window(report) as writes:
             until = writes.start + args.seconds
             while report["rounds"] < args.rounds or time.monotonic() < until:
@@ -613,37 +681,37 @@ def run(args, report):
                         result["diagnostic"].setdefault("portStatus", port_status(port))
                     report["failedBuild"] = dict(round=report["rounds"] + 1, **result)
                     raise
-                check_observer()
                 seq = report["rounds"] + 1
-                count = None
                 try:
-                    count = request(port, run_id, dict(seq=seq, full=FULL, incremental=INCREMENTAL))
+                    check_observer()
+                except (Failure, OSError):
+                    report["uncommittedBuild"] = dict(round=seq, **result)
+                    raise
+                record = dict(seq=seq, full=FULL, incremental=INCREMENTAL)
+                started = time.monotonic()
+                try:
+                    count = request(port, run_id, record)
                     require(count == seq, "ledger_count")
-                finally:
-                    writes.add(time.monotonic(), count == seq)
+                except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, Failure) as error:
+                    writes.add(time.monotonic(), False, started)
+                    report["failedWrite"] = dict(round=seq, build=result, **request_failure(error, port, writes))
+                    raise
+                writes.add(time.monotonic(), True, started)
                 report.update(result, rounds=seq, rows=count)
                 report["timings"].append([result["fullMs"], result["incrementalMs"]])
-                report["roundSummaries"].append({
-                    "round": seq,
-                    "fullMs": result["fullMs"],
-                    "incrementalMs": result["incrementalMs"],
-                    "wallMinusMonoDriftMs": result["wallMinusMonoDriftMs"],
-                    "tickWaitLoops": result["tickWaitLoops"],
-                    "editDeltaNs": result["editDeltaNs"],
-                    "minPositiveMtimeDiffNs": result["minPositiveMtimeDiffNs"],
-                    "portStatus": result["portStatus"],
-                })
-            with closing(sqlite3.connect(root / "orders.db")) as db, \
-                    closing(sqlite3.connect(root / "snapshot.db")) as dest:
-                db.backup(dest)
+                summary = dict(round=seq, **result)
+                report["roundSummaries"].append(summary)
+                if args.events:
+                    event(event="round", requestMs=writes.requests[-1][1], **summary)
+            copy_database(root, "orders.db", "snapshot.db")
         require(request(port, run_id) == count, "post_backup")
+    copy_database(root, "snapshot.db", "restored.db")
     manifest = dict(run=run_id, rows=count, boot=boot_marker(run_id), project=project_digest(root),
                     guest=identity(report["guest"]), requestedVcpus=args.expect_vcpus,
-                    binary=report["incrementalSha256"], source=report["sourceCommit"])
-    verify_data(root, manifest)
-    with service(root, run_id, report) as port:
-        require(request(port, run_id) == count, "service_restart")
-    report.update(serviceRestarted=True, storageIntegrity="passed")
+                    binary=report["incrementalSha256"], objects=report["objectsAfter"],
+                    source=report["sourceCommit"])
+    reopen(root, manifest, report)
+    report["serviceRestarted"] = True
     check_observer()
     return manifest
 
@@ -660,10 +728,8 @@ def resume(args, report):
     report.update(runId=run_id, rows=manifest["rows"], sourceCommit=manifest["source"],
                   bootChanged=manifest["boot"] != boot_marker(run_id))
     require(report["bootChanged"] or not args.require_reboot, "same_boot")
-    verify_data(root, manifest)
-    with service(root, run_id, report) as port:
-        require(request(port, run_id) == manifest["rows"], "reopen")
-    report.update(storageIntegrity="passed", seal=args.seal)
+    reopen(root, manifest, report)
+    report.update(seal=args.seal)
 
 
 def main():
@@ -685,7 +751,7 @@ def main():
         command.add_argument("--expect-vcpus", choices=(2, 4), type=int,
                              help="check the launcher's ncpus against online and allowed CPUs")
     args = parser.parse_args()
-    report = dict(schema="orchestella.daily.v1", command=args.command, status="failed")
+    report = dict(schema="orchestella.daily.v2", command=args.command, status="failed")
     try:
         require(sys.platform == "linux", "linux_required")
         guest = probe()
@@ -713,7 +779,7 @@ def main():
         report["status"] = "passed"
     except Failure as error:
         report["failure"] = str(error)
-    except (OSError, sqlite3.Error, http.client.HTTPException, KeyError, ValueError,
+    except (OSError, sqlite3.Error, http.client.HTTPException, KeyError, ValueError, TypeError,
             subprocess.SubprocessError) as error:
         report["failure"] = type(error).__name__
     print(json.dumps(report, sort_keys=True, separators=(",", ":")), flush=True)
