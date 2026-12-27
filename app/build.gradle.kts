@@ -642,6 +642,7 @@ android {
                 val entries = listOf(
                     "CompatConsoleActivity", "CompatFileDialog", "CompatFiles", "CompatLineEditor",
                     "CompatLinuxApps", "CompatLinuxImages", "CompatAppCheck", "CompatChunkedStream",
+                    "CompatPhone", "CompatCliIo",
                     "CompatProjectTarget", "CompatScript", "CompatSession", "CompatTerminalBuffer",
                     "CompatVulkanActivity", "VulkanPlot", "VulkanSeries", "CompatWayland",
                 )
