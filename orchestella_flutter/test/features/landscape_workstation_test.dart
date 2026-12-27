@@ -2,10 +2,12 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
+import 'package:orchestella_flutter/ui/core/backdrop/workbench_backdrop.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_host.dart';
 import 'package:orchestella_flutter/ui/core/glass/optical_glass_tier.dart';
 import 'package:orchestella_flutter/ui/core/overlays/optical_overlays.dart';
@@ -54,6 +56,7 @@ Future<GlobalKey> _show(
   bool reduceTransparency = false,
   bool poorContrast = false,
   bool sampled = true,
+  bool reduceMotion = false,
   double scale = 1,
   GlassTierValue tier = GlassTierValue.full,
   OrchestellaGlassHostController? controller,
@@ -73,6 +76,7 @@ Future<GlobalKey> _show(
     primaryStatus: InstanceStatus.stopped,
     telemetryKnown: sampled,
     isDark: dark,
+    reduceMotion: reduceMotion,
     glassTier: tier,
     lowRamDevice: lowRam,
     highContrast: highContrast,
@@ -189,6 +193,139 @@ void main() {
     await ensureReadableTestFonts();
   });
 
+  for (final left in [true, false]) {
+    testWidgets('edge-to-edge backdrop, safe controls, left=$left', (t) async {
+      await _show(t, left: left, dark: left);
+      expect(
+        t.getRect(find.byType(OpticalWorkbenchBackdrop)),
+        Offset.zero & t.view.physicalSize,
+      );
+      final style = SystemChrome.latestStyle!;
+      expect(style.statusBarColor, Colors.transparent);
+      expect(style.systemNavigationBarColor, Colors.transparent);
+      expect(style.systemStatusBarContrastEnforced, isFalse);
+      expect(style.systemNavigationBarContrastEnforced, isFalse);
+      expect(
+        style.statusBarIconBrightness,
+        left ? Brightness.light : Brightness.dark,
+      );
+      final theme = OpticalTheme.of(t.element(_dock));
+      if (left) expect(theme.fieldStart.computeLuminance(), greaterThan(.001));
+      for (final target in [
+        _key('workstation_tools_btn'),
+        _key('primary_cta_btn'),
+        for (final tab in kWorkstationDockItems) _key('dock_item_${tab.keyId}'),
+      ]) {
+        final rect = t.getRect(target);
+        expect(rect.left, greaterThanOrEqualTo(t.view.padding.left));
+        expect(rect.right, lessThanOrEqualTo(800 - t.view.padding.right));
+        expect(rect.top, greaterThanOrEqualTo(30));
+        expect(rect.bottom, lessThanOrEqualTo(356));
+        expect(target.hitTestable(), findsOneWidget);
+      }
+    });
+
+    testWidgets('phone lens drags, cancels and settles, left=$left', (t) async {
+      await _show(t, left: left, scale: left ? 1 : 2);
+      final first = _key('dock_item_workstation');
+      final last = _key('dock_item_config');
+      final lens = find.descendant(
+        of: _dock,
+        matching: find.byWidgetPredicate(
+          (w) => w is prism.LiquidGlass && w.style.refraction < 0,
+        ),
+      );
+      for (final size in const [
+        Size(800, 360),
+        Size(900, 442), // 408 dp safe height, previously also a rail.
+        Size(900, 474),
+        Size(960, 510),
+      ]) {
+        t.view.physicalSize = size;
+        await t.pumpAndSettle();
+        expect(find.byType(prism.NavigationDock), findsOneWidget);
+        final from = t.getCenter(first);
+        final to = t.getCenter(last);
+        expect(to.dy, closeTo(from.dy, .1));
+        expect(to.dx, greaterThan(from.dx));
+        expect(from.dy, greaterThan(size.height - 100));
+        for (final tab in kWorkstationDockItems) {
+          final item = _key('dock_item_${tab.keyId}');
+          expect(t.getSize(item).shortestSide, greaterThanOrEqualTo(48));
+          expect(item.hitTestable(), findsOneWidget);
+        }
+        expect(lens, findsNothing);
+        final finger = await t.startGesture(from);
+        await finger.moveTo(Offset.lerp(from, to, .25)!);
+        await t.pump();
+        await finger.moveTo(Offset.lerp(from, to, .6)!);
+        await t.pump(const Duration(milliseconds: 140));
+        expect(t.getCenter(lens).dx, greaterThan(from.dx + 80));
+        expect(_key('shell_settings_screen'), findsNothing);
+        await finger.cancel();
+        await t.pumpAndSettle();
+        expect(lens, findsNothing);
+        expect(t.widget<Semantics>(first).properties.selected, isTrue);
+        await t.dragFrom(from, to - from);
+        await t.pumpAndSettle();
+        expect(_key('shell_settings_screen'), findsOneWidget);
+        expect(t.widget<Semantics>(last).properties.selected, isTrue);
+        await _select(t, 'workstation');
+      }
+    });
+  }
+
+  testWidgets('reduced motion retains stationary phone navigation', (t) async {
+    await _show(t, reduceMotion: true, scale: 2);
+    expect(find.byType(prism.NavigationDock), findsNothing);
+    for (final item in kWorkstationDockItems) {
+      expect(
+        t.getSize(_key('dock_item_${item.keyId}')).shortestSide,
+        greaterThanOrEqualTo(48),
+      );
+      await _select(t, item.keyId);
+    }
+  });
+
+  testWidgets('landscape keyboard selects each focused destination', (t) async {
+    await _show(t);
+    final home = _key('dock_item_workstation');
+    Focus.of(t.element(home)).requestFocus();
+    await t.pumpAndSettle();
+    for (final (key, tab) in [
+      (LogicalKeyboardKey.enter, 'instances'),
+      (LogicalKeyboardKey.space, 'hardware'),
+    ]) {
+      await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await t.pumpAndSettle();
+      final item = _key('dock_item_$tab');
+      expect(Focus.of(t.element(item)).hasFocus, isTrue);
+      await t.sendKeyEvent(key);
+      await t.pumpAndSettle();
+      expect(t.widget<Semantics>(item).properties.selected, isTrue);
+    }
+  });
+
+  testWidgets('frosted phone dock can drag without a refractive lens', (
+    t,
+  ) async {
+    await _show(t, tier: GlassTierValue.light);
+    final first = _key('dock_item_workstation');
+    final last = _key('dock_item_config');
+    final from = t.getCenter(first);
+    final to = t.getCenter(last);
+    final drag = await t.startGesture(from);
+    await drag.moveTo(to);
+    await t.pump();
+    expect(_key('shell_settings_screen'), findsNothing);
+    await drag.cancel();
+    await t.pumpAndSettle();
+    expect(t.widget<Semantics>(first).properties.selected, isTrue);
+    await t.dragFrom(from, to - from);
+    await t.pumpAndSettle();
+    expect(_key('shell_settings_screen'), findsOneWidget);
+  });
+
   testWidgets(
     'catalog actions share the lower edge with uneven copy and reflow on rotation',
     (t) async {
@@ -293,7 +430,7 @@ void main() {
         );
         expect(gauge.hitTestable(), findsOneWidget);
       }
-      final bar = t.getRect(_dock);
+      final bar = t.getRect(find.byType(prism.FloatingNavigationBar));
       expect(bar.center.dx, closeTo(left ? 415 : 385, .01));
       expect(bar.width, lessThanOrEqualTo(560));
       expect(bar.bottom, lessThanOrEqualTo(356));
@@ -688,7 +825,8 @@ void main() {
         for (final tab in ['workstation', 'instances']) {
           final rect = t.getRect(_key('dock_item_$tab'));
           final index =
-              (rect.center.dx.floor() + (rect.top.ceil() + 8) * image.width) *
+              ((rect.left + rect.width * .25).floor() +
+                  (rect.top.ceil() + 12) * image.width) *
               4;
           values.add(bytes!.getUint8(index) - bytes.getUint8(index + 2));
         }
@@ -744,6 +882,11 @@ void main() {
         t.getRect(_key('workstation_scroll_view')).overlaps(t.getRect(_dock)),
         isFalse,
       );
+      final from = t.getCenter(_key('dock_item_workstation'));
+      final to = t.getCenter(_key('dock_item_config'));
+      await t.dragFrom(from, to - from);
+      await t.pumpAndSettle();
+      expect(_key('shell_settings_screen'), findsOneWidget);
       for (final tab in ['instances', 'distros', 'hardware', 'config']) {
         await _select(t, tab);
         final id = tab == 'config' ? 'settings_hub' : tab;

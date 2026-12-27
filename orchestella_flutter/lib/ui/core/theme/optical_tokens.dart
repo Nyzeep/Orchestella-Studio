@@ -331,9 +331,7 @@ class OpticalThemeData {
 
   // Keep the header neutral. One vertical blend picks up the active
   // theme at the chart baseline, with no wallpaper or painted motifs.
-  late final Color fieldStart = pureBlack
-      ? background
-      : Color.lerp(background, isDark ? Colors.black : Colors.white, .94)!;
+  Color get fieldStart => background;
   late final Color fieldEnd = _field(primary, 4, isDark ? .12 : .13);
   late final Color fieldLight = _field(primary, -5, isDark ? .26 : .24);
 

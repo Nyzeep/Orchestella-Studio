@@ -118,13 +118,8 @@ class OpticalWorkbenchBackdrop extends StatelessWidget {
                 gradient: LinearGradient(
                   begin: Alignment.topCenter,
                   end: Alignment.bottomCenter,
-                  colors: [
-                    theme.fieldStart,
-                    theme.fieldStart,
-                    theme.fieldLight,
-                    theme.fieldEnd,
-                  ],
-                  stops: const [0, .22, .83, 1],
+                  colors: [theme.fieldStart, theme.fieldLight, theme.fieldEnd],
+                  stops: const [0, .83, 1],
                 ),
               ),
             ),

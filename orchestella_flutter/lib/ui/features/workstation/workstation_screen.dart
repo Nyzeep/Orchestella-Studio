@@ -490,7 +490,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       final availableHeight = constraints.maxHeight - safePadding.vertical;
       final isShortLandscape =
           availableHeight <= 440 && availableWidth > availableHeight;
-      final rail = availableWidth >= 780 && availableHeight >= 408;
+      final rail =
+          !isShortLandscape &&
+          MediaQuery.sizeOf(context).shortestSide >= 600 &&
+          availableWidth >= 780;
       final railInset = rail ? 92.0 : 0.0;
       final compactDock =
           isShortLandscape ||
@@ -518,12 +521,15 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           !hideDock && !rail && !underlap && (still || compactDock)
           ? safePadding.bottom + (isShortLandscape ? 62.0 : 84.0)
           : 0.0;
+      final shortReserve = underlap
+          ? prism.NavigationDock.heightOf(context) + 24
+          : 72.0;
       final dockHeightReserve =
           safePadding.bottom +
           (rail || hideDock
               ? 0.0
               : isShortLandscape
-              ? 72.0
+              ? shortReserve
               : 108.0) -
           stationaryInset;
 
@@ -1118,7 +1124,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           final overview = Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
-            spacing: 8,
+            spacing: 6,
             children: List.of(bodyChildren),
           );
           bodyChildren

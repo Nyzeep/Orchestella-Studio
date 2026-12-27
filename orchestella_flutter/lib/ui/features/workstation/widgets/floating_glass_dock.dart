@@ -1,4 +1,5 @@
 import 'package:prism_ui/icons/icons.dart';
+import 'package:flutter/gestures.dart' show kTouchSlop;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -121,9 +122,12 @@ class FloatingGlassDock extends StatelessWidget {
         resolution.effectiveTier == OpticalGlassTier.full &&
         prism.LiquidGlassScope.of(context);
     const pane = ValueKey('floating_glass_dock_pane');
-    // The package's spring cannot be disabled. Retain 48dp targets on the
-    // static rail, in accessibility mode and in the low-height landscape bar.
-    if (vertical || still || compact) {
+    // The package's spring cannot be disabled. Keep the static rail and
+    // accessibility fallbacks independent of a phone's orientation.
+    final compactFallback =
+        compact &&
+        (!liquid || MediaQuery.orientationOf(context) == Orientation.portrait);
+    if (vertical || still || compactFallback) {
       final horizontal = compact && !vertical;
       final sampled =
           horizontal && OrchestellaGlassHost.samplesBackdrop(resolution);
@@ -175,7 +179,20 @@ class FloatingGlassDock extends StatelessWidget {
                 selectedIndex: current,
                 onSelected: select,
               );
-              if (box.maxWidth >= dockWidth) return dock;
+              if (box.maxWidth >= dockWidth) {
+                if (!compact) return dock;
+                // Keep Prism's 8 dp shadow and full-size hit targets. Only
+                // its empty bottom margin overflows; the shell provides the
+                // bottom safe inset and gap on short screens.
+                return SizedBox(
+                  height: prism.NavigationDock.heightOf(context) + 8,
+                  child: OverflowBox(
+                    alignment: Alignment.topCenter,
+                    maxHeight: double.infinity,
+                    child: dock,
+                  ),
+                );
+              }
               if (box.maxWidth >= 390) {
                 return FittedBox(
                   fit: BoxFit.scaleDown,
@@ -252,6 +269,19 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
   int? _preview;
   int? _dragPointer;
 
+  double _origin = 0;
+
+  double _axis(Offset point) => widget.vertical ? point.dy : point.dx;
+
+  void _finish(int pointer, {required bool commit}) {
+    if (_dragPointer != pointer) return;
+    _dragPointer = null;
+    final index = _preview;
+    if (index == null) return;
+    setState(() => _preview = null);
+    if (commit && index != widget.current) widget.onSelect(index);
+  }
+
   @override
   void dispose() {
     for (final node in _nodes) {
@@ -299,40 +329,35 @@ class _StationaryDestinationsState extends State<_StationaryDestinations> {
           )
         : theme.activeInk;
     return Listener(
-      onPointerDown: !widget.vertical
-          ? null
-          : (event) => _dragPointer ??= event.pointer,
-      onPointerMove: !widget.vertical
-          ? null
-          : (details) {
-              if (_dragPointer != details.pointer) return;
-              final index =
-                  (details.localPosition.dy /
-                          context.size!.height *
-                          _nodes.length)
-                      .floor()
-                      .clamp(0, _nodes.length - 1);
-              if (index != (_preview ?? widget.current)) {
-                setState(() => _preview = index);
-              }
-            },
-      onPointerUp: !widget.vertical
-          ? null
-          : (event) {
-              if (_dragPointer != event.pointer) return;
-              _dragPointer = null;
-              if (_preview case final index?) widget.onSelect(index);
-              setState(() => _preview = null);
-            },
-      onPointerCancel: !widget.vertical
-          ? null
-          : (event) {
-              if (_dragPointer != event.pointer) return;
-              _dragPointer = null;
-              setState(() => _preview = null);
-            },
+      // A drag recognizer also ends when the system cancels an accepted
+      // drag. Only a real pointer-up may change the selected page.
+      onPointerDown: (event) {
+        if (_dragPointer != null) return;
+        _dragPointer = event.pointer;
+        _origin = _axis(event.localPosition);
+      },
+      onPointerMove: (event) {
+        if (_dragPointer != event.pointer) return;
+        final position = _axis(event.localPosition);
+        if (_preview == null && (position - _origin).abs() <= kTouchSlop) {
+          return;
+        }
+        final size = context.size!;
+        final extent = widget.vertical ? size.height : size.width;
+        final cell = (position / extent * _nodes.length).floor().clamp(
+          0,
+          _nodes.length - 1,
+        );
+        final rtl =
+            !widget.vertical && Directionality.of(context) == TextDirection.rtl;
+        final index = rtl ? _nodes.length - 1 - cell : cell;
+        if (index != _preview) setState(() => _preview = index);
+      },
+      onPointerUp: (event) => _finish(event.pointer, commit: true),
+      onPointerCancel: (event) => _finish(event.pointer, commit: false),
       child: GestureDetector(
         onVerticalDragUpdate: widget.vertical ? (_) {} : null,
+        onHorizontalDragUpdate: widget.vertical ? null : (_) {},
         child: Flex(
           direction: widget.vertical ? Axis.vertical : Axis.horizontal,
           mainAxisSize: MainAxisSize.min,
