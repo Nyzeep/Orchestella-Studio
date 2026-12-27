@@ -1,6 +1,33 @@
 # 轻量会话实验
 
-这是独立的 ARM64 QA 探针。应用、Preview 和 Release 的构建都不引用本目录。没有增加引擎、终端子命令或通用程序加载入口。探针只接受界面按钮，忽略启动参数。安装身份为 `io.github.nyzeep.orchestella.qa.litesession`，targetSdk 36，独立 UID，禁用备份，无网络和存储权限。只可在无用户数据的专用测试环境运行。
+本目录提供独立的 ARM64 QA 探针和 Alpine 交互组件。两者都使用 targetSdk 36、独立 UID，禁用备份，不请求网络或存储权限。只可在无用户数据的专用测试环境运行。没有新增引擎。正式版、Preview 和普通 QA 不包含组件。
+
+## 在轻量 Linux 内进入 Alpine
+
+先按[离线清单](../PROOT-COMPLIANCE.md)准备八项归档。仅需下表中的 Alpine 3.24.3 根和 tree 2.3.2-r0，加上固定的 proot-static APK。构建和验证分别从本目录执行。控制实验需要 Linux 的静态 ARM64 交叉编译器、QEMU、cpio 和固定内核。
+
+```sh
+python3 -B build.py --proot-apk "$INPUT/proot-static.apk" --out "$OUT" --alpine "$INPUT" --archive-dir "$ARCHIVE"
+python3 -B vm_pty.py --inputs "$INPUT" --apk "$OUT/session-unsigned.apk"
+```
+
+从仓库根构建专用宿主。需要本树 Flutter AAR 和经过摘要核验的标准运行时。
+
+```sh
+./gradlew -I tools/native-lane/session-qa/lite_host.gradle -Porchestella.buildChannel=qa -Porchestella.buildPurpose=litefiles :app:assembleDebug
+```
+
+使用同一测试证书签名。核准包名、空态、独立 UID 及目录后，先装无桌面图标的 `.qa.litealpine`，再装 `.qa.litefiles`。保留工作站。专用初始化脚本只给宿主的 debug 清单加入目标可见性与签名权限。轻量 Linux 打开后，只有专用宿主通过包名、权限及同签名检查才显示 `alpine`。交互组件也检查调用包和签名，不读取启动参数或承接手机文件。PRoot 与交互组件共用 UID。不要运行不受信任的命令。
+
+输入 `alpine` 后在测试组件私有目录首次展开固定根，离线验签安装 tree，重进只复核。看到提示符再输入命令。用 `stty size` 查看 32 行 96 列，切换按钮后查看 40 行 120 列。输入 `sleep 30` 并按 Ctrl+C，再输入 `tree --version`。写入合成标记，切到后台再返回，检查输入和文件。用 `exit` 或「退出」结束，核实无子进程后再做应用冷启和重开。未确认清退会保留运行标记，禁止自动重试或重装。
+
+Linux 对照使用同一单根、程序与 loader，监督器以同一 C 源码静态构建。只验证跨进程持久性、尺寸、连续输入、中断、后台子进程和退出回收。Android 生命周期、真实冷启及 16 KiB 物理设备仍须分开验证。
+
+## 独立导出压力测试
+
+专用 Gradle JVM 测试 `CompatExportTest.streamedSnapshotReopensAndChecksEveryByte` 用实际临时文件和 Robolectric 文件提供方，按 64 KiB 分块生成、导出、关闭回读并独立重开验证 SHA-256。默认 1 MiB，环境变量 `ORCHESTELLA_STREAM_MIB=128` 时连同全部 CompatExportTest 反例一起跑，确认通过再选 1024。换档须重新执行测试任务，避免复用测试缓存。输出吞吐和授权检查点采样的 JVM 堆使用量。此实验不改变用户入口的 64 KiB 文件交换或 4 MiB 分块命令上限。
+
+HTML 从 /home 导出和直接转换均请求 text/html，其他文件请求 application/octet-stream。提供方可能调整同名后缀，成功提示取自核验后查询到的安全显示名。工作区生成、导出已取消、写入未完成、已写入未核验和已保存并核验分别判定。失败后检查部分文件并另选空文档，不自动覆盖。
 
 ## 生成未签名 APK
 
@@ -54,9 +81,9 @@ python3 -B build.py --proot-apk "$INPUT/proot-static.apk" --out "$ROOT_OUT" --ro
 点击「检查轻量会话与双根安装」。组件重新运行前置探针，然后在自己的私有目录展开两个平级根，先写普通文件，最后创建符号链接。每套根先检查 shell 执行权限。禁止替换解释器、关闭过滤器或降低 targetSdk 来改变实测结果。
 
 - 只有首次展开根的那次检查允许安装。成功回执按顺序显示 `shell`、`install`、`reentry`。若已有持久化标记则拒绝安装。
-- 再次检查只允许 `shell`、`persistence`。缺少标记、包登记或程序会使复查失败，禁止补装。上次中断或失败的根显示 `previously stopped`，不续跑。
+- 再次检查只允许 `shell`、`persistence`。缺少标记、包登记或程序会使复查失败，禁止补装。任一根仍有运行标记时，前置检查和两个根都不续跑。
 
-## 本轮结果
+## 早期双根实验结果
 
 以下真机结果来自原版 `0.1-qa.litesession`。旧版冷启动回执中的 `install exit=0` 允许跳过安装，仅按后续重入结果判读。修订版 `0.0.1-qa.litesession` 的分阶段回执尚未在真机复测。
 

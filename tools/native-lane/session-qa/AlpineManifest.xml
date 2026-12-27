@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.nyzeep.orchestella.qa.litealpine"
+    android:versionCode="1" android:versionName="0.0.1-qa.litealpine">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <permission android:name="io.github.nyzeep.orchestella.qa.litealpine.OPEN"
+        android:protectionLevel="signature" />
+    <queries>
+        <package android:name="io.github.nyzeep.orchestella.qa.litefiles" />
+    </queries>
+    <application android:allowBackup="false" android:extractNativeLibs="true"
+        android:usesCleartextTraffic="false" android:label="轻量 Linux · Alpine QA"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name="io.github.nyzeep.orchestella.qa.litesession.AlpineActivity"
+            android:permission="io.github.nyzeep.orchestella.qa.litealpine.OPEN"
+            android:windowSoftInputMode="adjustResize" android:exported="true" />
+    </application>
+</manifest>

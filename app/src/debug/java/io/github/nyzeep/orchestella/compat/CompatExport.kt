@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.OsConstants
 import io.github.nyzeep.orchestella.PhoneDocuments
 import java.io.Closeable
 import java.io.File
@@ -29,8 +31,11 @@ internal class CompatExport private constructor(
     companion object {
         private val saving = ConcurrentHashMap.newKeySet<Pair<String, String>>()
 
-        fun document(file: PhoneDocuments.Document) =
-            CompatExport(file.name, "application/octet-stream", file.data.size.toLong(), file.data.inputStream())
+        fun document(file: PhoneDocuments.Document): CompatExport {
+            // Give CreateDocument the same type for HTML from /home and direct conversion.
+            val mime = if (file.name.endsWith(".html", ignoreCase = true)) "text/html" else "application/octet-stream"
+            return CompatExport(file.name, mime, file.data.size.toLong(), file.data.inputStream())
+        }
 
         // The stream pump unlinks the spool in its finally block. Keep the read-only descriptor,
         // never reopen a path from the shared /home after the picker returns.
@@ -98,16 +103,27 @@ internal class CompatExport private constructor(
             val label = resolver.query(uri, columns, null, null, null)?.use { cursor ->
                 val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 if (index < 0 || !cursor.moveToFirst()) null else cursor.getString(index)
-            }?.takeIf { safeLabel(it) } ?: "所选文件"
+            }?.takeIf { safeLabel(it) }
             checkAccess()
-            return FileStep.Message("已保存并核验", "$label\n$size 字节，回读内容与原结果一致。")
+            val renamed = if (label != null && label != name) "保存名称与建议名称不同。" else ""
+            return FileStep.Message("已保存并核验", "${label ?: "所选文件"}\n$renamed$size 字节，重开后长度和 SHA-256 一致。")
         } catch (e: Exception) {
             if (e !is IOException && e !is RuntimeException) throw e
+            val revoked = e is SecurityException || e is PhoneDocuments.AccessDenied
+            val full = generateSequence<Throwable>(e) { it.cause }.take(8)
+                .any { it is ErrnoException && it.errno == OsConstants.ENOSPC }
             return when {
-                closed -> FileStep.Message("已写入，未能核验", "请检查目标内容和读取权限。工作区结果已保留。")
-                writing -> FileStep.Message("保存未完成", "目标可能只写入了一部分。请检查后另存为新文件。")
+                closed -> FileStep.Message("已写入，未能核验", when {
+                    revoked -> "读取授权或会话已失效。请核对目标文件。工作区结果已保留。"
+                    e is PhoneDocuments.Incomplete -> "回读内容与原结果不一致。请从工作区另存为新文件。"
+                    else -> "无法重新读取或确认目标。请检查文件服务。工作区结果已保留。"
+                })
+                full -> FileStep.Message("保存空间不足", "目标可能不完整。工作区结果已保留，请另选有空间的位置新建文件。")
+                writing -> FileStep.Message("保存未完成",
+                    (if (revoked) "授权或会话已失效。" else "文件服务中断或写入失败。") +
+                        "目标可能不完整。工作区结果已保留，请另存为新文件。")
                 e is PhoneDocuments.Occupied -> FileStep.Message("未覆盖文件", "无法确认目标为空，请另选新文件。")
-                e is SecurityException || e is PhoneDocuments.AccessDenied ->
+                revoked ->
                     FileStep.Message("保存授权已失效", "请回到原会话并选择可读写的新文件。")
                 else -> FileStep.Message("无法确认保存位置", "请通过系统文件选择器在本机新建文件。")
             }

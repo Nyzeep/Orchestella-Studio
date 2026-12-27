@@ -19,7 +19,13 @@ import java.util.concurrent.TimeUnit;
 final class RootSession {
     static final String PACKAGE = "io.github.nyzeep.orchestella.qa.litepair";
 
+    static boolean pending(File data) {
+        File pair = new File(data, "pair");
+        return new File(pair, ".alpine-running").exists() || new File(pair, ".debian-running").exists();
+    }
+
     static String run(Context context) {
+        if (pending(context.getNoBackupFilesDir())) return "previous supervision incomplete";
         File pair = new File(context.getNoBackupFilesDir(), "pair");
         File ready = new File(pair, ".ready");
         try {
@@ -28,7 +34,7 @@ final class RootSession {
             boolean fresh = !ready.isFile();
             if (fresh) {
                 if (!pair.mkdir()) return "fixture=incomplete";
-                unpack(context.getAssets(), pair);
+                unpack(context.getAssets(), pair, "pair.bin");
                 if (!ready.createNewFile()) return "fixture=blocked";
             }
             // A failed or interrupted run cannot silently restart a package transaction.
@@ -65,12 +71,12 @@ final class RootSession {
         return new String(name, StandardCharsets.UTF_8);
     }
 
-    private static void unpack(AssetManager assets, File pair) throws IOException, ErrnoException {
+    static void unpack(AssetManager assets, File pair, String asset) throws IOException, ErrnoException {
         byte[] buffer = new byte[65536];
         long remaining = 512L << 20;
         boolean links = false;
         try (var in = new DataInputStream(new BufferedInputStream(
-                assets.open("pair.bin", AssetManager.ACCESS_STREAMING), buffer.length))) {
+                assets.open(asset, AssetManager.ACCESS_STREAMING), buffer.length))) {
             for (int i = 0; i < 50000; i++) {
                 int kind = in.readUnsignedByte();
                 if (kind == 0 && in.read() == -1) return;
@@ -116,7 +122,7 @@ final class RootSession {
         String ok = " exit=0 signal=0 reaped=ok\n";
         String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
         if (probe.code == 0 && probe.text.equals("shell" + ok + expected)) return true;
-        if (id.equals("debian") && probe.diagnosable()) {
+        if (PACKAGE.equals(context.getPackageName()) && probe.diagnosable()) {
             var diag = ProbeResult.run(new ProcessBuilder(binary.getPath(), id, "diag").directory(pair),
                     context.getCacheDir(), 210, 32768);
             report.append(id).append(" diag_exit=").append(diag.code).append('\n').append(diag.text);

@@ -10,6 +10,31 @@ public final class SessionTaskTest {
     public static void main(String[] args) throws Exception {
         if (new java.io.File("/bin/sh").isFile()) {
             var cache = java.nio.file.Files.createTempDirectory("probe-test").toFile();
+            var pair = new java.io.File(cache, "pair");
+            assert pair.mkdir();
+            var outer = new java.io.File(cache, ".probe-running");
+            java.util.function.Supplier<String> forbidden = () -> {
+                throw new AssertionError("libsession must not start before all markers are checked");
+            };
+            for (String root : new String[]{"alpine", "debian"}) {
+                var marker = new java.io.File(pair, "." + root + "-running");
+                assert marker.createNewFile() && RootSession.pending(cache);
+                assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+                assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+                assert outer.delete();
+                assert marker.delete() && !RootSession.pending(cache);
+            }
+            assert ProbeGate.run(cache, true, () -> {
+                assert outer.isFile();
+                assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+                return "control\npair=ok";
+            }).endsWith("pair=ok");
+            assert !outer.exists();
+            assert ProbeGate.run(cache, true, () -> "debian timeout=1 reaped=unknown").contains("timeout");
+            assert outer.isFile();
+            assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+            assert outer.delete();
+            assert pair.delete();
             var oversized = ProbeResult.run(new ProcessBuilder("/bin/sh", "-c",
                     "head -c 1048576 /dev/zero >&2"), cache, 3, 32768);
             assert oversized.text.equals("report=oversized\n") && !oversized.diagnosable();

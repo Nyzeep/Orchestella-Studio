@@ -11,6 +11,7 @@ import android.system.OsConstants;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.io.IOException;
 import java.io.File;
 import java.util.Collections;
 import java.util.Set;
@@ -50,11 +51,12 @@ public final class SessionActivity extends Activity {
         setContentView(scroll);
         Context app = getApplicationContext();
         button.setOnClickListener(view -> task.start(
-                command -> new Thread(command, "session-qa").start(), app.getMainExecutor(), () -> {
+                command -> new Thread(command, "session-qa").start(), app.getMainExecutor(),
+                () -> ProbeGate.run(app.getNoBackupFilesDir(), roots, () -> {
                     String control = probe(app);
                     return roots && control.endsWith("proot=ok reaped=ok\nexit=0")
                             ? control + "\n" + RootSession.run(app) : control;
-                }));
+                })));
     }
 
     @Override protected void onStart() {
@@ -74,17 +76,32 @@ public final class SessionActivity extends Activity {
             return "identity=blocked";
         var binary = new File(app.nativeLibraryDir, "libsession.so");
         if (!binary.canExecute() || binary.canWrite()) return "installation=blocked";
-        var running = new File(context.getNoBackupFilesDir(), ".probe-running");
         try {
-            if (!running.createNewFile()) return "previous supervision incomplete";
             var result = ProbeResult.run(new ProcessBuilder(binary.getPath()).directory(context.getNoBackupFilesDir()),
                     context.getCacheDir(), 18, 2048);
-            if (result.code == 0 && result.text.endsWith("proot=ok reaped=ok\n") && !running.delete())
-                return "receipt=blocked";
             return "target=36 page=" + Os.sysconf(OsConstants._SC_PAGESIZE) + "\n"
                     + result.text + "exit=" + result.code;
         } catch (Exception e) {
             return "supervisor=blocked " + e.getClass().getSimpleName();
+        }
+    }
+}
+
+/** The durable claim spans libsession AND both roots. Recheck old per-root
+ * markers after the atomic claim, before even the first fork. */
+final class ProbeGate {
+    static String run(File data, boolean roots, Supplier<String> sequence) {
+        var running = new File(data, ".probe-running");
+        try {
+            if (!running.createNewFile() || RootSession.pending(data))
+                return "previous supervision incomplete";
+            String result = sequence.get();
+            String success = roots ? "\npair=ok" : "proot=ok reaped=ok\nexit=0";
+            if (result.endsWith(success) && (RootSession.pending(data) || !running.delete()))
+                return "receipt=blocked";
+            return result;
+        } catch (IOException | SecurityException e) {
+            return "supervision=blocked";
         }
     }
 }

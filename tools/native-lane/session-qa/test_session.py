@@ -18,6 +18,38 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 class SessionTest(unittest.TestCase):
+    def test_alpine_companion_requires_private_qa_signature_and_no_permissions(self):
+        manifest = ET.parse(HERE / "AlpineManifest.xml").getroot()
+        package = "io.github.nyzeep.orchestella.qa.litealpine"
+        self.assertEqual(manifest.get("package"), package)
+        self.assertIsNone(manifest.get(ANDROID + "sharedUserId"))
+        self.assertFalse(any(node.tag.startswith("uses-permission") for node in manifest))
+        self.assertEqual(manifest.find("uses-sdk").get(ANDROID + "targetSdkVersion"), "36")
+        permission = manifest.find("permission")
+        self.assertEqual(permission.get(ANDROID + "name"), package + ".OPEN")
+        self.assertEqual(permission.get(ANDROID + "protectionLevel"), "signature")
+        app = manifest.find("application")
+        self.assertEqual(app.get(ANDROID + "allowBackup"), "false")
+        self.assertEqual([node.tag for node in app], ["activity"])
+        self.assertEqual(app[0].get(ANDROID + "permission"), package + ".OPEN")
+        self.assertIsNone(app[0].find("intent-filter"))
+
+    def test_alpine_only_rejects_other_roots_and_partial_receipts(self):
+        from build import build
+        from vm_pty import check_report as check_pty
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "alpine.tar.gz").write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                build(path / "apk", path / "out", alpine=path)
+            with self.assertRaisesRegex(ValueError, "one fixture"):
+                build(path / "apk", path / "out", roots=path, alpine=path)
+            self.assertFalse((path / "out").exists())
+        for report in ("", "matched=32 96", "ALPINE_PTY_OK uid=1001 sessions=2 children=0",
+                       "control exit=12 signal=0\nSESSION_LINUX_CONTROL_OK"):
+            with self.assertRaises(ValueError):
+                check_pty(report)
+
     def test_session_task_survives_rotation_and_resets_after_failure(self):
         sdk = Path(os.environ.get("ANDROID_HOME", "")) / "platforms/android-36/android.jar"
         if not sdk.is_file() or not shutil.which("javac") or not shutil.which("java"):
@@ -25,8 +57,9 @@ class SessionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out:
             subprocess.run(["javac", "--release", "11", "-encoding", "UTF-8", "-classpath", sdk,
                             "-d", out, HERE / "SessionActivity.java", HERE / "RootSession.java",
+                            HERE / "AlpineTerminal.java", HERE / "AlpineActivity.java",
                             HERE / "SessionTaskTest.java"], check=True)
-            subprocess.run(["java", "-ea", "-classpath", out,
+            subprocess.run(["java", "-ea", "-classpath", os.pathsep.join((out, str(sdk))),
                             "io.github.nyzeep.orchestella.qa.litesession.SessionTaskTest"], check=True)
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,

@@ -13,6 +13,9 @@
 #ifdef SESSION_ROOTS
 int check_roots(void);
 #endif
+#ifdef SESSION_PTY
+int check_pty(void);
+#endif
 
 int main(void) {
     if (getpid() != 1) return 1;
@@ -27,7 +30,11 @@ int main(void) {
     pid_t pid = fork();
     if (pid == 0) {
         if (setgroups(0, NULL) || setgid(1001) || setuid(1001) || chdir("/work")) _exit(70);
+#ifdef SESSION_PTY
+        _exit(check_pty() ? 0 : 1);
+#else
         execl("/lib/libsession.so", "/lib/libsession.so", (char *)NULL);
+#endif
         _exit(71);
     }
     int status;
