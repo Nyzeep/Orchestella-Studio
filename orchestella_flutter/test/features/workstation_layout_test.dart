@@ -281,7 +281,15 @@ void main() {
     await tester.tap(workspaceTarget('secondary_desktop_btn'));
     await tester.pumpAndSettle();
     expect(bridge.openDesktopCalls, ['inst-ubuntu']);
-    await tester.tap(workspaceTarget('secondary_services_btn'));
+    // The desktop rejection adds inline feedback. At 2x text scale it can
+    // wrap under Linux test fonts and push the next action behind the dock.
+    final services = workspaceTarget('secondary_services_btn');
+    expect(workspaceTarget('primary_command_feedback'), findsOneWidget);
+    await Scrollable.ensureVisible(tester.element(services), alignment: .5);
+    await tester.pumpAndSettle();
+    expect(services.hitTestable(), findsOneWidget);
+    expect(tester.getRect(services).bottom, lessThanOrEqualTo(dock.top));
+    await tester.tap(services);
     await tester.pumpAndSettle();
     expect(workspaceTarget('instance_detail_inst-ubuntu'), findsOneWidget);
     expect(workspaceTarget('lan_ssh_card'), findsOneWidget);
