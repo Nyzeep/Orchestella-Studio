@@ -88,6 +88,11 @@ def mismatches(rgb):
     return mismatches_frame(rgb, gen=2)
 
 
+def _mismatches_zero(rec):
+    m = rec.get("mismatches")
+    return not rec.get("allBlack") and isinstance(m, int) and not isinstance(m, bool) and m == 0
+
+
 def diagnose_layers(records, compositor=None, android=None):
     """Attribute the exact break point across backbuffer -> wl_shm -> compositor -> android."""
     by_layer = {}
@@ -102,7 +107,7 @@ def diagnose_layers(records, compositor=None, android=None):
         return dict(breakPoint="generation_invalid", reason=f"expected backbuffer gens [1, 2], got {gens}")
 
     for rec in bb:
-        if rec.get("allBlack") or rec.get("mismatches", -1) != 0:
+        if not _mismatches_zero(rec):
             return dict(breakPoint="backbuffer", gen=rec.get("gen"), reason="backbuffer black or mismatched")
 
     pre = by_layer.get("wl_shm_precommit", [])
@@ -121,7 +126,7 @@ def diagnose_layers(records, compositor=None, android=None):
                 )
             except ValueError as err:
                 return dict(breakPoint="shm_layout_invalid", gen=rec.get("gen"), reason=str(err))
-            if rec.get("allBlack") or rec.get("mismatches", -1) != 0:
+            if not _mismatches_zero(rec):
                 return dict(breakPoint="wl_shm_precommit", gen=rec.get("gen"),
                             reason="wl_shm buffer black or mismatched before commit")
 
@@ -137,7 +142,7 @@ def diagnose_layers(records, compositor=None, android=None):
 
     if compositor is None:
         return dict(breakPoint="compositor_unmeasured", reason="no compositor capture provided")
-    if compositor.get("allBlack") or compositor.get("mismatches", -1) != 0:
+    if not _mismatches_zero(compositor):
         return dict(breakPoint="compositor", gen=compositor.get("gen", 2),
                     reason="compositor output black or mismatched",
                     mismatches=compositor.get("mismatches"))
@@ -145,7 +150,7 @@ def diagnose_layers(records, compositor=None, android=None):
     if android is None:
         return dict(breakPoint="none_headless_only", android="unmeasured",
                     reason="headless compositor passed; Android display not measured")
-    if android.get("allBlack") or android.get("mismatches", -1) != 0:
+    if not _mismatches_zero(android):
         return dict(breakPoint="android_output", reason="Android surface black or mismatched")
     return dict(breakPoint="none", android="pass")
 

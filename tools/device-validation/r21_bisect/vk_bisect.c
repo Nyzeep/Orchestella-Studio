@@ -57,7 +57,8 @@ typedef enum {
     EXP_CANARY_DYN,
     EXP_NIRI_COLOR,
     EXP_MATH_CONST,
-    EXP_MATH_NIRI
+    EXP_MATH_NIRI,
+    EXP_MATH_NIRI_EXACT
 } ExpectMode;
 
 typedef struct {
@@ -67,22 +68,24 @@ typedef struct {
     ExpectMode expect;
     bool req_scalar;
     bool use_niri_ubo;
+    bool optional;
 } CaseSpec;
 
 static const CaseSpec kCases[] = {
-    {"s0_const",                        "s0_const_fs.spv",                        BIND_NONE, EXP_CONST,      false, false},
-    {"s1_interp",                       "s1_interp_fs.spv",                       BIND_NONE, EXP_INTERP,     false, false},
-    {"s2a_ubo_std140_vec4",             "s2a_ubo_std140_vec4_fs.spv",             BIND_SET,  EXP_CANARY_0_3, false, false},
-    {"s2b_ubo_scalar_u32_static",       "s2b_ubo_scalar_u32_static_fs.spv",       BIND_SET,  EXP_CANARY_2_5, true,  false},
-    {"s2c_ubo_scalar_u32_bitcast_idx",  "s2c_ubo_scalar_u32_bitcast_idx_fs.spv",  BIND_SET,  EXP_CANARY_2_5, true,  false},
-    {"s2d_ubo_scalar_u32_dynamic",      "s2d_ubo_scalar_u32_dynamic_fs.spv",      BIND_SET,  EXP_CANARY_DYN, true,  false},
-    {"s2e_ubo_scalar_u32_nostructarr",  "s2e_ubo_scalar_u32_nostructarr_fs.spv",  BIND_SET,  EXP_CANARY_2_5, true,  false},
-    {"s2f_ubo_scalar_f32_static",       "s2f_ubo_scalar_f32_static_fs.spv",       BIND_SET,  EXP_CANARY_2_5, true,  false},
-    {"s2g_ubo_std140_uvec4_packed",     "s2g_ubo_std140_uvec4_packed_fs.spv",     BIND_SET,  EXP_CANARY_2_5, false, false},
-    {"s2h_ubo_scalar_u32_niri_const",   "s2h_ubo_scalar_u32_niri_const_fs.spv",   BIND_SET,  EXP_NIRI_COLOR, true,  true},
-    {"s2i_ubo_scalar_u32_pushdesc",     "s2i_ubo_scalar_u32_pushdesc_fs.spv",     BIND_PUSH, EXP_CANARY_2_5, true,  false},
-    {"s3a_math_const",                  "s3a_math_const_fs.spv",                  BIND_NONE, EXP_MATH_CONST, false, false},
-    {"s3b_math_std140_uvec4",           "s3b_math_std140_uvec4_fs.spv",           BIND_SET,  EXP_MATH_NIRI,  false, true},
+    {"s0_const",                        "s0_const_fs.spv",                        BIND_NONE, EXP_CONST,      false, false, false},
+    {"s1_interp",                       "s1_interp_fs.spv",                       BIND_NONE, EXP_INTERP,     false, false, false},
+    {"s2a_ubo_std140_vec4",             "s2a_ubo_std140_vec4_fs.spv",             BIND_SET,  EXP_CANARY_0_3, false, false, false},
+    {"s2b_ubo_scalar_u32_static",       "s2b_ubo_scalar_u32_static_fs.spv",       BIND_SET,  EXP_CANARY_2_5, true,  false, false},
+    {"s2c_ubo_scalar_u32_bitcast_idx",  "s2c_ubo_scalar_u32_bitcast_idx_fs.spv",  BIND_SET,  EXP_CANARY_2_5, true,  false, false},
+    {"s2d_ubo_scalar_u32_dynamic",      "s2d_ubo_scalar_u32_dynamic_fs.spv",      BIND_SET,  EXP_CANARY_DYN, true,  false, false},
+    {"s2e_ubo_scalar_u32_nostructarr",  "s2e_ubo_scalar_u32_nostructarr_fs.spv",  BIND_SET,  EXP_CANARY_2_5, true,  false, false},
+    {"s2f_ubo_scalar_f32_static",       "s2f_ubo_scalar_f32_static_fs.spv",       BIND_SET,  EXP_CANARY_2_5, true,  false, false},
+    {"s2g_ubo_std140_uvec4_packed",     "s2g_ubo_std140_uvec4_packed_fs.spv",     BIND_SET,  EXP_CANARY_2_5, false, false, false},
+    {"s2h_ubo_scalar_u32_niri_const",   "s2h_ubo_scalar_u32_niri_const_fs.spv",   BIND_SET,  EXP_NIRI_COLOR, true,  true,  false},
+    {"s2i_ubo_scalar_u32_pushdesc",     "s2i_ubo_scalar_u32_pushdesc_fs.spv",     BIND_PUSH, EXP_CANARY_2_5, true,  false, false},
+    {"s3a_math_const",                  "s3a_math_const_fs.spv",                  BIND_NONE, EXP_MATH_CONST, false, false, false},
+    {"s3b_math_std140_uvec4",           "s3b_math_std140_uvec4_fs.spv",           BIND_SET,  EXP_MATH_NIRI,  false, true,  false},
+    {"s3c_niri_exact_fs",               "niri_exact_fs.spv",                      BIND_SET,  EXP_MATH_NIRI_EXACT, true, true, true},
 };
 
 static uint64_t fnv1a64(const void *data, size_t n) {
@@ -257,6 +260,13 @@ static void check_case_pixels(const CaseSpec *spec, const float *pixels, FILE *o
             case EXP_MATH_CONST:
             case EXP_MATH_NIRI:
                 cpu_shadow_pixel(uvx, uvy, expv);
+                eps = 2e-4f;
+                break;
+            case EXP_MATH_NIRI_EXACT:
+                /* Exact niri_exact_fs.spv uses Phi(b) - Phi(a) without the extra 0.5 factor
+                 * present in the synthetic s3a/s3b helper (2x alpha, zero RGB). */
+                cpu_shadow_pixel(uvx, uvy, expv);
+                expv[3] *= 2.0f;
                 eps = 2e-4f;
                 break;
             }
@@ -769,6 +779,13 @@ int main(int argc, char **argv) {
     size_t ncases = sizeof(kCases) / sizeof(kCases[0]);
     for (size_t i = 0; i < ncases; ++i) {
         const CaseSpec *spec = &kCases[i];
+        size_t fs_len = 0;
+        uint8_t *fs_bin = NULL;
+        if (spec->optional) {
+            if (spec->req_scalar && !scalar_on) continue;
+            fs_bin = read_file(spv_dir, spec->fs_file, &fs_len);
+            if (!fs_bin) continue;
+        }
         fprintf(out, "{\"type\":\"case\",\"name\":\"%s\",\"vsFnv1a64\":\"%016llx\"",
                 spec->name, (unsigned long long)vs_hash);
         if (spec->req_scalar && !scalar_on) {
@@ -779,8 +796,9 @@ int main(int argc, char **argv) {
             fprintf(out, ",\"status\":\"unsupported_no_push_desc\"}\n");
             continue;
         }
-        size_t fs_len = 0;
-        uint8_t *fs_bin = read_file(spv_dir, spec->fs_file, &fs_len);
+        if (!fs_bin) {
+            fs_bin = read_file(spv_dir, spec->fs_file, &fs_len);
+        }
         if (!fs_bin) {
             fprintf(out, ",\"status\":\"missing_spv\"}\n");
             failures++;

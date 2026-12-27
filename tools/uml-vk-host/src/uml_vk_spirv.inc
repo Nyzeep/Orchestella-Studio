@@ -693,4 +693,227 @@ static bool uml_vk_spirv_pack_split_varyings(
     return true;
 }
 
+/* Vendor/env gate for the narrow OpBitcast(+0.0f -> uint) normalization pass.
+ * Enabled only on Qualcomm Adreno (vendorID 0x5143) unless disabled via
+ * ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO=1 for diagnostic A/B testing. */
+static bool uml_vk_spirv_bitcast_zero_enabled(uint32_t vendor_id) {
+    const char *env = getenv("ORCHESTELLA_VK_DISABLE_SPIRV_BITCAST_ZERO");
+    bool disabled = (env && strcmp(env, "1") == 0);
+    return (!disabled && vendor_id == 0x5143u);
+}
+
+typedef struct {
+    uint32_t id;
+    uint32_t zero_const_id;
+    size_t   decl_end_pos;
+    bool     used;
+    bool     emit_zero_const;
+} SpvU32TypeEntry;
+
+static int spv_find_u32_type(const SpvU32TypeEntry *arr, size_t n, uint32_t id) {
+    for (size_t i = 0u; i < n; ++i) {
+        if (arr[i].id == id) return (int)i;
+    }
+    return -1;
+}
+
+static bool spv_contains_id(const uint32_t *arr, size_t n, uint32_t id) {
+    for (size_t i = 0u; i < n; ++i) {
+        if (arr[i] == id) return true;
+    }
+    return false;
+}
+
+/* Narrow SPIR-V normalization pass for Qualcomm Adreno Vulkan 1.1 drivers:
+ *
+ * When a Uniform block contains an ArrayStride-4 uint[] wrapped inside a
+ * 1-element struct array and the outer index is produced by
+ *   OpBitcast %uint %float_pos0   (where %float_pos0 is OpConstant %float +0.0f)
+ * Adreno miscomputes the element offset using std140 stride-16 instead of 4.
+ *
+ * Rewrites ONLY 4-word OpBitcast %uint %float_pos0 where %uint is OpTypeInt 32 0
+ * and %float_pos0 is an OpConstant of OpTypeFloat 32 with exact IEEE-754 bit
+ * pattern 0x00000000u (-0.0f 0x80000000u, non-zero constants, OpSpecConstant,
+ * and dynamic operands are strictly excluded) in-place to:
+ *   OpCopyObject %uint %uint_0
+ * If the module lacks OpConstant %uint 0, emits it immediately after the
+ * matching OpTypeInt 32 0 declaration (section 9) and updates the ID bound.
+ * Returns true and allocates *out_words ONLY if at least one site was rewritten. */
+static bool uml_vk_spirv_normalize_bitcast_pos_zero(
+        const uint32_t *words,
+        size_t word_count,
+        size_t max_output_words,
+        uint32_t **out_words,
+        size_t *out_word_count,
+        size_t *out_hit_count) {
+    *out_words = NULL;
+    *out_word_count = 0u;
+    if (out_hit_count) *out_hit_count = 0u;
+    if (!words || word_count < 5u || word_count > max_output_words) return false;
+    if (words[0] != SPV_MAGIC_NUMBER) return false;
+    uint32_t next_id = words[3];
+    if (next_id == 0u || next_id > 0x00800000u) return false;
+
+    size_t first_func_pos = 0u;
+    size_t n_u32 = 0u, n_f32 = 0u, n_const = 0u;
+    for (size_t pos = 5u; pos < word_count; ) {
+        uint32_t hdr = words[pos];
+        uint32_t wc = hdr >> 16;
+        uint32_t op = hdr & 0xFFFFu;
+        if (wc == 0u || pos + wc > word_count) return false;
+        const uint32_t *a = &words[pos + 1u];
+        uint32_t na = wc - 1u;
+        if (op == SPV_OP_FUNCTION && first_func_pos == 0u) first_func_pos = pos;
+        if (first_func_pos == 0u) {
+            if (op == SPV_OP_TYPE_INT && na == 3u && a[1] == 32u && a[2] == 0u) {
+                n_u32++;
+            } else if (op == SPV_OP_TYPE_FLOAT && na == 2u && a[1] == 32u) {
+                n_f32++;
+            } else if (op == SPV_OP_CONSTANT && na == 3u) {
+                n_const++;
+            }
+        }
+        pos += wc;
+    }
+    if (first_func_pos == 0u || n_u32 == 0u || n_f32 == 0u || n_const == 0u) {
+        return false;
+    }
+
+    SpvU32TypeEntry *u32_types = (SpvU32TypeEntry *)calloc(n_u32, sizeof(*u32_types));
+    uint32_t *f32_types = (uint32_t *)calloc(n_f32, sizeof(*f32_types));
+    uint32_t *f32_pos0_ids = (uint32_t *)calloc(n_const, sizeof(*f32_pos0_ids));
+    if (!u32_types || !f32_types || !f32_pos0_ids) {
+        free(u32_types); free(f32_types); free(f32_pos0_ids);
+        return false;
+    }
+
+    size_t u32_i = 0u, f32_i = 0u, pos0_i = 0u;
+    for (size_t pos = 5u; pos < first_func_pos; ) {
+        uint32_t wc = words[pos] >> 16;
+        uint32_t op = words[pos] & 0xFFFFu;
+        const uint32_t *a = &words[pos + 1u];
+        uint32_t na = wc - 1u;
+        if (op == SPV_OP_TYPE_INT && na == 3u && a[1] == 32u && a[2] == 0u) {
+            u32_types[u32_i++] = (SpvU32TypeEntry){
+                .id = a[0],
+                .zero_const_id = 0u,
+                .decl_end_pos = pos + wc,
+                .used = false,
+                .emit_zero_const = false,
+            };
+        } else if (op == SPV_OP_TYPE_FLOAT && na == 2u && a[1] == 32u) {
+            f32_types[f32_i++] = a[0];
+        } else if (op == SPV_OP_CONSTANT && na == 3u) {
+            if (a[2] == 0x00000000u && spv_contains_id(f32_types, f32_i, a[0])) {
+                f32_pos0_ids[pos0_i++] = a[1];
+            } else if (a[2] == 0u) {
+                int ut = spv_find_u32_type(u32_types, u32_i, a[0]);
+                if (ut >= 0 && u32_types[ut].zero_const_id == 0u) {
+                    u32_types[ut].zero_const_id = a[1];
+                }
+            }
+        }
+        pos += wc;
+    }
+
+    if (pos0_i == 0u) {
+        free(u32_types); free(f32_types); free(f32_pos0_ids);
+        return false;
+    }
+
+    size_t hits = 0u;
+    for (size_t pos = first_func_pos; pos < word_count; ) {
+        uint32_t wc = words[pos] >> 16;
+        uint32_t op = words[pos] & 0xFFFFu;
+        const uint32_t *a = &words[pos + 1u];
+        if (op == SPV_OP_BITCAST && wc == 4u && spv_contains_id(f32_pos0_ids, pos0_i, a[2])) {
+            int ut = spv_find_u32_type(u32_types, u32_i, a[0]);
+            if (ut >= 0) {
+                u32_types[ut].used = true;
+                hits++;
+            }
+        }
+        pos += wc;
+    }
+
+    if (hits == 0u) {
+        free(u32_types); free(f32_types); free(f32_pos0_ids);
+        return false;
+    }
+
+    size_t added_consts = 0u;
+    for (size_t i = 0u; i < u32_i; ++i) {
+        if (u32_types[i].used && u32_types[i].zero_const_id == 0u) {
+            if (next_id >= 0x00FFFFFFu) {
+                free(u32_types); free(f32_types); free(f32_pos0_ids);
+                return false;
+            }
+            u32_types[i].zero_const_id = next_id++;
+            u32_types[i].emit_zero_const = true;
+            added_consts++;
+        }
+    }
+
+    if (added_consts > (max_output_words - word_count) / 4u) {
+        free(u32_types); free(f32_types); free(f32_pos0_ids);
+        return false;
+    }
+
+    size_t out_len = word_count + added_consts * 4u;
+    uint32_t *out = (uint32_t *)malloc(out_len * sizeof(uint32_t));
+    if (!out) {
+        free(u32_types); free(f32_types); free(f32_pos0_ids);
+        return false;
+    }
+
+    size_t dst = 0u;
+    for (size_t i = 0u; i < 5u; ++i) out[dst++] = words[i];
+
+    for (size_t pos = 5u; pos < word_count; ) {
+        uint32_t wc = words[pos] >> 16;
+        uint32_t op = words[pos] & 0xFFFFu;
+        const uint32_t *a = &words[pos + 1u];
+
+        if (pos >= first_func_pos && op == SPV_OP_BITCAST && wc == 4u &&
+            spv_contains_id(f32_pos0_ids, pos0_i, a[2])) {
+            int ut = spv_find_u32_type(u32_types, u32_i, a[0]);
+            if (ut >= 0) {
+                out[dst++] = (4u << 16) | SPV_OP_COPY_OBJECT;
+                out[dst++] = a[0];
+                out[dst++] = a[1];
+                out[dst++] = u32_types[ut].zero_const_id;
+                pos += wc;
+                continue;
+            }
+        }
+
+        for (uint32_t k = 0u; k < wc; ++k) out[dst++] = words[pos + k];
+        size_t end_pos = pos + wc;
+        if (added_consts > 0u && pos < first_func_pos && op == SPV_OP_TYPE_INT && wc == 4u) {
+            for (size_t i = 0u; i < u32_i; ++i) {
+                if (u32_types[i].emit_zero_const && u32_types[i].decl_end_pos == end_pos) {
+                    out[dst++] = (4u << 16) | SPV_OP_CONSTANT;
+                    out[dst++] = u32_types[i].id;
+                    out[dst++] = u32_types[i].zero_const_id;
+                    out[dst++] = 0u;
+                    break;
+                }
+            }
+        }
+        pos = end_pos;
+    }
+
+    free(u32_types); free(f32_types); free(f32_pos0_ids);
+
+    if (dst != out_len) {
+        free(out);
+        return false;
+    }
+    out[3] = next_id;
+    *out_words = out;
+    *out_word_count = out_len;
+    if (out_hit_count) *out_hit_count = hits;
+    return true;
+}
+
 #endif /* UML_VK_SPIRV_INC */

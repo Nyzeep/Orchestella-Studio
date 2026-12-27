@@ -119,22 +119,28 @@ static bool init(void) {
     return g_egl_loaded;
 }
 
+typedef struct PendingEvent PendingEvent;
+struct PendingEvent {
+    unsigned gen;
+    uint32_t surface_id;
+    uint32_t buffer_id;
+    int64_t commit_ms;
+    void *proxy;
+    bool is_callback;
+    PendingEvent *prev;
+    PendingEvent *next;
+};
+
 typedef struct {
     void *display, *queue, *shm, *compositor, *target, *hidden, *window;
     EGLSurface surface;
+    PendingEvent *pending;
     int swap_interval;
     unsigned gen;
     bool using_hidden;
 } TraceState;
 
 static _Thread_local TraceState g_state;
-
-typedef struct {
-    unsigned gen;
-    uint32_t surface_id;
-    uint32_t buffer_id;
-    int64_t commit_ms;
-} PendingEvent;
 
 static void emit_json(const char *msg) {
     fprintf(stderr, "OE_FRAME_LAYER %s\n", msg);
@@ -161,6 +167,36 @@ static void on_remove(void *data, void *reg, uint32_t name) {
     (void)data; (void)reg; (void)name;
 }
 
+static void track_pending(PendingEvent *ev, void *proxy, bool is_callback) {
+    ev->proxy = proxy;
+    ev->is_callback = is_callback;
+    ev->prev = NULL;
+    ev->next = g_state.pending;
+    if (g_state.pending) g_state.pending->prev = ev;
+    g_state.pending = ev;
+}
+
+static void untrack_and_free_pending(PendingEvent *ev) {
+    if (!ev) return;
+    if (ev->prev) ev->prev->next = ev->next;
+    else if (g_state.pending == ev) g_state.pending = ev->next;
+    if (ev->next) ev->next->prev = ev->prev;
+    ev->prev = NULL;
+    ev->next = NULL;
+    ev->proxy = NULL;
+    free(ev);
+}
+
+static void destroy_pending_proxy(void *proxy, bool is_callback) {
+    if (!proxy) return;
+    if (is_callback) {
+        g_destroy_proxy(proxy);
+    } else {
+        /* WL_BUFFER_DESTROY opcode=0, WL_MARSHAL_FLAG_DESTROY=1 */
+        g_marshal(proxy, 0, NULL, 1, 1);
+    }
+}
+
 static void on_frame_done(void *data, void *cb, uint32_t cb_time) {
     PendingEvent *ev = (PendingEvent *)data;
     if (ev) {
@@ -170,7 +206,7 @@ static void on_frame_done(void *data, void *cb, uint32_t cb_time) {
                  "\"callbackTimeMs\":%u,\"elapsedMs\":%lld}",
                  ev->gen, ev->surface_id, cb_time, (long long)(now_ms() - ev->commit_ms));
         emit_json(buf);
-        free(ev);
+        untrack_and_free_pending(ev);
     }
     g_destroy_proxy(cb);
 }
@@ -184,12 +220,22 @@ static void on_buffer_release(void *data, void *wl_buf) {
                  "\"buffer\":%u,\"elapsedMs\":%lld}",
                  ev->gen, ev->surface_id, ev->buffer_id, (long long)(now_ms() - ev->commit_ms));
         emit_json(buf);
-        free(ev);
+        untrack_and_free_pending(ev);
     }
     g_destroy_proxy(wl_buf);
 }
 
 static void release_state(void) {
+    if (g_state.display && g_state.queue && g_dispatch_pending) {
+        (void)g_dispatch_pending(g_state.display, g_state.queue);
+    }
+    while (g_state.pending) {
+        PendingEvent *ev = g_state.pending;
+        void *proxy = ev->proxy;
+        bool is_cb = ev->is_callback;
+        untrack_and_free_pending(ev);
+        destroy_pending_proxy(proxy, is_cb);
+    }
     if (g_state.hidden) g_marshal(g_state.hidden, 0, NULL, 1, 1);
     if (g_state.shm) g_destroy_proxy(g_state.shm);
     if (g_state.compositor) g_destroy_proxy(g_state.compositor);
@@ -217,7 +263,25 @@ static bool setup_hidden(void) {
     return g_state.hidden != NULL;
 }
 
-static bool read_argb_buffer(int w, int h, uint8_t *dst, uint64_t *hash_out, int *nonzero_out) {
+static int frame_mismatches(unsigned gen, int w, int h, const uint32_t *argb) {
+    if (w != 960 || h != 540 || (gen != 1u && gen != 2u)) return -1;
+    uint32_t fg = (gen == 1u) ? 0x0000ff00u : 0x00ff0000u;
+    uint32_t bg = 0x000000ffu;
+    int errors = 0;
+    for (int y = 0; y < h; ++y) {
+        int row = 59 - y / 9;
+        int margin = (row >= 6 && row < 54) ? (6 + (row - 5) / 2) * 16 : (w / 2);
+        const uint32_t *line = argb + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; ++x) {
+            uint32_t exp_rgb = (x >= margin && x < w - margin) ? fg : bg;
+            if ((line[x] & 0x00ffffffu) != exp_rgb) ++errors;
+        }
+    }
+    return errors;
+}
+
+static bool read_argb_buffer(unsigned gen, int w, int h, uint8_t *dst,
+                             uint64_t *hash_out, int *nonzero_out, int *mismatches_out) {
 #define GLFN(n) __typeof__(&n) n = (void *)g_get_proc(#n)
     GLFN(glGetIntegerv); GLFN(glBindFramebuffer); GLFN(glPixelStorei);
     GLFN(glBindBuffer); GLFN(glReadPixels); GLFN(glGetError);
@@ -254,6 +318,7 @@ static bool read_argb_buffer(int w, int h, uint8_t *dst, uint64_t *hash_out, int
     }
     *hash_out = fnv1a64(dst, (size_t)w * h * 4u);
     *nonzero_out = nonzero;
+    *mismatches_out = frame_mismatches(gen, w, h, px);
     return true;
 }
 
@@ -366,15 +431,17 @@ static EGLBoolean trace_swap(EGLDisplay d, EGLSurface s, const EGLint *damage, E
             ? mmap(NULL, (size_t)bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
         uint64_t hash = 0;
         int nonzero = 0;
-        bool ok = (data != MAP_FAILED) && read_argb_buffer(w, h, data, &hash, &nonzero);
+        int mismatches = -1;
+        bool ok = (data != MAP_FAILED) && read_argb_buffer(gen, w, h, data, &hash, &nonzero, &mismatches);
         if (data != MAP_FAILED) munmap(data, (size_t)bytes);
         snprintf(msg, sizeof(msg),
                  "{\"gen\":%u,\"layer\":\"wl_shm_precommit\",\"surface\":%u,\"format\":0,"
                  "\"width\":%d,\"height\":%d,\"stride\":%d,\"offset\":0,\"bytes\":%d,"
-                 "\"fnv1a64\":\"%016llx\",\"nonzeroPixels\":%d,\"allBlack\":%s,\"ok\":%s}",
+                 "\"fnv1a64\":\"%016llx\",\"nonzeroPixels\":%d,\"allBlack\":%s,"
+                 "\"mismatches\":%d,\"ok\":%s}",
                  gen, g_proxy_id(g_state.target), w, h, w * 4, bytes,
                  (unsigned long long)hash, nonzero, nonzero == 0 ? "true" : "false",
-                 ok ? "true" : "false");
+                 ok ? mismatches : -1, ok ? "true" : "false");
         emit_json(msg);
         if (!ok) {
             if (fd >= 0) close(fd);
@@ -410,9 +477,15 @@ static EGLBoolean trace_swap(EGLDisplay d, EGLSurface s, const EGLint *damage, E
         uint32_t bid = g_proxy_id(buf);
         PendingEvent *rel_ev = calloc(1, sizeof(*rel_ev));
         if (rel_ev) {
-            *rel_ev = (PendingEvent){gen, sid, bid, commit_ms};
+            *rel_ev = (PendingEvent){gen, sid, bid, commit_ms, NULL, false, NULL, NULL};
             static void (*buf_listeners[])(void) = {(void (*)(void))on_buffer_release};
-            g_listen(buf, buf_listeners, rel_ev);
+            if (g_listen(buf, buf_listeners, rel_ev) == 0) {
+                track_pending(rel_ev, buf, false);
+            } else {
+                free(rel_ev);
+                destroy_pending_proxy(buf, false);
+                return EGL_FALSE;
+            }
         }
         void *wrap = g_wrap(g_state.target);
         if (wrap) {
@@ -422,9 +495,16 @@ static EGLBoolean trace_swap(EGLDisplay d, EGLSurface s, const EGLint *damage, E
             if (cb) {
                 PendingEvent *cb_ev = calloc(1, sizeof(*cb_ev));
                 if (cb_ev) {
-                    *cb_ev = (PendingEvent){gen, sid, bid, commit_ms};
+                    *cb_ev = (PendingEvent){gen, sid, bid, commit_ms, NULL, true, NULL, NULL};
                     static void (*cb_listeners[])(void) = {(void (*)(void))on_frame_done};
-                    g_listen(cb, cb_listeners, cb_ev);
+                    if (g_listen(cb, cb_listeners, cb_ev) == 0) {
+                        track_pending(cb_ev, cb, true);
+                    } else {
+                        free(cb_ev);
+                        destroy_pending_proxy(cb, true);
+                    }
+                } else {
+                    destroy_pending_proxy(cb, true);
                 }
             }
         }

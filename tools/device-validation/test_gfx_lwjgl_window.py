@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Guest-only LWJGL checks. These fixtures do not create device evidence."""
+import json
+from pathlib import Path
 import struct
 import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -192,6 +196,14 @@ class CompositorTest(unittest.TestCase):
         )
         self.assertEqual(ok_diag["breakPoint"], "none_headless_only")
         self.assertEqual(ok_diag["android"], "unmeasured")
+        # Missing or boolean mismatches field MUST fail closed (never pass as 0).
+        pre_missing = [dict(pre_ok[0]), dict(pre_ok[1])]
+        del pre_missing[0]["mismatches"]
+        self.assertEqual(check_output.diagnose_layers(bb + pre_missing + commits)["breakPoint"], "wl_shm_precommit")
+        pre_bool = [dict(pre_ok[0], mismatches=False), dict(pre_ok[1])]
+        self.assertEqual(check_output.diagnose_layers(bb + pre_bool + commits)["breakPoint"], "wl_shm_precommit")
+        pre_mismatch = [dict(pre_ok[0], mismatches=17), dict(pre_ok[1])]
+        self.assertEqual(check_output.diagnose_layers(bb + pre_mismatch + commits)["breakPoint"], "wl_shm_precommit")
 
         # WindowProbe layer parsing and hang-point inference.
         log = (
@@ -256,6 +268,77 @@ class CompositorTest(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertEqual(bad["reason"], "crash_detected")
         self.assertFalse(stability_skeleton.evaluate_cycle(results[:-1])["ok"])
+
+    def test_check_output_cli_with_layers_contract(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable")
+        script = Path(__file__).resolve().parent / "lwjgl" / "check_output.py"
+        frame = check_output.expected_frame(2)
+        with tempfile.TemporaryDirectory(prefix="oe-check-cli-") as tmp:
+            tdir = Path(tmp)
+            png = tdir / "ok.png"
+            Image.frombytes("RGB", (check_output.WIDTH, check_output.HEIGHT), frame).save(png)
+            base_layers = [
+                dict(layer="backbuffer", gen=1, format="RGBA8", width=960, height=540,
+                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
+                dict(layer="backbuffer", gen=2, format="RGBA8", width=960, height=540,
+                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
+                dict(layer="wl_shm_precommit", gen=1, format=0, width=960, height=540,
+                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
+                dict(layer="wl_shm_precommit", gen=2, format=0, width=960, height=540,
+                     stride=3840, offset=0, bytes=2073600, allBlack=False, mismatches=0),
+                dict(layer="wl_shm_commit", gen=1, surface=27, buffer=37),
+                dict(layer="wl_shm_commit", gen=2, surface=27, buffer=42),
+            ]
+            layers_ok = tdir / "layers_ok.jsonl"
+            layers_ok.write_text("".join(json.dumps(r) + "\n" for r in base_layers), encoding="utf-8")
+            res_ok = subprocess.run(
+                [sys.executable, "-B", str(script), str(png), "--layers", str(layers_ok)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            out_ok = json.loads(res_ok.stdout)
+            self.assertEqual(out_ok["mismatches"], 0)
+            self.assertEqual(out_ok["diagnosis"]["breakPoint"], "none_headless_only")
+            self.assertEqual(out_ok["diagnosis"]["android"], "unmeasured")
+
+            # Negative 1: precommit mismatch (missing/nonzero) caught even when PNG is valid.
+            bad_pre = list(base_layers)
+            bad_pre[2] = dict(bad_pre[2], mismatches=12)
+            layers_bad = tdir / "layers_bad.jsonl"
+            layers_bad.write_text("".join(json.dumps(r) + "\n" for r in bad_pre), encoding="utf-8")
+            res_bad = subprocess.run(
+                [sys.executable, "-B", str(script), str(png), "--layers", str(layers_bad)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_bad.returncode, 0, msg=res_bad.stderr)
+            self.assertEqual(json.loads(res_bad.stdout)["diagnosis"]["breakPoint"], "wl_shm_precommit")
+
+            # Negative 2: all-black compositor PNG returns exit code 1 and attributes compositor.
+            black_png = tdir / "black.png"
+            Image.new("RGB", (check_output.WIDTH, check_output.HEIGHT), (0, 0, 0)).save(black_png)
+            res_blk = subprocess.run(
+                [sys.executable, "-B", str(script), str(black_png), "--layers", str(layers_ok)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_blk.returncode, 1)
+            out_blk = json.loads(res_blk.stdout)
+            self.assertTrue(out_blk["allBlack"])
+            self.assertEqual(out_blk["diagnosis"]["breakPoint"], "compositor")
+
+            # Negative 3: shifted/misaligned PNG (1px shift) returns exit code 1.
+            shifted = Image.new("RGB", (check_output.WIDTH, check_output.HEIGHT), (0, 0, 255))
+            shifted.paste(Image.frombytes("RGB", (check_output.WIDTH, check_output.HEIGHT), frame), (1, 0))
+            shift_png = tdir / "shift.png"
+            shifted.save(shift_png)
+            res_shf = subprocess.run(
+                [sys.executable, "-B", str(script), str(shift_png), "--layers", str(layers_ok)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_shf.returncode, 1)
+            self.assertGreater(json.loads(res_shf.stdout)["mismatches"], 0)
 
 
 if __name__ == "__main__":
