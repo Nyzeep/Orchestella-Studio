@@ -168,10 +168,10 @@ static int terminal_child(void) {
 
 static void stop_group(pid_t pid, int has_sid) {
     // Only signal the process group when setsid() succeeded for this owned child.
-    if (has_sid) kill(-pid, SIGKILL);
+    if (has_sid && getsid(pid) == pid) kill(-pid, SIGKILL);
     kill(pid, SIGKILL);
     int status;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    await_status(pid, &status, 0);
 }
 
 static int terminal(const char *self) {
@@ -212,7 +212,10 @@ static int terminal(const char *self) {
             }
         }
         close(slave);
-        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) < 0) _exit(40 + errno % 100);
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) < 0) {
+            write_exec_error(err_pipe[1], 6, errno);
+            _exit(40);
+        }
         raise(SIGSTOP);
         execl(self, self, "--pty-child", (char *)NULL);
         write_exec_error(err_pipe[1], 5, errno);
@@ -223,7 +226,6 @@ static int terminal(const char *self) {
     struct exec_error info = {0, 0};
     if (pid < 0) {
         printf("fork=blocked errno=%d\n", errno);
-        close(err_pipe[0]);
         goto done;
     }
     if (!await_status(pid, &status, WUNTRACED)) {
@@ -234,8 +236,8 @@ static int terminal(const char *self) {
         int has_info = read_exec_error(err_pipe[0], &info);
         if (has_info && info.step <= 2) has_sid = 0;
         int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        printf("%s=blocked child=%d errno=%d signal=%d\n", code >= 40 ? "trace" : "setup",
-               code, code >= 40 ? code - 40 : (has_info ? info.err : 0),
+        printf("%s=blocked child=%d errno=%d signal=%d\n", has_info && info.step == 6 ? "traceme" : "setup",
+               code, has_info ? info.err : 0,
                WIFSIGNALED(status) ? WTERMSIG(status) : 0);
         goto done;
     }
@@ -316,7 +318,7 @@ static int load_sample(const char *directory) {
         return 0;
     }
     int output[2], err_pipe[2];
-    if (pipe2(output, O_CLOEXEC) || pipe2(err_pipe, O_CLOEXEC)) {
+    if (pipe2(output, O_CLOEXEC) || pipe2(err_pipe, O_CLOEXEC | O_NONBLOCK)) {
         close(err_fd);
         printf("loader=blocked step=pipe errno=%d\n", errno);
         return 0;
@@ -357,13 +359,13 @@ static int load_sample(const char *directory) {
         return 0;
     }
     struct exec_error info = {0, 0};
-    int has_info = read_exec_error(err_pipe[0], &info);
-    close(err_pipe[0]);
-    int has_sid = !(has_info && info.step <= 2);
     int loaded = marker(output[0], "QA_LOADED\n");
     close(output[0]);
     int status = 0;
     int finished = await_status(pid, &status, 0);
+    int has_info = read_exec_error(err_pipe[0], &info);
+    close(err_pipe[0]);
+    int has_sid = !(has_info && info.step <= 2);
     if (!finished) {
         stop_group(pid, has_sid);
         puts("loader=timeout");

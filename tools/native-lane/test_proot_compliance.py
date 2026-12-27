@@ -120,6 +120,19 @@ class ProotComplianceTest(unittest.TestCase):
         self.assertTrue(any("dt_needed_count" in e for e in errs))
         self.assertTrue(any("has_pt_interp" in e for e in errs))
 
+    def test_missing_signature_member_and_truncated_or_invalid_apks_are_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "broken.apk"
+            with tarfile.open(path, "w:gz") as tf:
+                for name in (".PKGINFO", self.manifest["pinned_package"]["member"]):
+                    tf.addfile(tarfile.TarInfo(name), io.BytesIO())
+            result = pc.verify_apk(path, self.manifest)
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("missing APK member: .SIGN" in e for e in result["errors"]))
+            for data in (path.read_bytes()[:-3], b"not gzip", b""):
+                path.write_bytes(data)
+                self.assertEqual(pc.verify_apk(path, self.manifest)["release_gate"], "RELEASE_BLOCKED")
+
     def test_verify_apk_rejects_tampered_bytes_and_validates_cached_apk_if_present(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "tampered.apk"

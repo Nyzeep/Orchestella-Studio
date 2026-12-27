@@ -9,6 +9,7 @@ import android.system.OsConstants;
 import java.io.BufferedInputStream;
 import java.io.DataInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -44,8 +45,7 @@ final class RootSession {
                 File running = new File(pair, "." + id + "-running");
                 if (!running.createNewFile()) return report + id + " previously stopped";
                 if (!check(context, pair, id, fresh, report)) {
-                    // On failure, run strictly read-only diagnostics without retrying install/verify.
-                    diagnose(context, pair, id, report);
+                    // Keep the running marker. Never repeat an incomplete installation.
                     return report + "stopped";
                 }
                 if (!running.delete()) throw new IOException();
@@ -106,77 +106,73 @@ final class RootSession {
         throw new IOException();
     }
 
-    private static boolean check(Context context, File pair, String id, boolean fresh, StringBuilder report)
+    static boolean check(Context context, File pair, String id, boolean fresh, StringBuilder report)
             throws IOException {
-        StringBuilder captured = new StringBuilder();
-        int code = runProbe(context, pair, id, fresh ? "install" : "verify", report, captured, true);
-        if (code == Integer.MIN_VALUE) return false;
-        String stages = captured.toString();
-        String ok = " exit=0 signal=0 reaped=ok\n";
-        String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
-        return code == 0 && stages.equals("shell" + ok + expected);
-    }
-
-    private static void diagnose(Context context, File pair, String id, StringBuilder report) {
-        try {
-            report.append(id).append(" diag_start\n");
-            int code = runProbe(context, pair, id, "diag", report, null, false);
-            if (code != Integer.MIN_VALUE) {
-                report.append(id).append(" diag_exit=").append(code).append('\n');
-            }
-        } catch (IOException | RuntimeException failure) {
-            report.append(id).append(" diag_error=").append(failure.getClass().getSimpleName()).append('\n');
-        }
-    }
-
-    private static int runProbe(Context context, File pair, String id, String mode, StringBuilder report,
-                                StringBuilder captured, boolean header) throws IOException {
         var binary = new File(context.getApplicationInfo().nativeLibraryDir, "libroots.so");
         if (!binary.canExecute() || binary.canWrite()) throw new IOException();
-        var builder = new ProcessBuilder(binary.getPath(), id, mode)
-                .directory(pair).redirectErrorStream(true);
-        builder.environment().clear();
-        Process process = builder.start();
-        try (var input = new DataInputStream(process.getInputStream());
-             var error = process.getErrorStream()) {
-            process.getOutputStream().close();
-            if (!process.waitFor(135, TimeUnit.SECONDS)) {
-                report.append(id).append(header ? " supervisor=timeout reaped=unknown\n" : " diag=timeout reaped=unknown\n");
-                return Integer.MIN_VALUE;
-            }
-            byte[] bytes = new byte[32768];
-            int length = 0;
-            boolean truncated = false;
-            while (true) {
-                int n = input.read(bytes, length, bytes.length - length);
-                if (n < 0) break;
-                length += n;
-                if (length == bytes.length) {
-                    truncated = true;
-                    break;
+        var probe = ProbeResult.run(new ProcessBuilder(binary.getPath(), id, fresh ? "install" : "verify")
+                .directory(pair), context.getCacheDir(), 135, 32768);
+        report.append(id).append(" supervisor=").append(probe.code).append('\n').append(probe.text);
+        String ok = " exit=0 signal=0 reaped=ok\n";
+        String expected = fresh ? "install" + ok + "reentry" + ok : "persistence" + ok;
+        if (probe.code == 0 && probe.text.equals("shell" + ok + expected)) return true;
+        if (id.equals("debian") && probe.diagnosable()) {
+            var diag = ProbeResult.run(new ProcessBuilder(binary.getPath(), id, "diag").directory(pair),
+                    context.getCacheDir(), 210, 32768);
+            report.append(id).append(" diag_exit=").append(diag.code).append('\n').append(diag.text);
+        }
+        return false;
+    }
+}
+
+/** Only for fixed, short-lived probes. A private regular file avoids both pipe
+ * backpressure and waiting for EOF from a surviving grandchild. */
+final class ProbeResult {
+    final int code;
+    final String text;
+
+    private ProbeResult(int code, String text) {
+        this.code = code;
+        this.text = text;
+    }
+
+    boolean diagnosable() {
+        // Only an ordinary, fully reaped shell failure. Never start another
+        // command after a timeout, incomplete receipt or failed supervision.
+        return code == 5 && text.matches("(?s)shell exit=-?\\d+ signal=\\d+ reaped=ok\\n.*")
+                && !text.contains("timeout=") && !text.contains("supervision=")
+                && !text.contains("reaped=blocked") && !text.contains("reaped=unknown");
+    }
+
+    static ProbeResult run(ProcessBuilder builder, File cache, int seconds, int limit) throws IOException {
+        File output = File.createTempFile("probe-", ".log", cache);
+        try {
+            builder.environment().clear();
+            Process process = builder.redirectErrorStream(true).redirectOutput(output).start();
+            try (var stdout = process.getInputStream(); var stderr = process.getErrorStream()) {
+                process.getOutputStream().close();
+                if (!process.waitFor(seconds, TimeUnit.SECONDS)) {
+                    return new ProbeResult(-1, "timeout=1 reaped=unknown\n");
+                }
+                try (var input = new DataInputStream(new FileInputStream(output))) {
+                    long size = output.length();
+                    if (size > limit) return new ProbeResult(-1, "report=oversized\n");
+                    byte[] bytes = new byte[(int)size];
+                    input.readFully(bytes);
+                    if (input.read() != -1) return new ProbeResult(-1, "report=changed\n");
+                    return new ProbeResult(process.exitValue(), new String(bytes, StandardCharsets.US_ASCII));
+                }
+            } finally {
+                if (process.isAlive()) {
+                    process.destroyForcibly();
+                    if (!process.waitFor(2, TimeUnit.SECONDS)) throw new IOException();
                 }
             }
-            String stages = new String(bytes, 0, length, StandardCharsets.US_ASCII);
-            if (truncated) stages += "\n...[truncated]\n";
-            if (header) {
-                report.append(id).append(" supervisor=").append(process.exitValue()).append("\n");
-            }
-            if (captured != null && !truncated) captured.append(stages);
-            report.append(stages);
-            return process.exitValue();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(e);
         } finally {
-            if (process.isAlive()) {
-                process.destroyForcibly();
-                try {
-                    if (!process.waitFor(2, TimeUnit.SECONDS)) throw new IOException();
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException(e);
-                }
-            }
+            if (!output.delete()) throw new IOException();
         }
     }
 }

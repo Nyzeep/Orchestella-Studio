@@ -35,9 +35,17 @@ class CompatReleaseTest(unittest.TestCase):
                 with self.subTest(folder=folder, binary=binary), self.assertRaisesRegex(ValueError, "INTERNAL_LINUX_BINARY"):
                     self.check({f"{folder}/liborchestella_{binary}.so": b"payload"})
 
+    def test_isolated_session_payloads_cannot_ship(self):
+        for name in ("libproot.so", "libloader.so", "libsession.so", "libroots.so", "libsample.so",
+                     "libalpinepty.so", "pair.bin", "alpine.bin"):
+            for folder in ("lib/arm64-v8a/", "lib/x86_64/", "assets\\nested\\"):
+                with self.subTest(name=name, folder=folder), self.assertRaisesRegex(ValueError, "INTERNAL_LINUX_BINARY"):
+                    self.check({folder + name: b"qa"})
+
     def test_secondary_dex_cannot_ship_disabled_pages_or_probes(self):
         for name in ("compat/CompatConsoleActivity", "compat/CompatVulkanActivity", "compat/CompatSession",
-                     "CompatTerminalPane", "bench/TerminalBenchActivity", "GatewaySlotProbeProvider", "W04ExampleProbe"):
+                     "CompatTerminalPane", "bench/TerminalBenchActivity", "GatewaySlotProbeProvider", "W04ExampleProbe",
+                     "qa/litesession/AlpineActivity"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "INTERNAL_CLASS"):
                 self.check({"classes2.dex": _build_dex([f"Lio/github/nyzeep/orchestella/{name};"])})
 

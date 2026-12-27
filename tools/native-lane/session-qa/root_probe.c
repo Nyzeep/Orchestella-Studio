@@ -38,7 +38,15 @@ enum child_step {
     STEP_DUP2 = 4,
     STEP_SETENV = 5,
     STEP_EXEC = 6,
+    STEP_TRACEME = 7,
 };
+
+// A failed command with ECHILD may be diagnosed. Incomplete supervision
+// terminates the entire sequence, including an already running diagnostic.
+static _Noreturn void stop_sequence(void) {
+    puts("supervision=stopped");
+    exit(9);
+}
 
 static long long millis(void) {
     struct timespec ts;
@@ -55,6 +63,7 @@ static const char *step_name(int step) {
         case STEP_DUP2: return "dup2";
         case STEP_SETENV: return "setenv";
         case STEP_EXEC: return "exec";
+        case STEP_TRACEME: return "traceme";
         default: return "unknown";
     }
 }
@@ -286,12 +295,12 @@ static int run_argv(const char *name, char *const argv[], const char *env_key, c
     int out_log = make_temp_log("out");
     int err_log = make_temp_log("err");
     int err_pipe[2];
-    if (out_log < 0 || err_log < 0 || pipe2(err_pipe, O_CLOEXEC)) {
+    if (out_log < 0 || err_log < 0 || pipe2(err_pipe, O_CLOEXEC | O_NONBLOCK)) {
         int saved = errno;
         if (out_log >= 0) close(out_log);
         if (err_log >= 0) close(err_log);
         printf("%s exit=-1 signal=0 errno=%d reaped=skipped\n", name, saved);
-        return 0;
+        stop_sequence();
     }
     pid_t parent = getpid();
     pid_t pid = fork();
@@ -302,7 +311,7 @@ static int run_argv(const char *name, char *const argv[], const char *env_key, c
         close(err_pipe[0]);
         close(err_pipe[1]);
         printf("%s exit=-1 signal=0 errno=%d reaped=skipped\n", name, saved);
-        return 0;
+        stop_sequence();
     }
     if (pid == 0) {
         close(err_pipe[0]);
@@ -332,11 +341,6 @@ static int run_argv(const char *name, char *const argv[], const char *env_key, c
         _exit(93);
     }
     close(err_pipe[1]);
-    struct child_error ce = { .step = STEP_NONE, .err = 0 };
-    int has_ce = read_child_err(err_pipe[0], &ce);
-    close(err_pipe[0]);
-    int child_has_sid = !(has_ce && (ce.step == STEP_PDEATHSIG || ce.step == STEP_SETSID));
-
     long long end = millis() + timeout_ms;
     int status = 0, finished = 0, clean = 1, orphans = 0;
     while (millis() < end) {
@@ -348,8 +352,11 @@ static int run_argv(const char *name, char *const argv[], const char *env_key, c
         if (result < 0 && errno != EINTR) break;
         usleep(20000);
     }
+    struct child_error ce = { .step = STEP_NONE, .err = 0 };
+    int has_ce = read_child_err(err_pipe[0], &ce);
+    close(err_pipe[0]);
     if (!finished) {
-        if (child_has_sid) kill(-pid, SIGKILL);
+        if (getsid(pid) == pid) kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
     }
     // The supervisor owns one new session. A lingering child fails this stage
@@ -375,18 +382,19 @@ static int run_argv(const char *name, char *const argv[], const char *env_key, c
             }
             close(out_log);
             close(err_log);
+            if (!finished) stop_sequence();
             return ok;
         }
         if (left < 0 && errno == EINTR) continue;
         clean = 0;
         if (left > 0) orphans++;
-        if (left == 0 && child_has_sid && waitpid(-pid, &orphan, WNOHANG) == 0) kill(-pid, SIGKILL);
+        if (left == 0 && waitpid(-pid, &orphan, WNOHANG) == 0) kill(-pid, SIGKILL);
         usleep(10000);
     }
     printf("%s reaped=blocked orphans=%d\n", name, orphans);
     close(out_log);
     close(err_log);
-    return 0;
+    stop_sequence();
 }
 
 static int stage(const char *name, const char *root, const char *proot, const char *command) {
@@ -525,7 +533,7 @@ static int read_obs_siginfo(int fd, struct obs_siginfo *out) {
 
 static void observe_syscall(const char *label, long nr) {
     int info_pipe[2] = {-1, -1};
-    int has_pipe = pipe2(info_pipe, O_CLOEXEC) == 0;
+    int has_pipe = pipe2(info_pipe, O_CLOEXEC | O_NONBLOCK) == 0;
     pid_t pid = fork();
     if (pid < 0) {
         if (has_pipe) {
@@ -566,13 +574,23 @@ static void observe_syscall(const char *label, long nr) {
     struct obs_siginfo rec;
     memset(&rec, 0, sizeof(rec));
     int has_rec = 0;
+    int status = 0;
+    long long end = millis() + 2000;
+    for (;;) {
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) break;
+        if ((done < 0 && errno != EINTR) || millis() >= end) {
+            if (done == 0) kill(pid, SIGKILL);
+            printf("seccomp_obs %s reaped=unknown\n", label);
+            stop_sequence();
+        }
+        usleep(5000);
+    }
     if (has_pipe) {
         close(info_pipe[1]);
         has_rec = read_obs_siginfo(info_pipe[0], &rec);
         close(info_pipe[0]);
     }
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (WIFSIGNALED(status)) {
         printf("seccomp_obs %s nr=%ld signal=%d", label, nr, WTERMSIG(status));
         if (has_rec) {
@@ -691,7 +709,7 @@ static void observe_debian_siginfo(const char *root) {
     int out_log = make_temp_log("sig-out");
     int err_log = make_temp_log("sig-err");
     int err_pipe[2] = {-1, -1};
-    if (out_log < 0 || err_log < 0 || pipe2(err_pipe, O_CLOEXEC)) {
+    if (out_log < 0 || err_log < 0 || pipe2(err_pipe, O_CLOEXEC | O_NONBLOCK)) {
         if (out_log >= 0) close(out_log);
         if (err_log >= 0) close(err_log);
         puts("debian_siginfo=skipped reason=log_fd");
@@ -727,7 +745,7 @@ static void observe_debian_siginfo(const char *root) {
             _exit(92);
         }
         if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) {
-            report_child_err(err_pipe[1], STEP_EXEC, errno);
+            report_child_err(err_pipe[1], STEP_TRACEME, errno);
             _exit(94);
         }
         char *argv[] = {
@@ -738,10 +756,6 @@ static void observe_debian_siginfo(const char *root) {
         _exit(93);
     }
     close(err_pipe[1]);
-    struct child_error ce = { .step = STEP_NONE, .err = 0 };
-    int has_ce = read_child_err(err_pipe[0], &ce);
-    close(err_pipe[0]);
-
     long long end = millis() + 15000;
     int status = 0, finished = 0, captured = 0, saw_exec_trap = 0;
     while (millis() < end) {
@@ -766,12 +780,12 @@ static void observe_debian_siginfo(const char *root) {
                 continue;
             }
             if (sig == SIGSYS && !captured) {
-                captured = 1;
                 siginfo_t si;
                 memset(&si, 0, sizeof(si));
                 int got_si = ptrace(PTRACE_GETSIGINFO, pid, NULL, &si) == 0;
-                puts("debian_siginfo=captured");
                 if (got_si) {
+                    captured = 1;
+                    puts("debian_siginfo=captured");
                     char call_map[128] = "na";
                     int sysno = 0;
                     unsigned int arch = 0;
@@ -830,8 +844,11 @@ static void observe_debian_siginfo(const char *root) {
             ptrace(PTRACE_CONT, pid, NULL, (void *)(long)sig);
         }
     }
+    struct child_error ce = { .step = STEP_NONE, .err = 0 };
+    int has_ce = read_child_err(err_pipe[0], &ce);
+    close(err_pipe[0]);
     if (!finished) {
-        kill(-pid, SIGKILL);
+        if (getsid(pid) == pid) kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
     }
     long long reap_end = millis() + 2000;
@@ -854,6 +871,7 @@ static void observe_debian_siginfo(const char *root) {
             }
             close(out_log);
             close(err_log);
+            if (!finished) stop_sequence();
             return;
         }
         if (left < 0 && errno == EINTR) continue;
@@ -863,6 +881,7 @@ static void observe_debian_siginfo(const char *root) {
     printf("debian_siginfo_exit reaped=blocked orphans=%d\n", orphans);
     close(out_log);
     close(err_log);
+    stop_sequence();
 }
 
 static int diagnose(const char *root, const char *proot, const char *loader, int alpine) {

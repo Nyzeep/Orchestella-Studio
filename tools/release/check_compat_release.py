@@ -24,7 +24,13 @@ INTERNAL_LIBS = {f"liborchestella_{tool}.so" for tool in (
     "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
     "lua54", "lua54cli", "minigzip", "md4c", "md2html", "wlclient",
 )}
-INTERNAL_CLASSES = ("compat.", "CompatTerminalPane", "bench.TerminalBenchActivity", "GatewaySlotProbeProvider")
+SESSION_QA_PAYLOADS = {
+    "libproot.so", "libloader.so", "libroots.so", "libsession.so", "libsample.so",
+    "libalpinepty.so", "pair.bin", "alpine.bin",
+}
+SESSION_QA_PACKAGE = "qa.litesession."
+INTERNAL_CLASSES = ("compat.", "CompatTerminalPane", "bench.TerminalBenchActivity", "GatewaySlotProbeProvider",
+                    SESSION_QA_PACKAGE)
 
 
 class IsolationError(ValueError):
@@ -43,7 +49,8 @@ def check(archive: zipfile.ZipFile) -> None:
     names = archive.namelist()
     if len(names) != len(set(names)) or "classes.dex" not in names:
         raise IsolationError("INVALID_APK_LAYOUT")
-    if any(name.replace("\\", "/").rsplit("/", 1)[-1] in INTERNAL_LIBS for name in names):
+    blocked = INTERNAL_LIBS | SESSION_QA_PAYLOADS
+    if any(name.replace("\\", "/").rsplit("/", 1)[-1] in blocked for name in names):
         raise IsolationError("INTERNAL_LINUX_BINARY")
 
     manifest, _ = parse_axml_manifest(archive.read("AndroidManifest.xml"))

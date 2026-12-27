@@ -11,14 +11,11 @@ import android.system.OsConstants;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import java.io.IOException;
 import java.io.File;
-import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /** No terminal input, launch extras, host paths, network or inherited environment. */
@@ -77,44 +74,17 @@ public final class SessionActivity extends Activity {
             return "identity=blocked";
         var binary = new File(app.nativeLibraryDir, "libsession.so");
         if (!binary.canExecute() || binary.canWrite()) return "installation=blocked";
-        var builder = new ProcessBuilder(binary.getPath()).directory(context.getNoBackupFilesDir());
-        builder.environment().clear();
-        builder.redirectErrorStream(true);
-        Process child = null;
+        var running = new File(context.getNoBackupFilesDir(), ".probe-running");
         try {
-            child = builder.start();
-            child.getOutputStream().close();
-            if (!child.waitFor(18, TimeUnit.SECONDS)) {
-                child.destroyForcibly();
-                return child.waitFor(2, TimeUnit.SECONDS) ? "supervisor=timeout" : "supervisor=timeout reaped=blocked";
-            }
-            try (var stream = child.getInputStream()) {
-                byte[] bytes = new byte[2048];
-                int n = 0;
-                while (n < bytes.length) {
-                    int count = stream.read(bytes, n, bytes.length - n);
-                    if (count < 0) break;
-                    n += count;
-                }
-                if (n == bytes.length) return "report=oversized";
-                return "target=36 page=" + Os.sysconf(OsConstants._SC_PAGESIZE) + "\n"
-                    + new String(bytes, 0, n, StandardCharsets.US_ASCII) + "exit=" + child.exitValue();
-            }
+            if (!running.createNewFile()) return "previous supervision incomplete";
+            var result = ProbeResult.run(new ProcessBuilder(binary.getPath()).directory(context.getNoBackupFilesDir()),
+                    context.getCacheDir(), 18, 2048);
+            if (result.code == 0 && result.text.endsWith("proot=ok reaped=ok\n") && !running.delete())
+                return "receipt=blocked";
+            return "target=36 page=" + Os.sysconf(OsConstants._SC_PAGESIZE) + "\n"
+                    + result.text + "exit=" + result.code;
         } catch (Exception e) {
             return "supervisor=blocked " + e.getClass().getSimpleName();
-        } finally {
-            if (child != null) {
-                if (child.isAlive()) {
-                    child.destroyForcibly();
-                    try {
-                        child.waitFor(2, TimeUnit.SECONDS);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-                try { child.getInputStream().close(); } catch (IOException ignored) { }
-                try { child.getErrorStream().close(); } catch (IOException ignored) { }
-            }
         }
     }
 }

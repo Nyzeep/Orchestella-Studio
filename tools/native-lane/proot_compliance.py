@@ -71,6 +71,8 @@ def split_gzip_streams(raw: bytes) -> list[dict[str, Any]]:
             raise ValueError(f"unexpected non-gzip bytes at offset {pos}")
         dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
         out = dec.decompress(raw[pos:])
+        if not dec.eof:
+            raise ValueError("truncated gzip stream")
         consumed = len(raw) - pos - len(dec.unused_data)
         streams.append(
             {
@@ -224,6 +226,13 @@ def verify_binary_security(label: str, info: dict[str, Any], expected: dict[str,
 
 
 def verify_apk(apk_path: Path, manifest: dict[str, Any], lock_path: Path | None = DEFAULT_LOCK) -> dict[str, Any]:
+    try:
+        return _verify_apk(apk_path, manifest, lock_path)
+    except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error, struct.error):
+        return {"ok": False, "errors": ["invalid or unreadable APK"], "release_gate": "RELEASE_BLOCKED"}
+
+
+def _verify_apk(apk_path: Path, manifest: dict[str, Any], lock_path: Path | None) -> dict[str, Any]:
     raw = apk_path.read_bytes()
     pkg = manifest["pinned_package"]
     errors: list[str] = []
@@ -250,11 +259,14 @@ def verify_apk(apk_path: Path, manifest: dict[str, Any], lock_path: Path | None 
 
     sig_name = signature_member_name(pkg["signature"])
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz", ignore_zeros=True) as tf:
-        members = {m.name: m for m in tf.getmembers()}
+        entries = tf.getmembers()
+        members = {m.name: m for m in entries}
+        if len(entries) != len(members):
+            errors.append("duplicate APK member")
         for required in (sig_name, ".PKGINFO", pkg["member"]):
-            if required not in members:
+            if required not in members or not members[required].isfile():
                 errors.append(f"missing APK member: {required}")
-        if errors and (".PKGINFO" not in members or pkg["member"] not in members):
+        if errors:
             return {"ok": False, "errors": errors, "release_gate": "RELEASE_BLOCKED"}
 
         sig_bytes = tf.extractfile(members[sig_name]).read()

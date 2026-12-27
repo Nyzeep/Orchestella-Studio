@@ -29,12 +29,30 @@ class SessionTest(unittest.TestCase):
             subprocess.run(["java", "-ea", "-classpath", out,
                             "io.github.nyzeep.orchestella.qa.litesession.SessionTaskTest"], check=True)
 
-    def test_root_process_streams_are_scoped_across_timeout(self):
-        source = (HERE / "RootSession.java").read_text(encoding="utf-8")
-        before_wait = source.split("Process process = builder.start();")[1].split("if (!process.waitFor(")[0]
-        self.assertIn("try (var input = new DataInputStream(process.getInputStream());", before_wait)
-        self.assertIn("var error = process.getErrorStream())", before_wait)
-        self.assertIn("process.getOutputStream().close();", before_wait)
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
+                         "needs non-root Linux")
+    def test_diagnostics_stop_after_unconfirmed_reap_or_pre_exec_timeout(self):
+        # Fake only the wait result after a real exit, or stall the child
+        # before exec while the error pipe would still block a reader.
+        with tempfile.TemporaryDirectory() as work:
+            probe = Path(work) / "libroots.so"
+            tracer = probe.with_name("libproot.so")
+            tracer.write_text("#!/bin/sh\nexit 0\n")
+            tracer.chmod(0o700)
+            for symbol, body, expected in (
+                ("waitpid", "int __real_waitpid(int,int*,int); int __wrap_waitpid(int p,int*s,int f) "
+                 "{return p==-1 ? 0 : __real_waitpid(p,s,f);}", "reaped=blocked"),
+                ("setsid", "#include <unistd.h>\nint __wrap_setsid(void){sleep(30); return -1;}", "timeout=1"),
+            ):
+                subprocess.run(["cc", "-Wall", "-Werror", "-O2", HERE / "root_probe.c",
+                                "-Wl,--wrap=" + symbol, "-x", "c", "-", "-o", probe], input=body,
+                               text=True, check=True)
+                result = subprocess.run([probe, "alpine", "diag"], cwd=work, capture_output=True,
+                                        env={}, timeout=15, text=True)
+                self.assertEqual(result.returncode, 9, result.stdout)
+                self.assertIn(expected, result.stdout)
+                self.assertNotIn("diag_shell_v9", result.stdout)
+                self.assertNotIn("diag=end", result.stdout)
 
     def test_ram_init_requires_pid_one_before_any_side_effect(self):
         # Inspect the entry point only. Never run the VM init on the host.
@@ -239,6 +257,13 @@ class SessionTest(unittest.TestCase):
             self.assertIn("debian_siginfo_exit exit=-1 signal=31 reaped=ok\n", diag_sig.stdout)
             self.assertNotIn(work, diag_sig.stdout)
             self.assertNotIn("/usr/lib/aarch64-linux-gnu", diag_sig.stdout.split("debian_siginfo=captured\n", 1)[1])
+            subprocess.run(["cc", "-Wall", "-Werror", HERE / "root_probe.c", "-Wl,--wrap=ptrace",
+                            "-x", "c", "-", "-o", probe], check=True,
+                           input=b"#include <errno.h>\nlong __wrap_ptrace(int op,...){errno=EPERM;return -1;}")
+            denied = subprocess.run([probe, "debian", "diag"], cwd=work, env={}, text=True,
+                                    timeout=10, stdout=subprocess.PIPE)
+            self.assertIn("child_step=traceme child_errno=1", denied.stdout)
+            self.assertNotIn("child_step=exec", denied.stdout)
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
                          "needs a non-root Linux C compiler")
