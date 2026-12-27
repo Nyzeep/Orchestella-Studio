@@ -1,0 +1,25 @@
+{
+  "schema": "nixos-trial-root-lock-1",
+  "profile": "nixos",
+  "source_kind": "third-party-linux-containers-squashfs",
+  "display": "NixOS 26.11, Linux Containers build",
+  "build_stamp": "20261224_05:10",
+  "url": "https://images.linuxcontainers.org/images/nixos/26.11/arm64/default/20261224_05%3A10/rootfs.squashfs",
+  "size_bytes": 285319168,
+  "sha256": "ff4ec48ece11dfb673a739a62d1d47fefd201246f0e9725d5626f3f55900b4de",
+  "signer_fingerprint": "E7FB0CAEC8173D669066514CBAEFF88C22F6E216",
+  "catalog_name": "images.sjson",
+  "catalog_sha256": "9664e5d010d5e4f711924ecba4e200819ee90aa78cae6922872a392a24c28972",
+  "signature_name": "rootfs.squashfs.asc",
+  "signature_sha256": "cc664a860cdf72c4aee2189ef8ac177a9e27502848f4e2cc2d497b60da320fad",
+  "base_system_path": "/nix/store/zvfha8f575qhvhrbiq7gdaqxc55cpv5x-nixos-system-nixos-lxc-26.11.3468.a70507a5bf7d",
+  "expected_gen2_hash": "ymidxaap8h9wak1k8l00zx9rf87lls3x",
+  "expected_gen2_name": "nixos-system-oe-26.11",
+  "system_profile_path": "/nix/var/nix/profiles/system",
+  "user_profile_paths_excluded": [
+    "~/.nix-profile",
+    "~/.local/state/nix/profiles/profile"
+  ],
+  "wizard_eligible": false,
+  "public_release_eligible": false
+}

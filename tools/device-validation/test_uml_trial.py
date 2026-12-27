@@ -115,6 +115,9 @@ class TrialTest(unittest.TestCase):
             self.assertTrue(runner.check_output(output, spec, self.nonce, number, False))
             for key in ("uid=1101", "OK power", self.nonce, version, "reboot: Power down"):
                 self.assertFalse(runner.check_output(output.replace(key, "x"), spec, self.nonce, number, False))
+            for affinity in ("online=0-1 affinity=0", "online=0 affinity=1", "online=0-3 affinity=2"):
+                self.assertFalse(runner.check_output(
+                    output.replace("online=0 affinity=0", affinity), spec, self.nonce, number, False))
             if stage:
                 self.assertFalse(runner.check_output(output.replace(stage, ""), spec, self.nonce, number, False))
             if number == 2:
@@ -125,6 +128,43 @@ class TrialTest(unittest.TestCase):
         self.assertTrue(runner.complete(spec, rows, False))
         rows[2]["recovery"] = rows[1]["recovery"]
         self.assertFalse(runner.complete(spec, rows, False))
+
+    def test_void_distinguishes_download_cut_from_package_transaction_failure(self):
+        approval = "XBPS_SELF_UPDATE=approval_required\n"
+        self.assertEqual("approval_required", runner.classify_void_interruption(approval))
+        download_cut = (
+            "XBPS_SELF_UPDATE=approval_required\n"
+            "ERROR: [trans] failed to download `libcrypto3-3.5.10_1': I/O error\n"
+            "XBPS_SELF_UPDATE=download_failed\n"
+            "OE_XBPS_CUT bytes=32768\n"
+            "OE_XBPS_INTERRUPTED\n"
+        )
+        self.assertEqual("download_interrupted", runner.classify_void_interruption(download_cut))
+        txn_failure = (
+            "xbps-0.60.7_1: unpacking ...\n"
+            "ERROR: [trans] failed to unpack `xbps-0.60.7_1': No space left on device\n"
+            "Transaction failed! see above for errors.\n"
+        )
+        self.assertEqual("package_transaction_interrupted", runner.classify_void_interruption(txn_failure))
+        # Even if a bogus cut marker appears after unpacking, pass 1 must fail closed.
+        poisoned_pass1 = (
+            "OE_TRIAL_GUEST id=void version=rolling init=runit arch=aarch64 uid=1101 euid=1101 "
+            "online=0 affinity=0 page_bytes=16384 total_kib=1450000 available_kib=590120\n"
+            "musl-1.2.6_2: unpacking ...\n"
+            "OE_XBPS_INTERRUPTED\n"
+            f"OE_VOID_RECOVERY nonce={self.nonce} pass=1 boot={'1' * 32} uid=1101 xbps=xbps-0.59.2_3\n"
+            "ORCHESTELLA/READY 1\nORCHESTELLA/OK power\n"
+            "[   78.420000] reboot: Power down\n"
+        )
+        self.assertEqual("package_transaction_interrupted", runner.classify_void_interruption(poisoned_pass1))
+        self.assertIsNone(runner.recovery_receipt(poisoned_pass1, self.nonce, 1))
+        retried = (
+            "OE_XBPS_RETRIED offset=32768\n"
+            "xbps-0.60.7_1: unpacking ...\n"
+            "xbps-0.60.7_1: updated successfully.\n"
+            f"OE_VOID_RECOVERY nonce={self.nonce} pass=2 boot={'2' * 32} uid=1101 xbps=xbps-0.60.7_1\n"
+        )
+        self.assertEqual("completed_after_retry", runner.classify_void_interruption(retried))
 
     def test_host_paths_are_never_followed_for_guest_installation(self):
         for invalid in ("../test", "/etc/init"):

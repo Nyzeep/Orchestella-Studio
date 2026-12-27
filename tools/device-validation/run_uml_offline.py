@@ -67,7 +67,21 @@ def boot(tmp, image, dest, spec, nonce, number):
                 recovery=trial.recovery_receipt(output, nonce, number) if spec.get("recovery") else None)
 
 
+def require_disk_space(directory, required_bytes, label):
+    if type(required_bytes) is not int or required_bytes <= 0:
+        raise ValueError(f"Invalid size for {label}")
+    free = shutil.disk_usage(directory).free
+    if free < required_bytes:
+        raise ValueError(
+            f"Insufficient disk space for {label}: need {required_bytes} bytes, have {free} bytes"
+        )
+    return free
+
+
 def restore_disk(packed, disk, size, expected):
+    if disk.exists() or disk.is_symlink():
+        raise FileExistsError(disk)
+    require_disk_space(disk.parent, size, "disk restore")
     with gzip.open(packed) as src, disk.open("xb") as out:
         remaining = size
         while remaining:
@@ -88,6 +102,7 @@ def restore_disk(packed, disk, size, expected):
 
 def cold_copy(disk, dest):
     # Only after a successful poweroff. Retain the source until verification.
+    require_disk_space(dest, disk.stat().st_size, "cold snapshot")
     sp.run(["e2fsck", "-fn", disk], check=True)
     snapshot = dest / "cold.ext4.gz"
     raw = trial.digest(disk)

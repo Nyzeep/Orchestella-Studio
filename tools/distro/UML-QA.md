@@ -39,7 +39,15 @@ upgrade. The trial deliberately skips a full multi-user boot and networking.
    of running and selected configurations, and successful shutdown.
 
 A Nix executable, a user profile rollback or an older two-boot image cannot
-satisfy these checks.
+satisfy these checks. Cross-check the pinned third-party rootfs lock, catalog
+and detached signature digests, full second-generation store paths, and system
+versus user profile separation using:
+
+```sh
+python3 -B tools/distro/nixos/verify_generation.py check-lock
+python3 -B tools/distro/nixos/verify_generation.py inspect-cold "$COLD_GZ" \
+  --raw-sha256 "$RAW_SHA256" --size 2415919104 --boot1-log "$BOOT1_LOG"
+```
 
 ## Void musl
 
@@ -75,6 +83,19 @@ The third verifies the installed packages, user
 file and previous runit shutdown marker. Each shutdown uses the rebuilt agent.
 This covers transport failure before unpacking. It does not simulate a torn
 package database or a mirror which lacks support for byte ranges.
+`run_uml_trial.py` tags Void receipts with `interruption_kind` and refuses to
+treat any output containing unpacking or configuring lines as a safe
+pre-unpack `download_interrupted` pass.
+
+Observed full-profile boot warnings on Void musl (4 KiB host, 16 KiB guest):
+
+| Warning | Kernel / Package Origin | Functional Impact |
+| --- | --- | --- |
+| `kexec_load_disabled` missing | Full UML defconfig omits kexec | None in UML; cannot load a second kernel via kexec |
+| `yama/ptrace_scope` missing | `CONFIG_SECURITY_YAMA` is unset (even though `CONFIG_LSM` lists `yama`) | No Yama ptrace restriction inside guest; UML outer sandbox and DAC remain active |
+| `perf_event_paranoid` missing | Full UML defconfig omits `CONFIG_PERF_EVENTS` | Hardware/kernel `perf` counters unavailable inside guest; normal builds/services unaffected |
+| `/sys/kernel/security` mount missing | `CONFIG_SECURITYFS` is unset | Informational stage-1 warning only; Landlock/DAC unaffected |
+| `WARNING: tzdata-2025a_1: invalid provides: py3:tzdata-2025a` | Upstream Void `tzdata-2025a_1` package metadata | Non-fatal XBPS metadata warning; does not block self-update, `tree`, or `xbps-pkgdb` |
 
 The wizard defaults new Void instances to an ordinary account with sudo off.
 Existing volumes retain their login path. The W0211 management suite needs

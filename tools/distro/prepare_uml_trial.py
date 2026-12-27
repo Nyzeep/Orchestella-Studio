@@ -13,7 +13,6 @@ from pathlib import Path
 import re
 import subprocess as sp
 import tempfile
-from urllib.parse import unquote
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / "uml-trials-v1.json"
@@ -116,23 +115,9 @@ def prepare_void_recovery(root, repo, agent):
 
 def verify_nixos(source, spec, index, signature, keyring):
     """Authenticate the signed catalog entry and the detached image separately."""
-    if not all((index, signature, keyring)):
-        raise ValueError("NixOS requires --index, --signature and --keyring")
-    with tempfile.TemporaryDirectory() as home:
-        gpg = ["gpgv", "--homedir", home, "--keyring", keyring.resolve(), "--status-fd", "1"]
-        for files in (["--output", str(Path(home) / "index"), index], [signature, source]):
-            status = sp.check_output([*gpg, *files], text=True)
-            signers = [line.split()[2] for line in status.splitlines()
-                       if line.startswith("[GNUPG:] VALIDSIG ")]
-            if signers != [spec["trust"]]:
-                raise ValueError("Unexpected Linux Containers signing key")
-        catalog = json.loads((Path(home) / "index").read_bytes())
-    rows = [item for product in catalog["products"].values()
-            for version in product["versions"].values() for item in version["items"].values()
-            if item.get("sha256") == spec["sha256"]]
-    if (len(rows) != 1 or rows[0]["size"] != spec["size"]
-            or "https://images.linuxcontainers.org/" + rows[0]["path"] != unquote(spec["url"])):
-        raise ValueError("Signed NixOS catalog does not match the trial registry")
+    from nixos import verify_generation as nixos_verify
+    nixos_verify.verify_root_lock()
+    return nixos_verify.verify_nixos_inputs(source, spec, index, signature, keyring)
 
 
 def inside(root, relative):

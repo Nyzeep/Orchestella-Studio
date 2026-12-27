@@ -61,6 +61,23 @@ def validate(directory):
     return spec, record
 
 
+def classify_void_interruption(output):
+    """Separate pre-unpack download cuts from package transaction failures."""
+    lines = output.splitlines()
+    if any(line.startswith("OE_VOID_ERROR") for line in lines):
+        return "error"
+    unpacked = re.search(r":\s*(?:unpacking|configuring)\s+\.\.\.", output) is not None
+    if "XBPS_SELF_UPDATE=download_failed" in lines or "OE_XBPS_INTERRUPTED" in lines:
+        return "package_transaction_interrupted" if unpacked else "download_interrupted"
+    if unpacked and ("ERROR:" in output or "Transaction failed!" in output):
+        return "package_transaction_interrupted"
+    if "XBPS_SELF_UPDATE=approval_required" in lines and "OE_XBPS_CUT " not in output:
+        return "approval_required"
+    if any(line.startswith("OE_VOID_RECOVERY ") for line in lines):
+        return "completed_after_retry" if "OE_XBPS_RETRIED offset=32768" in lines else "completed"
+    return "unknown"
+
+
 def recovery_receipt(output, nonce, number):
     lines = output.splitlines()
     records = [line for line in lines if line.startswith("OE_VOID_RECOVERY ")]
@@ -69,14 +86,21 @@ def recovery_receipt(output, nonce, number):
             or lines.count("OE_XBPS_INTERRUPTED") != int(number == 1)
             or lines.count("OE_XBPS_RETRIED offset=32768") != int(number == 2)):
         return None
+    kind = classify_void_interruption(output)
+    if number == 1 and kind != "download_interrupted":
+        return None
     expected = "0.59.2_3" if number == 1 else "0.60.7_1"
     match = re.fullmatch(
         rf"OE_VOID_RECOVERY nonce={re.escape(nonce)} pass={number} boot=(?P<boot>[a-f0-9]{{32}}) "
         rf"uid=1101 xbps=xbps-(?P<version>{re.escape(expected)})", records[0])
-    return match.groupdict() if match else None
+    if not match:
+        return None
+    return dict(match.groupdict(), interruption_kind=kind)
 
 
 def system_receipt(output, nonce, number, backend="uml"):
+    if re.search(r"OE_NIXOS_USER_PROFILE|\b(?:profile_scope|generation_scope)=user\b", output):
+        return None
     lines = [line for line in output.splitlines() if line.startswith("OE_NIXOS_SYSTEM ")]
     if len(lines) != 1 or number not in (1, 2, 3):
         return None
@@ -87,7 +111,16 @@ def system_receipt(output, nonce, number, backend="uml"):
         rf"service={int(number == 2)} persisted=1", lines[0])
     if not match or (match["running"] == match["selected"]) != (number == 3):
         return None
-    return match.groupdict()
+    data = match.groupdict()
+    return dict(
+        data,
+        generation_scope="system",
+        system_profile_path="/nix/var/nix/profiles/system",
+        user_profile_used=False,
+        user_profile_generation=None,
+        running_system_hash=data["running"],
+        selected_system_hash=data["selected"],
+    )
 
 
 def passes(spec, userspace):
