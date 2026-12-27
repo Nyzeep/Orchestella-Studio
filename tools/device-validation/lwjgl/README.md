@@ -33,4 +33,14 @@ python3 -IB lwjgl_window.py --jars jars --classes classes --driver zink --input 
 - `actual` 来自客户端 GL 渲染器。软件标识优先于 Zink。Zink 还需独立核对 ICD、宿主 GPU 和实际提交。若版本停在 3.1，`mesa32NotListed` 列出 [Mesa 25.0.7 桌面 3.2 判定](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-25.0.7/src/mesa/main/version.c) 中未见于上下文的扩展名。扩展字符串本身无法确定根因。结合同一会话的 GLSL 版本和 `vulkaninfo` 对照 [Zink 功能要求](https://docs.mesa3d.org/drivers/zink.html#opengl-3-2)，检查几何着色、深度钳制、点大小和深度裁剪能力。
 - `vkRequired` 和 `vkAvailable` 只反映 GLFW 所需与加载器枚举的实例扩展。原生 Vulkan 的设备、队列、特性和交换链须另测。结果不代表任何游戏版本、光影或完整桌面已通过。
 
+## 独立检查合成器输出
+
+后缓冲区正确时合成器仍可能收到全黑画面。仅在隔离的 labwc 测试会话中，确认只有探针窗口并获得焦点，在标准错误输出 `OE_WINDOW_INPUT_READY` 后、发送输入前用 `grim` 抓取一次输出。不要抓取个人桌面或把原图提交到仓库。在装有 Pillow 的验证机上运行
+
+```sh
+python3 -B tools/device-validation/lwjgl/check_output.py actual.png
+```
+
+默认检查居中的 960×540 不透明客户区，按实际窗口位置可附加 `--origin X Y`。使用 1 倍缩放，不叠加鼠标指针。脚本按第二帧预期图案逐像素检查，差异非零即失败。缺图记未测。图像通过也不能抵消窗口、上下文、输入或退出失败。
+
 本地检查可用 `python3 -B -m unittest discover -s tools/device-validation -p 'test_gfx_lwjgl_window.py'`。测试数据不作为设备成绩。

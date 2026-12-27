@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 import lwjgl_window as probe
+from lwjgl import check_output
 
 
 def image(machine=183, alignment=65536, offset=0):
@@ -90,6 +91,22 @@ class EvidenceTest(unittest.TestCase):
             probe.parse("OE_WINDOW stage=draw\nOE_WINDOW stage=done")
         self.assertEqual(probe.parse("ignored\nOE_WINDOW renderer=driver x"), {"renderer": "driver x"})
         self.assertEqual(probe.failure({"stage": "create-window"}, 1, "zink", True), "create-window")
+
+
+class CompositorTest(unittest.TestCase):
+    def test_full_output(self):
+        red, blue = b"\xff\0\0", b"\0\0\xff"
+        rows = []
+        for y in reversed(range(60)):
+            inside = [6 <= y and 2 * abs(x + 0.5 - 30) < 54 - (y + 0.5) for x in range(60)]
+            rows.append(b"".join((red if yes else blue) * 16 for yes in inside) * 9)
+        frame = b"".join(rows)
+        self.assertEqual(check_output.mismatches(frame), 0)
+        self.assertEqual(check_output.mismatches(frame[:-3] + red), 1)
+        self.assertEqual(check_output.mismatches(bytes(len(frame))), 960 * 540)
+        self.assertGreater(check_output.mismatches(b"".join(reversed(rows))), 0)
+        with self.assertRaises(ValueError):
+            check_output.mismatches(frame[:-3])
 
 
 if __name__ == "__main__":
