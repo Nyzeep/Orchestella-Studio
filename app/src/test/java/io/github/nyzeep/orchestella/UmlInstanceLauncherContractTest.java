@@ -1312,8 +1312,9 @@ public final class UmlInstanceLauncherContractTest {
         PersistentTerminalSessionPool.SessionHolder holder =
                 PersistentTerminalSessionPool.getInstance().getHolder(id);
         assertNotNull("session holder must be registered by launcher", holder);
-        List<String> firstUi = Collections.synchronizedList(new ArrayList<>());
-        Consumer<String> listener1 = firstUi::add;
+        // The PTY callback can append while the polling thread reads the transcript.
+        StringBuffer firstUi = new StringBuffer();
+        Consumer<String> listener1 = firstUi::append;
         holder.attach(listener1);
         assertEquals(1, holder.subscriberCount());
 
@@ -1321,7 +1322,7 @@ public final class UmlInstanceLauncherContractTest {
         handle.guestPtyOut().write("\u001b[?1049hTOP_VIEW\n\u001b[?1049lMAIN_PROMPT\n"
                 .getBytes(StandardCharsets.UTF_8));
         handle.guestPtyOut().flush();
-        awaitCondition(() -> String.join("", firstUi).contains("MAIN_PROMPT"), 3_000,
+        awaitCondition(() -> firstUi.indexOf("MAIN_PROMPT") >= 0, 3_000,
                 "initial terminal output not received");
 
         holder.detach(listener1);
