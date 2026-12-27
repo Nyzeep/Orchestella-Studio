@@ -59,6 +59,10 @@ class PreviewTest(unittest.TestCase):
     def test_standalone_preview(self):
         self.check()
 
+    def test_missing_arm64_gateway_fails_even_with_the_qemu_engine(self):
+        with self.assertRaisesRegex(gate.InvalidPreview, "MISSING_LIBRARY"):
+            self.check(extra={gate.ABI + "libgvproxy.so": b"", "lib/x86_64/libgvproxy.so": b"wrong ABI"})
+
     def test_missing_dynamic_program_or_display_fails_closed(self):
         for tool in ("musl", "sqlite", "sql", "wlshm", "zlib", "zlibio", "gzstream", "gzip", "gunzip", "crc32", "json",
                      "sqlfuncs", "query", "csvsql", "sha3sum", "base64", "unbase64",
