@@ -19,6 +19,7 @@ import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
@@ -1956,6 +1957,58 @@ public final class UmlInstanceRootfsProvisionerTest {
     }
 
     @Test
+    public void ordinaryConsoleSetsUpAPrivateExchangeAndRefusesExistingEntries() throws Exception {
+        String sh = System.getenv().getOrDefault("ORCHESTELLA_TEST_SH", "/bin/sh");
+        assumeTrue(Files.isExecutable(Path.of(sh)) &&
+                FileSystems.getDefault().supportedFileAttributeViews().contains("posix"));
+        Path root = tempFolder.newFolder().toPath();
+        Path mnt = Files.createDirectory(root.resolve("mnt"));
+        Path exchange = mnt.resolve("exchange");
+        Files.createDirectories(root.resolve("etc/profile.d"));
+        Path assets = Files.createDirectories(root.resolve("assets/etc/profile.d"));
+        String console = UmlInstanceRootfsProvisioner.prepareUserConsole("tester")
+                .replace("/mnt/target/usr/bin/su", "/bin/sh")
+                .replace("/mnt/target/usr/bin/setpriv", "/bin/sh")
+                .replace("/mnt/target", ".").replace("/guest-assets", "./assets");
+        // Simulate the guest's numeric IDs without root. Keep mkdir, file modes and links real.
+        Files.writeString(root.resolve("check.sh"), """
+                set -u
+                BB=bb
+                fail_prov() { echo "$1"; exit 1; }
+                bb() {
+                    case "$1" in
+                        chroot) case "$4:$5" in -u:tester) echo 1102;; -g:tester) echo 1403;; *) return 1;; esac;;
+                        chown) [ "$2" = 1102:1403 ] && [ "$3" = ./mnt/exchange ];;
+                        stat) case "$4" in ./mnt) printf 0:0:;; *) printf 1102:1403:;; esac; stat -c %a "$4";;
+                        *) "$@";;
+                    esac
+                }
+                """ + console);
+        ProcessBuilder check = new ProcessBuilder(sh, "check.sh").directory(root.toFile());
+        assertEquals(0, check.start().waitFor()); // No user console staged in QA.
+        assertFalse(Files.exists(exchange));
+        Files.createFile(assets.resolve("00-00-orchestella-user.sh"));
+        Files.setPosixFilePermissions(mnt, PosixFilePermissions.fromString("rwxrwxrwx"));
+        assertEquals(1, check.start().waitFor());
+        assertFalse(Files.exists(exchange));
+        Files.setPosixFilePermissions(mnt, PosixFilePermissions.fromString("rwxr-xr-x"));
+        assertEquals(0, check.start().waitFor());
+        assertEquals(PosixFilePermissions.fromString("rwx------"), Files.getPosixFilePermissions(exchange));
+        Files.writeString(exchange.resolve("user-file"), "keep");
+        assertEquals(1, check.start().waitFor());
+        assertEquals("keep", Files.readString(exchange.resolve("user-file")));
+        Files.move(exchange, root.resolve("saved"));
+        Files.createSymbolicLink(exchange, Path.of("../saved"));
+        assertEquals(1, check.start().waitFor());
+        assertEquals("keep", Files.readString(exchange.resolve("user-file")));
+        Files.delete(exchange);
+        Files.move(mnt, root.resolve("real-mnt"));
+        Files.createSymbolicLink(mnt, Path.of("real-mnt"));
+        assertEquals(1, check.start().waitFor());
+        assertFalse(Files.exists(exchange));
+    }
+
+    @Test
     public void resoluteHardwarePreservesOtherMountsAndRejectsLinks() throws Exception {
         String sh = System.getenv().getOrDefault("ORCHESTELLA_TEST_SH", "/bin/sh");
         assumeTrue(Files.isExecutable(Path.of(sh)));
@@ -2140,6 +2193,12 @@ public final class UmlInstanceRootfsProvisionerTest {
             assertTrue(conflict < commands.indexOf("fail_prov chpasswd"));
             assertTrue(commands.contains("00-00-orchestella-user.sh"));
             assertTrue(commands.contains("fail_prov login_tools"));
+            assertTrue(commands.indexOf("fail_prov exchange_parent") > commands.indexOf("fail_prov useradd"));
+            assertTrue(commands.contains("fail_prov exchange_verify"));
+            String root = UmlInstanceRootfsProvisioner.buildProvisionGuestScript(
+                    "root", target, seed.sha256(), "volume", workDir, seed.rootfsFileName(),
+                    new UmlInstanceRootfsProvisioner.GuestProvisionSpec(null, "root", null, false, null, null));
+            assertFalse(root.contains("fail_prov exchange_create"));
         }
         assertTrue(script.contains("rm -rf /mnt/target/var/lib/apt/lists/*"));
         assertTrue(script.contains("cp /guest-assets/etc/apt/ubuntu.sources /mnt/target/etc/apt/sources.list.d/ubuntu.sources"));
