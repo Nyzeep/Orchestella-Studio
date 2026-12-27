@@ -140,7 +140,10 @@ def check_output(output, spec, nonce, number, userspace):
         _, found, tail = guest.rpartition(marker)
         if not found or not re.search(r"\[\s*\d+\.\d+\] reboot: Power down\r?$", tail, re.M):
             return False
-        if not guest_facts(guest, spec):
+        # Both trial launchers pin ncpus=1. Keep the observed values in
+        # guest_facts for diagnostics even when they disqualify this run.
+        facts = guest_facts(guest, spec)
+        if not facts or facts["online"] != "0" or facts["affinity"] != "0":
             return False
         output = guest
     if not userspace and spec.get("recovery"):

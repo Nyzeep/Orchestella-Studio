@@ -44,9 +44,12 @@ class NixOSSystemTest(unittest.TestCase):
         probe = self.receipt(1)
         for bad in ("uid=1101", "euid=1101", "backend=uml", "daemon=active", "persisted=1",
                     "page_bytes=16384", "id=nixos", "arch=aarch64", "init=systemd",
-                    "service=0", self.nonce, "pass=1"):
+                    "service=0", self.nonce, "pass=1", "online=0", "affinity=0"):
             self.assertFalse(runner.check_output(probe.replace(bad, "x"), self.spec,
                                                  self.nonce, 1, False))
+        for actual in ("online=0-3 affinity=2", "online=0 affinity=1", "online=0, affinity=-"):
+            bad = probe.replace("online=0 affinity=0", actual)
+            self.assertFalse(runner.check_output(bad, self.spec, self.nonce, 1, False))
         for bad in (probe + "\n" + probe, probe + "\nKernel panic", probe.replace(self.second, self.base)):
             self.assertFalse(runner.check_output(bad, self.spec, self.nonce, 1, False))
 
