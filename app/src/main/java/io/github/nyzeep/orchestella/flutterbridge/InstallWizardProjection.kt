@@ -106,8 +106,8 @@ internal fun WizardUiState.installationSnapshot(
             null -> null
         },
         "firstBootHint" to when (install) {
-            VersionedInstall.RESOLUTE -> "实测首次装配约 6–7 分钟，之后启动约 20–30 秒。复用镜像仍需装配，请勿重复启动。"
-            VersionedInstall.FEDORA_45 -> "实测首次装配约 2 分钟，之后启动约 1 分钟。未启用 SELinux，普通用户不授予 sudo。"
+            VersionedInstall.RESOLUTE -> "新盘首次装配实测约 6–7 分钟，复用镜像也需要装配。启动后可在工作站实例卡查看进度，请勿重复启动。"
+            VersionedInstall.FEDORA_45 -> "新盘首次装配实测约 2 分钟，启动后可在工作站实例卡查看进度。未启用 SELinux，普通用户不授予 sudo。"
             VersionedInstall.VOID_MUSL -> "需要专用关机代理。首次装配实测约 47 秒，XBPS 自更新需另行确认。"
             null -> null
         },

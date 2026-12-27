@@ -149,6 +149,7 @@ class InstallWizardProjectionTest {
             assertEquals(listOf("USER_MODE_KERNEL"), snapshot["strategies"])
             assertEquals("orchdev", snapshot["terminalUser"])
             assertEquals(version, snapshot["umlCandidateVersion"])
+            assertTrue(snapshot["firstBootHint"].toString().contains("工作站实例卡查看进度"))
             assertFalse(state.startup.podmanEnabled || state.startup.editorEnabled || state.startup.desktopAfterBoot)
             assertNull(state.hardware.umlGpu)
             if (id == "fedora") {

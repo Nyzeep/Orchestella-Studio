@@ -1756,13 +1756,6 @@ public final class UmlInstanceRootfsProvisioner {
                         .append("    fail_prov account_conflict 1\n")
                         .append("fi\n");
             }
-            if (ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
-                sb.append("if [ -f /guest-assets/etc/profile.d/00-00-orchestella-user.sh ]; then\n")
-                        .append("    [ -x /mnt/target/usr/bin/su ] && [ -x /mnt/target/usr/bin/setpriv ] || fail_prov login_tools 1\n")
-                        .append("    \"$BB\" cp /guest-assets/etc/profile.d/00-00-orchestella-user.sh /mnt/target/etc/profile.d/00-00-orchestella-user.sh || fail_prov cp_user_profile $?\n")
-                        .append("    \"$BB\" chmod 0644 /mnt/target/etc/profile.d/00-00-orchestella-user.sh || fail_prov chmod_user_profile $?\n")
-                        .append("fi\n");
-            }
             sb.append("if ! \"$BB\" chroot /mnt/target /bin/sh -c 'id -u ")
                     .append(user).append(" >/dev/null 2>&1'; then\n")
                     .append("    \"$BB\" chroot /mnt/target ").append(accountTools)
@@ -1774,6 +1767,9 @@ public final class UmlInstanceRootfsProvisioner {
                     .append("):$(id -g ").append(user).append(")\" /home/").append(user)
                     .append("' || fail_prov userhome $?\n")
                     .append("fi\n");
+            if (ubuntu2604 || "fedora".equals(runtimeProfile.distroId())) {
+                sb.append(prepareUserConsole(user));
+            }
             if (guestSpec.hasSudo()) {
                 sb.append("\"$BB\" mkdir -p /mnt/target/etc/sudoers.d\n")
                         .append("\"$BB\" printf '# Orchestella owned sudo schema=1\\n%s ALL=(ALL) NOPASSWD:ALL\\n' ")
@@ -1852,6 +1848,28 @@ public final class UmlInstanceRootfsProvisioner {
                 .append("[ -x /mnt/target/usr/lib/orchestella/busybox ] || fail_prov verify_busybox 1\n")
                 .append(buildProvisionFinish(okLine));
         return sb.toString();
+    }
+
+    // Only first provisioning stages the user profile. QA's root PTY still creates its own directory.
+    static String prepareUserConsole(String user) {
+        return """
+                if [ -f /guest-assets/etc/profile.d/00-00-orchestella-user.sh ]; then
+                    [ -x /mnt/target/usr/bin/su ] && [ -x /mnt/target/usr/bin/setpriv ] || fail_prov login_tools 1
+                    "$BB" cp /guest-assets/etc/profile.d/00-00-orchestella-user.sh /mnt/target/etc/profile.d/00-00-orchestella-user.sh || fail_prov cp_user_profile $?
+                    "$BB" chmod 0644 /mnt/target/etc/profile.d/00-00-orchestella-user.sh || fail_prov chmod_user_profile $?
+
+                    parent=/mnt/target/mnt
+                    [ ! -L "$parent" ] && [ -d "$parent" ] &&
+                        [ "$("$BB" stat -c '%u:%g:%a' "$parent")" = 0:0:755 ] || fail_prov exchange_parent 1
+                    uid=$("$BB" chroot /mnt/target /usr/bin/id -u @USER@) || fail_prov exchange_uid $?
+                    gid=$("$BB" chroot /mnt/target /usr/bin/id -g @USER@) || fail_prov exchange_gid $?
+                    [ "$uid" -gt 0 ] && [ "$gid" -gt 0 ] || fail_prov exchange_owner 1
+                    # Plain mkdir rejects any existing entry, including a dangling link.
+                    "$BB" mkdir -m 0700 "$parent/exchange" || fail_prov exchange_create $?
+                    "$BB" chown "$uid:$gid" "$parent/exchange" || fail_prov exchange_chown $?
+                    [ "$("$BB" stat -c '%u:%g:%a' "$parent/exchange")" = "$uid:$gid:700" ] || fail_prov exchange_verify 1
+                fi
+                """.replace("@USER@", shellQuote(user));
     }
 
     private static boolean hasProvisionPassword(GuestProvisionSpec guestSpec, boolean arch) {

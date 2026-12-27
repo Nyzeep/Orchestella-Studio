@@ -714,6 +714,11 @@ class FlutterHostBridgeTest {
         controller.reconcilePendingOnHostResume()
         assertEquals("req-async-1", controller.refreshWorkspace().pendingCommand?.requestId)
         val index = port.records.indexOfFirst { it.id == "inst-debian" }
+        val progress = "首次装配 · 解包和配置系统 · 已用6分12秒"
+        port.records[index] = port.records[index].copy(status = InstanceStatus.PREPARING, statusDetail = progress)
+        val assembling = controller.refreshWorkspace().instances.first { it.id == "inst-debian" }
+        assertEquals(progress, assembling.statusDetail)
+        assertFalse(assembling.canStop || assembling.canOpenTerminal || assembling.canLaunch)
         port.records[index] = port.records[index].copy(status = InstanceStatus.RUNNING, liveSessionAlive = false)
         val connecting = controller.refreshWorkspace()
         assertEquals(InstanceStatus.PREPARING, connecting.instances.first { it.id == "inst-debian" }.status)
@@ -723,6 +728,8 @@ class FlutterHostBridgeTest {
         )
         val stillConnecting = controller.refreshWorkspace()
         assertEquals(InstanceStatus.PREPARING, stillConnecting.instances.first { it.id == "inst-debian" }.status)
+        assertEquals("正在启动 Linux，终端就绪后可连接",
+            stillConnecting.instances.first { it.id == "inst-debian" }.statusDetail)
         assertEquals("req-async-1", stillConnecting.pendingCommand?.requestId)
         val earlyStop = controller.stopInstance(
             CommandRequest("too-early-stop", "inst-debian", stillConnecting.version, false),
