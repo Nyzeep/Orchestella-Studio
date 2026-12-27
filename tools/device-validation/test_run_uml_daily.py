@@ -97,6 +97,105 @@ class MeasurementTest(unittest.TestCase):
         self.assertEqual(samples.report(8)["errorRate"], 1.0)
         self.assertEqual(samples.report(8)["maxGapMs"], 8000)
 
+    def test_percentile_matches_median_and_validates_bounds(self):
+        self.assertEqual(host.percentile([10, 20, 30, 40], 50), 25.0)
+        self.assertEqual(host.percentile([10, 20, 30, 40], 95), 38.5)
+        self.assertEqual(host.percentile([42], 95), 42.0)
+        for bad_values, bad_p in (([], 50), ([1], -1), ([1], 101)):
+            with self.assertRaises(ValueError):
+                host.percentile(bad_values, bad_p)
+
+    def test_interleaved_schedule_rejects_monotonic_bias(self):
+        self.assertEqual(host.validate_schedule([2, 4, 4, 2]), (2, 4, 4, 2))
+        self.assertEqual(host.validate_schedule([4, 2, 2, 4]), (4, 2, 2, 4))
+        for bad in ([2, 4], [2, 2, 4, 4], [4, 4, 2, 2], [2, 4, 2, 4], [2, 2, 2, 2]):
+            with self.subTest(order=bad), self.assertRaises(ValueError):
+                host.validate_schedule(bad)
+
+    def test_interleaved_summary_computes_p50_p95_thermal_drift_and_honest_recommendation(self):
+        def make_pair(jobs, timings, avail, host_samples):
+            guest = dict(distro="debian", version="13", arch="aarch64", uid=65534, euid=65534,
+                         pid1="sh", guestPageBytes=16384, online=list(range(jobs)),
+                         onlineVcpus=jobs, sysconfVcpus=jobs, affinity=list(range(jobs)),
+                         ncpus=None, standalone=True)
+            measured = dict(
+                command="run", status="passed", storageIntegrity="passed", listenerClosed=True,
+                serviceRestarted=True, incrementalObjects=["price.c.o"],
+                fullSha256="a" * 64, incrementalSha256="b" * 64,
+                timings=timings, rounds=len(timings), rows=len(timings), jobs=jobs,
+                sourceCommit="c" * 40, runId="r" + str(jobs), seal="s" * 64, requestedVcpus=jobs,
+                guest=guest, endGuest=guest, minAvailableKiB=avail,
+                health=dict(attempts=10, successes=10, errorRate=0, maxGapMs=1050.5, elapsedMs=10000),
+                writes=dict(attempts=len(timings), successes=len(timings), errorRate=0, maxGapMs=2500.0),
+            )
+            resumed = dict(
+                command="resume", status="passed", storageIntegrity="passed", listenerClosed=True,
+                bootChanged=True, seal="s" * 64, runId="r" + str(jobs), rows=len(timings),
+                sourceCommit="c" * 40, requestedVcpus=jobs, guest=guest, endGuest=guest,
+            )
+            return measured, resumed, host_samples
+
+        t_base = [
+            dict(uptimeMs=1000, hostPageBytes=4096, thermalStatus=0, batteryDeciC=300, memAvailableKiB=6000000),
+            dict(uptimeMs=11000, hostPageBytes=4096, thermalStatus=0, batteryDeciC=310, memAvailableKiB=5900000),
+        ]
+        t_warm = [
+            dict(uptimeMs=20000, hostPageBytes=4096, thermalStatus=0, batteryDeciC=320, memAvailableKiB=5800000),
+            dict(uptimeMs=30000, hostPageBytes=4096, thermalStatus=1, batteryDeciC=335, memAvailableKiB=5700000),
+        ]
+        entries = [
+            ("s1_2", 2, [[2000, 1400], [2200, 1450], [2400, 1500]], 1400000, t_base),
+            ("s2_4", 4, [[1400, 1480], [1500, 1520], [1600, 1560]], 1380000, t_base),
+            ("s3_4", 4, [[1450, 1500], [1550, 1540], [1650, 1600]], 1360000, t_warm),
+            ("s4_2", 2, [[2100, 1420], [2300, 1460], [2500, 1520]], 1390000, t_warm),
+        ]
+        slots = [
+            {"label": label, "jobs": jobs, "summary": host.summarize_run(
+                *make_pair(jobs, timings, avail, hs), host_ncpus_arg=jobs)}
+            for label, jobs, timings, avail, hs in entries
+        ]
+        out = host.summarize_interleaved(slots)
+        self.assertEqual(out["schedule"], [2, 4, 4, 2])
+        self.assertEqual(out["guestPageBytes"], 16384)
+        self.assertEqual(out["hostPageBytes"], 4096)
+        self.assertEqual(out["groups"]["2"]["fullP50Ms"], 2250.0)
+        self.assertEqual(out["groups"]["4"]["fullP50Ms"], 1525.0)
+        self.assertEqual(out["groups"]["4"]["peakThermalStatus"], 1)
+        self.assertEqual(out["groups"]["2"]["slotDrift"]["fullP50Ms"], 100.0)
+        self.assertEqual(out["groups"]["2"]["slotDrift"]["peakBatteryDeciC"], 25)
+        self.assertLess(out["comparison4vs2"]["fullP50DeltaPct"], 0)
+        self.assertEqual(out["defaultVcpuRecommendation"]["action"], "keep_current_default")
+        self.assertFalse(out["defaultVcpuRecommendation"]["sufficientForGlobalDefaultChange"])
+        # Verify CLI summarize entry point.
+        with tempfile.TemporaryDirectory() as td:
+            inp = Path(td) / "manifest.json"
+            out_path = Path(td) / "summary.json"
+            manifest = {"slots": [
+                {"label": label, "jobs": jobs, "hostNcpusArg": jobs,
+                 "measured": make_pair(jobs, timings, avail, hs)[0],
+                 "resumed": make_pair(jobs, timings, avail, hs)[1],
+                 "hostSamples": hs}
+                for label, jobs, timings, avail, hs in entries
+            ]}
+            inp.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(host.main(["summarize", "--input", str(inp), "--output", str(out_path)]), 0)
+            parsed = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["schedule"], [2, 4, 4, 2])
+        # Reject mismatched host/guest ncpus or missing reboot.
+        bad_m, bad_r, bad_hs = make_pair(2, [[2000, 1400]], 1400000, t_base)
+        with self.assertRaises(ValueError):
+            host.summarize_run(bad_m, bad_r, bad_hs, host_ncpus_arg=4)
+        with self.assertRaises(ValueError):
+            host.summarize_run(bad_m, dict(bad_r, bootChanged=False), bad_hs, host_ncpus_arg=2)
+        with self.assertRaises(ValueError):
+            host.summarize_run(bad_m, bad_r, bad_hs, host_ncpus_arg=2, allow_affinity_subset=True)
+        # Offline affinity-pinned host (online=20, affinity=[0,1]) works only when explicit.
+        sub_g = dict(bad_m["guest"], online=list(range(20)), onlineVcpus=20, sysconfVcpus=20, affinity=[0, 1])
+        sub_m = dict(bad_m, guest=sub_g, endGuest=sub_g)
+        with self.assertRaises(ValueError):
+            host.summarize_run(sub_m, require_reboot=False)
+        self.assertEqual(host.summarize_run(sub_m, require_reboot=False, allow_affinity_subset=True)["affinity"], [0, 1])
+
 
 LINUX = sys.platform == "linux"
 TOOLS = all(shutil.which(t) for t in ("cc", "git", "cmake", "ninja"))
@@ -159,6 +258,83 @@ class ProjectTest(unittest.TestCase):
         with patch.object(Path, "write_text", same_tick):
             daily.build_round(self.root, 4, result)
         self.assertEqual(result["incrementalObjects"], ["price.c.o"])
+
+    @unittest.skipUnless(TOOLS, "build tools required")
+    def test_backward_clock_jump_is_rejected_with_first_failure_snapshot(self):
+        daily.setup(self.root, {})
+        src = self.root / "project"
+        # Simulate a wall-clock backward jump after setup(): untouched inputs
+        # appear newer than the objects just compiled by the full build.
+        for path in src.glob("*.[ch]"):
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 11_000_000_000))
+        result = {}
+        with self.assertRaises(daily.Failure) as ctx:
+            daily.build_round(self.root, 2, result)
+        self.assertEqual(str(ctx.exception), "clock_skew")
+        diag = result["diagnostic"]
+        self.assertEqual(diag["stage"], "full")
+        self.assertEqual(diag["exitCode"], 0)
+        self.assertTrue(diag["time"]["clockSkewDetected"])
+        self.assertTrue(diag["time"]["sourceNewerThanObjAfterFull"])
+        self.assertIn("price.c", diag["sourcesBefore"])
+        self.assertIn("price.c.o", diag["objectsBefore"])
+        self.assertTrue(diag["ninjaLog"]["exists"])
+        self.assertIn("ninjaDeps", diag)
+        self.assertIn("explain", json.dumps(diag["ninjaExplain"]))
+        self.assertIsNotNone(diag["meminfo"])
+        self.assertIsNotNone(diag["fdCount"])
+
+    @unittest.skipUnless(TOOLS, "build tools required")
+    def test_extra_incremental_object_captures_ninja_explain_and_hashes(self):
+        daily.setup(self.root, {})
+        orig_exec = daily.execute
+
+        def touch_order_before_incremental(cwd, *args, stdin=None, trace=None):
+            if args[:3] == ("ninja", "-d", "explain"):
+                order_c = self.root / "project/order.c"
+                st = order_c.stat()
+                os.utime(order_c, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+            return orig_exec(cwd, *args, stdin=stdin, trace=trace)
+
+        result = {}
+        with patch.object(daily, "execute", side_effect=touch_order_before_incremental):
+            with self.assertRaises(daily.Failure) as ctx:
+                daily.build_round(self.root, 2, result)
+        self.assertEqual(str(ctx.exception), "incremental_rebuild")
+        self.assertIn("order.c.o", result["incrementalObjects"])
+        diag = result["diagnostic"]
+        self.assertEqual(diag["stage"], "verify")
+        self.assertEqual(diag["exitCode"], 0)
+        self.assertIn("order.c.o", diag["ninjaExplain"])
+        self.assertIn("price.c.o", diag["objectsAfter"])
+        self.assertIn("sha256", diag["objectsBefore"]["price.c.o"])
+        self.assertIn("mtimeNs", diag["objectsAfter"]["order.c.o"])
+        self.assertIn("ninjaLog", diag)
+        self.assertIn("meminfo", diag)
+        self.assertIn("fdCount", diag)
+        self.assertTrue(diag["buildLog"]["incremental"]["cmd"][:3] == ["ninja", "-d", "explain"])
+
+    @unittest.skipUnless(TOOLS, "build tools required")
+    def test_ninja_log_replacement_during_incremental_is_detected(self):
+        daily.setup(self.root, {})
+        orig_exec = daily.execute
+
+        def replace_log(cwd, *args, stdin=None, trace=None):
+            out = orig_exec(cwd, *args, stdin=stdin, trace=trace)
+            if args[:3] == ("ninja", "-d", "explain"):
+                log = self.root / "build/.ninja_log"
+                tmp = self.root / "build/.ninja_log.tmp"
+                tmp.write_bytes(log.read_bytes())
+                tmp.replace(log)
+            return out
+
+        result = {}
+        with patch.object(daily, "execute", side_effect=replace_log):
+            with self.assertRaises(daily.Failure) as ctx:
+                daily.build_round(self.root, 2, result)
+        self.assertEqual(str(ctx.exception), "ninja_log_replaced")
+        self.assertTrue(result["diagnostic"]["ninjaLog"]["inodeChanged"])
 
     @unittest.skipUnless(TOOLS, "build tools required")
     def test_build_failure_still_accounts_for_the_unobserved_tail(self):

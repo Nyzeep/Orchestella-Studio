@@ -1,10 +1,17 @@
-"""Android observations for an existing, authorized device harness.
+"""Android observations and interleaved summary helpers for authorized harnesses.
 
 The caller supplies its pinned shell transport. Nothing discovers a device,
 changes packages, provisions a disk or obtains a device lease here.
 """
+import argparse
 from decimal import Decimal
+import json
+from pathlib import Path
 import re
+import sys
+
+
+DEFAULT_INTERLEAVED_ORDER = (2, 4, 4, 2)
 
 
 def android_sample(shell):
@@ -37,3 +44,275 @@ def host_summary(samples):
                 peakThermalStatus=max(s["thermalStatus"] for s in samples),
                 peakBatteryDeciC=max(s["batteryDeciC"] for s in samples),
                 minAvailableKiB=min(s["memAvailableKiB"] for s in samples))
+
+
+def percentile(values, p):
+    """Linear-interpolation percentile matching statistics.median at p=50."""
+    if not values:
+        raise ValueError("cannot compute percentile of empty values")
+    if not 0 <= p <= 100:
+        raise ValueError("percentile must be within [0, 100]")
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(float(ordered[0]), 3)
+    pos = (len(ordered) - 1) * (p / 100.0)
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = pos - lo
+    return round(float(ordered[lo] + (ordered[hi] - ordered[lo]) * frac), 3)
+
+
+def validate_schedule(order):
+    """Require a balanced interleaved 2/4 schedule with zero linear position bias."""
+    seq = tuple(order)
+    if len(seq) < 4 or len(seq) % 2 != 0:
+        raise ValueError("interleaved schedule must have even length >= 4")
+    if set(seq) != {2, 4}:
+        raise ValueError("interleaved schedule must include both 2 and 4 vCPUs")
+    if seq.count(2) != seq.count(4):
+        raise ValueError("interleaved schedule must balance 2 and 4 vCPU slots")
+    pos2 = sum(i for i, v in enumerate(seq) if v == 2)
+    pos4 = sum(i for i, v in enumerate(seq) if v == 4)
+    if pos2 != pos4:
+        raise ValueError("interleaved schedule has linear thermal-order bias")
+    return seq
+
+
+def summarize_run(measured, resumed=None, host_samples=None, host_ncpus_arg=None,
+                  require_reboot=True, allow_affinity_subset=False):
+    """Summarize one verified uml_daily run (and optional reboot resume + host telemetry)."""
+    if measured.get("status") != "passed" or measured.get("command") != "run":
+        raise ValueError("measured run did not pass")
+    if measured.get("storageIntegrity") != "passed" or not measured.get("listenerClosed"):
+        raise ValueError("measured run storage or listener check failed")
+    if not measured.get("serviceRestarted"):
+        raise ValueError("measured run did not verify service restart")
+    if measured.get("incrementalObjects") != ["price.c.o"]:
+        raise ValueError("unexpected incremental objects")
+    if measured.get("fullSha256") == measured.get("incrementalSha256"):
+        raise ValueError("binary digest did not change on incremental build")
+    timings = measured.get("timings") or []
+    rounds = measured.get("rounds")
+    writes = measured.get("writes") or {}
+    health = measured.get("health") or {}
+    if not timings or rounds != len(timings) or measured.get("rows") != rounds:
+        raise ValueError("round count mismatch")
+    if writes.get("attempts") != rounds or writes.get("successes") != rounds or writes.get("errorRate") != 0:
+        raise ValueError("write verification failed")
+    if not health.get("attempts") or health.get("attempts") != health.get("successes") or health.get("errorRate") != 0:
+        raise ValueError("health check verification failed")
+    guest = measured["guest"]
+    end_guest = measured["endGuest"]
+    keys = ("online", "onlineVcpus", "sysconfVcpus", "affinity", "ncpus",
+            "uid", "euid", "pid1", "arch", "distro", "version", "guestPageBytes")
+    for key in keys:
+        if guest[key] != end_guest[key]:
+            raise ValueError(f"guest identity drifted for {key}")
+    jobs = measured["jobs"]
+    if guest["onlineVcpus"] != guest["sysconfVcpus"]:
+        raise ValueError("guest online CPU or sysconf mismatch")
+    if allow_affinity_subset:
+        if host_ncpus_arg is not None:
+            raise ValueError("cannot relax affinity check when host ncpus arg is set")
+        if len(guest["affinity"]) != jobs or not set(guest["affinity"]).issubset(guest["online"]):
+            raise ValueError("guest affinity subset does not match requested jobs")
+    elif guest["affinity"] != guest["online"]:
+        raise ValueError("guest online CPU or affinity mismatch")
+    if host_ncpus_arg is not None:
+        if host_ncpus_arg != jobs or guest["onlineVcpus"] != host_ncpus_arg:
+            raise ValueError("host ncpus arg does not match guest online vCPUs")
+        if guest["ncpus"] not in (None, host_ncpus_arg):
+            raise ValueError("guest cmdline ncpus contradicts host launch arg")
+    boot_changed = None
+    if resumed is not None:
+        if resumed.get("status") != "passed" or resumed.get("command") != "resume":
+            raise ValueError("resumed run did not pass")
+        if resumed.get("storageIntegrity") != "passed" or not resumed.get("listenerClosed"):
+            raise ValueError("resumed run storage or listener check failed")
+        if require_reboot and resumed.get("bootChanged") is not True:
+            raise ValueError("resume did not cross a reboot")
+        for key in ("seal", "runId", "rows", "sourceCommit", "requestedVcpus"):
+            if measured.get(key) != resumed.get(key):
+                raise ValueError(f"resume mismatch for {key}")
+        for g in (resumed["guest"], resumed["endGuest"]):
+            for key in keys:
+                if guest[key] != g[key]:
+                    raise ValueError(f"resume guest mismatch for {key}")
+        boot_changed = resumed.get("bootChanged")
+    full_ms = [float(row[0]) for row in timings]
+    inc_ms = [float(row[1]) for row in timings]
+    host_info = None
+    thermal_curve = []
+    if host_samples is not None:
+        host_info = host_summary(host_samples)
+        t0 = host_samples[0]["uptimeMs"]
+        thermal_curve = [
+            {"uptimeMs": s["uptimeMs"], "elapsedMs": s["uptimeMs"] - t0,
+             "thermalStatus": s["thermalStatus"], "batteryDeciC": s["batteryDeciC"],
+             "memAvailableKiB": s["memAvailableKiB"]}
+            for s in host_samples
+        ]
+    return {
+        "jobs": jobs,
+        "rounds": rounds,
+        "sourceCommit": measured["sourceCommit"],
+        "fullP50Ms": percentile(full_ms, 50),
+        "fullP95Ms": percentile(full_ms, 95),
+        "incrementalP50Ms": percentile(inc_ms, 50),
+        "incrementalP95Ms": percentile(inc_ms, 95),
+        "fullTimingsMs": full_ms,
+        "incrementalTimingsMs": inc_ms,
+        "healthAttempts": health["attempts"],
+        "healthSuccesses": health["successes"],
+        "healthErrorRate": health["errorRate"],
+        "healthMaxGapMs": health["maxGapMs"],
+        "healthElapsedMs": health["elapsedMs"],
+        "writesMaxGapMs": writes["maxGapMs"],
+        "minGuestAvailableKiB": measured["minAvailableKiB"],
+        "minHostAvailableKiB": host_info["minAvailableKiB"] if host_info else None,
+        "peakThermalStatus": host_info["peakThermalStatus"] if host_info else None,
+        "peakBatteryDeciC": host_info["peakBatteryDeciC"] if host_info else None,
+        "hostElapsedMs": host_info["elapsedMs"] if host_info else None,
+        "hostMaxSampleGapMs": host_info["maxSampleGapMs"] if host_info else None,
+        "thermalCurve": thermal_curve,
+        "onlineVcpus": guest["onlineVcpus"],
+        "online": guest["online"],
+        "affinity": guest["affinity"],
+        "ncpusCmdline": guest["ncpus"],
+        "hostNcpusArg": host_ncpus_arg,
+        "guestPageBytes": guest["guestPageBytes"],
+        "hostPageBytes": host_info["hostPageBytes"] if host_info else None,
+        "uid": guest["uid"],
+        "euid": guest["euid"],
+        "arch": guest["arch"],
+        "bootChanged": boot_changed,
+        "fullSha256": measured["fullSha256"],
+        "incrementalSha256": measured["incrementalSha256"],
+    }
+
+
+def _pct_delta(new_val, old_val):
+    if old_val == 0:
+        return None
+    return round((new_val - old_val) * 100.0 / old_val, 2)
+
+
+def summarize_interleaved(slots):
+    """Aggregate balanced interleaved slots (e.g. 2->4->4->2 or 4->2->2->4)."""
+    order = validate_schedule([slot["jobs"] for slot in slots])
+    first = slots[0]["summary"]
+    invariants = ("sourceCommit", "fullSha256", "incrementalSha256",
+                  "guestPageBytes", "hostPageBytes", "uid", "euid", "arch")
+    for slot in slots:
+        s = slot["summary"]
+        if s["jobs"] != slot["jobs"] or len(s["affinity"]) != slot["jobs"]:
+            raise ValueError(f"slot {slot['label']} vCPU mismatch")
+        if s.get("hostNcpusArg") is not None and s["onlineVcpus"] != slot["jobs"]:
+            raise ValueError(f"slot {slot['label']} online vCPU mismatch")
+        for key in invariants:
+            if s.get(key) != first.get(key):
+                raise ValueError(f"slot {slot['label']} invariant mismatch for {key}")
+    groups = {}
+    for vcpu in (2, 4):
+        subset = [slot for slot in slots if slot["jobs"] == vcpu]
+        full_all = [x for slot in subset for x in slot["summary"]["fullTimingsMs"]]
+        inc_all = [x for slot in subset for x in slot["summary"]["incrementalTimingsMs"]]
+        min_host_vals = [slot["summary"]["minHostAvailableKiB"] for slot in subset
+                         if slot["summary"]["minHostAvailableKiB"] is not None]
+        peak_therm_vals = [slot["summary"]["peakThermalStatus"] for slot in subset
+                           if slot["summary"]["peakThermalStatus"] is not None]
+        peak_batt_vals = [slot["summary"]["peakBatteryDeciC"] for slot in subset
+                          if slot["summary"]["peakBatteryDeciC"] is not None]
+        first_s, last_s = subset[0]["summary"], subset[-1]["summary"]
+        groups[str(vcpu)] = {
+            "slots": [slot["label"] for slot in subset],
+            "totalRounds": sum(slot["summary"]["rounds"] for slot in subset),
+            "totalHealthAttempts": sum(slot["summary"]["healthAttempts"] for slot in subset),
+            "totalHealthSuccesses": sum(slot["summary"]["healthSuccesses"] for slot in subset),
+            "fullP50Ms": percentile(full_all, 50),
+            "fullP95Ms": percentile(full_all, 95),
+            "incrementalP50Ms": percentile(inc_all, 50),
+            "incrementalP95Ms": percentile(inc_all, 95),
+            "maxHealthGapMs": max(slot["summary"]["healthMaxGapMs"] for slot in subset),
+            "maxWritesGapMs": max(slot["summary"]["writesMaxGapMs"] for slot in subset),
+            "minGuestAvailableKiB": min(slot["summary"]["minGuestAvailableKiB"] for slot in subset),
+            "minHostAvailableKiB": min(min_host_vals) if min_host_vals else None,
+            "peakThermalStatus": max(peak_therm_vals) if peak_therm_vals else None,
+            "peakBatteryDeciC": max(peak_batt_vals) if peak_batt_vals else None,
+            "observedOnlineVcpus": sorted({slot["summary"]["onlineVcpus"] for slot in subset}),
+            "observedAffinity": [slot["summary"]["affinity"] for slot in subset],
+            "slotDrift": {
+                "fullP50Ms": round(last_s["fullP50Ms"] - first_s["fullP50Ms"], 3),
+                "incrementalP50Ms": round(last_s["incrementalP50Ms"] - first_s["incrementalP50Ms"], 3),
+                "peakBatteryDeciC": (None if first_s["peakBatteryDeciC"] is None or last_s["peakBatteryDeciC"] is None
+                                     else last_s["peakBatteryDeciC"] - first_s["peakBatteryDeciC"]),
+            },
+        }
+    g2, g4 = groups["2"], groups["4"]
+    comparison = {
+        "fullP50DeltaPct": _pct_delta(g4["fullP50Ms"], g2["fullP50Ms"]),
+        "fullP95DeltaPct": _pct_delta(g4["fullP95Ms"], g2["fullP95Ms"]),
+        "incrementalP50DeltaPct": _pct_delta(g4["incrementalP50Ms"], g2["incrementalP50Ms"]),
+        "incrementalP95DeltaPct": _pct_delta(g4["incrementalP95Ms"], g2["incrementalP95Ms"]),
+    }
+    total_elapsed_ms = sum(slot["summary"]["healthElapsedMs"] for slot in slots)
+    # Short single-device interleaved runs do not justify changing the product
+    # default vCPU count or claiming multi-hour endurance.
+    return {
+        "schema": "orchestella.daily.interleaved.v1",
+        "schedule": list(order),
+        "guestPageBytes": first["guestPageBytes"],
+        "hostPageBytes": first["hostPageBytes"],
+        "sourceCommit": first["sourceCommit"],
+        "fullSha256": first["fullSha256"],
+        "incrementalSha256": first["incrementalSha256"],
+        "totalElapsedMs": round(total_elapsed_ms, 3),
+        "slots": [
+            {key: val for key, val in {"label": slot["label"], **slot["summary"]}.items()
+             if key not in ("fullTimingsMs", "incrementalTimingsMs")}
+            for slot in slots
+        ],
+        "groups": groups,
+        "comparison4vs2": comparison,
+        "defaultVcpuRecommendation": {
+            "action": "keep_current_default",
+            "sufficientForGlobalDefaultChange": False,
+            "reason": ("单机短时交错基准仅用于消除温升顺序偏置并比较当前小项目构建，"
+                       "不能代替多小时长稳与多机型数据，不据此修改产品全局默认核数。"),
+        },
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    agg = sub.add_parser("summarize", help="aggregate a balanced interleaved benchmark manifest")
+    agg.add_argument("--input", type=Path, required=True)
+    agg.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    raw = json.loads(args.input.read_text(encoding="utf-8-sig"))
+    slots = []
+    for item in raw["slots"]:
+        if "summary" in item:
+            summary = item["summary"]
+        else:
+            summary = summarize_run(
+                item["measured"],
+                resumed=item.get("resumed"),
+                host_samples=item.get("hostSamples"),
+                host_ncpus_arg=item.get("hostNcpusArg"),
+                require_reboot=item.get("requireReboot", True),
+                allow_affinity_subset=item.get("allowAffinitySubset", False),
+            )
+        slots.append({"label": item["label"], "jobs": item["jobs"], "summary": summary})
+    result = summarize_interleaved(slots)
+    text = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=False)
+    if args.output is not None:
+        args.output.write_text(text + "\n", encoding="utf-8")
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

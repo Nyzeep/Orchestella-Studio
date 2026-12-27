@@ -32,6 +32,8 @@ python3 -IB uml_daily.py resume "$HOME/daily-2" --expect-vcpus 2 --require-reboo
 - `--seconds 120` 指定连续构建的最短时长，`--rounds` 同时给出最少轮数。首次配置与获取依赖不计入编译时间。`timings` 各行依次为全量、单文件增量的毫秒数，包含链接。持续阶段不自动调整线程数。
 - `health` 是并行观察的来宾回环请求，`writes` 是每轮构建后的 API 提交。各自报告尝试、成功、错误率和最大成功间隔，包含其观测窗口边界。采样间隔无法排除两点间的短暂异常。`--events` 把心跳 JSON 发送到标准错误，供外部独立记录。主回执写到标准输出。
 - 已获设备窗口的宿主执行器可调用同级 `uml_daily_host.android_sample(shell)`，传入已锁定目标且失败抛错的 shell 函数。对单次连续窗口调用 `host_summary(samples)`。宿主使用 Android uptime，来宾使用单调时钟，两者分别计算间隔。热状态、电池温度（十分之一摄氏度）与可用内存分开记录。观察到异常时，可让来宾管理员创建 `--stop-file` 指定的来宾内标记，在构建边界终止测试。不要映射用户目录。
+- 核数对比建议采用无线性温升偏置的交错顺序（如 `2→4→4→2` 或 `4→2→2→4`），并用 `python3 -B uml_daily_host.py summarize --input <manifest.json>` 汇总各组全量/增量 P50 与 P95、心跳最大间隔、最小可用内存、温控曲线及槽位漂移。单机短时基准默认不建议修改全局默认核数。
+- 增量构建首错会通过 `failedBuild.diagnostic` 保存修改前后源码与目标 `.o` 的 SHA-256 及 `st_mtime_ns`、`ninja -d explain`、构建日志、`.ninja_log`/`.ninja_deps` 快照、时钟偏移、`meminfo`、FD 数和端口监听状态；若全量构建后立即出现未改动源码时间晚于刚生成的 `.o`，直接报 `clock_skew`，若增量期间 `.ninja_log` 被替换 inode，直接报 `ninja_log_replaced`。
 - 本项目只测来宾回环，不覆盖 Android 端口转发、前台保活、熄屏、局域网或登录。既有 W04 受管服务回归使用独立的 `run_w04_server.py`。禁止在既有长测卷上进行本实验。
 
 仓库根目录可执行以下无设备回归。Linux 下安装上述工具即可实跑项目。

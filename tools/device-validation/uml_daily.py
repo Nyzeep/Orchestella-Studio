@@ -64,6 +64,110 @@ def memory():
     return {"memTotalKiB": fields["MemTotal:"], "memAvailableKiB": fields["MemAvailable:"]}
 
 
+def memory_safe():
+    try:
+        return memory()
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def fd_count():
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return None
+
+
+def port_status(port):
+    if port is None:
+        return "none"
+    target = f"{int(port):04X}"
+    found_table = False
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            lines = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        found_table = True
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 4 and parts[3] == "0A":
+                _, port_hex = parts[1].rsplit(":", 1)
+                if port_hex.upper() == target:
+                    return "listening"
+    return "closed" if found_table else "unknown"
+
+
+def file_stat_entry(path, include_hash=True):
+    try:
+        st = path.lstat()
+    except OSError as error:
+        return {"exists": False, "error": type(error).__name__}
+    entry = {"exists": True, "mtimeNs": st.st_mtime_ns, "ctimeNs": st.st_ctime_ns,
+             "size": st.st_size, "ino": st.st_ino}
+    if include_hash and path.is_file() and not path.is_symlink():
+        try:
+            entry["sha256"] = sha(path)
+        except OSError as error:
+            entry["hashError"] = type(error).__name__
+    return entry
+
+
+def snapshot_files(paths, include_hash=True):
+    return {path.name: file_stat_entry(path, include_hash=include_hash) for path in paths}
+
+
+def min_positive_mtime_diff_ns(entries):
+    stamps = sorted({item["mtimeNs"] for item in entries if item.get("exists") and "mtimeNs" in item})
+    diffs = [b - a for a, b in zip(stamps, stamps[1:]) if b > a]
+    return min(diffs) if diffs else None
+
+
+def ninja_log_snapshot(log, offset_before=None, inode_before=None, tail_bytes=4096):
+    info = file_stat_entry(log, include_hash=False)
+    info["offsetBefore"] = offset_before
+    info["inodeBefore"] = inode_before
+    info["inodeChanged"] = (inode_before is not None and info.get("exists")
+                            and info.get("ino") != inode_before)
+    if info.get("exists"):
+        try:
+            with log.open("rb") as stream:
+                size = info["size"]
+                if size > tail_bytes:
+                    stream.seek(size - tail_bytes)
+                info["tail"] = stream.read(tail_bytes).decode("utf-8", errors="replace")
+        except OSError as error:
+            info["readError"] = type(error).__name__
+    return info
+
+
+def ninja_deps_snapshot(build, max_chars=4000):
+    deps = build / ".ninja_deps"
+    info = file_stat_entry(deps, include_hash=False)
+    try:
+        proc = subprocess.run(["ninja", "-t", "deps"], cwd=build, timeout=30,
+                              capture_output=True, text=True,
+                              env=dict(PATH=os.environ["PATH"], HOME=str(build), LC_ALL="C"))
+        info["exitCode"] = proc.returncode
+        info["output"] = proc.stdout[:max_chars]
+        if proc.stderr:
+            info["stderrTail"] = proc.stderr[-800:]
+    except (OSError, subprocess.SubprocessError) as error:
+        info["error"] = type(error).__name__
+    return info
+
+
+def ninja_explain_dry_run(build, jobs):
+    try:
+        proc = subprocess.run(["ninja", "-d", "explain", "-n", "-j", str(jobs)], cwd=build,
+                              timeout=30, capture_output=True, text=True,
+                              env=dict(PATH=os.environ["PATH"], HOME=str(build), LC_ALL="C"))
+        return {"exitCode": proc.returncode, "stdoutTail": proc.stdout[-800:],
+                "stderrTail": proc.stderr[-2400:]}
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"error": type(error).__name__}
+
+
 def probe():
     distro = platform.freedesktop_os_release()
     online = cpu_ids(Path("/sys/devices/system/cpu/online").read_text().strip())
@@ -191,13 +295,22 @@ def monitor(port, run_id, report, events):
     require(report["health"]["errorRate"] == 0, "health_checks")
 
 
-def execute(cwd, *args, stdin=None):
+def execute(cwd, *args, stdin=None, trace=None):
     # Ignore user Git identity, signing, hooks, wrappers and build flags.
     env = dict(PATH=os.environ["PATH"], HOME=str(cwd), LC_ALL="C", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_DATE="2000-01-01T00:00:00Z",
                GIT_COMMITTER_DATE="2000-01-01T00:00:00Z", TMPDIR=str(cwd.parent))
+    wall_start = time.time_ns()
+    mono_start = time.monotonic_ns()
     result = subprocess.run(args, input=stdin, cwd=cwd, env=env, timeout=120,
                             capture_output=True, text=True)
+    wall_end = time.time_ns()
+    mono_end = time.monotonic_ns()
+    if trace is not None:
+        trace.update(cmd=list(map(str, args)), exitCode=result.returncode,
+                     stdoutTail=result.stdout[-1600:], stderrTail=result.stderr[-2400:],
+                     wallStartNs=wall_start, wallEndNs=wall_end,
+                     monoStartNs=mono_start, monoEndNs=mono_end)
     if result.returncode:
         print(result.stderr[-800:], file=sys.stderr)
         raise Failure("command_" + Path(args[0]).name)
@@ -228,49 +341,147 @@ def build_round(root, jobs, result):
     src, build = root / "project", root / "build"
     binary = build / "orders"
     objdir = build / "CMakeFiles/orders.dir"
+    log = build / ".ninja_log"
+    source_paths = sorted(p for p in src.iterdir() if p.suffix in (".c", ".h") or p.name == "CMakeLists.txt")
+    sources_before = snapshot_files(source_paths)
+    objects_before = {}
+    binary_before = {}
+    full_trace = {}
+    recompact_trace = {}
+    inc_trace = {}
+    stage = "clean"
+    round_wall_start = time.time_ns()
+    round_mono_start = time.monotonic_ns()
+    previous = None
+    edit_delta_ns = None
+    tick_wait_loops = 0
+    newer_after_full = []
+    offset_before = None
+    inode_before = None
+    built = []
+    last_trace = {}
 
-    def compile_and_test(key, expected):
+    def capture_diagnostic():
+        wall_end = time.time_ns()
+        mono_end = time.monotonic_ns()
+        wall_delta = wall_end - round_wall_start
+        mono_delta = mono_end - round_mono_start
+        drift_ns = wall_delta - mono_delta
+        objects_after = snapshot_files(sorted(objdir.glob("*.c.o")))
+        binary_after = file_stat_entry(binary)
+        explain = inc_trace.get("stderrTail") or None
+        if not explain:
+            explain = ninja_explain_dry_run(build, jobs)
+        return {
+            "stage": stage,
+            "exitCode": last_trace.get("exitCode"),
+            "command": last_trace.get("cmd"),
+            "sourcesBefore": sources_before,
+            "sourcesAfter": snapshot_files(source_paths),
+            "objectsBefore": objects_before,
+            "objectsAfter": objects_after,
+            "binaryBefore": binary_before,
+            "binaryAfter": binary_after,
+            "time": {
+                "wallStartNs": round_wall_start,
+                "wallEndNs": wall_end,
+                "monoStartNs": round_mono_start,
+                "monoEndNs": mono_end,
+                "wallMinusMonoDriftMs": round(drift_ns / 1_000_000, 3),
+                "clockSkewDetected": abs(drift_ns) > 250_000_000 or bool(newer_after_full),
+                "previousPriceObjMtimeNs": previous,
+                "editDeltaNs": edit_delta_ns,
+                "tickWaitLoops": tick_wait_loops,
+                "sourceNewerThanObjAfterFull": newer_after_full,
+                "minPositiveMtimeDiffNs": min_positive_mtime_diff_ns(
+                    [*objects_before.values(), *objects_after.values(), binary_before, binary_after]),
+            },
+            "ninjaExplain": explain,
+            "buildLog": {"full": full_trace, "recompact": recompact_trace, "incremental": inc_trace},
+            "ninjaLog": ninja_log_snapshot(log, offset_before=offset_before, inode_before=inode_before),
+            "ninjaDeps": ninja_deps_snapshot(build),
+            "builtEntries": built,
+            "meminfo": memory_safe(),
+            "fdCount": fd_count(),
+        }
+
+    def compile_and_test(key, expected, trace, explain=False):
+        nonlocal last_trace
+        last_trace = trace
+        cmd = ("ninja", "-d", "explain", "-j", str(jobs)) if explain else ("ninja", "-j", str(jobs))
         start = time.monotonic()
-        execute(build, "ninja", "-j", str(jobs))
+        execute(build, *cmd, trace=trace)
         result[key + "Ms"] = round(1000 * (time.monotonic() - start), 3)
         require(execute(src, binary, stdin=INPUT) == expected, key + "_output")
         result[key + "Sha256"] = sha(binary)
         return {p.name: sha(p) for p in objdir.glob("*.c.o")}
 
-    execute(build, "ninja", "-t", "clean")
-    require(not binary.exists() and not list(objdir.glob("*.c.o")), "clean_build")
-    before = compile_and_test("full", FULL)
-    require(len(before) == 4, "missing_objects")
-    price = src / "price.c"
-    original = price.read_text()
-    price.write_text(original.replace("percent = 5", "percent = 10"))
-    # A fast build and edit can share one filesystem tick. Wait for a real
-    # timestamp change before timing Ninja, without assigning a future mtime.
-    previous = (objdir / "price.c.o").stat().st_mtime_ns
-    deadline = time.monotonic() + 3
-    while price.stat().st_mtime_ns <= previous:
-        require(time.monotonic() < deadline, "source_timestamp_stalled")
-        time.sleep(0.01)
-        os.utime(price)
-    # Ninja may otherwise compact the log during a long series and invalidate
-    # the offset for the next incremental build.
-    execute(build, "ninja", "-t", "recompact")
-    log = build / ".ninja_log"
-    with log.open("rb") as stream:
-        stream.seek(0, 2)
-        after = compile_and_test("incremental", INCREMENTAL)
-        built = [Path(row.split("\t")[3]).name for row in stream.read().decode().splitlines()
-                 if len(row.split("\t")) >= 4]
-    result["incrementalObjects"] = [name for name in built if name.endswith(".o")]
-    changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
-    if (result["incrementalObjects"] != ["price.c.o"] or "orders" not in built
-            or before.keys() != after.keys() or changed != ["price.c.o"]
-            or result["fullSha256"] == result["incrementalSha256"]):
-        result.update(changedObjects=changed, linked="orders" in built,
-                      editDeltaNs=price.stat().st_mtime_ns - previous)
-        raise Failure("incremental_rebuild")
-    execute(src, "git", "checkout", "--", "price.c")
-    require(not execute(src, "git", "status", "--porcelain"), "dirty_checkout")
+    try:
+        execute(build, "ninja", "-t", "clean", trace=last_trace)
+        require(not binary.exists() and not list(objdir.glob("*.c.o")), "clean_build")
+        stage = "full"
+        before = compile_and_test("full", FULL, full_trace)
+        require(len(before) == 4, "missing_objects")
+        objects_before = snapshot_files(sorted(objdir.glob("*.c.o")))
+        binary_before = file_stat_entry(binary)
+        # Detect a wall-clock backward jump (e.g. host time sync) where untouched
+        # inputs appear newer than the objects just compiled from them.
+        obj_mtimes = {name: item["mtimeNs"] for name, item in objects_before.items() if item.get("exists")}
+        min_obj_mtime = min(obj_mtimes.values())
+        for name, item in sources_before.items():
+            if not item.get("exists"):
+                continue
+            if name.endswith(".c") and name + ".o" in obj_mtimes:
+                if item["mtimeNs"] > obj_mtimes[name + ".o"]:
+                    newer_after_full.append({"source": name, "sourceMtimeNs": item["mtimeNs"],
+                                             "object": name + ".o", "objectMtimeNs": obj_mtimes[name + ".o"]})
+            elif name.endswith(".h") and item["mtimeNs"] > min_obj_mtime:
+                newer_after_full.append({"source": name, "sourceMtimeNs": item["mtimeNs"],
+                                         "object": "min(*.c.o)", "objectMtimeNs": min_obj_mtime})
+        require(not newer_after_full, "clock_skew")
+        stage = "edit"
+        price = src / "price.c"
+        original = price.read_text()
+        price.write_text(original.replace("percent = 5", "percent = 10"))
+        # A fast build and edit can share one filesystem tick. Wait for a real
+        # timestamp change before timing Ninja, without assigning a future mtime.
+        previous = (objdir / "price.c.o").stat().st_mtime_ns
+        deadline = time.monotonic() + 3
+        while price.stat().st_mtime_ns <= previous:
+            require(time.monotonic() < deadline, "source_timestamp_stalled")
+            tick_wait_loops += 1
+            time.sleep(0.01)
+            os.utime(price)
+        edit_delta_ns = price.stat().st_mtime_ns - previous
+        stage = "recompact"
+        # Ninja may otherwise compact the log during a long series and invalidate
+        # the offset for the next incremental build.
+        last_trace = recompact_trace
+        execute(build, "ninja", "-t", "recompact", trace=recompact_trace)
+        stage = "incremental"
+        with log.open("rb") as stream:
+            inode_before = os.fstat(stream.fileno()).st_ino
+            stream.seek(0, 2)
+            offset_before = stream.tell()
+            after = compile_and_test("incremental", INCREMENTAL, inc_trace, explain=True)
+            inode_after = log.stat().st_ino
+            built = [Path(row.split("\t")[3]).name for row in stream.read().decode().splitlines()
+                     if len(row.split("\t")) >= 4]
+        require(inode_after == inode_before, "ninja_log_replaced")
+        stage = "verify"
+        result["incrementalObjects"] = [name for name in built if name.endswith(".o")]
+        changed = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
+        if (result["incrementalObjects"] != ["price.c.o"] or "orders" not in built
+                or before.keys() != after.keys() or changed != ["price.c.o"]
+                or result["fullSha256"] == result["incrementalSha256"]):
+            result.update(changedObjects=changed, linked="orders" in built, editDeltaNs=edit_delta_ns)
+            raise Failure("incremental_rebuild")
+        stage = "restore"
+        execute(src, "git", "checkout", "--", "price.c", trace=last_trace)
+        require(not execute(src, "git", "status", "--porcelain", trace=last_trace), "dirty_checkout")
+    except (Failure, OSError, subprocess.SubprocessError):
+        result["diagnostic"] = capture_diagnostic()
+        raise
 
 
 def project_digest(root):
@@ -352,6 +563,8 @@ def run(args, report):
                 try:
                     build_round(root, args.jobs, result)
                 except (Failure, OSError, subprocess.SubprocessError):
+                    if "diagnostic" in result:
+                        result["diagnostic"].setdefault("portStatus", port_status(port))
                     report["failedBuild"] = dict(round=report["rounds"] + 1, **result)
                     raise
                 check_observer()
