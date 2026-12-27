@@ -35,3 +35,23 @@ python3 -B tools/device-validation/r21_bisect/bisect_shaders.py --out-dir build/
 sh tools/device-validation/r21_bisect/build.sh build/r21-bisect all
 python3 -B -m unittest discover -s tools/device-validation/r21_bisect -p 'test_r21_bisect.py'
 ```
+
+## 概览阴影的原尺寸回放
+
+原有 64×64 浮点探针只覆盖单笔无混合绘制。可选的 12544 字节片元模块与 R21 的 12068 字节模块不同。完整回放需要同次隔离采集的顶点、片元、四组 UBO 和顶点数据。核对原件和转写件的 SHA-256、指令差异、绘制顺序及绑定记录，禁止用历史探针替代。原始采集文件保存在仓外。
+
+`draws.bin` 由下、右、左、上四笔依次拼接，每笔共 268 字节，全部小端，无填充。每笔依次是绑定 0 的 72 字节顶点 UBO、绑定 4 的 148 字节片元 UBO、顶点绑定 0 的四个 vec2 角点（32 字节）、实例绑定 1 的一个 vec4 矩形（16 字节）。回放使用 1278×692 BGRA8、负高度视口、三角带和预乘混合，保留四笔之间的顺序。目标是灰色背景上的阴影，完整桌面还包含其他图元，应另行验收。
+
+```sh
+cc -std=c11 -O2 -Wall -Wextra -Werror shadow_replay.c -lvulkan -o shadow_replay
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json
+for mask in 1 2 4 8 15; do
+    ./shadow_replay vertex.spv fragment.spv draws.bin "$mask" "$mask.bgra"
+done
+```
+
+Android 端改用 NDK 的 AArch64 API 30 编译器，链接平台 Vulkan 库。仅在独占隔离会话运行，逐个核验输入摘要。掩码 1、2、4、8 各选一笔，15 选四笔。输出是紧密排列的 BGRA 原始像素，每份 3537504 字节，须逐字节与同掩码参考比较。最后一个可选参数 `stride`、`topology` 或 `both` 分别启用动态步幅、动态拓扑或两者。默认静态。扩展不可用时请求动态模式直接失败。静态回放一致不能单独证明动态状态的具体故障点。
+
+针对 R21 完整实图，执行 `python3 -B ../r21_oracle.py overview.png --reference software-overview.png`。两张 1280×720 未缩放 PNG 必须保留同一客户区和阴影。先检查全客户区色度及底边梯度，再逐像素比较 884376 个客户区像素。输出包含有符号灰阶差、峰值和完整 16×4 差异块计数。像素有差异时退出非零。完整初始、概览和恢复三张外层帧仍要另行对照。
+
+只有在 `--isolated-diagnostics` 和 `ORCHESTELLA_VK_LEGACY_ZINK=1` 同时启用时，宿主才对实测的 Adreno 730 Vulkan 1.1.128 驱动版本隐藏 `VK_EXT_extended_dynamic_state` 及相关特性，让 Zink 创建静态管线。设 `ORCHESTELLA_VK_LEGACY_ALLOW_DYNAMIC_STATE=1` 可恢复原协商行为。此开关独立于 SPIR-V 零值规范化。对照时保持二进制、七笔绘制、颜色存取边界及其他开关相同。
