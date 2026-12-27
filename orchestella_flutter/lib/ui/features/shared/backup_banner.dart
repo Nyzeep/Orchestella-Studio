@@ -48,12 +48,12 @@ class BackupBanner extends StatelessWidget {
           !cancelled;
       final text = result == null
           ? '正在等待备份$action结果，请勿重复操作。'
-          : result.message ??
-                (cancelled
-                    ? '已取消备份$action'
-                    : failed
-                    ? '备份$action未完成'
-                    : '备份$action完成');
+          : sanitizeBackupBannerMessage(
+              result.message,
+              isImport: id == null,
+              cancelled: cancelled,
+              failed: failed,
+            );
       void dismiss() {
         if (identical(vm.backups.value, notice)) vm.backups.value = null;
       }
@@ -69,4 +69,96 @@ class BackupBanner extends StatelessWidget {
       );
     },
   );
+}
+
+final RegExp _cjkPattern = RegExp(r'[\u4e00-\u9fff]');
+final RegExp _rawUriPattern = RegExp(
+  r'(?:content|file)://\S+',
+  caseSensitive: false,
+);
+final RegExp _privatePathPattern = RegExp(
+  r'/(?:data|storage|sdcard|mnt|Users|home|tmp)(?:/[^\s"'
+  "'"
+  r',;:\])]*)?',
+);
+
+/// Defense-in-depth sanitizer: keeps natural Chinese host messages intact,
+/// strips leaked URIs/private paths, and maps unexpected English exception
+/// text into natural Simplified Chinese with a sanitized error code.
+String sanitizeBackupBannerMessage(
+  String? raw, {
+  required bool isImport,
+  required bool cancelled,
+  required bool failed,
+}) {
+  final action = isImport ? '导入' : '导出';
+  final fallback = cancelled
+      ? '已取消备份$action'
+      : failed
+      ? '备份$action未完成'
+      : '备份$action完成';
+  final trimmed = raw?.trim() ?? '';
+  if (trimmed.isEmpty) return fallback;
+  if (_cjkPattern.hasMatch(trimmed)) {
+    return trimmed
+        .replaceAll(_rawUriPattern, '[文件位置]')
+        .replaceAll(_privatePathPattern, '[本地路径]');
+  }
+  final lower = trimmed.toLowerCase();
+  if (lower.contains('cancel')) {
+    return isImport ? '已取消导入实例备份' : '已取消导出实例备份';
+  }
+  if (lower.contains('truncated') || lower.contains('too small to be a zip')) {
+    return '所选文件不完整或过小，请重新选择有效的备份 ZIP 文件（错误码：ARCHIVE_TRUNCATED）';
+  }
+  if (lower.contains('not a valid zip') || lower.contains('missing eocd')) {
+    return '所选文件不是有效的 ZIP 备份归档，请确认备份导出已完成后重新选择（错误码：ARCHIVE_NOT_ZIP）';
+  }
+  if (lower.contains('corrupt zip local header')) {
+    return '备份归档的元数据头已损坏，请重新导出或更换完整的备份文件（错误码：ARCHIVE_HEADER_CORRUPT）';
+  }
+  if (lower.contains('unsupported zip compression method')) {
+    return '暂不支持此备份归档的压缩方式，请使用本应用导出的备份包重新导入（错误码：ARCHIVE_UNSUPPORTED_METHOD）';
+  }
+  if (lower.contains('unexpected eof')) {
+    return '读取备份归档时文件提前结束，文件可能未下载或未写完，请确认完整后重试（错误码：ARCHIVE_EOF）';
+  }
+  if (lower.contains('checksum mismatch') ||
+      lower.contains('sha256rootvolume mismatch')) {
+    return '备份归档校验未通过（内容与摘要不一致），已拒绝导入，请重新导出或更换完整备份文件（错误码：ARCHIVE_CHECKSUM_MISMATCH）';
+  }
+  if (lower.contains('missing') &&
+      (lower.contains('archive') || lower.contains('sha256sums'))) {
+    return '备份归档缺少必要文件，请使用包含根卷、元数据与校验清单的完整备份包（错误码：ARCHIVE_MISSING_ENTRY）';
+  }
+  if (lower.contains('insufficient disk space') ||
+      lower.contains('no space left') ||
+      lower.contains('enospc')) {
+    final code = isImport ? 'ARCHIVE_SPACE_FULL' : 'EXPORT_SPACE_FULL';
+    return '可用存储空间不足，请清理空间后重新$action（错误码：$code）';
+  }
+  if (lower.contains('permission') || lower.contains('securityexception')) {
+    final code = isImport
+        ? 'SAF_READ_PERMISSION_DENIED'
+        : 'SAF_WRITE_PERMISSION_DENIED';
+    return '缺少访问所选文件所需的权限，请重新授权或换用本机文件后重试（错误码：$code）';
+  }
+  if (lower.contains('failed to create document') ||
+      lower.contains('cannot create ')) {
+    return '无法在所选目录创建备份文件，请检查写入权限与剩余空间后重新选择位置（错误码：SAF_CREATE_FAILED）';
+  }
+  if (lower.contains('saf uri') ||
+      lower.contains('open input stream') ||
+      lower.contains('open output stream') ||
+      lower.contains('open stream')) {
+    final code = isImport ? 'SAF_READ_OPEN_FAILED' : 'SAF_WRITE_OPEN_FAILED';
+    return isImport
+        ? '无法读取所选备份文件，请重新授权文件访问或换用本机文件后重试（错误码：$code）'
+        : '无法写入所选导出位置，请重新选择目录或换用本机文件后重试（错误码：$code）';
+  }
+  if (lower.contains('cannot export a running')) {
+    return '实例尚未完全关机，请先完全关机后再导出完整冷备份（错误码：EXPORT_INSTANCE_RUNNING）';
+  }
+  final code = isImport ? 'IMPORT_HOST_ERROR' : 'EXPORT_HOST_ERROR';
+  return '备份$action未完成，请确认文件与存储空间后重试（错误码：$code）';
 }

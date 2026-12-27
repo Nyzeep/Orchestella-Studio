@@ -6,6 +6,7 @@ import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/data/repositories/workspace_repository.dart';
 import 'package:orchestella_flutter/ui/core/overlays/optical_overlays.dart';
+import 'package:orchestella_flutter/ui/features/shared/backup_banner.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -375,5 +376,101 @@ void main() {
     bridge.pushCommandEvent(
       result(bridge.importId, CommandStatus.completed, '已结束'),
     );
+  });
+
+  test('sanitizeBackupBannerMessage maps raw English exceptions and strips URIs', () {
+    final samples = <String, String>{
+      'Archive is truncated (too small to be a ZIP)': 'ARCHIVE_TRUNCATED',
+      'Archive is not a valid ZIP (missing EOCD)': 'ARCHIVE_NOT_ZIP',
+      'corrupt ZIP local header for metadata': 'ARCHIVE_HEADER_CORRUPT',
+      'unsupported ZIP compression method for metadata: 93':
+          'ARCHIVE_UNSUPPORTED_METHOD',
+      'unexpected EOF reading ZIP archive': 'ARCHIVE_EOF',
+      'archive root-volume checksum mismatch': 'ARCHIVE_CHECKSUM_MISMATCH',
+      'Archive is missing root-volume.raw': 'ARCHIVE_MISSING_ENTRY',
+      'insufficient disk space for archive import: usable=10':
+          'ARCHIVE_SPACE_FULL',
+      'Permission Denial reading content://com.example/doc/1':
+          'SAF_READ_PERMISSION_DENIED',
+      'Failed to open input stream for SAF URI: content://com.example/doc/2':
+          'SAF_READ_OPEN_FAILED',
+      'Some unexpected English failure at /data/user/0/pkg/file':
+          'IMPORT_HOST_ERROR',
+    };
+    final cjk = RegExp(r'[\u4e00-\u9fff]');
+    for (final entry in samples.entries) {
+      final rendered = sanitizeBackupBannerMessage(
+        entry.key,
+        isImport: true,
+        cancelled: false,
+        failed: true,
+      );
+      expect(cjk.hasMatch(rendered), isTrue, reason: rendered);
+      expect(rendered, contains(entry.value));
+      expect(rendered, isNot(contains('content://')));
+      expect(rendered, isNot(contains('/data/')));
+      expect(rendered, isNot(contains('missing EOCD')));
+      expect(rendered, isNot(contains('unexpected English')));
+    }
+
+    final exportRunning = sanitizeBackupBannerMessage(
+      'cannot export a RUNNING instance',
+      isImport: false,
+      cancelled: false,
+      failed: true,
+    );
+    expect(exportRunning, contains('EXPORT_INSTANCE_RUNNING'));
+    expect(exportRunning, contains('完全关机'));
+
+    final mixedWithUri = sanitizeBackupBannerMessage(
+      '无法打开 content://com.example/doc/3',
+      isImport: true,
+      cancelled: false,
+      failed: true,
+    );
+    expect(mixedWithUri, contains('[文件位置]'));
+    expect(mixedWithUri, isNot(contains('content://')));
+
+    final normalChinese = sanitizeBackupBannerMessage(
+      '实例冷备份导出成功',
+      isImport: false,
+      cancelled: false,
+      failed: false,
+    );
+    expect(normalChinese, '实例冷备份导出成功');
+  });
+
+  testWidgets('BackupBanner never leaks raw English ZIP or SAF errors in UI', (
+    t,
+  ) async {
+    final bridge = await _show(t, 'distros');
+    await tap(t, 'distros_import_archive_btn');
+    bridge.pushCommandEvent(
+      result(
+        bridge.importId,
+        CommandStatus.failed,
+        'Archive is not a valid ZIP (missing EOCD)',
+        'IMPORT_FAILED',
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.byType(OpticalErrorBanner), findsOneWidget);
+    expect(find.textContaining('ARCHIVE_NOT_ZIP'), findsOneWidget);
+    expect(find.textContaining('missing EOCD'), findsNothing);
+    expect(find.textContaining('Archive is not'), findsNothing);
+
+    await tap(t, 'distros_import_archive_btn');
+    bridge.pushCommandEvent(
+      result(
+        bridge.importId,
+        CommandStatus.failed,
+        'Failed to open input stream for SAF URI: content://com.android/doc/7',
+        'IMPORT_FAILED',
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('SAF_READ_OPEN_FAILED'), findsOneWidget);
+    expect(find.textContaining('content://'), findsNothing);
+    expect(find.textContaining('SAF URI'), findsNothing);
   });
 }
