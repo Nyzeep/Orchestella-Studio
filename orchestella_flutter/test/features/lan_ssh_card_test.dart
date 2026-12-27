@@ -24,6 +24,7 @@ class _Server {
   Map<String, Object>? active;
   String? message;
   bool failStart = false;
+  bool invalidAccount = false;
   String? prerequisiteError;
   Completer<void>? delayStart;
   Map<String, Object?>? lastPrepareArgs;
@@ -38,6 +39,13 @@ class _Server {
     final args = call.arguments as Map;
     switch (call.method) {
       case 'prepare':
+        if (invalidAccount) {
+          throw PlatformException(
+            code: 'SSH_INVALID_INPUT',
+            message: 'private notes.zip archive import cancelled',
+            details: {'field': 'account'},
+          );
+        }
         expect(args['instanceId'], _example['instanceId']);
         expect(args['account'], _example['account']);
         expect(args['port'], _example['port']);
@@ -51,7 +59,7 @@ class _Server {
           throw PlatformException(code: 'BUSY', message: '测试：端口已被占用');
         }
         if (prerequisiteError case final reason?) {
-          message = 'Guest session ended';
+          message = 'private notes.zip archive import cancelled';
           throw PlatformException(
             code: 'SSH_UNAVAILABLE',
             message: 'Generic guest failure',
@@ -155,6 +163,19 @@ void main() {
     expect(server.count('start'), 0);
   });
 
+  testWidgets('SSH validation displays the field hint without echoing input', (
+    tester,
+  ) async {
+    final server = _Server()..invalidAccount = true;
+    await open(tester, server);
+    await fill(tester);
+    await tap(tester, 'lan_ssh_prepare');
+    final notice = tester.widget<Text>(workspaceTarget('lan_ssh_notice'));
+    expect(notice.data, '请填写实例里已有的普通用户名，不能使用 root');
+    expect(find.textContaining('private notes.zip'), findsNothing);
+    expect(server.count('start'), 0);
+  });
+
   for (final reason in ['server', 'hostkey', 'service', 'docker', 'unknown']) {
     testWidgets('prerequisite $reason remains truthful after status refresh', (
       tester,
@@ -176,7 +197,8 @@ void main() {
         expect(notice.data, contains('setpriv'));
         expect(notice.data, isNot(contains('apt install')));
       } else if (reason == 'unknown') {
-        expect(notice.data, 'Guest session ended');
+        expect(notice.data, '无法开启 SSH，请检查实例和网络后重试');
+        expect(notice.data, isNot(contains('private')));
       } else {
         expect(notice.data, contains('apt install openssh-server'));
         expect(notice.data, contains('authorized sudo'));
@@ -269,12 +291,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(workspaceTarget('lan_ssh_copy_ssh'), findsOneWidget);
       server.active = null;
-      server.message = '测试：网络已切换';
+      server.message = '新网络端口绑定失败，局域网接入已关闭';
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
       expect(workspaceTarget('lan_ssh_copy_ssh'), findsNothing);
       expect(workspaceTarget('lan_ssh_stop'), findsNothing);
-      expect(find.text('测试：网络已切换'), findsOneWidget);
+      expect(find.text('新网络端口绑定失败，局域网接入已关闭'), findsOneWidget);
       expect(server.count('start'), 0);
     },
   );

@@ -755,7 +755,8 @@ class LanSshServerLifecycleTest {
             runtime.generation = "gen-2"
             runtime.epoch = 2L
             runtime.valid = true
-            runtime.openGuestException = java.io.IOException("transient guest busy")
+            val privateText = "private notes.zip archive import cancelled"
+            runtime.openGuestException = java.io.IOException(privateText)
             assertFalse(coordinator.onInstanceRestarted("inst-bounded", monitor))
             assertTrue(coordinator.hasPendingRecovery("inst-bounded"))
 
@@ -770,6 +771,12 @@ class LanSshServerLifecycleTest {
             )
 
             // 2. Permanent PrerequisiteException fails closed immediately on first attempt (0 retries).
+            assertEquals(LanSshServer.Notice.SERVICE_FAILED.text, coordinator.status("inst-bounded")["message"])
+            runtime.beforeInspect = { throw java.io.IOException(privateText) }
+            assertFalse(coordinator.onInstanceRestarted("inst-bounded", monitor))
+            waitUntil { !coordinator.hasPendingRecovery("inst-bounded") }
+            assertEquals(LanSshServer.Notice.RUNTIME_FAILED.text, coordinator.status("inst-bounded")["message"])
+            runtime.beforeInspect = null
             runtime.openGuestException = LanSshGuest.PrerequisiteException("server", "no sshd")
             val opensBeforePrereq = runtime.openCount.get()
             assertFalse(coordinator.onInstanceRestarted("inst-bounded", monitor))

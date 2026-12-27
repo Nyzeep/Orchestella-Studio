@@ -27,6 +27,33 @@ class LanSshCard extends StatefulWidget {
 
 class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
   static const _channel = MethodChannel('orchestella/lan_ssh/v1');
+  // Older hosts can send exception messages through status, even after a
+  // failed start. Accept only notices defined by LanSshServer.Notice.
+  static const _notices = {
+    '实例 SSH 已退出，局域网接入已关闭',
+    '监听意外关闭，请重新检查端口',
+    '实例或网络已变化，局域网接入已关闭',
+    '新网络端口绑定失败，局域网接入已关闭',
+    '已取消局域网 SSH 的启动',
+    '局域网已断开，正在等待可信 Wi-Fi 或有线私网恢复',
+    '实例异常退出，等待重启后自动恢复局域网 SSH',
+    '局域网已关闭，本机临时转发清理未确认，请正常关闭实例',
+    '实例已恢复，正在等待转发引擎与终端通道就绪后自动恢复 SSH',
+    '实例已恢复，等待局域网重新连接后重试 SSH',
+    '实例已恢复，正在等待 SSH 服务就绪后重试',
+    '等待局域网重连超时，请手动重新开启局域网 SSH',
+    '无法确认实例和转发通道已就绪，请核对状态后手动开启局域网 SSH',
+    '自动恢复局域网 SSH 失败，请检查服务与网络后手动开启',
+  };
+  static const _invalidInput = {
+    'account': '请填写实例里已有的普通用户名，不能使用 root',
+    'port': '端口须为 1024–65535，3632 和 3633 已保留',
+    'clients': '最大并发连接数须在 1–16 之间',
+    'idle': '空闲超时须在 60–3600 秒之间',
+    'forward': '请检查转发目标，只允许明确的本机回环地址和非保留端口',
+    'subnet': '请检查子网白名单，使用局域网 IPv4 CIDR 格式',
+    'key': '仅接受一行 ssh-ed25519 公钥，请勿粘贴私钥',
+  };
   final _user = TextEditingController();
   final _port = TextEditingController(text: '2222');
   final _key = TextEditingController();
@@ -132,7 +159,8 @@ class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
       _networkState =
           (matched?['networkState'] ?? response['networkState']) as String?;
       _activeIds = response['activeIds'] as List<Object?>? ?? const [];
-      _notice = response['message'] as String?;
+      final notice = response['message'];
+      _notice = notice is String && _notices.contains(notice) ? notice : null;
       _observed = true;
     });
     _poll?.cancel();
@@ -329,9 +357,11 @@ class _LanSshCardState extends State<LanSshCard> with WidgetsBindingObserver {
               : switch (e.code) {
                   'BUSY' => '局域网地址不可用或端口已被占用，请换一个端口',
                   'PERMISSION' => '系统未允许此应用访问局域网，请检查网络权限',
+                  'SSH_INVALID_INPUT' when details is Map =>
+                    _invalidInput[details['field']] ?? '请检查局域网 SSH 配置',
                   _ => '无法开启 SSH，请检查实例和网络后重试',
                 },
-          preferFailure: known,
+          preferFailure: known || e.code == 'SSH_INVALID_INPUT',
         );
       }
     } catch (_) {

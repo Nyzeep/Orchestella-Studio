@@ -2,6 +2,8 @@ package io.github.nyzeep.orchestella.flutterbridge
 
 import io.github.nyzeep.orchestella.ArchPowerGuard
 import io.github.nyzeep.orchestella.flutterbridge.FlutterHostErrorCopy.Operation
+import io.github.nyzeep.orchestella.runtime.contract.BridgeClient
+import io.github.nyzeep.orchestella.runtime.contract.BridgeControl
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager
 import org.junit.Assert.assertEquals
@@ -13,6 +15,8 @@ import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.net.SocketTimeoutException
 import java.nio.file.NoSuchFileException
 import java.security.NoSuchAlgorithmException
@@ -425,12 +429,89 @@ class FlutterHostErrorCopyTest {
         val app = LogSnapshotData("app", raw, raw, entries, 4L)
         val summary = WorkspaceLogSummary.share(app)
         assertTrue(summary.contains("SSH_SAVE_FAILED · SecurityException"))
-        assertTrue(summary.contains("IMPORT_FAILED · SecurityException"))
+        assertTrue(summary.contains("IMPORT_FAILED · SAF_READ_PERMISSION_DENIED · SecurityException"))
         assertFalse(summary.contains("private", ignoreCase = true))
         assertFalse(summary.contains("SecretName"))
         assertFalse(summary.contains("content:"))
         val console = WorkspaceLogSummary.share(app.copy(kind = "guest"))
         assertEquals("共 4 行日志，已省略原文 · E 1 · W 2 · I 0 · D 0", console)
+    }
+
+    @Test
+    fun realPowerCommandFailureReachesTheStopMapper() {
+        for (interrupt in listOf(false, true)) {
+            val input = PipedInputStream()
+            PipedOutputStream(input).use { guest ->
+                var shutdown = false
+                val requests = object : ByteArrayOutputStream() {
+                    override fun flush() {
+                        val request = toString("US-ASCII").trim()
+                        reset()
+                        val reply = when {
+                            request.startsWith("ORCHESTELLA/HELLO ") -> "ORCHESTELLA/READY 1\n"
+                            request == "ORCHESTELLA/PING" -> "ORCHESTELLA/PONG 1\n"
+                            request == "ORCHESTELLA/POWER shutdown" -> {
+                                shutdown = true
+                                if (interrupt) Thread.currentThread().interrupt()
+                                return
+                            }
+                            else -> error("Unexpected control request")
+                        }
+                        guest.write(reply.toByteArray())
+                        guest.flush()
+                    }
+                }
+                val client = BridgeClient(input, requests)
+                client.startResponsePump({ null }, 1000L)
+                assertTrue(client.handshake("a".repeat(64)).accepted())
+                val failure = try {
+                    runCatching { client.power(BridgeControl.PowerAction.SHUTDOWN) }.exceptionOrNull()
+                } finally {
+                    assertEquals(interrupt, Thread.interrupted())
+                }
+                assertTrue(shutdown)
+                val mapped = FlutterHostErrorCopy.map(Operation.STOP_INSTANCE, failure)
+                assertEquals(if (interrupt) "STOP_INTERRUPTED" else "STOP_TIMEOUT", mapped.detailCode)
+                assertFalse(mapped.logLine().contains("stage="))
+                assertFalse(client.isReady)
+            }
+        }
+    }
+
+    @Test
+    fun logReadFailuresUsePigeonErrorsAndCannotBecomeShareableInfoLines() {
+        for ((kind, code) in mapOf("guest" to "CONSOLE_READ_FAILED", "app" to "LOGCAT_READ_FAILED")) {
+            val warnings = mutableListOf<String>()
+            val failure = runCatching {
+                readWorkspaceLog(kind, { warnings.add(it) }) { throw SecurityException("private.zip") }
+            }.exceptionOrNull() as OrchestellaBridgeException
+            assertEquals(code, failure.code)
+            assertFalse(failure.message.orEmpty().contains("private"))
+            assertEquals(null, failure.details)
+            assertEquals("$code failed [code=$code]: SecurityException", warnings.single())
+            assertEquals("", readWorkspaceLog(kind, { error("unexpected") }) { "" })
+        }
+    }
+
+    @Test
+    fun summaryKeepsSeparateKnownDetailsAndDropsUntrustedDiagnostics() {
+        val unsafe = FlutterHostErrorCopy.map(Operation.IMPORT, IOException("unsafe archive entry name: ../secret")).logLine()
+        val checksum = FlutterHostErrorCopy.map(Operation.IMPORT, IOException("checksum mismatch")).logLine()
+        val lines = listOf(
+            unsafe, "12-05 13:12:11.000 W/OrchestellaFlutter( 1234): $unsafe", checksum,
+            unsafe.replace("ARCHIVE_ENTRY_UNSAFE", "ARCHIVE_PRIVATE"),
+            unsafe.replace("ARCHIVE_ENTRY_UNSAFE", "STOP_TIMEOUT"),
+            unsafe.replace("IOException", "PrivateException"),
+            unsafe.replace("IMPORT failed", "PRIVATE failed"),
+            "private.zip $unsafe", "$unsafe /opt/secret",
+        )
+        val entries = lines.map { LogEntryData("", "W", it) }
+        val app = LogSnapshotData("app", "private", "private", entries, entries.size.toLong())
+        assertEquals(listOf(
+            "IMPORT_FAILED · ARCHIVE_ENTRY_UNSAFE · IOException × 2",
+            "IMPORT_FAILED · ARCHIVE_CHECKSUM_MISMATCH · IOException × 1",
+        ), WorkspaceLogSummary.share(app).lines().drop(1))
+        assertEquals(1, WorkspaceLogSummary.share(app.copy(kind = "guest")).lines().size)
     }
 
     @Test

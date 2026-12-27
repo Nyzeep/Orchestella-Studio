@@ -1330,23 +1330,14 @@ class AndroidWorkspaceHostPort(
     }
 
     override fun readLogs(kind: String, instanceId: String?): LogSnapshotData {
-        val raw = if (kind == "app") {
-            readOwnLogcatBounded()
-        } else {
-            val logsDir = File(appContext.filesDir, "logs")
-            val file = GuestConsoleLogWriter.logFile(logsDir, instanceId)
-            if (file?.isFile == true) {
-                try {
-                    val bytes = Files.readAllBytes(file.toPath())
-                    val text = String(bytes, StandardCharsets.UTF_8)
-                    if (text.length > MAX_LOG_CHARS) text.takeLast(MAX_LOG_CHARS) else text
-                } catch (ex: IOException) {
-                    report(WorkspaceFailure.CONSOLE_READ_FAILED, ex)
-                } catch (ex: SecurityException) {
-                    report(WorkspaceFailure.CONSOLE_READ_FAILED, ex)
-                }
+        val raw = readWorkspaceLog(kind, { Log.w(TAG, it) }) {
+            if (kind == "app") {
+                readOwnLogcatBounded()
             } else {
-                ""
+                val file = GuestConsoleLogWriter.logFile(File(appContext.filesDir, "logs"), instanceId)
+                if (file == null || Files.notExists(file.toPath())) "" else {
+                    String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).takeLast(MAX_LOG_CHARS)
+                }
             }
         }
         val lines = raw.lineSequence()
@@ -1368,21 +1359,23 @@ class AndroidWorkspaceHostPort(
     }
 
     private fun readOwnLogcatBounded(): String {
-        val sb = StringBuilder()
+        val process = Runtime.getRuntime().exec(
+            arrayOf("logcat", "-d", "-v", "time", "-t", "200", "--pid=${android.os.Process.myPid()}"),
+        )
         try {
-            val process = Runtime.getRuntime().exec(
-                arrayOf("logcat", "-d", "-v", "time", "-t", "200", "--pid=${android.os.Process.myPid()}"),
-            )
+            val text = StringBuilder()
             BufferedReader(InputStreamReader(process.inputStream, StandardCharsets.UTF_8)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null && sb.length < MAX_LOG_CHARS) {
-                    sb.append(line).append('\n')
+                // Drain all 200 lines even at the display limit so a truncated
+                // read cannot conceal a non-zero process exit.
+                reader.forEachLine { line ->
+                    if (text.length < MAX_LOG_CHARS) text.append(line).append('\n')
                 }
             }
-        } catch (ex: Exception) {
-            return report(WorkspaceFailure.LOGCAT_READ_FAILED, ex)
+            if (process.waitFor() != 0) throw IOException("LOGCAT_READ_FAILED")
+            return text.toString()
+        } finally {
+            process.destroy()
         }
-        return sb.toString()
     }
 
     private fun parseLogLine(line: String): LogEntryData {
@@ -1429,6 +1422,9 @@ class AndroidWorkspaceHostPort(
             }
             activity.startActivity(Intent.createChooser(send, "分享诊断摘要"))
             HostActionOutcome(accepted = true, completed = true, message = "已打开系统分享面板，仅分享诊断摘要")
+        } catch (_: OrchestellaBridgeException) {
+            // The source could have become unreadable after the viewer loaded.
+            (if (kind == "app") WorkspaceFailure.LOGCAT_READ_FAILED else WorkspaceFailure.CONSOLE_READ_FAILED).outcome()
         } catch (ex: Exception) {
             failed(WorkspaceFailure.LOG_EXPORT_FAILED, ex)
         }
@@ -1514,14 +1510,9 @@ class AndroidWorkspaceHostPort(
         }
     }
 
-    private fun report(issue: WorkspaceFailure, error: Exception): String {
+    private fun failed(issue: WorkspaceFailure, error: Exception): HostActionOutcome {
         if (error is InterruptedException) Thread.currentThread().interrupt()
         Log.w(TAG, issue.logLine(error))
-        return issue.copy
-    }
-
-    private fun failed(issue: WorkspaceFailure, error: Exception): HostActionOutcome {
-        report(issue, error)
         return issue.outcome()
     }
 

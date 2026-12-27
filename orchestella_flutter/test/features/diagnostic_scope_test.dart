@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/core/surfaces/catalog_view.dart';
+import 'package:orchestella_flutter/ui/features/settings/log_summary.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -855,8 +856,9 @@ void main() {
     final messenger = tester.binding.defaultBinaryMessenger;
     String? copied;
     messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
-      if (call.method == 'Clipboard.setData')
+      if (call.method == 'Clipboard.setData') {
         copied = call.arguments['text'] as String;
+      }
       return null;
     });
     addTearDown(
@@ -875,6 +877,31 @@ void main() {
     expect(copied, '共 0 行日志，已省略原文 · E 0 · W 0 · I 0 · D 0');
   });
 
+  test('only complete recognized app diagnostics can enter a copied summary', () {
+    const unsafe =
+        'IMPORT failed [code=IMPORT_FAILED, detail=ARCHIVE_ENTRY_UNSAFE]: IOException';
+    final messages = [
+      unsafe,
+      '12-05 13:12:11.000 W/OrchestellaFlutter( 1234): $unsafe',
+      unsafe.replaceFirst('ENTRY_UNSAFE', 'CHECKSUM_MISMATCH'),
+      unsafe.replaceFirst('ARCHIVE_ENTRY_UNSAFE', 'ARCHIVE_PRIVATE'),
+      unsafe.replaceFirst('ARCHIVE_ENTRY_UNSAFE', 'STOP_TIMEOUT'),
+      unsafe.replaceFirst('IMPORT failed', 'PRIVATE failed'),
+      unsafe.replaceFirst('IOException', 'PrivateException'),
+      'private.zip $unsafe',
+      '$unsafe /opt/secret',
+    ];
+    final entries = [
+      for (final message in messages)
+        LogEntryData(timestamp: 'private', level: 'W', message: message),
+    ];
+    expect(safeLogSummary('app', entries).split('\n').skip(1), [
+      'IMPORT_FAILED · ARCHIVE_ENTRY_UNSAFE · IOException × 2',
+      'IMPORT_FAILED · ARCHIVE_CHECKSUM_MISMATCH · IOException × 1',
+    ]);
+    expect(safeLogSummary('guest', entries).split('\n'), hasLength(1));
+  });
+
   testWidgets('a failed or late log read cannot act on a different source', (
     tester,
   ) async {
@@ -884,10 +911,16 @@ void main() {
     bridge.pendingAppRead = Completer<void>();
     await tester.tap(workspaceTarget('log_kind_app'));
     await tester.pump();
-    bridge.pendingAppRead!.completeError(StateError('offline private.zip'));
+    bridge.pendingAppRead!.completeError(
+      PlatformException(code: 'LOGCAT_READ_FAILED', message: 'private.zip'),
+    );
     await tester.pumpAndSettle();
     expect(find.textContaining('读取日志失败'), findsOneWidget);
+    expect(find.textContaining('LOGCAT_READ_FAILED'), findsOneWidget);
     expect(find.textContaining('private.zip'), findsNothing);
+    for (final id in ['log_copy_btn', 'log_export_btn']) {
+      expect(tester.widget<ButtonStyleButton>(workspaceTarget(id)).onPressed, isNull);
+    }
     expect(find.textContaining('UML fast kernel'), findsNothing);
     expect(
       tester.widget<IconButton>(workspaceTarget('log_clear_btn')).onPressed,
