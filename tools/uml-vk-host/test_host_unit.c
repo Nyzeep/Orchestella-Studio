@@ -2473,6 +2473,91 @@ static void test_split_submit_partial_failure(uint32_t opcode) {
     rb_free(&req); rb_free(&resp);
 }
 
+static VKAPI_ATTR void VKAPI_CALL legacy_zink_properties(VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) {
+    p->apiVersion = (uint32_t)(uintptr_t)pd;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL legacy_zink_extensions(VkPhysicalDevice pd, const char *layer,
+        uint32_t *count, VkExtensionProperties *out) {
+    (void)pd; (void)layer;
+    static const VkExtensionProperties advertised[] = {
+        { VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, 1 },
+        { VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME, 3 },
+        { VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, 1 },
+    };
+    if (out) {
+        CHECK(*count == 3);
+        memcpy(out, advertised, sizeof(advertised));
+    }
+    *count = 3;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL legacy_zink_create(VkPhysicalDevice pd,
+        const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *alloc, VkDevice *dev) {
+    (void)pd; (void)alloc; (void)dev;
+    CHECK(ci->enabledExtensionCount == 2);
+    CHECK(!strcmp(ci->ppEnabledExtensionNames[0], VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME));
+    CHECK(!strcmp(ci->ppEnabledExtensionNames[1], VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME));
+    return VK_ERROR_INITIALIZATION_FAILED; /* Sentinel: reached driver unchanged. */
+}
+
+static void test_legacy_zink_negotiation(void) {
+    HostSession s = {0};
+    CHECK(uml_vk_ht_init(&s.ht, 32));
+    s.ifn.vkEnumerateDeviceExtensionProperties = legacy_zink_extensions;
+    s.ifn.vkCreateDevice = legacy_zink_create;
+    const char *key = "ORCHESTELLA_VK_LEGACY_ZINK";
+    const struct { uint32_t version; const char *profile; bool isolated, query, filtered; } cases[] = {
+        { VK_API_VERSION_1_1, "1", false, true, false },
+        { VK_API_VERSION_1_1, NULL, true, true, false },
+        { VK_API_VERSION_1_1, "10", true, true, false },
+        { VK_API_VERSION_1_1, "1", true, false, false },
+        { VK_API_VERSION_1_0, "1", true, true, false },
+        { VK_API_VERSION_1_1, "1", true, true, true },
+        { VK_API_VERSION_1_2, "1", true, true, false },
+        { VK_MAKE_API_VERSION(0, 1, 1, 255), "1", true, true, true },
+        { VK_API_VERSION_1_3, "1", true, true, false },
+    };
+    RemBuf req, resp;
+    rb_init(&req, 256); rb_init(&resp, 1024);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        g_isolated_diagnostics = cases[i].isolated;
+        s.ifn.vkGetPhysicalDeviceProperties = cases[i].query ? legacy_zink_properties : NULL;
+        if (cases[i].profile) setenv(key, cases[i].profile, 1);
+        else unsetenv(key);
+        uint64_t id = uml_vk_ht_insert(&s.ht, UML_VK_HT_PHYSICAL_DEVICE, 0, cases[i].version, NULL);
+        req.len = resp.len = 0;
+        rb_u64(&req, id);
+        uint32_t flags = 0;
+        CHECK(handle_rpc(&s, OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES, 0,
+                         req.data, req.len, &resp, &flags) == VK_SUCCESS);
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        uint32_t count = rr_u32(&rr);
+        CHECK(count == (cases[i].filtered ? 2u : 3u));
+        VkExtensionProperties exts[3] = {0};
+        if (count >= 2 && count <= 3) {
+            rr_read(&rr, exts, count * sizeof(*exts));
+            CHECK(!rr.err && rr.pos == rr.len);
+            CHECK(!strcmp(exts[0].extensionName, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME));
+            CHECK(!strcmp(exts[count - 1].extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME));
+            if (count == 3) CHECK(!strcmp(exts[1].extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME));
+        }
+        rb_u32(&req, 0); rb_u32(&req, 2);
+        rb_str(&req, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
+        rb_str(&req, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
+        rb_u32(&req, 0); rb_u32(&req, 0);
+        CHECK(handle_rpc(&s, OP_CREATE_DEVICE, 0, req.data, req.len, &resp, &flags) ==
+              (cases[i].filtered ? VK_ERROR_EXTENSION_NOT_PRESENT : VK_ERROR_INITIALIZATION_FAILED));
+    }
+    unsetenv(key);
+    g_isolated_diagnostics = false;
+    rb_free(&req); rb_free(&resp);
+    uml_vk_ht_destroy(&s.ht);
+    printf("PASS test_legacy_zink_negotiation\n");
+}
+
 static void test_host_r16_diag_switches_and_unforwarded_exts(void) {
     /* 1. Unforwarded extensions excluded + CSV DISABLE_EXT exact match */
     CHECK(!is_supported_host_device_ext("VK_EXT_inline_uniform_block"));
@@ -2652,6 +2737,7 @@ int main(void) {
     test_host_bounded_destroy_device_and_quarantine();
     test_host_b2_diagnostics_aggregate_barriers_and_switches();
     test_uniform_window();
+    test_legacy_zink_negotiation();
     test_host_r16_diag_switches_and_unforwarded_exts();
     atomic_store(&g_quarantine_seen, false);
     test_concurrent_icd_connections(false);
