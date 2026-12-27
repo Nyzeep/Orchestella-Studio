@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone supervisor for the trusted, fixed Android root fixture.
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __aarch64__
+#include <asm/ptrace.h>
+#endif
 
 static char g_libs[PATH_MAX];
 static char g_work[PATH_MAX];
@@ -443,14 +450,105 @@ static void check_host_entry(const char *label, const char *path, int want_write
     putchar('\n');
 }
 
+struct obs_siginfo {
+    int signo;
+    int err;
+    int code;
+    int sysno;
+    unsigned int arch;
+    int call_addr_set;
+    unsigned long long x8;
+    unsigned long long x0;
+    unsigned long long x1;
+    unsigned long long x2;
+    unsigned long long x3;
+};
+
+static int g_sig_fd = -1;
+
+// Strictly read-only SIGSYS observer: record siginfo_t metadata, restore SIG_DFL,
+// and re-deliver SIGSYS untouched. Never spoofs -ENOSYS or alters execution.
+static void on_sigsys_obs(int sig, siginfo_t *si, void *uctx) {
+    struct obs_siginfo rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.signo = sig;
+    if (si) {
+        rec.signo = si->si_signo;
+        rec.err = si->si_errno;
+        rec.code = si->si_code;
+#ifdef si_syscall
+        rec.sysno = si->si_syscall;
+#endif
+#ifdef si_arch
+        rec.arch = (unsigned int)si->si_arch;
+#endif
+#ifdef si_call_addr
+        rec.call_addr_set = si->si_call_addr != NULL ? 1 : 0;
+#endif
+    }
+#ifdef __aarch64__
+    if (uctx) {
+        const ucontext_t *uc = (const ucontext_t *)uctx;
+        rec.x0 = (unsigned long long)uc->uc_mcontext.regs[0];
+        rec.x1 = (unsigned long long)uc->uc_mcontext.regs[1];
+        rec.x2 = (unsigned long long)uc->uc_mcontext.regs[2];
+        rec.x3 = (unsigned long long)uc->uc_mcontext.regs[3];
+        rec.x8 = (unsigned long long)uc->uc_mcontext.regs[8];
+    }
+#else
+    (void)uctx;
+#endif
+    if (g_sig_fd >= 0) {
+        ssize_t ignored = write(g_sig_fd, &rec, sizeof(rec));
+        (void)ignored;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(SIGSYS, &dfl, NULL);
+    kill(getpid(), SIGSYS);
+}
+
+static int read_obs_siginfo(int fd, struct obs_siginfo *out) {
+    unsigned char *dst = (unsigned char *)out;
+    size_t got = 0;
+    while (got < sizeof(*out)) {
+        ssize_t n = read(fd, dst + got, sizeof(*out) - got);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        got += (size_t)n;
+    }
+    return got == sizeof(*out);
+}
+
 static void observe_syscall(const char *label, long nr) {
+    int info_pipe[2] = {-1, -1};
+    int has_pipe = pipe2(info_pipe, O_CLOEXEC) == 0;
     pid_t pid = fork();
     if (pid < 0) {
+        if (has_pipe) {
+            close(info_pipe[0]);
+            close(info_pipe[1]);
+        }
         printf("seccomp_obs %s=fork_err:%d\n", label, errno);
         return;
     }
     if (pid == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (has_pipe) {
+            close(info_pipe[0]);
+            g_sig_fd = info_pipe[1];
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = on_sigsys_obs;
+            sa.sa_flags = SA_SIGINFO;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGSYS, &sa, NULL);
+        }
         long rc = 0;
         long list_head[3] = {0, 0, 0};
         unsigned cpu = 0, node = 0;
@@ -467,10 +565,23 @@ static void observe_syscall(const char *label, long nr) {
         if (rc >= 0) _exit(0);
         _exit(100 + (errno > 0 && errno < 120 ? errno : 120));
     }
+    struct obs_siginfo rec;
+    memset(&rec, 0, sizeof(rec));
+    int has_rec = 0;
+    if (has_pipe) {
+        close(info_pipe[1]);
+        has_rec = read_obs_siginfo(info_pipe[0], &rec);
+        close(info_pipe[0]);
+    }
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     if (WIFSIGNALED(status)) {
-        printf("seccomp_obs %s nr=%ld signal=%d\n", label, nr, WTERMSIG(status));
+        printf("seccomp_obs %s nr=%ld signal=%d", label, nr, WTERMSIG(status));
+        if (has_rec) {
+            printf(" si_signo=%d si_errno=%d si_code=%d si_syscall=%d si_arch=0x%x call_addr_set=%d x8=%llu",
+                   rec.signo, rec.err, rec.code, rec.sysno, rec.arch, rec.call_addr_set, rec.x8);
+        }
+        putchar('\n');
     } else if (WIFEXITED(status)) {
         int c = WEXITSTATUS(status);
         if (c == 0) printf("seccomp_obs %s nr=%ld allowed=1 errno=0\n", label, nr);
@@ -478,6 +589,268 @@ static void observe_syscall(const char *label, long nr) {
     } else {
         printf("seccomp_obs %s nr=%ld unknown\n", label, nr);
     }
+}
+
+static void format_map_offset(pid_t pid, uint64_t addr, char *out, size_t cap) {
+    if (addr == 0) {
+        snprintf(out, cap, "null");
+        return;
+    }
+    char maps_path[64];
+    snprintf(maps_path, sizeof(maps_path), "/proc/%ld/maps", (long)pid);
+    FILE *fp = fopen(maps_path, "r");
+    if (!fp) {
+        snprintf(out, cap, "unmapped");
+        return;
+    }
+    char line[1024];
+    int found = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long start = 0, end = 0, pgoff = 0;
+        if (sscanf(line, "%llx-%llx %*s %llx", &start, &end, &pgoff) != 3) continue;
+        if (addr >= (uint64_t)start && addr < (uint64_t)end) {
+            uint64_t off = (addr - (uint64_t)start) + (uint64_t)pgoff;
+            const char *path = strchr(line, '/');
+            if (!path) path = strchr(line, '[');
+            char base[96];
+            if (!path) {
+                snprintf(base, sizeof(base), "[anon]");
+            } else {
+                const char *leaf = path;
+                if (*path == '/') {
+                    const char *slash = strrchr(path, '/');
+                    if (slash && slash[1]) leaf = slash + 1;
+                }
+                size_t j = 0;
+                while (leaf[j] && leaf[j] != '\n' && leaf[j] != '\r' && j + 1 < sizeof(base)) {
+                    unsigned char c = (unsigned char)leaf[j];
+                    int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                             (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                             c == '-' || c == '+' || c == '[' || c == ']';
+                    base[j] = ok ? (char)c : '_';
+                    j++;
+                }
+                base[j] = 0;
+                if (j == 0) snprintf(base, sizeof(base), "[anon]");
+            }
+            snprintf(out, cap, "%s+0x%llx", base, (unsigned long long)off);
+            found = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    if (!found) snprintf(out, cap, "unmapped");
+}
+
+#ifdef __aarch64__
+static int peek_u64_ro(pid_t pid, uint64_t addr, uint64_t *out) {
+    errno = 0;
+    long val = ptrace(PTRACE_PEEKDATA, pid, (void *)(uintptr_t)addr, NULL);
+    if (val == -1 && errno != 0) return 0;
+    *out = (uint64_t)val;
+    return 1;
+}
+
+static int peek_u32_ro(pid_t pid, uint64_t addr, uint32_t *out) {
+    uint64_t aligned = addr & ~(uint64_t)7;
+    uint64_t word = 0;
+    if (!peek_u64_ro(pid, aligned, &word)) return 0;
+    *out = (addr & 4) ? (uint32_t)(word >> 32) : (uint32_t)(word & 0xffffffffu);
+    return 1;
+}
+#endif
+
+// Strictly read-only ptrace observer: attaches to a disposable child launching
+// Debian ld-linux-aarch64.so.1, captures siginfo_t + registers + sanitized
+// module-relative offsets on SIGSYS, and forwards SIGSYS untouched.
+static void observe_debian_siginfo(const char *root) {
+    char ld_path[PATH_MAX], lib_path[PATH_MAX], dash_path[PATH_MAX];
+    if (snprintf(ld_path, sizeof(ld_path), "%s/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", root) >= PATH_MAX ||
+        snprintf(lib_path, sizeof(lib_path), "%s/usr/lib/aarch64-linux-gnu", root) >= PATH_MAX ||
+        snprintf(dash_path, sizeof(dash_path), "%s/usr/bin/dash", root) >= PATH_MAX) {
+        puts("debian_siginfo=skipped reason=path_too_long");
+        return;
+    }
+    struct stat st;
+    if (lstat(ld_path, &st) != 0 || access(ld_path, X_OK) != 0) {
+        printf("debian_siginfo=skipped reason=missing_ld errno=%d\n", errno);
+        return;
+    }
+    int out_log = make_temp_log("sig-out");
+    int err_log = make_temp_log("sig-err");
+    int err_pipe[2] = {-1, -1};
+    if (out_log < 0 || err_log < 0 || pipe2(err_pipe, O_CLOEXEC)) {
+        if (out_log >= 0) close(out_log);
+        if (err_log >= 0) close(err_log);
+        puts("debian_siginfo=skipped reason=log_fd");
+        return;
+    }
+    pid_t parent = getpid();
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(out_log);
+        close(err_log);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        printf("debian_siginfo=fork_err:%d\n", errno);
+        return;
+    }
+    if (pid == 0) {
+        close(err_pipe[0]);
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) {
+            report_child_err(err_pipe[1], STEP_PDEATHSIG, errno);
+            _exit(91);
+        }
+        if (setsid() < 0) {
+            report_child_err(err_pipe[1], STEP_SETSID, errno);
+            _exit(91);
+        }
+        int sink = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (sink < 0) {
+            report_child_err(err_pipe[1], STEP_DEVNULL, errno);
+            _exit(92);
+        }
+        if (dup2(sink, 0) < 0 || dup2(out_log, 1) < 0 || dup2(err_log, 2) < 0) {
+            report_child_err(err_pipe[1], STEP_DUP2, errno);
+            _exit(92);
+        }
+        if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0) {
+            report_child_err(err_pipe[1], STEP_EXEC, errno);
+            _exit(94);
+        }
+        char *argv[] = {
+            ld_path, "--inhibit-cache", "--library-path", lib_path, dash_path, "-c", "true", NULL
+        };
+        execv(ld_path, argv);
+        report_child_err(err_pipe[1], STEP_EXEC, errno);
+        _exit(93);
+    }
+    close(err_pipe[1]);
+    struct child_error ce = { .step = STEP_NONE, .err = 0 };
+    int has_ce = read_child_err(err_pipe[0], &ce);
+    close(err_pipe[0]);
+
+    long long end = millis() + 15000;
+    int status = 0, finished = 0, captured = 0, saw_exec_trap = 0;
+    while (millis() < end) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == 0) {
+            usleep(5000);
+            continue;
+        }
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            finished = 1;
+            break;
+        }
+        if (WIFSTOPPED(status)) {
+            int sig = WSTOPSIG(status);
+            if (!saw_exec_trap && sig == SIGTRAP) {
+                saw_exec_trap = 1;
+                ptrace(PTRACE_CONT, pid, NULL, NULL);
+                continue;
+            }
+            if (sig == SIGSYS && !captured) {
+                captured = 1;
+                siginfo_t si;
+                memset(&si, 0, sizeof(si));
+                int got_si = ptrace(PTRACE_GETSIGINFO, pid, NULL, &si) == 0;
+                puts("debian_siginfo=captured");
+                if (got_si) {
+                    char call_map[128] = "na";
+                    int sysno = 0;
+                    unsigned int arch = 0;
+#ifdef si_syscall
+                    sysno = si.si_syscall;
+#endif
+#ifdef si_arch
+                    arch = (unsigned int)si.si_arch;
+#endif
+#ifdef si_call_addr
+                    format_map_offset(pid, (uint64_t)(uintptr_t)si.si_call_addr, call_map, sizeof(call_map));
+#endif
+                    printf("siginfo si_signo=%d si_errno=%d si_code=%d si_syscall=%d si_arch=0x%x si_call_addr_map=%s\n",
+                           si.si_signo, si.si_errno, si.si_code, sysno, arch, call_map);
+                } else {
+                    printf("siginfo=err:%d\n", errno);
+                }
+#ifdef __aarch64__
+                struct user_pt_regs regs;
+                memset(&regs, 0, sizeof(regs));
+                struct iovec iov = { .iov_base = &regs, .iov_len = sizeof(regs) };
+                if (ptrace(PTRACE_GETREGSET, pid, (void *)(uintptr_t)NT_PRSTATUS, &iov) == 0) {
+                    char pc_map[128], lr_map[128];
+                    format_map_offset(pid, regs.pc, pc_map, sizeof(pc_map));
+                    format_map_offset(pid, regs.regs[30], lr_map, sizeof(lr_map));
+                    printf("regs pc_map=%s lr_map=%s sp_set=%d pstate=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx x8=%llu\n",
+                           pc_map, lr_map, regs.sp != 0 ? 1 : 0, (unsigned long long)regs.pstate,
+                           (unsigned long long)regs.regs[0], (unsigned long long)regs.regs[1],
+                           (unsigned long long)regs.regs[2], (unsigned long long)regs.regs[3],
+                           (unsigned long long)regs.regs[8]);
+                    uint32_t insn_prev = 0, insn_cur = 0;
+                    int ok_prev = regs.pc >= 4 && peek_u32_ro(pid, regs.pc - 4, &insn_prev);
+                    int ok_cur = peek_u32_ro(pid, regs.pc, &insn_cur);
+                    printf("insn prev=%s0x%08x cur=%s0x%08x\n",
+                           ok_prev ? "" : "err:", insn_prev, ok_cur ? "" : "err:", insn_cur);
+                    uint64_t fp = regs.regs[29];
+                    for (int depth = 0; depth < 6 && fp != 0 && (fp & 7) == 0; depth++) {
+                        uint64_t next_fp = 0, ret_addr = 0;
+                        if (!peek_u64_ro(pid, fp, &next_fp) || !peek_u64_ro(pid, fp + 8, &ret_addr)) break;
+                        if (ret_addr == 0) break;
+                        char bt_map[128];
+                        format_map_offset(pid, ret_addr, bt_map, sizeof(bt_map));
+                        printf("bt depth=%d addr_map=%s\n", depth, bt_map);
+                        if (next_fp <= fp) break;
+                        fp = next_fp;
+                    }
+                } else {
+                    printf("regs=err:%d\n", errno);
+                }
+#endif
+                // Forward SIGSYS untouched so kernel termination behavior is unchanged.
+                ptrace(PTRACE_CONT, pid, NULL, (void *)(long)sig);
+                continue;
+            }
+            printf("debian_siginfo_stop signal=%d\n", sig);
+            ptrace(PTRACE_CONT, pid, NULL, (void *)(long)sig);
+        }
+    }
+    if (!finished) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+    }
+    long long reap_end = millis() + 2000;
+    int orphans = 0;
+    while (millis() < reap_end) {
+        int st_left = 0;
+        pid_t left = waitpid(-1, &st_left, WNOHANG);
+        if (left < 0 && errno == ECHILD) {
+            int code = finished && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            int sig = finished && WIFSIGNALED(status) ? WTERMSIG(status) : 0;
+            if (!captured) puts("debian_siginfo=not_captured");
+            printf("debian_siginfo_exit exit=%d signal=%d reaped=ok", code, sig);
+            if (!finished) fputs(" timeout=1", stdout);
+            if (orphans > 0) printf(" orphans=%d", orphans);
+            if (has_ce) printf(" child_step=%s child_errno=%d", step_name(ce.step), ce.err);
+            putchar('\n');
+            if (!captured) {
+                emit_fd_detail("sig_out", out_log, 512, 0);
+                emit_fd_detail("sig_err", err_log, 512, 0);
+            }
+            close(out_log);
+            close(err_log);
+            return;
+        }
+        if (left < 0 && errno == EINTR) continue;
+        if (left > 0) orphans++;
+        usleep(10000);
+    }
+    printf("debian_siginfo_exit reaped=blocked orphans=%d\n", orphans);
+    close(out_log);
+    close(err_log);
 }
 
 static int diagnose(const char *root, const char *proot, const char *loader, int alpine) {
@@ -581,6 +954,7 @@ static int diagnose(const char *root, const char *proot, const char *loader, int
             };
             all_ok &= run_argv("diag_rseq0_shell", rseq0_os, "GLIBC_TUNABLES", "glibc.pthread.rseq=0", 15000, 0, 1);
         }
+        observe_debian_siginfo(root);
     }
 
     char *osrel[] = {

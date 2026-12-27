@@ -220,8 +220,23 @@ class SessionTest(unittest.TestCase):
             self.assertIn("seccomp_filter = enabled", diag.stdout)
             self.assertIn("diag_direct_dash exit=0", diag.stdout)
             self.assertIn("diag=end all_ok=0", diag.stdout)
+            self.assertIn("debian_siginfo=skipped reason=missing_ld", diag.stdout)
             self.assertNotIn(work, diag.stdout)
             self.assertFalse((debian / "tmp/persist").exists())
+            # Mode 4: read-only siginfo_t observer captures SIGSYS, sanitizes map paths,
+            # forwards SIGSYS untouched, and reaps cleanly without spoofing -ENOSYS.
+            fake_ld = debian / "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-x", "c", "-", "-o", fake_ld],
+                           input=b"#include <signal.h>\nint main(void){raise(SIGSYS);return 0;}\n",
+                           check=True)
+            diag_sig = subprocess.run([probe, "debian", "diag"], cwd=work, env={}, text=True,
+                                      timeout=15, stdout=subprocess.PIPE)
+            self.assertEqual(diag_sig.returncode, 8, diag_sig.stdout)
+            self.assertIn("debian_siginfo=captured\n", diag_sig.stdout)
+            self.assertIn("siginfo si_signo=31 ", diag_sig.stdout)
+            self.assertIn("debian_siginfo_exit exit=-1 signal=31 reaped=ok\n", diag_sig.stdout)
+            self.assertNotIn(work, diag_sig.stdout)
+            self.assertNotIn("/usr/lib/aarch64-linux-gnu", diag_sig.stdout.split("debian_siginfo=captured\n", 1)[1])
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
                          "needs a non-root Linux C compiler")

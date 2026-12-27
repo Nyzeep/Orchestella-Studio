@@ -1,0 +1,210 @@
+{
+  "schema_version": 1,
+  "component": "proot-static",
+  "scope": "isolated_qa_only_not_shipped_in_product_apk",
+  "release_gate": "RELEASE_BLOCKED",
+  "pinned_package": {
+    "lock_ref": "tools/native-lane/tools.lock.json#artifacts.proot-static",
+    "pkgname": "proot-static",
+    "pkgver": "5.4.0-r2",
+    "arch": "aarch64",
+    "origin": "proot",
+    "url": "https://dl-cdn.alpinelinux.org/alpine/v3.24/community/aarch64/proot-static-5.4.0-r2.apk",
+    "bytes": 124909,
+    "sha256": "31d0e21ee87435ed819112cef84b8ce7d004c2835d8f61eeabe422e122b4b6cf",
+    "member": "usr/bin/proot.static",
+    "license": "GPL-2.0-or-later",
+    "project_qa_license": "GPL-3.0-or-later",
+    "builddate": 1771160091,
+    "aports_commit": "a9e2a2dc46f377eb25884f7fea9834492de7f518",
+    "datahash": "e4dbecbf1f47a58e0e79aa8a85c1b1c16b8404ebacc1b2017bd0a5d1bf38e739",
+    "pkginfo_sha256": "d4cc029ebf7ec6e68be92f8ca99d2fa452a02d9dac4cf85a91a16bd734172f43",
+    "signature": {
+      "key_id": "616ae350",
+      "member_prefix": ".SIGN.RSA.alpine-devel",
+      "member_domain_parts": ["lists", "alpinelinux", "org"],
+      "key_suffix": "-616ae350.rsa.pub",
+      "keys_base_url": "https://alpinelinux.org/keys/",
+      "bytes": 512,
+      "sha256": "72342138dd9164167414f399274d74f4462b728769fd166dfc50fe601900f106",
+      "verified_against_keyring": false
+    },
+    "gzip_streams": [
+      {
+        "role": "signature",
+        "offset": 0,
+        "compressed_bytes": 725,
+        "uncompressed_bytes": 2048,
+        "sha256": "222fe8b87d2e8cddab2714effbbb9cb045fc79a67531233de4e739494dd50869"
+      },
+      {
+        "role": "control",
+        "offset": 725,
+        "compressed_bytes": 514,
+        "uncompressed_bytes": 2560,
+        "sha256": "b7df2e0d338d1711e657f81a91a6e0347e62ef594730f510b3b8e541907a496a"
+      },
+      {
+        "role": "data",
+        "offset": 1239,
+        "compressed_bytes": 123670,
+        "uncompressed_bytes": 409600,
+        "sha256": "e4dbecbf1f47a58e0e79aa8a85c1b1c16b8404ebacc1b2017bd0a5d1bf38e739"
+      }
+    ]
+  },
+  "extracted_binaries": [
+    {
+      "apk_lib_name": "libproot.so",
+      "source_member": "usr/bin/proot.static",
+      "modification": "none (verbatim extraction)",
+      "bytes": 402600,
+      "sha256": "05e07c2dca260a720b3c191bb1c85c80126bb28991ba9060115bf19c8ba0a9a0",
+      "gnu_build_id_sha1": "e1e25d5798098f7fd346b0e37a630cd4512a291f",
+      "elf_class": 64,
+      "elf_type": "ET_DYN",
+      "machine": "EM_AARCH64",
+      "min_pt_load_align": 65536,
+      "pt_load_count": 2,
+      "has_pt_interp": false,
+      "dt_needed": [],
+      "has_gnu_relro": true,
+      "gnu_stack_executable": false,
+      "dynamic_flags": ["BIND_NOW", "NOW", "PIE"],
+      "comment": "GCC: (Alpine 15.2.0) 15.2.0"
+    },
+    {
+      "apk_lib_name": "libloader.so",
+      "source_member": "usr/bin/proot.static",
+      "slice_offset": 268640,
+      "slice_offset_hex": "0x41960",
+      "modification": "extracted embedded loader slice unchanged for PROOT_LOADER",
+      "bytes": 131896,
+      "sha256": "2ce2923d28939c1166e6e7b0676a4fcc3eb741d6fe1feb3e3dcd15819d58eef8",
+      "gnu_build_id_sha1": null,
+      "elf_class": 64,
+      "elf_type": "ET_DYN",
+      "machine": "EM_AARCH64",
+      "min_pt_load_align": 65536,
+      "pt_load_count": 3,
+      "has_pt_interp": false,
+      "dt_needed": [],
+      "has_gnu_relro": true,
+      "gnu_stack_executable": false,
+      "dynamic_flags": ["BIND_NOW", "NOW", "PIE"],
+      "comment": "GCC: (Alpine 15.2.0) 15.2.0"
+    }
+  ],
+  "pending_offline_archives": [
+    {
+      "id": "proot-upstream-v5.4.0",
+      "role": "upstream_corresponding_source",
+      "url": "https://codeload.github.com/proot-me/proot/tar.gz/refs/tags/v5.4.0",
+      "reference_url": "https://github.com/proot-me/proot/tree/v5.4.0",
+      "expected_filename": "proot-5.4.0.tar.gz",
+      "license": "GPL-2.0-or-later",
+      "sha256": null,
+      "status": "PENDING_OFFLINE_ARCHIVE"
+    },
+    {
+      "id": "alpine-aports-proot-a9e2a2dc",
+      "role": "packaging_apkbuild_and_patches",
+      "url": "https://gitlab.alpinelinux.org/alpine/aports/-/archive/a9e2a2dc46f377eb25884f7fea9834492de7f518/aports-a9e2a2dc46f377eb25884f7fea9834492de7f518.tar.gz?path=community/proot",
+      "reference_url": "https://gitlab.alpinelinux.org/alpine/aports/-/tree/a9e2a2dc46f377eb25884f7fea9834492de7f518/community/proot",
+      "expected_filename": "aports-a9e2a2dc-community-proot.tar.gz",
+      "license": "Alpine aports recipe (check APKBUILD and each .patch header)",
+      "sha256": null,
+      "status": "PENDING_OFFLINE_ARCHIVE"
+    },
+    {
+      "id": "alpine-rsa-signing-key-616ae350",
+      "role": "apk_signature_verification_keyring",
+      "url": null,
+      "url_resolved_from": "pinned_package.signature",
+      "expected_filename_resolved_from": "pinned_package.signature",
+      "license": "public signing key",
+      "sha256": null,
+      "status": "PENDING_OFFLINE_ARCHIVE"
+    }
+  ],
+  "static_library_sbom_template": [
+    {
+      "name": "proot",
+      "version": "5.4.0-r2",
+      "evidence_in_binary": "Copyright (C) 2023 PRoot Developers, licensed under GPL v2 or later; ./cli/proot.c",
+      "license_declared": "GPL-2.0-or-later",
+      "source_archive_id": "proot-upstream-v5.4.0",
+      "status": "VERSION_FROM_PKGINFO_SOURCE_PENDING"
+    },
+    {
+      "name": "talloc",
+      "version": "PENDING_APORTS_APKBUILD",
+      "evidence_in_binary": "../../talloc.c; talloc_new; Bad talloc magic value",
+      "license_declared": "PENDING_APORTS_APKBUILD (confirm exact talloc license in Alpine package)",
+      "source_archive_id": "PENDING_APORTS_LOCK",
+      "status": "DETECTED_IN_STRINGS_VERSION_UNCONFIRMED"
+    },
+    {
+      "name": "musl",
+      "version": "PENDING_APORTS_BUILD_ENV",
+      "evidence_in_binary": "static-pie ELF compiled with GCC (Alpine 15.2.0) 15.2.0; zero DT_NEEDED",
+      "license_declared": "PENDING_APORTS_BUILD_ENV (expected MIT, confirm exact APK version)",
+      "source_archive_id": "PENDING_APORTS_LOCK",
+      "status": "EXPECTED_STATIC_LIBC_VERSION_UNCONFIRMED"
+    },
+    {
+      "name": "libgcc_runtime",
+      "version": "15.2.0 (compiler .comment)",
+      "evidence_in_binary": ".comment: GCC: (Alpine 15.2.0) 15.2.0",
+      "license_declared": "PENDING_APORTS_BUILD_ENV (verify GPL-3.0 + GCC Runtime Library Exception 3.1)",
+      "source_archive_id": "PENDING_APORTS_LOCK",
+      "status": "COMPILER_IDENTIFIED_EXACT_PKG_UNCONFIRMED"
+    }
+  ],
+  "in_app_license_integration_targets": [
+    {
+      "path": "app/src/main/assets/third-party-notices.txt",
+      "consumer": "app/src/main/java/io/github/nyzeep/orchestella/flutterbridge/AndroidWorkspaceHostPort.kt (readAppAboutInfo -> licensesText)",
+      "ui_surface": "orchestella_flutter/lib/ui/features/settings/about_screen.dart",
+      "required_content": "proot-static 5.4.0-r2 entry, GPL-2.0-or-later notice, modification statement (embedded loader slice extracted unchanged), static dependency notices, corresponding-source URL/written-offer pointer",
+      "status": "NOT_INTEGRATED_QA_ONLY"
+    },
+    {
+      "path": "app/src/main/assets/LICENSE.GPL-2.0",
+      "consumer": "Bundled APK license text",
+      "ui_surface": "License asset bundle",
+      "required_content": "Reuse verified GPL-2.0 full text already tracked in repo",
+      "status": "ASSET_EXISTS_UNLINKED_FOR_PROOT"
+    },
+    {
+      "path": "app/src/main/assets/licenses/",
+      "consumer": "Additional dependency license texts (talloc/musl/GCC runtime exception)",
+      "ui_surface": "License asset bundle",
+      "required_content": "Add exact talloc/musl license files once APKBUILD versions are locked; GCC-Runtime-Exception-3.1.txt and GPL-3.0.txt already exist",
+      "status": "PENDING_SBOM_LOCK"
+    },
+    {
+      "path": "tools/release/release_bundle_manifest.json",
+      "consumer": "Public release bundle completeness check",
+      "ui_surface": "Release CI gate",
+      "required_content": "Register NOTICE-proot-static.md and corresponding-source manifest ONLY if product shipping is approved",
+      "status": "NOT_REGISTERED_QA_ONLY"
+    },
+    {
+      "path": "guest-assets/SOURCE-OFFER.txt",
+      "consumer": "3-year written offer template",
+      "ui_surface": "Release source bundle",
+      "required_content": "Extend written offer or add standalone PRoot written offer before any binary distribution",
+      "status": "PENDING_LEGAL_REVIEW"
+    }
+  ],
+  "release_blockers": [
+    "CORRESPONDING_SOURCE_NOT_ARCHIVED: PRoot v5.4.0 tarball and Alpine aports a9e2a2dc46f377eb25884f7fea9834492de7f518 community/proot/ not archived offline with pinned SHA-256",
+    "ALPINE_KEYRING_UNVERIFIED: APK RSA signature (key id 616ae350) exists but has not been verified offline against the official Alpine public key",
+    "STATIC_SBOM_UNCONFIRMED: Exact Alpine package versions/patches/licenses for talloc, musl, and libgcc runtime require APKBUILD and build log confirmation",
+    "IN_APP_NOTICES_NOT_INTEGRATED: Not added to third-party-notices.txt, About screen, or written offer while restricted to isolated QA",
+    "REAL_16K_HOST_UNTESTED: Static PT_LOAD p_align=0x10000 and zipalign -P 16 verified, but no real 16 KiB host kernel device test exists",
+    "DEBIAN_GLIBC_SECCOMP_UNSUPPORTED: Debian 13 glibc 2.41 hits Android targetSdk 36 seccomp-bpf SIGSYS on set_robust_list (99) and rseq (293); only Alpine musl is a candidate",
+    "SAME_UID_NO_ISOLATION_REVIEW: PRoot ptrace runs in the same UID and provides no namespace or privilege isolation between sibling rootfs or app private data"
+  ]
+}
