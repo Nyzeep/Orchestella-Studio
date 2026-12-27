@@ -115,11 +115,38 @@ class PreviewTest(unittest.TestCase):
                       {gate.ABI + "libroots.so": b"qa"}, {gate.ABI + "libsession.so": b"qa"},
                       {gate.ABI + "libsample.so": b"qa"}, {"assets\\libalpinepty.so": b"qa"},
                       {"assets/pair.bin": b"qa"}, {"assets/alpine.bin": b"qa"},
+                      {gate.ABI + "liblitealpine.so": b"qa"}, {"assets/proot.spdx.json": b"qa"},
                       {"classes2.dex": _build_dex(["Lio/github/nyzeep/orchestella/qa/litesession/AlpineActivity;"])},
                       {"assets/uml-gpu-guest/file": b"qa"}, {"assets/liborchestella_lua.so": b"duplicate"}):
             with self.subTest(names=list(extra)), self.assertRaisesRegex(
                     gate.InvalidPreview, "INTERNAL_CLASS|INTERNAL_RUNTIME|MISSING_RESTRICTION_PROTOCOL|DUPLICATE_TOOL"):
                 self.check(extra=extra)
+
+    def test_private_qa_components_alias_targets_and_companion_access_are_rejected(self):
+        for suffix in ("litesession", "litepair", "litealpine", "litefiles"):
+            for prefix in (".", gate.BASE + ".", gate.PACKAGE + "."):
+                target = prefix + "qa." + suffix + ".SessionActivity"
+                for tag, attr in (("activity", "name"), ("activity-alias", "targetActivity"),
+                                  ("service", "name"), ("provider", "name")):
+                    doc = manifest()
+                    et.SubElement(doc.find("application"), tag, {
+                        gate.A + "name": ".Private", gate.A + "exported": "false", gate.A + attr: target,
+                    })
+                    with self.subTest(target=target, tag=tag), self.assertRaisesRegex(
+                            gate.InvalidPreview, "INTERNAL_COMPONENT"):
+                        self.check(doc)
+            desc = "Lio/github/nyzeep/orchestella/qa/" + suffix + "/Internal;"
+            with self.subTest(desc=desc), self.assertRaisesRegex(gate.InvalidPreview, "INTERNAL_CLASS"):
+                self.check(extra={"classes2.dex": _build_dex([desc])})
+        for tag in ("queries", "uses-permission"):
+            doc = manifest()
+            name = gate.BASE + ".qa.litealpine"
+            if tag == "queries":
+                et.SubElement(et.SubElement(doc, tag), "package", {gate.A + "name": name})
+            else:
+                et.SubElement(doc, tag, {gate.A + "name": name + ".OPEN"})
+            with self.subTest(tag=tag), self.assertRaisesRegex(gate.InvalidPreview, "INTERNAL_COMPONENT"):
+                self.check(doc)
 
 
 if __name__ == "__main__":

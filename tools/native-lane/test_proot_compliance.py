@@ -10,6 +10,7 @@ import struct
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import proot_compliance as pc
@@ -95,6 +96,37 @@ class ProotComplianceTest(unittest.TestCase):
 
     def test_status_exits_nonzero_while_blocked(self) -> None:
         self.assertEqual(pc.main(["status"]), 2)
+
+    def test_missing_or_swapped_recipe_is_rejected_before_checking_any_archive(self):
+        for item in self.manifest["archives"]:
+            if "recipe" not in item:
+                continue
+            for recipe in (None, "community/other"):
+                changed = pc.load_manifest()
+                entry = next(a for a in changed["archives"] if a["id"] == item["id"])
+                if recipe is None:
+                    del entry["recipe"]
+                else:
+                    entry["recipe"] = recipe
+                with patch.object(pc, "verify_apk", return_value={"ok": True, "errors": []}):
+                    result = pc.verify_archive(Path("unused"), Path("absent"), changed)
+                self.assertFalse(result["ok"])
+                self.assertIn("invalid source recipe mapping", result["errors"])
+
+    def test_exact_patch_names_and_bytes_are_required(self):
+        names = ("clone3", "fix-basename", "gcc15", "loongarch64", "riscv64", "tests-musl-compat")
+        patches = {n + ".patch": n.encode() for n in names}
+        sums = {n: hashlib.sha512(data).hexdigest() for n, data in patches.items()}
+        self.assertEqual(pc.verify_patches(sums, patches), sorted(patches))
+        for name in patches:
+            for replacement in ({}, {"other.patch": patches[name]}, {name: b"changed"}):
+                bad = {k: v for k, v in patches.items() if k != name} | replacement
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    pc.verify_patches(sums, bad)
+        with self.assertRaises(ValueError):
+            pc.verify_patches({n: v for n, v in sums.items() if n != "gcc15.patch"}, patches)
+        with self.assertRaises(ValueError):
+            pc.verify_patches(sums | {"extra.patch": "0" * 128}, patches)
 
     def test_elf_parser_accepts_16k_static_pie_and_rejects_bad_binaries(self) -> None:
         expected = {

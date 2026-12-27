@@ -26,11 +26,23 @@ INTERNAL_LIBS = {f"liborchestella_{tool}.so" for tool in (
 )}
 SESSION_QA_PAYLOADS = {
     "libproot.so", "libloader.so", "libroots.so", "libsession.so", "libsample.so",
-    "libalpinepty.so", "pair.bin", "alpine.bin",
+    "libalpinepty.so", "liblitealpine.so", "pair.bin", "alpine.bin", "proot.spdx.json",
 }
-SESSION_QA_PACKAGE = "qa.litesession."
-INTERNAL_CLASSES = ("compat.", "CompatTerminalPane", "bench.TerminalBenchActivity", "GatewaySlotProbeProvider",
-                    SESSION_QA_PACKAGE)
+SESSION_QA_PACKAGES = ("qa.litesession", "qa.litepair", "qa.litealpine", "qa.litefiles")
+INTERNAL_CLASSES = ("compat.", "CompatTerminalPane", "bench.TerminalBenchActivity", "GatewaySlotProbeProvider")
+
+
+def session_qa_name(name: str) -> bool:
+    # Both manifest-relative and fully-qualified names may appear in an APK.
+    relative = name.removeprefix(BASE + ".").removeprefix("preview.").lstrip(".")
+    return any(relative == pkg or relative.startswith(pkg + ".") for pkg in SESSION_QA_PACKAGES)
+
+
+def session_qa_manifest(root) -> bool:
+    if session_qa_name(root.get("package", "")):
+        return True
+    return any(session_qa_name(node.get(f"{{{ANDROID_NS}}}{attr}", "")) for node in root.iter()
+               for attr in ("name", "targetActivity", "permission"))
 
 
 class IsolationError(ValueError):
@@ -38,6 +50,8 @@ class IsolationError(ValueError):
 
 
 def internal_class(name: str) -> bool:
+    if session_qa_name(name):
+        return True
     if name.startswith("."):
         name = BASE + name
     elif "." not in name:
@@ -57,6 +71,8 @@ def check(archive: zipfile.ZipFile) -> None:
     app = manifest.find("application")
     if app is None or manifest.find("instrumentation") is not None:
         raise IsolationError("INVALID_RELEASE_MANIFEST")
+    if session_qa_manifest(manifest):
+        raise IsolationError("INTERNAL_COMPONENT")
     for child in app:
         for attr in ("name", "targetActivity"):
             if internal_class(child.get(f"{{{ANDROID_NS}}}{attr}", "")):

@@ -181,7 +181,7 @@ class CompatExportTest {
         var peak = baseline
         var checks = 0
         val start = System.nanoTime()
-        val receipt = CompatExport.html("/home/synthetic.html", source, length).use { export ->
+        val receipt = CompatExport.html("${CompatFiles.HOME}/synthetic.html", source, length).use { export ->
             export.save(host, uri, both) {
                 checks++
                 peak = maxOf(peak, used())

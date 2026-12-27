@@ -43,6 +43,14 @@ DF_1_NOW = 0x1
 DF_1_PIE = 0x08000000
 NT_GNU_BUILD_ID = 3
 PAGE_16K = 16384
+SOURCE_RECIPES = {
+    "proot": "community/proot", "talloc": "main/talloc", "uthash": "community/uthash",
+    "musl": "main/musl", "gcc": "main/gcc",
+}
+PROOT_PATCHES = {
+    "clone3.patch", "fix-basename.patch", "gcc15.patch", "loongarch64.patch",
+    "riscv64.patch", "tests-musl-compat.patch",
+}
 
 
 def sha256_hex(data: bytes) -> str:
@@ -341,17 +349,27 @@ def digest_file(path, algorithm="sha256"):
     return digest.hexdigest()
 
 
+def verify_patches(sums, patches):
+    if {name for name in sums if name.endswith(".patch")} != PROOT_PATCHES or set(patches) != PROOT_PATCHES:
+        raise ValueError("wrong patch set")
+    if any(hashlib.sha512(patches[name]).hexdigest() != sums[name] for name in PROOT_PATCHES):
+        raise ValueError("wrong patch digest")
+    return sorted(PROOT_PATCHES)
+
+
 def verify_archive(apk_path, folder, manifest, lock=DEFAULT_LOCK):
     """Validate locally held materials only. A positive QA result cannot open release."""
     result = verify_apk(apk_path, manifest, lock)
     result["signature_verified"] = False
     if not result["ok"]:
         return result
-    items = archive_items(manifest)
-    files = {key: folder / item["filename"] for key, item in items.items()}
     try:
-        if set(files) != {"aports", "key", "buildlog", "proot", "talloc", "uthash", "musl", "gcc"}:
+        items = archive_items(manifest)
+        files = {key: folder / item["filename"] for key, item in items.items()}
+        if len(files) != len(manifest["archives"]) or set(files) != set(SOURCE_RECIPES) | {"aports", "key", "buildlog"}:
             raise ValueError("missing archive pin")
+        if {key: item["recipe"] for key, item in items.items() if "recipe" in item} != SOURCE_RECIPES:
+            raise ValueError("invalid source recipe mapping")
         for key, path in files.items():
             if not path.is_file() or digest_file(path) != items[key]["sha256"]:
                 raise ValueError(f"missing or changed archive: {key}")
@@ -374,26 +392,27 @@ def verify_archive(apk_path, folder, manifest, lock=DEFAULT_LOCK):
         result["signature_verified"] = True
 
         prefix = "aports-" + pkg["aports_commit"] + "/"
-        sources = {key: item["recipe"] for key, item in items.items() if "recipe" in item}
-        wanted = {path + "/APKBUILD" for path in sources.values()}
+        wanted = {path + "/APKBUILD" for path in SOURCE_RECIPES.values()}
         recipes = {}
         with tarfile.open(files["aports"], mode="r|gz") as archive:
             for member in archive:
-                path = member.name.removeprefix(prefix)
+                if not member.name.startswith(prefix):
+                    continue
+                path = member.name[len(prefix):]
                 if member.isfile() and (path in wanted or path.startswith("community/proot/")):
+                    if path in recipes:
+                        raise ValueError("duplicate packaging file")
                     recipes[path] = archive.extractfile(member).read()
-        for key, path in sources.items():
+        for key, path in SOURCE_RECIPES.items():
             text = recipes[path + "/APKBUILD"].decode()
             sums = dict((name, sha) for sha, name in re.findall(r'([0-9a-f]{128})  ([^"\s]+)', text))
             if sums.get(files[key].name) != digest_file(files[key], "sha512"):
                 raise ValueError(f"wrong upstream source: {key}")
             if key == "proot":
-                patches = sorted(name for name in sums if name.endswith(".patch"))
-                if len(patches) != 6 or any(
-                    hashlib.sha512(recipes[path + "/" + name]).hexdigest() != sums[name] for name in patches
-                ):
-                    raise ValueError("wrong patch set")
-                result["patches_verified"] = patches
+                patches = {name.removeprefix(path + "/"): data for name, data in recipes.items()
+                           if name.startswith(path + "/") and name.endswith(".patch")}
+                result["patches_verified"] = verify_patches(sums, patches)
+        result["recipes_verified"] = sorted(SOURCE_RECIPES.values())
         log = files["buildlog"].read_text(encoding="utf-8")
         if not all(token in log for token in ("Installing talloc-static (2.4.3-r0)",
                                                "Installing uthash-dev (2.3.0-r0)", "-static -ltalloc")):
