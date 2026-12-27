@@ -1105,6 +1105,22 @@ class NestedDesktopTest(unittest.TestCase):
                 session.main()
             self.assertIn("--flip-diagonal requires", err.getvalue())
 
+    def test_shadow_unroll_is_a_separate_timed_overview_control(self):
+        env = session.configured({"WAYLAND_DISPLAY": "wayland-0", "OE_PRESENT_SHADOW_UNROLL": "1"}, None, False)
+        self.assertNotIn("OE_PRESENT_SHADOW_UNROLL", env)
+        flags = ["--mode", "niri-only", "--compare-reads"]
+        for args in ([], ["--compare-reads"], [*flags, "--flip-diagonal"], [*flags, "--native-config"],
+                     [*flags, "--gl-finish"], [*flags, "--fallback-software"]):
+            with patch.object(sys, "argv", ["niri", "--shadow-unroll", *args]), \
+                    patch.object(sys, "stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+                session.main()
+            self.assertIn("--shadow-unroll requires", err.getvalue())
+        rows = ["[uml-vk] presenter_shadow samples=4 variant=" + v for v in ("base", "debug")]
+        with patch("sys.stdout", new_callable=io.StringIO) as output:
+            invalid = [rows[0] + " extra", rows[0].replace("4", "3"), rows[1].replace("debug", "other")]
+            session.monitor(io.BytesIO("\n".join(invalid + rows).encode()), ["full"] * 48)
+        self.assertEqual(output.getvalue().splitlines(), ["Niri " + row for row in rows])
+
     def test_presenter_reads_survive_full_monitor_only_as_bounded_receipts(self):
         reads = ("[uml-vk] presenter_reads seq=3 blue=8611,0,8611 diff=8611 repeat_diff=0 "
                  "first_blue=976,173 first_diff=976,173")

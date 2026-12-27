@@ -19,6 +19,29 @@ import unittest
 import niri_dms_session as session
 
 
+def check_shadow_source(proc, root):
+    """Round-trip the two actual glShaderSource inputs, plus near misses."""
+    shader = proc("glCreateShader", c.c_uint, c.c_uint)(0x8B30)
+    upload = proc("glShaderSource", None, c.c_uint, c.c_int, c.c_void_p, c.c_void_p)
+    fetch = proc("glGetShaderSource", None, c.c_uint, c.c_int, c.c_void_p, c.c_void_p)
+    for i in range(2):
+        src = (Path(root) / f"source{i}.bin").read_bytes()
+        start = src.index(b"for (int i = 0; i < 4; i++) ")
+        body = src.index(b"{", start)
+        end = src.index(b"}", body) + 1
+        expected = src[:start] + src[body:end] * 4 + src[end:]
+        # Neither a same-length change nor an unrelated multi-string upload
+        # is an identified complete source, even when the loop is present.
+        changed = src[:-1] + b" "
+        for parts, output in (([src], expected), ([changed], changed), ([src[:body], src[body:]], src)):
+            count = len(parts)
+            upload(shader, count, (c.c_char_p * count)(*parts), (c.c_int * count)(*map(len, parts)))
+            actual = c.create_string_buffer(len(output) + 8)
+            fetch(shader, len(actual), None, actual)
+            assert actual.value == output
+    proc("glDeleteShader", None, c.c_uint)(shader)
+
+
 def draw(scene=None):
     """Load the same platform and damage entrypoints used by Smithay."""
     ptr, uint, integer = c.c_void_p, c.c_uint, c.c_int
@@ -71,6 +94,8 @@ def draw(scene=None):
     assert window, "no Wayland EGL window"
     assert target, "no EGL surface"
     assert current(egl, target, target, ctx)
+    if os.environ.get("OE_PRESENT_SHADOW_UNROLL") == "1":
+        check_shadow_source(proc, os.environ["NIRI_SHM_SHADOW_FIXTURES"])
     if os.environ.get("TEST_UNIT_STRIP"):
         buf = uint()
         proc("glGenBuffers", None, integer, ptr)(1, c.byref(buf))
@@ -223,10 +248,14 @@ class WindowTest(unittest.TestCase):
         self.check_swaps(True, "original")
         self.check_swaps(True, "flip")
 
+    @unittest.skipUnless(os.getenv("NIRI_SHM_SHADOW_FIXTURES"), "requires Niri 26.04 GLES source captures")
+    def test_only_the_original_four_shadow_samples_are_expanded(self):
+        self.check_swaps(True, unroll=True)
+
     def test_real_gles_swaps_reach_the_original_wayland_surface(self):
         self.check_swaps(False)
 
-    def check_swaps(self, compare, strip=""):
+    def check_swaps(self, compare, strip="", unroll=False):
         with tempfile.TemporaryDirectory() as root:
             folder = Path(root)
             (folder / "niri").symlink_to(sys.executable)
@@ -238,6 +267,7 @@ class WindowTest(unittest.TestCase):
             env["OE_PRESENT_COMPARE_READS"] = str(int(compare))
             env["TEST_UNIT_STRIP"] = strip
             env["OE_PRESENT_FLIP_DIAGONAL"] = str(int(strip == "flip"))
+            env["OE_PRESENT_SHADOW_UNROLL"] = str(int(unroll))
             peer, client = socket.socketpair()
             with peer, client:
                 peer.settimeout(10)
@@ -250,6 +280,8 @@ class WindowTest(unittest.TestCase):
                         self.assertEqual(proc.wait(timeout=5), 0)
                         trace = proc.stderr.read().decode()
                         self.assertEqual(trace.count("presenter_quad diagonal=flipped"), int(strip == "flip"))
+                        for variant in ("base", "debug"):
+                            self.assertEqual(trace.count(f"presenter_shadow samples=4 variant={variant}"), int(unroll))
                         swaps = [line for line in trace.splitlines() if "presenter_commit " in line]
                         self.assertEqual(len(swaps), 5, trace)
                         self.assertIn("seq=1 ", swaps[0])
