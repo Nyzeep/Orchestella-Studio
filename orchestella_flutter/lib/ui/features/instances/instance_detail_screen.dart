@@ -15,6 +15,7 @@ import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
+import '../shared/backup_banner.dart';
 import '../shared/capacity_row.dart';
 import '../shared/storage_distribution.dart';
 import '../shared/session_commands.dart';
@@ -60,6 +61,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   String? _statusMessage;
   bool _statusIsError = false;
   String? _statusLifecycleAction;
+  Object _backupOwner = Object();
   int _loadEpoch = 0;
   (InstanceSummary?, PendingCommandInfo?)? _observedLifecycle;
 
@@ -126,6 +128,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       return;
     }
     oldWidget.viewModel.removeListener(_workspaceChanged);
+    _backupOwner = Object();
     widget.viewModel.addListener(_workspaceChanged);
     _observedLifecycle = _workspaceLifecycle;
     _detail = null;
@@ -456,6 +459,11 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   ],
                   _buildHeaderActionCard(detail, theme),
                   const SizedBox(height: 12),
+                  BackupBanner(
+                    vm: widget.viewModel,
+                    owner: _backupOwner,
+                    instanceId: widget.instanceId,
+                  ),
                   switch (_section) {
                     _DetailSection.overview => _buildOverviewSection(
                       detail,
@@ -714,24 +722,21 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   constraints: const BoxConstraints(minHeight: 48),
                   child: TextButton.icon(
                     key: const ValueKey('detail_backup_btn'),
-                    onPressed: () async {
-                      if (!detail.canExportBackup) {
-                        _setFeedback(
-                          detail.exportBlockReason ?? '请先完全关机后再导出冷备份',
-                          isError: true,
-                        );
-                        return;
-                      }
-                      final res = await widget.viewModel.exportInstanceBackup(
-                        summary.id,
-                      );
-                      _setFeedback(
-                        res.message ?? '已请求导出冷备份',
-                        isError:
-                            res.status == CommandStatus.failed ||
-                            res.status == CommandStatus.rejected,
-                      );
-                    },
+                    onPressed: vm.backups.busy
+                        ? null
+                        : () async {
+                            if (!detail.canExportBackup) {
+                              _setFeedback(
+                                detail.exportBlockReason ?? '请先完全关机后再导出冷备份',
+                                isError: true,
+                              );
+                              return;
+                            }
+                            await widget.viewModel.exportInstanceBackup(
+                              summary.id,
+                              owner: _backupOwner,
+                            );
+                          },
                     style: TextButton.styleFrom(
                       padding: const EdgeInsets.symmetric(horizontal: 4),
                       shape: SessionCommands.shape(theme),

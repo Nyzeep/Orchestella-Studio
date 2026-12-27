@@ -220,7 +220,18 @@ void main() {
         find.byKey(const ValueKey('distros_import_archive_btn')),
       );
       await tester.pumpAndSettle();
-      expect(find.text('已打开实例归档选择器'), findsOneWidget);
+      expect(find.textContaining('等待备份导入结果'), findsOneWidget);
+      bridge.pushCommandEvent(
+        CommandResult(
+          requestId: 'distro:import_archive:${bridge.importArchiveCalls}',
+          status: CommandStatus.completed,
+          resultingVersion: bridge.currentSnapshot.version,
+          message: '已成功导入实例：测试副本',
+          retryable: false,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('已成功导入实例：测试副本'), findsOneWidget);
       expect(find.text(loadError), findsOneWidget);
 
       // Two taps may reach the old button before the busy-state frame. The latest result wins.
@@ -234,7 +245,7 @@ void main() {
       bridge.olderRetry.completeError(StateError('stale'));
       await tester.pumpAndSettle();
       expect(find.text(loadError), findsNothing);
-      expect(find.text('已打开实例归档选择器'), findsOneWidget);
+      expect(find.text('已成功导入实例：测试副本'), findsOneWidget);
       for (final id in _RetryCatalogBridge.ids) {
         final install = find.byKey(ValueKey('distro_install_$id'));
         await tester.scrollUntilVisible(

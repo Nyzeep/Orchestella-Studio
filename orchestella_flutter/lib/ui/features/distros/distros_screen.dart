@@ -6,6 +6,7 @@ import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
+import '../shared/backup_banner.dart';
 import '../shared/capacity_row.dart';
 import '../shared/session_commands.dart';
 import '../../core/surfaces/optical_surface_card.dart';
@@ -41,9 +42,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
   _DistroFilter _filter = _DistroFilter.all;
   int _catalogRequest = 0;
   String? _catalogError;
-  String?
-  _banner; // Action feedback has a separate lifetime from catalog reads.
-  bool _bannerError = false;
+  final _backupOwner = Object();
 
   @override
   void initState() {
@@ -141,17 +140,11 @@ class _DistrosScreenState extends State<DistrosScreen> {
                   padding: const EdgeInsets.symmetric(horizontal: 14),
                 ),
                 key: const ValueKey('distros_import_archive_btn'),
-                onPressed: () async {
-                  final res = await widget.viewModel.importInstanceArchive();
-                  if (mounted) {
-                    setState(() {
-                      _banner = res.message ?? '已请求导入实例归档';
-                      _bannerError =
-                          res.status == CommandStatus.failed ||
-                          res.status == CommandStatus.rejected;
-                    });
-                  }
-                },
+                onPressed: widget.viewModel.backups.busy
+                    ? null
+                    : () => widget.viewModel.importInstanceArchive(
+                        owner: _backupOwner,
+                      ),
                 icon: OrchestellaIcon(
                   OrchestellaIconAssets.icOeImport,
                   size: 19,
@@ -162,6 +155,7 @@ class _DistrosScreenState extends State<DistrosScreen> {
             ),
           ),
           const SizedBox(height: 12),
+          BackupBanner(vm: widget.viewModel, owner: _backupOwner),
           OpticalSurfaceCard(
             key: const ValueKey('catalog_cache_summary'),
 
@@ -330,19 +324,6 @@ class _DistrosScreenState extends State<DistrosScreen> {
               message: _catalogError!,
               onDismiss: () => setState(() => _catalogError = null),
             ),
-          ],
-          if (_banner != null) ...[
-            const SizedBox(height: 12),
-            if (_bannerError)
-              OpticalErrorBanner(
-                message: _banner!,
-                onDismiss: () => setState(() => _banner = null),
-              )
-            else
-              OpticalInfoBanner(
-                message: _banner!,
-                onDismiss: () => setState(() => _banner = null),
-              ),
           ],
           const SizedBox(height: 12),
           if (_loading)

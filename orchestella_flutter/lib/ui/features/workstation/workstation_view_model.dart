@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:flutter/foundation.dart';
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/repositories/backup_transfers.dart';
 import '../../../data/repositories/workspace_repository.dart';
 import '../../../data/services/recent_history_store.dart';
 import '../../core/backdrop/workbench_backdrop.dart';
@@ -59,6 +60,7 @@ class WorkstationViewModel extends ChangeNotifier {
            glassCapPersistence ?? InMemoryGlassDeviceCapPersistence() {
     _onRepositoryChanged();
     _repository.addListener(_onRepositoryChanged);
+    backups.addListener(notifyListeners);
   }
 
   final WorkspaceRepository _repository;
@@ -575,8 +577,9 @@ class WorkstationViewModel extends ChangeNotifier {
   Future<CreateInstanceResultData> openNativeInstaller(String distroId) =>
       _repository.openNativeInstaller(distroId);
 
-  Future<CommandResult> importInstanceArchive() =>
-      _repository.importInstanceArchive();
+  BackupTransfers get backups => _repository.backups;
+  Future<CommandResult> importInstanceArchive({Object? owner}) =>
+      _repository.importInstanceArchive(owner: owner);
 
   Future<CreateInstanceResultData> createInstance(
     CreateInstanceRequestData request,
@@ -655,8 +658,10 @@ class WorkstationViewModel extends ChangeNotifier {
     gpuAccelerationEnabled: gpuAccelerationEnabled,
   );
 
-  Future<CommandResult> exportInstanceBackup(String instanceId) =>
-      _repository.exportInstanceBackup(instanceId);
+  Future<CommandResult> exportInstanceBackup(
+    String instanceId, {
+    Object? owner,
+  }) => _repository.exportInstanceBackup(instanceId, owner: owner);
 
   Future<CommandResult> openLocalEditor(String instanceId) =>
       _repository.openLocalEditor(instanceId);
@@ -850,6 +855,7 @@ class WorkstationViewModel extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _repository.removeListener(_onRepositoryChanged);
+    backups.removeListener(notifyListeners);
     _telemetry.dispose();
     super.dispose();
   }

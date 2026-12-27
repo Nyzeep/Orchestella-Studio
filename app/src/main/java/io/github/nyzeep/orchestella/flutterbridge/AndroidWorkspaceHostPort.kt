@@ -154,13 +154,13 @@ class AndroidWorkspaceHostPort(
     private val onPickWallpaperRequested: () -> HostActionOutcome = {
         HostActionOutcome(accepted = false, errorCode = "PICKER_UNAVAILABLE", message = "未挂载系统壁纸选择器")
     },
-    private val onExportBackupRequested: (String) -> HostActionOutcome = {
+    private val onExportBackupRequested: (String, String) -> HostActionOutcome = { _, _ ->
         HostActionOutcome(accepted = false, errorCode = "BACKUP_UNAVAILABLE", message = "未挂载冷备份导出器")
     },
     private val onRestartRequested: (String) -> HostActionOutcome = { id ->
         onStopRequested(id, false)
     },
-    private val onImportArchiveRequested: () -> HostActionOutcome = {
+    private val onImportArchiveRequested: (String) -> HostActionOutcome = {
         HostActionOutcome(accepted = false, errorCode = "IMPORT_UNAVAILABLE", message = "未挂载归档导入器")
     },
 ) : WorkspaceHostPort {
@@ -654,8 +654,8 @@ class AndroidWorkspaceHostPort(
         }
     }
 
-    override fun exportInstanceBackup(instanceId: String): HostActionOutcome =
-        onExportBackupRequested(instanceId)
+    override fun exportInstanceBackup(instanceId: String, requestId: String): HostActionOutcome =
+        onExportBackupRequested(instanceId, requestId)
 
     override fun launchLocalEditor(record: HostInstanceRecord): HostActionOutcome {
         return try {
@@ -1082,7 +1082,7 @@ class AndroidWorkspaceHostPort(
     }
 
 
-    override fun importInstanceArchive(): HostActionOutcome = onImportArchiveRequested()
+    override fun importInstanceArchive(requestId: String): HostActionOutcome = onImportArchiveRequested(requestId)
 
     // Legacy direct-create inherits the unsupported host default; never bypass native admission.
 

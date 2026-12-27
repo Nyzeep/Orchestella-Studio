@@ -14,6 +14,7 @@ import io.github.nyzeep.orchestella.ui.theme.CustomThemeSlot
 import io.github.nyzeep.orchestella.ui.theme.OeTextScaleMode
 import io.github.nyzeep.orchestella.ui.theme.ThemeCatalog
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -69,7 +70,7 @@ interface WorkspaceHostPort {
         errorCode = "HARDWARE_EDIT_UNSUPPORTED",
         message = "当前宿主未挂载硬件配置编辑能力",
     )
-    fun exportInstanceBackup(instanceId: String): HostActionOutcome = HostActionOutcome(
+    fun exportInstanceBackup(instanceId: String, requestId: String): HostActionOutcome = HostActionOutcome(
         accepted = false,
         errorCode = "BACKUP_UNSUPPORTED",
         message = "当前宿主未挂载冷备份导出能力",
@@ -130,7 +131,7 @@ interface WorkspaceHostPort {
         errorCode = "PICKER_UNAVAILABLE",
         message = "当前宿主未挂载自定义根盘选择器",
     )
-    fun importInstanceArchive(): HostActionOutcome = HostActionOutcome(
+    fun importInstanceArchive(requestId: String): HostActionOutcome = HostActionOutcome(
         accepted = false,
         errorCode = "IMPORT_UNAVAILABLE",
         message = "当前宿主未挂载实例归档导入器",
@@ -871,7 +872,7 @@ class FlutterWorkspaceController(
                 "请先完全关机后再导出完整冷备份",
             )
         }
-        val outcome = hostPort.exportInstanceBackup(record.id)
+        val outcome = hostPort.exportInstanceBackup(record.id, request.requestId)
         return mapMutationOutcome(request.requestId, outcome, refreshOnSuccess = false, defaultError = "EXPORT_FAILED")
     }
 
@@ -965,8 +966,11 @@ class FlutterWorkspaceController(
     }
 
     override fun importInstanceArchive(): CommandResult {
-        val outcome = hostPort.importInstanceArchive()
-        return mapMutationOutcome("distro:import_archive", outcome, refreshOnSuccess = false, defaultError = "IMPORT_ARCHIVE_FAILED")
+        // This Pigeon method has no request argument. Return the same unique
+        // ID that the picker will use for its eventual terminal event.
+        val id = "distro:import_archive:${UUID.randomUUID()}"
+        val outcome = hostPort.importInstanceArchive(id)
+        return mapMutationOutcome(id, outcome, refreshOnSuccess = false, defaultError = "IMPORT_ARCHIVE_FAILED")
     }
 
     override fun createInstance(request: CreateInstanceRequestData): CreateInstanceResultData {

@@ -1423,8 +1423,8 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
   Future<CommandResult> importInstanceArchive() async {
     importArchiveCalls++;
     return CommandResult(
-      requestId: 'distro:import_archive',
-      status: CommandStatus.completed,
+      requestId: 'distro:import_archive:$importArchiveCalls',
+      status: CommandStatus.accepted,
       resultingVersion: _snapshot.version,
       retryable: false,
       message: '已打开实例归档选择器',

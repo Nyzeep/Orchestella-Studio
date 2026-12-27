@@ -111,6 +111,15 @@ class FlutterHostBridgeTest {
     }
 
     private class FakeHostPort : WorkspaceHostPort {
+        val archiveRequests = mutableListOf<Pair<String?, String>>()
+        override fun exportInstanceBackup(instanceId: String, requestId: String): HostActionOutcome {
+            archiveRequests.add(instanceId to requestId)
+            return HostActionOutcome(accepted = true)
+        }
+        override fun importInstanceArchive(requestId: String): HostActionOutcome {
+            archiveRequests.add(null to requestId)
+            return HostActionOutcome(accepted = true)
+        }
         var records: MutableList<HostInstanceRecord> = mutableListOf(
             HostInstanceRecord(
                 id = "inst-ubuntu",
@@ -980,6 +989,25 @@ class FlutterHostBridgeTest {
         )
         assertEquals(CommandStatus.REJECTED, badSsh.status)
         assertEquals("INVALID_SSH_PORT", badSsh.errorCode)
+    }
+
+    @Test
+    fun archivePickerReceiptsMatchHostRequestsAndNeverImplyCompletion() {
+        val port = FakeHostPort()
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val export = controller.exportInstanceBackup(CommandRequest("export:one", "inst-debian", 1L, false))
+        val first = controller.importInstanceArchive()
+        val second = controller.importInstanceArchive()
+        assertTrue(listOf(export, first, second).all { it.status == CommandStatus.ACCEPTED })
+        assertEquals("export:one", export.requestId)
+        assertTrue(first.requestId.startsWith("distro:import_archive:"))
+        assertFalse(first.requestId == second.requestId)
+        assertEquals(
+            listOf("inst-debian" to export.requestId, null to first.requestId, null to second.requestId),
+            port.archiveRequests,
+        )
     }
 
     @Test
