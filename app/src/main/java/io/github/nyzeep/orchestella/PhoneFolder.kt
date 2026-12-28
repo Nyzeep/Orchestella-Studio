@@ -68,7 +68,7 @@ internal class PhoneFolder(
                 val name = it.getString(cols[1]) ?: throw IOException()
                 val id = it.getString(cols[0]) ?: throw IOException()
                 // Hidden entries also reserve their IDs. A second, visible alias must not expose them.
-                if (id.isEmpty() || id.length > 4096 || !knownIds.add(id) || !names.add(name.lowercase(Locale.ROOT))) {
+                if (id.isEmpty() || id.length > 4096 || !knownIds.add(id) || !names.add(ProjectRules.alias(name))) {
                     throw ProjectProblem("文件提供方返回了重复或不明确的条目。")
                 }
                 val child = DocumentsContract.buildDocumentUriUsingTree(tree, id)
@@ -79,7 +79,7 @@ internal class PhoneFolder(
             }
             if (it.extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
                 it.extras.containsKey(DocumentsContract.EXTRA_ERROR)) throw ProjectProblem("目录仍在加载，请稍后刷新。")
-            result.sortedWith(compareByDescending<Entry> { entry -> entry.directory }.thenBy { entry -> entry.name })
+            result.sortedWith(compareByDescending<Entry> { entry -> entry.directory }.thenBy(ProjectRules.order) { it.name })
         }
     }
 
@@ -165,7 +165,7 @@ internal class PhoneFolder(
         if (!parent.directory) throw IOException()
         val known = hashSetOf<String>()
         val before = children(parent.uri, known)
-        if (before.any { it.name.equals(name, ignoreCase = true) }) throw FileAlreadyExistsException(name)
+        if (before.any { ProjectRules.alias(it.name) == ProjectRules.alias(name) }) throw FileAlreadyExistsException(name)
         if (known.size >= 4096) throw IOException()
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(
             name.substringAfterLast('.', "").lowercase(Locale.ROOT)) ?: "application/octet-stream"
@@ -236,10 +236,11 @@ internal class PhoneFolder(
     companion object {
         private val COLUMNS = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE)
-        private fun safeName(name: String) = name.isNotBlank() && name.length <= 255 &&
-            !name.startsWith('.') && name == name.trim() && name.none {
-                it == '/' || it == '\\' || it.isISOControl() || it.category == CharCategory.FORMAT ||
-                    it.category == CharCategory.LINE_SEPARATOR || it.category == CharCategory.PARAGRAPH_SEPARATOR
+        internal fun safeName(name: String) = name.isNotBlank() && ProjectRules.fits(name) &&
+            name.toByteArray().toString(Charsets.UTF_8) == name &&
+            !name.startsWith('.') && name == name.trim() && name.codePoints().noneMatch {
+                it == '/'.code || it == '\\'.code || Character.isISOControl(it) ||
+                    Character.getType(it) == Character.FORMAT.toInt() || it == 0x2028 || it == 0x2029
             }
 
         fun components(path: String): List<String> {

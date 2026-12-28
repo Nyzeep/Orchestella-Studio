@@ -79,6 +79,10 @@ class CompatSqlVmTest(unittest.TestCase):
                     source = (b"ABCDEFGHIJKLMNOPQRSTUVWXYZ" * (size // 26 + 1))[:size]
                     print(f"fixture bytes={size} sha256={hashlib.sha256(source).hexdigest()}")
             self.assertIn(b"ARM64_OUTPUT_REJECTED bytes=4194305", guest.stdout.splitlines())
+            self.assertIn(b"PROJECT_UTF8_OK bytes=6 rejected=6", guest.stdout.splitlines())
+            self.assertIn(b"PROJECT_PATH_OK bytes=1797 cd=1 edit=1", guest.stdout.splitlines())
+            self.assertIn(b"PROJECT_ALIAS_LIST_OK cancelled=1 next=1", guest.stdout.splitlines())
+            self.assertIn(b"PROJECT_NATIVE_PARITY_OK bytes=2097159", guest.stdout.splitlines())
             self.assertIn(b"COMPAT_SQL_VM_OK", guest.stdout.splitlines(), guest.stdout[-1024:])
 
 

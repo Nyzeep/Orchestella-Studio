@@ -55,6 +55,75 @@ class TrialTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare.check_source(f, meta)
 
+    def test_disposable_write_fault_cannot_be_booted_as_a_smoke_or_recovery_disk(self):
+        blob = b"example"
+        (self.path / "root.ext4.gz").write_bytes(blob)
+        record = dict(profile="void", input=prepare.profiles()["void"]["sha256"],
+                      size=768 * prepare.MiB, image="0" * 64, gzip=hashlib.sha256(blob).hexdigest(),
+                      probe=runner.digest(runner.SOURCE / "uml_trial_init.c"),
+                      void_write_fault=prepare.recovery_inputs(write_fault=True))
+        receipt = self.path / "trial.json"
+        receipt.write_text(json.dumps(record))
+        with self.assertRaises(ValueError):
+            runner.validate(self.path)
+        spec, _ = runner.validate(self.path, write_fault=True)
+        self.assertEqual((4,), runner.passes(spec, False))
+        normal = dict(record)
+        del normal["void_write_fault"]
+        receipt.write_text(json.dumps(normal))
+        smoke, _ = runner.validate(self.path)
+        self.assertNotIn(4, runner.passes(smoke, False))
+        with patch.object(runner.Phone, "_require_staged", return_value=""), self.assertRaises(ValueError):
+            runner.Phone("no-device-transport", "w04").boot("", smoke, self.nonce, 4, False)
+        with self.assertRaises(ValueError):
+            runner.passes(spec, True)
+        with self.assertRaises(ValueError):
+            runner.verify_audit_profile("void", spec, record)
+        for changes in (dict(size=1), dict(void_recovery=prepare.recovery_inputs()),
+                        dict(void_write_fault=prepare.recovery_inputs())):
+            receipt.write_text(json.dumps(dict(record, **changes)))
+            with self.assertRaises(ValueError):
+                runner.validate(self.path, write_fault=True)
+
+    def test_void_write_fault_requires_unpacked_files_and_clean_shutdown(self):
+        spec = dict(prepare.profiles()["void"], write_fault=True)
+        signatures = ["musl-1.2.6_2: verifying RSA signature...", "libcrypto3-3.5.10_1: verifying RSA signature..."]
+        lines = [
+            f"OE_VOID_FAULT nonce={self.nonce} boot={'a'*32} pass=4",
+            "OE_TRIAL_GUEST id=void version=rolling init=runit arch=aarch64 uid=1101 euid=1101 "
+            "online=0 affinity=0 page_bytes=16384 total_kib=1500000 available_kib=1100000",
+            "OE_VOID_AGENT_MISSING=127", "OE_VOID_AGENT_UNAVAILABLE=65",
+            "14196 http://127.0.0.1:19223 (RSA signed)", "XBPS_SELF_UPDATE=approval_required",
+            "OE_XBPS_REFUSED_UNCHANGED", "OE_XBPS_APPROVED_DISPOSABLE", *signatures,
+            "OE_XBPS_DOWNLOAD_COMPLETE", *signatures,
+            "musl-1.2.6_2: unpacking ...", "libcrypto3-3.5.10_1: unpacking ...",
+            "OE_XBPS_WRITE_EXIT=153",
+            "2ff1aa314c102ac044c36e55ae5cff389d40af9e080d72cfe9216bd26aff2596  /usr/lib/libc.so",
+            "c1fda58651a20ba578a6e5415178dc51ba97e580a1acc5f81aa9c289c7c980ac  /usr/lib/libcrypto.so.3",
+            "64fe425a2f1beb1a47eaa454fbee9c1fa090bea05bccbe5ddf8ec451f1fd0038  /usr/bin/xbps-install",
+            "OE_XBPS_DB_UNCHANGED_PARTIAL=4194304", "OE_XBPS_WRITE_QUARANTINED",
+            "ORCHESTELLA/READY 1", "ORCHESTELLA/OK power", "- runit: enter stage: /etc/runit/3",
+            "- runit: leave stage: /etc/runit/3", "- runit: power off...", "[  45.9213] reboot: Power down",
+        ]
+        output = "\n".join(lines)
+        self.assertTrue(runner.check_output(output, spec, self.nonce, 4, False))
+        self.assertFalse(runner.check_output(output, spec, self.nonce, 1, False))
+        self.assertFalse(runner.check_output(output, spec, "1"*32, 4, False))
+        self.assertIsNone(runner.recovery_receipt(output, self.nonce, 1))
+        row = dict(passed=True, boot=4, returncode=0, fault=runner.write_fault_receipt(output, self.nonce))
+        self.assertTrue(runner.complete(spec, [row], False))
+        self.assertFalse(runner.complete(spec, [dict(row, fault=None)], False))
+        self.assertFalse(runner.complete(spec, [dict(row, returncode=1)], False))
+        for i in range(len(lines)):
+            for changed in (lines[:i] + lines[i+1:], lines[:i+1] + lines[i:]):
+                self.assertFalse(runner.check_output("\n".join(changed), spec, self.nonce, 4, False), lines[i])
+        for extra in ("OE_XBPS_INTERRUPTED", "ERROR: package", "tree-2: installed successfully.",
+                      "musl-1.2.6_2: configuring ...", "ORCHESTELLA_GUEST_POWER_FALLBACK reason=timeout",
+                      lines[16], lines[17], lines[18]):
+            self.assertFalse(runner.check_output(extra + "\n" + output, spec, self.nonce, 4, False))
+            for suffix in ("\n", "\nOE_UML_EXIT status=0\n"):
+                self.assertFalse(runner.check_output(output + suffix + extra, spec, self.nonce, 4, False), extra)
+
     def test_void_uses_the_dated_release_and_recovery_is_explicit(self):
         spec = prepare.profiles()["void"]
         self.assertEqual("https://repo-default.voidlinux.org/live/20250202/"

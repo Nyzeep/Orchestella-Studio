@@ -14,8 +14,10 @@ import re
 import subprocess as sp
 import tempfile
 
+from uml_registry import profiles
+from uml_rootfs_lint import inspect_directory, inspect_squashfs, inspect_tar
+
 HERE = Path(__file__).resolve().parent
-LOCK = HERE / "uml-trials-v1.json"
 MiB = 1024 * 1024
 NIXOS_FILES = {"init.sh": "oe-nixos-init", "guest.sh": "oe-nixos/guest.sh",
                "system.nix": "oe-nixos/system.nix", "oe-trial.service": "oe-nixos/oe-trial.service"}
@@ -26,32 +28,17 @@ def sha(file):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def profiles():
-    data = json.loads(LOCK.read_text("utf8"))
-    if (data["format"], data["arch"], data["engine"]) != (1, "aarch64", "full-smp-arm64"):
-        raise ValueError("Incompatible UML trial registry")
-    result = data["profiles"]
-    # Reuse the signed-source derivation locks for existing QA distributions.
-    # A derived tarball and its upstream archive have different digests.
-    for key, name in (
-        ("fedora", "fedora-45"), ("almalinux", "almalinux-9.9"),
-        ("rocky", "rocky-9.9"), ("opensuse", "opensuse-leap-16.1"),
-    ):
-        lock = HERE / (name + "-uml-arm64-rootfs.lock.json")
-        base = json.loads(lock.read_text("utf8"))
-        if key in result or base["architecture"] != "aarch64" or base["distro_id"] != key:
-            raise ValueError("Mismatched inherited trial profile")
-        root = base["artifact"]
-        result[key] = dict(os="opensuse-leap" if key == "opensuse" else key,
-                           init="systemd", sha256=root["sha256"], size=root["size_bytes"],
-                           display=name, lock=lock.name)
-    return result
-
-
 def check_source(file, spec):
     if (file.is_symlink() or not file.is_file() or file.stat().st_size != spec["size"]
             or sha(file) != spec["sha256"]):
         raise ValueError("The input is not the pinned root filesystem")
+
+
+def check_archive(source, name, spec):
+    check_source(source, spec)
+    if name == "nixos":
+        return inspect_squashfs(source)
+    return inspect_tar(source, name)
 
 
 def nixos_inputs():
@@ -62,11 +49,15 @@ def nixos_inputs():
 VOID_CHECK = HERE.parent / "device-validation/w0211_distro_guest.sh"
 
 
-def recovery_inputs():
+def void_service(write_fault):
+    return HERE / "void" / ("write_fault.sh" if write_fault else "recovery.sh")
+
+
+def recovery_inputs(write_fault=False):
     import build_void_agent as agent
     if agent.SOURCE.is_symlink() or sha(agent.SOURCE) != agent.SOURCE_SHA256:
         raise ValueError("Void agent source lock changed")
-    files = (VOID_CHECK, HERE / "uml_trial_identity.sh", HERE / "void/recovery.sh",
+    files = (VOID_CHECK, HERE / "uml_trial_identity.sh", void_service(write_fault),
              HERE / "void/loopback.c", HERE / "void/xbps.sha256")
     return dict({f.name: sha(f) for f in files},
                 agent=agent.AGENT_SHA256, agent_source=agent.SOURCE_SHA256)
@@ -88,8 +79,8 @@ def copy_checked(source, target, digest, size=None):
         output.write(data)
 
 
-def prepare_void_recovery(root, repo, agent):
-    inputs = recovery_inputs()
+def prepare_void_recovery(root, repo, agent, write_fault=False):
+    inputs = recovery_inputs(write_fault)
     dest = inside(root, "oe-void")
     dest.mkdir()
     copy_checked(agent, dest / "agent", inputs["agent"], 663560)
@@ -109,7 +100,7 @@ def prepare_void_recovery(root, repo, agent):
     install_file(root, "etc/runit/shutdown.d/00-oe-trial.sh",
                  "cat /proc/sys/kernel/random/boot_id > /oe-void/stopped\n")
     install_file(root, "etc/runit/runsvdir/default/oe-trial/run",
-                 (HERE / "void/recovery.sh").read_text("utf8"), 0o755)
+                 void_service(write_fault).read_text("utf8"), 0o755)
     return inputs
 
 
@@ -187,12 +178,12 @@ TimeoutStartSec=90
 
 
 def build(name, source, dest, *, index=None, signature=None, keyring=None,
-          void_repo=None, void_agent=None):
+          void_repo=None, void_agent=None, void_write_fault=False):
     spec = profiles()[name]
-    check_source(source, spec)
-    if void_repo or void_agent:
-        if name != "void" or not (void_repo and void_agent):
-            raise ValueError("Void recovery requires both --void-repo and --void-agent")
+    if (void_repo or void_agent or void_write_fault) and (name != "void" or not (void_repo and void_agent)):
+        raise ValueError("Void recovery requires both --void-repo and --void-agent")
+    check_archive(source, name, spec)
+    if void_repo or void_agent or void_write_fault:
         from verify_uml_qa_seeds import verify_void
         verify_void(source.parent)
     if name == "nixos":
@@ -207,6 +198,7 @@ def build(name, source, dest, *, index=None, signature=None, keyring=None,
             root.mkdir()
             tar = ["tar", "--numeric-owner", "-xJpf"] if name == "void" else ["bsdtar", "--numeric-owner", "-xpf"]
             sp.run([*tar, source, "-C", root], check=True)
+        inspect_directory(root, name)
         for folder in ("dev/pts", "proc", "sys/fs/cgroup", "run", "root"):
             inside(root, folder).mkdir(parents=True, exist_ok=True)
         search, release = commands(root, name)
@@ -220,7 +212,7 @@ def build(name, source, dest, *, index=None, signature=None, keyring=None,
         if name == "nixos" or void_repo:
             install_file(root, "oe-identity", (HERE / "uml_trial_identity.sh").read_text("utf8"))
         if void_repo:
-            recovery = prepare_void_recovery(root, void_repo, void_agent)
+            recovery = prepare_void_recovery(root, void_repo, void_agent, void_write_fault)
         else:
             prepare_service(root, spec)
         size = {"void": 768, "chimera": 1280}.get(name, 2304) * MiB
@@ -239,7 +231,7 @@ def build(name, source, dest, *, index=None, signature=None, keyring=None,
             record["nixos"] = nixos_inputs()
             record["signer"] = spec["trust"]
         if void_repo:
-            record["void_recovery"] = recovery
+            record["void_write_fault" if void_write_fault else "void_recovery"] = recovery
         (dest / "trial.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf8")
         print("UML_TRIAL_PREPARED", name, packed.stat().st_size)
 
@@ -254,6 +246,9 @@ if __name__ == "__main__":
     parser.add_argument("--keyring", type=Path, help="Linux Containers public keyring")
     parser.add_argument("--void-repo", type=Path, help="Pinned signed XBPS repository fixture")
     parser.add_argument("--void-agent", type=Path, help="Rebuilt isolated runit agent")
+    parser.add_argument("--void-write-fault", action="store_true",
+                        help="Disposable negative control only, interrupt the signed package write")
     args = parser.parse_args()
     build(args.profile, args.source, args.dest, index=args.index,
-          signature=args.signature, keyring=args.keyring, void_repo=args.void_repo, void_agent=args.void_agent)
+          signature=args.signature, keyring=args.keyring, void_repo=args.void_repo,
+          void_agent=args.void_agent, void_write_fault=args.void_write_fault)

@@ -40,7 +40,7 @@ int main(void) {
     fclose(fp);
     char *tag = strstr(line, " lab.id=");
     if (!tag || sscanf(tag, " lab.id=%32[0-9a-f] lab.pass=%d", nonce, &n) != 2 ||
-        strlen(nonce) != 32 || n < 1 || n > 3) finish(5);
+        strlen(nonce) != 32 || n < 1 || n > 4) finish(5); /* 4 = isolated Void write fault */
     snprintf(token, sizeof token, "oe.trial=%s", nonce);
     snprintf(iteration, sizeof iteration, "oe.pass=%d", n);
     pid_t pid = fork();

@@ -146,9 +146,50 @@ class WorkstationViewModel extends ChangeNotifier {
   bool get loading => _repository.loading;
   bool get bridgeDisconnected => _repository.bridgeDisconnected;
   String? get connectionError => _repository.connectionError;
-  CommandFeedback get commandFeedback => _repository.commandFeedback;
-  String? takeStopFailure(String requestId) =>
-      _repository.takeStopFailure(requestId);
+  CommandFeedback get commandFeedback {
+    final latest = _repository.commandFeedback;
+    final id = activeInstance?.id;
+    final power = id == null ? null : powerFor(id);
+    if (power != null && power.phase == CommandFeedbackPhase.failure) {
+      return power;
+    }
+    if (latest.instanceId == null && latest.action != null) return latest;
+    return id == null ? latest : feedbackFor(id) ?? latest;
+  }
+
+  CommandFeedback? feedbackFor(String id) => _repository.feedbackFor(id);
+  CommandFeedback? powerFor(String id) => _repository.powerFor(id);
+  void expireSuccesses() => _repository.expireSuccesses();
+  void dismissCommand(CommandFeedback command) =>
+      _repository.dismissCommand(command);
+
+  BridgeError? dashboardError({required bool primaryVisible}) {
+    final error = snapshot?.lastError;
+    final id = error?.instanceId;
+    if (error == null || id == null) return error;
+    final instance = activeInstance;
+    if (instance == null || instance.id != id) return null;
+    if (error.code == 'STOP_FAILED' &&
+        (instance.status == InstanceStatus.stopped ||
+            instance.status == InstanceStatus.suspended)) {
+      return null;
+    }
+    if (const {
+      'START_FAILED',
+      'RESTART_FAILED',
+      'STOP_FAILED',
+    }.contains(error.code)) {
+      if (_repository.powerDismissed(id)) return null;
+      final power = powerFor(id);
+      if (power != null &&
+          (primaryVisible || power.phase != CommandFeedbackPhase.failure)) {
+        return null;
+      }
+    }
+    return primaryVisible && feedbackFor(id)?.message == error.message
+        ? null
+        : error;
+  }
 
   OpticalThemeData _theme = OpticalThemeData.darkDefault();
   final history = ResourceHistory();
@@ -807,7 +848,7 @@ class WorkstationViewModel extends ChangeNotifier {
 
   WorkspaceSnapshot? _previous;
   AppSettingsData? _lastAppSettings;
-  (bool, bool, String?, CommandFeedback)? _lastStatus;
+  (bool, bool, String?, CommandFeedback, int)? _lastStatus;
 
   void _onRepositoryChanged() {
     final previous = _previous;
@@ -819,6 +860,7 @@ class WorkstationViewModel extends ChangeNotifier {
       bridgeDisconnected,
       connectionError,
       commandFeedback,
+      _repository.feedbackRevision,
     );
     final statusChanged = _lastStatus != status;
     final themeChanged = previous?.theme != next?.theme;

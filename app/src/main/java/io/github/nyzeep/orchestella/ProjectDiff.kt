@@ -1,7 +1,5 @@
 package io.github.nyzeep.orchestella
 
-import java.util.Locale
-
 /** Pure diff and conflict summary between a phone SAF tree snapshot and a Linux workspace copy. */
 internal object ProjectDiff {
     private const val TEXT_LIMIT = 64 * 1024
@@ -79,7 +77,7 @@ internal object ProjectDiff {
             appendLine("写回状态: $unwrittenStatus")
             appendLine("摘要: 手机 $phoneFileCount 文件/$phoneTotalBytes B ($phoneDigestPrefix) · Linux $linuxFileCount 文件/$linuxTotalBytes B ($linuxDigestPrefix)")
             if (caseConflicts.isNotEmpty()) {
-                appendLine("大小写冲突: " + caseConflicts.take(3).joinToString("、") { "${it.first} <-> ${it.second}" })
+                appendLine("大小写或 Unicode 规范化冲突 · " + caseConflicts.take(3).joinToString("、") { "${it.first} <-> ${it.second}" })
             }
             if (hasStructuralChange) {
                 appendLine("结构变化: 含删除或类型变化，不会覆盖或删除手机原件。")
@@ -128,7 +126,7 @@ internal object ProjectDiff {
             ProjectRules.State.PHONE -> "手机原件有更新（Linux 副本尚未更新）"
             ProjectRules.State.CONFLICT -> "两端均有未合并修改（已暂停写回，原件均未覆盖）"
         }
-        val allKeys = (phone.keys + linux.keys).toSortedSet()
+        val allKeys = (phone.keys + linux.keys).toSortedSet(ProjectRules.order)
         val entries = mutableListOf<Entry>()
         var hasStructural = false
         for (path in allKeys) {
@@ -215,7 +213,7 @@ internal object ProjectDiff {
         phone: ProjectFiles, linux: ProjectFiles, changes: List<Entry>, alternates: MutableMap<String, String>,
     ): ProjectFiles? {
         val result = (linux + phone).toMutableMap()
-        val reserved = result.keys.mapTo(mutableSetOf()) { it.lowercase(Locale.ROOT) }
+        val reserved = result.keys.mapTo(mutableSetOf(), ProjectRules::alias)
         for (entry in changes) {
             val path = entry.path
             if (path !in phone || path !in linux) continue
@@ -229,8 +227,8 @@ internal object ProjectDiff {
                     val stem = leaf.trimStart('.')
                     val copy = (1..ProjectRules.COUNT).firstNotNullOfOrNull { i ->
                         val suffix = if (i == 1) ".linux" else ".linux-$i"
-                        val candidate = prefix + stem.take(60 - suffix.length).trimEnd('.') + suffix
-                        candidate.takeIf { reserved.add(it.lowercase(Locale.ROOT)) }
+                        val candidate = prefix + ProjectRules.withSuffix(stem, suffix)
+                        candidate.takeIf { reserved.add(ProjectRules.alias(it)) }
                     } ?: return null
                     result[copy] = linux[path]
                     alternates[path] = copy
@@ -247,8 +245,8 @@ internal object ProjectDiff {
     fun findCaseConflicts(paths: Collection<String>): List<Pair<String, String>> {
         val firstByLower = mutableMapOf<String, String>()
         val conflicts = mutableListOf<Pair<String, String>>()
-        for (path in paths.sorted()) {
-            val lower = path.lowercase(Locale.ROOT)
+        for (path in paths.sortedWith(ProjectRules.order)) {
+            val lower = ProjectRules.alias(path)
             val prev = firstByLower.putIfAbsent(lower, path)
             if (prev != null && prev != path) {
                 conflicts += prev to path

@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.io.BufferedInputStream;
 import java.io.Closeable;
@@ -28,7 +29,7 @@ final class TerminalProjectProtocol {
     // UML ttyS1 can stop accepting input after N_TTY throttles at ~4 KiB.
     // The guest must consume each burst before the next one, including the loader.
     static final int UML_WINDOW = 2048;
-    private static final int MAX_PATH = ProjectRules.DEPTH * 61 - 1;
+    private static final int MAX_PATH = ProjectRules.PATH_BYTES;
     private static final int MAX_PACKET = ProjectRules.TOTAL + ProjectRules.COUNT * (8 + MAX_PATH);
     private static final String PREFIX = "OE_PROJECT:";
     private static final String INVALID = "未能确认项目传输结果。请检查 /mnt/exchange 和实例状态，再重试。";
@@ -42,7 +43,8 @@ final class TerminalProjectProtocol {
             + "if ! stty -echo -echonl raw -iexten -ixoff min 1 time 0 || [ ! -x /usr/bin/env ]; then "
             + "printf \"\\n%s%s\\n\" OE_PROJECT: ETOOLS; exit 1; fi; "
             + "if [ ! -x /usr/bin/python3 ] || ! /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C "
-            + "/usr/bin/python3 -ISB -c \"import base64,hashlib,ctypes,fcntl,re,signal,stat,struct; "
+            + "/usr/bin/python3 -ISB -c \"import base64,hashlib,ctypes,fcntl,re,signal,stat,struct,unicodedata; "
+            + "import sys; assert sys.getfilesystemencoding() == \\\"utf-8\\\"; "
             + "ctypes.CDLL(None).renameat2\" >/dev/null 2>&1; then printf \"\\n%s%s\\n\" OE_PROJECT: SHELL; "
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /bin/sh -s -- /mnt 2>/dev/null; fi; "
             + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -ISBu -c \"$1\" /mnt 2>/dev/null' sh '"
@@ -95,18 +97,19 @@ final class TerminalProjectProtocol {
     void publish(String name, Map<String, byte[]> entries) throws IOException {
         ProjectRules.INSTANCE.checkRoot(name);
         ProjectRules.INSTANCE.check(entries);
-        Map<String, byte[]> sorted = new TreeMap<>(entries);
+        Map<String, byte[]> sorted = new TreeMap<>(ProjectRules.order);
+        sorted.putAll(entries);
         String digest = ProjectRules.INSTANCE.digest(sorted);
         int size = 0;
         for (var entry : sorted.entrySet()) {
-            size += 8 + entry.getKey().length() + (entry.getValue() == null ? 0 : entry.getValue().length);
+            size += 8 + entry.getKey().getBytes(UTF_8).length + (entry.getValue() == null ? 0 : entry.getValue().length);
         }
         begin("PUT", name, " " + size + " " + digest);
         // ProjectRules.digest uses sorted network-order records. Coalesce even tiny
         // records so a directory-heavy tree cannot fill the hub with small frames.
         Sender sender = new Sender(size);
         for (var entry : sorted.entrySet()) {
-            byte[] path = entry.getKey().getBytes(US_ASCII);
+            byte[] path = entry.getKey().getBytes(UTF_8);
             byte[] data = entry.getValue();
             sender.append(ByteBuffer.allocate(8).putInt(path.length).putInt(data == null ? -1 : data.length).array());
             sender.append(path);
@@ -199,9 +202,9 @@ final class TerminalProjectProtocol {
                 if (total > ProjectRules.TOTAL) throw new ProjectProblem(INVALID);
                 byte[] path = new byte[length];
                 fill(path);
-                String key = new String(path, US_ASCII);
+                String key = ProjectRules.INSTANCE.decode(path);
                 // Keep the wire order canonical for ProjectRules.digest and reject duplicates.
-                if (key.compareTo(previous) <= 0) throw new ProjectProblem(INVALID);
+                if (ProjectRules.order.compare(key, previous) <= 0) throw new ProjectProblem(INVALID);
                 previous = key;
                 byte[] data = count < 0 ? null : new byte[count];
                 if (data != null) fill(data);
@@ -242,7 +245,19 @@ final class TerminalProjectProtocol {
         String request = method + " " + name;
         // Bind the byte count too. A damaged count must fail before either peer
         // can wait for a credit or data the other peer will never send.
-        send(request + " " + digest((request + meta).getBytes(US_ASCII)) + meta + "\n");
+        send(request + " " + digest((request + meta).getBytes(UTF_8)) + meta + "\n");
+        if (boot.equals(PREFIX + "SHELL")) {
+            String[] fields = line().split(" ", -1);
+            if (fields.length != 2 || !fields[0].equals(PREFIX + "ROOTS")
+                    || !fields[1].matches("[1-9][0-9]{0,4}")) throw new ProjectProblem(INVALID);
+            int length = Integer.parseInt(fields[1]);
+            if (length > 65537) throw new ProjectProblem(INVALID);
+            byte[] names = new byte[length];
+            input.readFully(names);
+            if (names[length - 1] != '/') throw new ProjectProblem(INVALID);
+            ProjectRules.INSTANCE.checkRootSlot(name, method.equals("PUT"), java.util.Arrays.copyOf(names, length - 1));
+            send("ALLOW " + digest(names) + "\n");
+        }
     }
 
     static String limits(String script) {
@@ -251,6 +266,7 @@ final class TerminalProjectProtocol {
                 .replace("%EACH%", Integer.toString(ProjectRules.EACH))
                 .replace("%TOTAL%", Integer.toString(ProjectRules.TOTAL))
                 .replace("%DEPTH%", Integer.toString(ProjectRules.DEPTH))
+                .replace("%LEAF%", Integer.toString(ProjectRules.LEAF_BYTES))
                 .replace("%MAX_PATH%", Integer.toString(MAX_PATH))
                 .replace("%MAX_PACKET%", Integer.toString(MAX_PACKET));
     }
@@ -262,7 +278,7 @@ final class TerminalProjectProtocol {
 
     private void send(String text) throws IOException {
         checkCurrent();
-        output.write(text.getBytes(US_ASCII));
+        output.write(text.getBytes(UTF_8));
         output.flush();
     }
 

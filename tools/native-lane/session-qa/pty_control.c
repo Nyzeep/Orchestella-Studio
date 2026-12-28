@@ -142,7 +142,11 @@ static int pressure(int disconnect) {
     return ok && elapsed < 6000;
 }
 
-static int tracer_loss(void) {
+static int tracer_loss(int brief) {
+    if (brief) {
+        int marker = open(".short-tracer", O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (marker < 0 || close(marker)) return 0;
+    }
     int latch = open(".input-open", O_WRONLY | O_CREAT | O_EXCL, 0600);
     int in[2], status;
     if (latch < 0 || close(latch) || pipe2(in, O_CLOEXEC)) return 0;
@@ -157,6 +161,12 @@ static int tracer_loss(void) {
     close(in[1]);
     int code = WEXITSTATUS(status);
     int no_children = waitpid(-1, &status, WNOHANG) < 0 && errno == ECHILD;
+    if (unlink(".input-open")) return 0;
+    if (brief) {
+        if (unlink(".short-tracer")) return 0;
+        printf("tracer_brief code=%d empty=%d\n", code, no_children);
+        return code == 13 && no_children;
+    }
     printf("tracer_loss code=%d empty=%d\n", code, no_children);
     // A kernel without the optional children file must return unknown.
     // This VM owns only the short-lived fixture. Never signal by global name.
@@ -171,7 +181,7 @@ static int tracer_loss(void) {
 int check_pty(void) {
     if (getuid() != 1001 || chdir("/pair") || prctl(PR_SET_CHILD_SUBREAPER, 1)) return 0;
     if (!run(1) || !run(0)) return 0;
-    if (!pressure(0) || !pressure(1) || !tracer_loss()) return 0;
+    if (!pressure(0) || !pressure(1) || !tracer_loss(1) || !tracer_loss(0)) return 0;
     puts("ALPINE_PTY_OK uid=1001 sessions=2 children=0");
     return 1;
 }

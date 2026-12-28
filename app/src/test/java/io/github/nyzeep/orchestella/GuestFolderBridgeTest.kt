@@ -21,7 +21,8 @@ class GuestFolderBridgeTest {
     @Test fun onlyPlainRelativeNamesAreVisible() {
         assertEquals(listOf("工作目录", "hello world.txt"), PhoneFolder.components("工作目录/hello world.txt"))
         for (path in listOf("/tmp", "foo/..", "foo//bar", ".env", ".git/config", "doc/.ssh/key",
-            "a\\b", "\u001b[2J", "a\u202eb", "a\nb", "a\u0000b", "z ".repeat(16), "d/".repeat(17) + "f")) {
+            "a\\b", "\u001b[2J", "a\u202eb", "a\nb", "a\u0000b", "z ".repeat(16), "d/".repeat(17) + "f",
+            "名".repeat(86), "a\uDB40\uDC01", "a\uD800")) {
             assertThrows(IOException::class.java) { PhoneFolder.components(path) }
         }
     }

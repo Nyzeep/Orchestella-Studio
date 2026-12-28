@@ -11,8 +11,13 @@ internal data class ProjectLink(
     val uri: Uri, val name: String, val digest: String,
     val allowWrite: Boolean = false,
     val base: Map<String, String>? = null,
+    val digestVersion: Int = ProjectRules.VERSION,
 ) {
-    fun revision(files: ProjectFiles) = copy(digest = ProjectRules.digest(files), base = ProjectDiff.index(files))
+    val legacy get() = digestVersion == 1
+    fun revision(files: ProjectFiles): ProjectLink {
+        if (digestVersion != ProjectRules.VERSION) throw ProjectProblem("旧版关联只读，请重新关联。")
+        return copy(digest = ProjectRules.digest(files), base = ProjectDiff.index(files))
+    }
 }
 
 internal data class PendingWrite(val link: ProjectLink, val backup: String, val expected: String, val staged: String? = null)
@@ -34,33 +39,55 @@ internal class ProjectLinks(context: Context) {
     private val resolver = context.contentResolver
 
     private fun encode(link: ProjectLink) = JSONObject().put("uri", link.uri.toString()).put("name", link.name)
-        .put("digest", link.digest).put("allowWrite", link.allowWrite).apply {
+        .put("digest", link.digest).put("digestVersion", link.digestVersion).put("allowWrite", link.allowWrite).apply {
             link.base?.let { put("base", JSONObject(it)) }
         }
 
     private fun decode(value: String?): ProjectLink? = try {
         if (value == null) null else {
             val item = JSONObject(value)
-            val name = item.getString("name")
+            val version = if (item.has("digestVersion")) item.get("digestVersion") as Int else 1
+            require(version == 1 || version == ProjectRules.VERSION)
+            val name = item.get("name") as String
             ProjectRules.checkRoot(name)
-            val base = item.optJSONObject("base")?.let { obj ->
-                obj.keys().asSequence().associateWith { obj.getString(it) }
+            ProjectRules.checkVersion(listOf(name), version)
+            val digest = item.get("digest") as String
+            require(hash.matches(digest))
+            val base = if (!item.has("base")) null else item.getJSONObject("base").let { obj ->
+                require(obj.length() <= ProjectRules.COUNT)
+                val values = obj.keys().asSequence().associateWith { obj.get(it) as String }
+                require(values.values.all { it == "dir" || hash.matches(it) })
+                ProjectRules.check(values.mapValues { if (it.value == "dir") null else byteArrayOf() })
+                ProjectRules.checkVersion(values.keys, version)
+                values
             }
-            ProjectLink(Uri.parse(item.getString("uri")), name, item.getString("digest"),
-                item.optBoolean("allowWrite", false), base)
+            ProjectLink(Uri.parse(item.get("uri") as String), name, digest,
+                if (item.has("allowWrite")) item.get("allowWrite") as Boolean else false, base, version)
         }
     } catch (_: Exception) { null }
 
-    fun get(target: ProjectTarget) = decode(prefs.getString("link." + target.bindingKey, null))
+    fun get(target: ProjectTarget) = decode(prefs.all["link." + target.bindingKey] as? String)
+    fun blocked(target: ProjectTarget): Boolean =
+        (prefs.contains("link." + target.bindingKey) && get(target) == null) ||
+            runCatching { pending(target) }.isFailure
     fun last(target: ProjectTarget) = prefs.getString("last." + target.bindingKey, null)
 
     fun pending(target: ProjectTarget): PendingWrite? {
         val raw = prefs.getString("pending." + target.bindingKey, null) ?: return null
-        val item = JSONObject(raw)
-        return PendingWrite(
-            decode(raw) ?: throw ProjectProblem("恢复记录损坏，请检查 Linux 工作目录。"),
-            item.getString("backup"), item.getString("expected"), item.optString("staged").ifEmpty { null },
-        )
+        try {
+            val item = JSONObject(raw)
+            val link = requireNotNull(decode(raw))
+            val backup = item.get("backup") as String
+            val staged = if (item.has("staged")) item.get("staged") as String else null
+            val expected = item.get("expected") as String
+            require(hash.matches(expected) && backup != staged && link.name != backup && link.name != staged)
+            val names = listOfNotNull(backup, staged)
+            names.forEach(ProjectRules::checkRoot)
+            ProjectRules.checkVersion(names, link.digestVersion)
+            return PendingWrite(link, backup, expected, staged)
+        } catch (_: Exception) {
+            throw ProjectProblem("恢复记录损坏或版本不受支持，已保留记录与副本。")
+        }
     }
 
     fun recoveryFiles(target: ProjectTarget, record: PendingWrite, name: String): ProjectFiles {
@@ -71,17 +98,18 @@ internal class ProjectLinks(context: Context) {
         }
         if (!target.current() || pending(target) != record) throw ProjectProblem("恢复记录已变化，请重新打开。")
         val files = target.snapshot(name)
-        if (!target.current() || pending(target) != record || ProjectRules.digest(files) != digest) {
+        if (!target.current() || pending(target) != record || !ProjectRules.matches(files, digest, record.link.digestVersion)) {
             throw ProjectProblem("恢复副本已变化，已停止另存。请检查 Linux 目录。")
         }
         return files
     }
 
     fun checkAccess(target: ProjectTarget, link: ProjectLink, write: Boolean = false) {
+        if (blocked(target)) throw ProjectProblem("无法识别关联或恢复记录，已暂停同步。")
         if (!target.current() || get(target) != link) throw ProjectProblem("会话或关联已变化，请重新打开。")
         val grant = resolver.persistedUriPermissions.firstOrNull { it.uri == link.uri }
         if (grant?.isReadPermission != true) throw PhoneDocuments.AccessDenied()
-        if (write && (!link.allowWrite || !grant.isWritePermission)) {
+        if (write && (link.digestVersion != ProjectRules.VERSION || !link.allowWrite || !grant.isWritePermission)) {
             throw ProjectProblem("此实例没有写回权限。可另存到新目录，或重新关联并允许写回。")
         }
     }
@@ -94,10 +122,13 @@ internal class ProjectLinks(context: Context) {
         }
         val link = plan.link ?: return linux
         checkAccess(target, link)
+        ProjectRules.checkVersion(linux.keys, link.digestVersion)
         val phone = readPhone(link.uri)
+        ProjectRules.checkVersion(phone.keys, link.digestVersion)
         checkAccess(target, link)
         if (ProjectRules.digest(phone) != plan.phoneDigest) throw ProjectProblem("手机原件已变化，请重新比较。")
         if (!plan.combine) return linux
+        if (link.legacy) throw ProjectProblem("旧版关联只读，请分别另存。")
         return ProjectDiff.compare("", "", link.digest, phone, linux, link.base).combined
             ?: throw ProjectProblem("无法安全合并，请分别另存两份。")
     }
@@ -105,6 +136,7 @@ internal class ProjectLinks(context: Context) {
     fun inspect(target: ProjectTarget, record: PendingWrite, phone: AndroidProjectTree): String {
         checkAccess(target, record.link)
         val now = phone.progressIndex()
+        ProjectRules.checkVersion(now.keys, record.link.digestVersion)
         checkAccess(target, record.link)
         val original = recoveryFiles(target, record, record.backup)
         val digest = MessageDigest.getInstance("SHA-256")
@@ -130,6 +162,7 @@ internal class ProjectLinks(context: Context) {
     fun acknowledge(target: ProjectTarget, record: PendingWrite) = synchronized(lock) {
         if (!target.current() || pending(target) != record ||
             !prefs.edit().remove("pending." + target.bindingKey).commit()) throw IOException()
+        releaseUnused(record.link.uri)
     }
 
     /** Store the verified backup before the first provider write. Keep it on
@@ -190,22 +223,30 @@ internal class ProjectLinks(context: Context) {
         }
     }
 
-    fun writable(link: ProjectLink) = link.allowWrite &&
+    fun writable(link: ProjectLink) = link.digestVersion == ProjectRules.VERSION && link.allowWrite &&
         resolver.persistedUriPermissions.any { it.uri == link.uri && it.isReadPermission && it.isWritePermission }
 
     fun deleted(instanceId: String) = synchronized(lock) {
         val link = decode(prefs.getString("link." + instanceId, null))
+        val recovery = decode(prefs.getString("pending." + instanceId, null))
         prefs.edit().remove("link." + instanceId).remove("last." + instanceId)
-            .remove("notes." + instanceId).remove("pending." + instanceId).apply()
+            .remove("notes." + instanceId).remove("web." + instanceId).remove("pending." + instanceId).apply()
         if (link != null) releaseUnused(link.uri)
+        if (recovery != null && recovery.uri != link?.uri) releaseUnused(recovery.uri)
     }
 
     fun set(target: ProjectTarget, value: ProjectLink?, expected: ProjectLink? = get(target)) = synchronized(lock) {
         if (!target.current()) throw IOException()
         val old = get(target)
+        if (blocked(target)) {
+            throw ProjectProblem("无法识别原关联记录，已保留原记录。")
+        }
         if (old == null && value == null) return@synchronized
         if (old != expected) throw ProjectProblem("当前关联已变化。")
         val data = value?.let { encode(it).toString() }
+        if (value != null && (value.digestVersion != ProjectRules.VERSION || decode(data) != value)) {
+            throw ProjectProblem("不支持此版本的关联记录。")
+        }
         val editor = prefs.edit().putString("link." + target.bindingKey, data)
         if (value != null) editor.putString("last." + target.bindingKey, value.name)
         else if (old != null && last(target) == old.name) editor.remove("last." + target.bindingKey)
@@ -221,9 +262,12 @@ internal class ProjectLinks(context: Context) {
             val existing = (if (previous?.isReadPermission == true) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
                 (if (previous?.isWritePermission == true) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
             resolver.takePersistableUriPermission(uri, modes)
-            val owned = prefs.getInt("owned.$uri", 0) or (modes and existing.inv())
+            val added = modes and existing.inv()
+            val owned = prefs.getInt("owned.$uri", 0) or added
             if (owned != 0) prefs.edit().putInt("owned.$uri", owned).apply()
-            inFlight[uri] = (inFlight[uri] ?: 0) + 1
+            val active = inFlight.getOrPut(uri) { Grant() }
+            active.count++
+            active.added = active.added or added
         }
         try {
             if (resolver.persistedUriPermissions.none {
@@ -233,24 +277,33 @@ internal class ProjectLinks(context: Context) {
             operation()
         } finally {
             synchronized(lock) {
-                val remaining = inFlight.getValue(uri) - 1
-                if (remaining > 0) inFlight[uri] = remaining else inFlight.remove(uri)
-                releaseUnused(uri)
+                val active = inFlight.getValue(uri)
+                if (--active.count == 0) {
+                    inFlight.remove(uri)
+                    releaseUnused(uri, active.added)
+                }
             }
         }
     }
 
-    private fun releaseUnused(uri: Uri) {
+    private fun releaseUnused(uri: Uri, added: Int = 0) {
         val modes = prefs.getInt("owned.$uri", 0)
         if (modes == 0 || inFlight.containsKey(uri)) return
-        val users = prefs.all.mapNotNull { (key, data) ->
-            if (key.startsWith("link.")) decode(data as? String)?.takeIf { it.uri == uri } else null
+        var retained = 0
+        for ((key, data) in prefs.all) {
+            if (!key.startsWith("link.") && !key.startsWith("pending.")) continue
+            val link = decode(data as? String)
+            if (link == null) {
+                // Unknown formats may still own pre-existing modes. Never let
+                // an unreadable record keep an unrelated, newly acquired grant.
+                val owner = runCatching { JSONObject(data as String).get("uri") as String }.getOrNull()
+                if (owner.isNullOrBlank() || owner == uri.toString()) retained = retained or (modes and added.inv())
+            } else if (link.uri == uri) {
+                retained = retained or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                if (link.allowWrite) retained = retained or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            }
         }
-        val release = when {
-            users.isEmpty() -> modes
-            users.none { it.allowWrite } -> modes and Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            else -> 0
-        }
+        val release = modes and retained.inv()
         if (release == 0) return
         try {
             resolver.releasePersistableUriPermission(uri, release)
@@ -263,7 +316,9 @@ internal class ProjectLinks(context: Context) {
     }
 
     private companion object {
+        val hash = Regex("[0-9a-f]{64}")
         val lock = Any()
-        val inFlight = mutableMapOf<Uri, Int>()
+        class Grant(var count: Int = 0, var added: Int = 0)
+        val inFlight = mutableMapOf<Uri, Grant>()
     }
 }

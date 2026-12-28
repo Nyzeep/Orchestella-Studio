@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,51 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 class SessionTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux" and os.getuid() and shutil.which("cc"), "unprivileged Linux")
+    def test_fixture_install_requires_commit_and_refuses_aliases_and_replacement(self):
+        def entry(kind, name, content=b""):
+            return struct.pack(">BHI", kind, len(name), len(content)) + name + content
+
+        with tempfile.TemporaryDirectory() as base:
+            root = Path(base)
+            probe = root / "libroots.so"
+            subprocess.run(["cc", "-Wall", "-Wextra", "-Werror", "-O2", HERE / "root_probe.c",
+                            "-o", probe], check=True)
+            directory = entry(1, b"alpine")
+            data = bytes(range(256)) * 800
+            payload = directory + entry(3, b"alpine/body", data)
+            valid = payload + entry(4, b"alpine/link", b"body") + b"\0!"
+
+            def install(work, packet):
+                return subprocess.run([probe, "unpack", "terminal"], cwd=work, input=packet,
+                                      env={}, timeout=5).returncode
+
+            for i, packet in enumerate((payload + b"\0", payload[:-1], valid + b"extra",
+                                        directory + entry(3, b"alpine/../escaped", b"x") + b"\0!",
+                                        directory + entry(4, b"alpine/link", b"..") +
+                                        entry(4, b"alpine/link/alias", b"elsewhere") + b"\0!",
+                                        payload + entry(3, b"alpine/body", b"other") + b"\0!")):
+                work = root / str(i)
+                work.mkdir()
+                self.assertEqual(install(work, packet), 9)
+                self.assertFalse((work / "terminal").exists())
+                self.assertEqual(install(work, valid), 9)
+                self.assertFalse((work / ".fixture-incomplete/escaped").exists())
+            work = root / "stable"
+            work.mkdir()
+            outside = root / "old"
+            outside.mkdir()
+            (work / "terminal").symlink_to(outside)
+            self.assertEqual(install(work, valid), 9)
+            self.assertEqual(list(outside.iterdir()), [])
+            (work / "terminal").unlink()
+            self.assertEqual(install(work, valid), 0)
+            saved = work / "terminal/alpine/body"
+            self.assertEqual(saved.read_bytes(), data)
+            saved.write_bytes(b"new user content")
+            self.assertEqual(install(work, valid), 9)
+            self.assertEqual(saved.read_bytes(), b"new user content")
+
     def test_alpine_companion_requires_private_qa_signature_and_no_permissions(self):
         manifest = ET.parse(HERE / "AlpineManifest.xml").getroot()
         package = "io.github.nyzeep.orchestella.qa.litealpine"

@@ -19,7 +19,12 @@ import org.junit.Test
  */
 class CompatProjectNativeTest {
     @Test(timeout = 30000)
-    fun kotlinAndLinuxExchangeLargeProjectsAlongsideOrdinaryCommands() {
+    fun kotlinAndLinuxExchangeLargeProjectsAlongsideOrdinaryCommands() = exchange(chinese = false)
+
+    @Test(timeout = 30000)
+    fun chineseProjectSurvivesGuestEditsAndRejectsAmbiguousRoots() = exchange(chinese = true)
+
+    private fun exchange(chinese: Boolean) {
         val bin = System.getenv("ORCHESTELLA_COMPAT_BIN_DIR")
         assumeTrue(System.getProperty("os.name") == "Linux" && !bin.isNullOrBlank())
         val shell = File(bin, "liborchestella_compat.so").absoluteFile
@@ -39,9 +44,27 @@ class CompatProjectNativeTest {
                 }
                 assertEquals("/home", read().cwd)
                 val target = CompatProjectTarget({ child.isAlive }) { request ->
-                    request.writeTo(output)
-                    output.flush()
-                    request.readFrom(input)
+                    request.exchange(input, output)
+                }
+                if (chinese) {
+                    val content = "手机原文".toByteArray()
+                    target.publish("中文项目", mapOf("资料" to null, "资料/笔记.md" to content))
+                    assertArrayEquals(content, target.snapshot("中文项目")["资料/笔记.md"])
+                    assertEquals("", command("cd 中文项目"))
+                    assertEquals("", command("cp 资料/笔记.md 资料/副本.md"))
+                    val edited = target.snapshot("中文项目")
+                    assertArrayEquals(content, edited["资料/副本.md"])
+                    assertArrayEquals(content, edited["资料/笔记.md"])
+                    assertEquals("", command("mkdir ${target.basePath}/é"))
+                    assertEquals("", command("mkdir ${target.basePath}/e\u0301"))
+                    for (name in listOf("é", "e\u0301")) {
+                        org.junit.Assert.assertThrows(java.io.IOException::class.java) { target.snapshot(name) }
+                        assertEquals("${target.basePath}/中文项目", command("pwd"))
+                    }
+                    output.close()
+                    assertTrue(child.waitFor(5, TimeUnit.SECONDS))
+                    assertEquals(0, child.exitValue())
+                    return
                 }
                 val binary = ByteArray(2 * 1024 * 1024 + 7) { it.toByte() }
                 target.publish("Demo", mapOf("dir/file" to binary, "dir" to null))

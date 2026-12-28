@@ -1,0 +1,34 @@
+name: UML source preflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Check the pinned URL for one trial or all available sources
+        type: choice
+        required: true
+        default: void
+        options: [void, ubuntu26, chimera, gentoo, nixos, rocky, opensuse, all]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Validate trial metadata offline
+        run: python3 -B tools/distro/preflight_uml.py --lint
+      - name: Read HTTPS metadata without installing or downloading images
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          if [ "$PROFILE" = all ]; then
+            python3 -B tools/distro/preflight_uml.py --urls-only
+          else
+            python3 -B tools/distro/preflight_uml.py --urls-only --profile "$PROFILE"
+          fi

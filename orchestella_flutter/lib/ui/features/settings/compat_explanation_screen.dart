@@ -273,6 +273,25 @@ class _HostPreflightState extends State<HostPreflight>
   Widget build(BuildContext context) {
     final facts = _facts;
     final client = _client;
+    // Display only known reason codes, including when talking to an older host.
+    final (state, code, hint) = switch (facts?['processMonitor']) {
+      'PROCESS_MONITOR_ON' => (
+        '已开启',
+        'PROCESS_MONITOR_ON',
+        '系统可能回收子进程。若任务中断，请减少并行任务后重试。',
+      ),
+      'PROCESS_MONITOR_OFF' => (
+        '已关闭',
+        'PROCESS_MONITOR_OFF',
+        '内存压力和厂商省电策略仍可能中断任务。',
+      ),
+      'PROCESS_MONITOR_UNSUPPORTED' => (
+        '不适用',
+        'PROCESS_MONITOR_UNSUPPORTED',
+        '此 Android 版本早于 Android 12。',
+      ),
+      _ => ('未知', 'PROCESS_MONITOR_UNKNOWN', '无法确认系统开关，不能据此判断任务中断原因。'),
+    };
     return OpticalSurfaceCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -286,6 +305,11 @@ class _HostPreflightState extends State<HostPreflight>
               title: '本机虚拟化预检',
               detail: facts['details'] as String,
             ),
+          const SizedBox(height: 12),
+          Text(
+            '子进程监控 · $state\n$hint\n$code',
+            key: const ValueKey('process_monitor'),
+          ),
           if (facts?['eligible'] == true) ...[
             TextButton(
               onPressed: () => _action('check'),

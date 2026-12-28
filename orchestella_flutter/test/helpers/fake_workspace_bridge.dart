@@ -249,7 +249,7 @@ class FakeWorkspaceBridgeService implements WorkspaceBridgeService {
       return startCompleter!.future;
     }
     if (nextStartResult != null) {
-      return nextStartResult!;
+      return nextStartResult!..requestId = request.requestId;
     }
     _snapshot = copySnapshot(
       _snapshot,

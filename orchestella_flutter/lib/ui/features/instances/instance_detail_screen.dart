@@ -9,7 +9,7 @@ import '../../../data/services/secondary_page_service.dart';
 import '../../../data/services/workspace_bridge_service.dart'
     show workspaceFailureMessage;
 import '../../../data/repositories/workspace_repository.dart'
-    show CommandFeedbackPhase;
+    show CommandFeedback, CommandFeedbackPhase;
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/glass/prism_controls.dart';
 import '../../core/glass/traveling_glass_tabs.dart';
@@ -70,7 +70,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   bool _loading = true;
   String? _statusMessage;
   bool _statusIsError = false;
-  String? _statusLifecycleAction;
+  CommandFeedback? _power;
   Object _backupOwner = Object();
   int _loadEpoch = 0;
   (InstanceSummary?, PendingCommandInfo?)? _observedLifecycle;
@@ -97,6 +97,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   @override
   void initState() {
     super.initState();
+    _power = widget.viewModel.powerFor(widget.instanceId);
     _observedLifecycle = _workspaceLifecycle;
     widget.viewModel.addListener(_workspaceChanged);
     WidgetsBinding.instance.addObserver(this);
@@ -115,7 +116,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   }
 
   void _workspaceChanged() {
-    _reconcileLifecycleFeedback();
+    final power = widget.viewModel.powerFor(widget.instanceId);
+    if (!identical(power, _power)) setState(() => _power = power);
     final next = _workspaceLifecycle;
     if (next == _observedLifecycle) return;
     _observedLifecycle = next;
@@ -147,7 +149,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     _hostInfo = null;
     _portRules = const [];
     _statusMessage = null;
-    _statusLifecycleAction = null;
+    _power = widget.viewModel.powerFor(widget.instanceId);
     _savingHardware = false;
     _loading = true;
     unawaited(_loadAll());
@@ -207,7 +209,6 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       setState(() {
         _loading = false;
         if (!background || _detail == null) {
-          _statusLifecycleAction = null;
           _statusMessage = workspaceFailureMessage('读取实例详情失败', e);
           _statusIsError = true;
         }
@@ -237,51 +238,12 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     });
   }
 
-  void _setFeedback(
-    String message, {
-    bool isError = false,
-    String? lifecycleAction,
-  }) {
+  void _setFeedback(String message, {bool isError = false}) {
     if (!mounted) return;
     setState(() {
       _statusMessage = message;
       _statusIsError = isError;
-      _statusLifecycleAction = lifecycleAction;
     });
-  }
-
-  void _reconcileLifecycleFeedback() {
-    final action = _statusLifecycleAction;
-    if (action == null) return;
-    final feedback = widget.viewModel.commandFeedback;
-    if (feedback.instanceId != widget.instanceId || feedback.action != action) {
-      return;
-    }
-    if (feedback.phase == CommandFeedbackPhase.success ||
-        feedback.phase == CommandFeedbackPhase.failure) {
-      _setFeedback(
-        feedback.message ?? _statusMessage!,
-        isError: feedback.phase == CommandFeedbackPhase.failure,
-      );
-    }
-  }
-
-  void _setLifecycleResult(
-    CommandResult result,
-    String action,
-    String fallback,
-  ) {
-    final failed =
-        result.status == CommandStatus.failed ||
-        result.status == CommandStatus.rejected ||
-        result.status == CommandStatus.staleVersion;
-    _setFeedback(
-      result.message ?? (failed ? '操作失败，请重试' : fallback),
-      isError: failed,
-      lifecycleAction: result.status == CommandStatus.accepted ? action : null,
-    );
-    // A fresh host snapshot can settle the action before the method call returns.
-    _reconcileLifecycleFeedback();
   }
 
   Future<void> _saveHardware() async {
@@ -414,6 +376,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   Widget build(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final detail = _detail;
+    final power = _power;
 
     final header = OpticalPageBar(
       backKey: const ValueKey('instance_detail_back_btn'),
@@ -475,16 +438,21 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   if (_statusMessage != null) ...[
                     if (_statusIsError)
                       OpticalErrorBanner(
-                        key: const ValueKey('detail_error_banner'),
+                        key: ValueKey(
+                          power == null
+                              ? 'detail_error_banner'
+                              : 'detail_read_error',
+                        ),
                         message: _statusMessage!,
-                        onDismiss: () => setState(() {
-                          _statusMessage = null;
-                          _statusLifecycleAction = null;
-                        }),
+                        onDismiss: () => setState(() => _statusMessage = null),
                       )
                     else
                       OpticalInfoBanner(
-                        key: const ValueKey('detail_info_banner'),
+                        key: ValueKey(
+                          power == null
+                              ? 'detail_info_banner'
+                              : 'detail_read_info',
+                        ),
                         message: _statusMessage!,
                       ),
                     const SizedBox(height: 12),
@@ -549,6 +517,39 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             if (!pin) header,
+                            if (power != null && power.message != null)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(
+                                  16,
+                                  4,
+                                  16,
+                                  8,
+                                ),
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 880,
+                                    ),
+                                    child:
+                                        power.phase ==
+                                            CommandFeedbackPhase.failure
+                                        ? OpticalErrorBanner(
+                                            key: const ValueKey(
+                                              'detail_error_banner',
+                                            ),
+                                            message: power.message!,
+                                            onDismiss: () => widget.viewModel
+                                                .dismissCommand(power),
+                                          )
+                                        : OpticalInfoBanner(
+                                            key: const ValueKey(
+                                              'detail_info_banner',
+                                            ),
+                                            message: power.message!,
+                                          ),
+                                  ),
+                                ),
+                              ),
                             Padding(
                               padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
                               child: body,
@@ -585,21 +586,20 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       onPressed: !canAct
           ? null
           : () async {
+              setState(() => _statusMessage = null);
               final res = reset
                   ? await vm.resetInstanceStateById(summary.id)
                   : isRunning
                   ? await vm.openTerminalById(summary.id)
                   : await vm.startInstanceById(summary.id);
               if (!_isViewing(vm, summary.id)) return;
-              _setLifecycleResult(
-                res,
-                reset
-                    ? 'reset'
-                    : isRunning
-                    ? 'open_terminal'
-                    : 'start',
-                reset ? '已复位，可以重新启动' : '请求已提交',
-              );
+              if (reset ||
+                  (isRunning && res.status != CommandStatus.completed)) {
+                _setFeedback(
+                  res.message ?? (reset ? '已复位，可以重新启动' : '未能打开终端'),
+                  isError: res.status != CommandStatus.completed,
+                );
+              }
               if (!isRunning) await _loadAll();
             },
       icon: OrchestellaIcon(
@@ -708,9 +708,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     child: TextButton.icon(
                       key: const ValueKey('detail_restart_btn'),
                       onPressed: () async {
-                        final res = await vm.restartInstanceById(summary.id);
-                        if (!_isViewing(vm, summary.id)) return;
-                        _setLifecycleResult(res, 'restart', '重启请求已提交');
+                        setState(() => _statusMessage = null);
+                        await vm.restartInstanceById(summary.id);
                       },
                       style: TextButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -729,10 +728,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     child: TextButton.icon(
                       key: const ValueKey('detail_stop_btn'),
                       onPressed: () async {
-                        final res = await vm.stopInstanceById(summary.id);
+                        setState(() => _statusMessage = null);
+                        await vm.stopInstanceById(summary.id);
                         if (!_isViewing(vm, summary.id)) return;
-                        _setLifecycleResult(res, 'stop', '停止请求已提交');
-                        await _loadAll();
+                        await _loadAll(background: true);
                       },
                       style: TextButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 4),

@@ -48,7 +48,7 @@ public class TerminalProjectProtocolTest {
             assertThrows(IOException.class, () -> mock("").snapshot(name));
             assertThrows(IOException.class, () -> mock("").publish(name, Map.of()));
         }
-        for (String path : List.of("a/b", ".env", ".ssh", ".git", "a;id", "x\\b", "a\rb", "x".repeat(61))) {
+        for (String path : List.of("a/b", ".env", ".ssh", ".git", "a;id", "x\\b", "a\rb", "x".repeat(256))) {
             assertThrows(IOException.class, () -> mock("").publish("work", Map.of(path, new byte[0])));
         }
         assertThrows(IOException.class, () -> mock("").publish("work", Map.of("A", new byte[0], "a", new byte[0])));
@@ -135,10 +135,12 @@ public class TerminalProjectProtocolTest {
         sent.reset();
         String boot = "OE_PROJECT:" + (withoutPython ? "SHELL" : "BOOT") + "\r\n";
         String ready = (withoutPython ? "OE_PROJECT:LOAD\r\n" : "") + "OE_PROJECT:READY\r\n";
+        if (withoutPython) ready += "OE_PROJECT:ROOTS 6\ndemo\0/";
+        final String handshake = ready;
         String empty = "OE_PROJECT:DATA 0 " + ProjectRules.INSTANCE.digest(Map.of()) + "\r\nOE_PROJECT:DONE\r\n";
         assertTrue(mock(marker + boot + ready + empty).snapshot("demo").isEmpty());
-        assertThrows(IOException.class, () -> mock(marker.repeat(20) + boot + ready + empty).snapshot("demo"));
-        assertThrows(IOException.class, () -> mock(boot + marker + ready + empty).snapshot("demo"));
+        assertThrows(IOException.class, () -> mock(marker.repeat(20) + boot + handshake + empty).snapshot("demo"));
+        assertThrows(IOException.class, () -> mock(boot + marker + handshake + empty).snapshot("demo"));
     }
 
     @Test public void malformedRepliesCannotProduceASnapshotOrPublishReceipt() throws Exception {
@@ -264,6 +266,37 @@ public class TerminalProjectProtocolTest {
         @Override public void close() throws Exception {
             hub.close();
             if (!server.waitFor(2, TimeUnit.SECONDS)) server.destroyForcibly();
+        }
+    }
+
+    @Test(timeout = 30000) public void linuxKeepsUtf8BytesAcrossPublishEditAndReopen() throws Exception {
+        try (Guest guest = new Guest(true)) {
+            var files = new LinkedHashMap<String, byte[]>();
+            files.put("资料", null);
+            files.put("资料/笔记.md", "手机".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            files.put("𠀀", new byte[0]);
+            files.put("각", new byte[]{3, 2, 1});
+            files.put("Ａ", new byte[]{1});
+            files.put("词".repeat(85), null);
+            files.put("e\u0301", null);
+            guest.put("中文项目", files);
+            assertEquals(ProjectRules.INSTANCE.digest(files), ProjectRules.INSTANCE.digest(guest.get("中文项目")));
+            Path root = guest.base.resolve("中文项目");
+            Files.write(root.resolve("资料/笔记.md"), "来宾修改".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertArrayEquals(Files.readAllBytes(root.resolve("资料/笔记.md")), guest.get("中文项目").get("资料/笔记.md"));
+            Files.createDirectory(root.resolve("É"));
+            assertThrows(IOException.class, () -> guest.get("中文项目"));
+        }
+    }
+
+    @Test(timeout = 30000) public void linuxRefusesCanonicalAliasesOfTheProjectRoot() throws Exception {
+        try (Guest guest = new Guest()) {
+            guest.put("é", Map.of("文件", new byte[]{1}));
+            assertThrows(IOException.class, () -> guest.put("e\u0301", Map.of()));
+            Files.createDirectory(guest.base.resolve("e\u0301"));
+            assertThrows(IOException.class, () -> guest.get("é"));
+            assertThrows(IOException.class, () -> guest.get("e\u0301"));
+            assertArrayEquals(new byte[]{1}, Files.readAllBytes(guest.base.resolve("é/文件")));
         }
     }
 
@@ -407,14 +440,20 @@ public class TerminalProjectProtocolTest {
             int bytes = data.length + 8 + "payload".length();
             int[] sentBytes = {0};
             boolean[] sending = {false};
+            boolean[] approved = {!withoutPython};
             guest.exchange("blob", files, row -> {
                 if (row.startsWith("PUT ")) sending[0] = true;
+                else if (sending[0] && !approved[0]) {
+                    assertTrue(row.matches("ALLOW [0-9a-f]{64}\n"));
+                    approved[0] = true;
+                }
                 else if (sending[0] && sentBytes[0] < bytes) {
                     assertEquals(Math.min(window, bytes - sentBytes[0]), row.length());
                     sentBytes[0] += row.length();
                 }
                 return row;
             }, () -> true);
+            assertTrue(approved[0]);
             assertEquals(bytes, sentBytes[0]);
 
             for (int attempt = 1; attempt <= 3; attempt++) {

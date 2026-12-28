@@ -5,6 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import io.flutter.plugin.common.MethodChannel
 import io.github.nyzeep.orchestella.AndroidShizukuTransport
 import io.github.nyzeep.orchestella.AvfHostFactsProbe
@@ -34,7 +36,12 @@ internal class VirtualizationAccess(
 
     suspend fun read(): Map<String, Any> {
         val current = ++epoch
-        val facts = withContext(Dispatchers.IO) { AvfHostFactsProbe.probe(activity.applicationContext) }
+        val (facts, monitor) = withContext(Dispatchers.IO) {
+            val context = activity.applicationContext
+            AvfHostFactsProbe.probe(context) to processMonitorCode(Build.VERSION.SDK_INT) {
+                Settings.Global.getString(context.contentResolver, "settings_enable_monitor_phantom_procs")
+            }
+        }
         check(epoch == current)
         val readiness = AvfCapabilityEvaluator.evaluate(facts)
         eligible = readiness.wizardEligible()
@@ -48,7 +55,7 @@ internal class VirtualizationAccess(
             if (readiness.reasons().isNotEmpty()) appendLine(readiness.reasons().joinToString("，"))
             append(activity.getString(R.string.avf_preflight_boundary))
         }
-        return mapOf("details" to details, "eligible" to eligible,
+        return mapOf("details" to details, "eligible" to eligible, "processMonitor" to monitor,
             "boundary" to activity.getString(R.string.shizuku_client_boundary))
     }
 
@@ -119,5 +126,22 @@ internal class VirtualizationAccess(
         val previous = client
         client = null
         previous?.stop()
+    }
+}
+
+// Android 12 introduced phantom process trimming. The Global override was
+// added in 12L. Missing data cannot establish the system property or OEM policy.
+internal fun processMonitorCode(sdk: Int, read: () -> String?): String {
+    if (sdk < 31) return "PROCESS_MONITOR_UNSUPPORTED"
+    if (sdk == 31) return "PROCESS_MONITOR_UNKNOWN"
+    val value = try {
+        read()
+    } catch (_: RuntimeException) {
+        null
+    }
+    return when {
+        value.equals("true", ignoreCase = true) -> "PROCESS_MONITOR_ON"
+        value.equals("false", ignoreCase = true) -> "PROCESS_MONITOR_OFF"
+        else -> "PROCESS_MONITOR_UNKNOWN"
     }
 }

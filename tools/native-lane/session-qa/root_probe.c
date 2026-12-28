@@ -18,6 +18,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/fs.h>
+#include "fixture_install.h"
 #ifdef __aarch64__
 #include <asm/ptrace.h>
 #endif
@@ -1001,6 +1003,9 @@ static int diagnose(const char *root, const char *proot, const char *loader, int
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "unpack") && getuid() && getuid() == geteuid()) {
+        return !clearenv() && fixture_install(argv[2]) ? 0 : 9;
+    }
     if (argc != 3 || (strcmp(argv[1], "alpine") && strcmp(argv[1], "debian")) ||
         (strcmp(argv[2], "install") && strcmp(argv[2], "verify") && strcmp(argv[2], "diag")) ||
         getuid() != geteuid() || !getuid() || clearenv() || prctl(PR_SET_CHILD_SUBREAPER, 1)) return 1;

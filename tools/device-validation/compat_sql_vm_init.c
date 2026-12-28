@@ -572,13 +572,66 @@ static int send_cmd_expect(FILE *in, FILE *out, const char *cmd, unsigned want_r
     uint32_t len_be = htonl((uint32_t)strlen(cmd));
     if (!fwrite(&len_be, 4, 1, in) || fputs(cmd, in) < 0 || fflush(in)) return 0;
     unsigned rc = 0, size = 0;
-    char cwd_buf[128], body[1024];
+    char cwd_buf[2048], body[2048];
     if (!read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size)) return 0;
     if (size >= sizeof body || (size && fread(body, 1, size, out) != size)) return 0;
     body[size] = 0;
     if (rc != want_rc) return 0;
     if (want_cwd && strcmp(cwd_buf, want_cwd)) return 0;
     if (want_body && strcmp(body, want_body)) return 0;
+    return 1;
+}
+
+static int root_list(FILE *in, FILE *out, const char *first, const char *second) {
+    uint32_t start[] = {htonl(0x4f435031), 0, 0};
+    unsigned rc, n;
+    char cwd[2048], items[65536];
+    if (!fwrite(start, sizeof start, 1, in) || fflush(in) ||
+        !read_ocs1_header(out, &rc, cwd, sizeof cwd, &n) || rc || n > sizeof items ||
+        fread(items, 1, n, out) != n) return 0;
+    int a = !first, b = !second;
+    for (unsigned p = 0; p < n;) {
+        size_t len = strnlen(items + p, n - p);
+        if (!len || len > 255 || p + len >= n) return 0;
+        if (first && !strcmp(items + p, first)) a = 1;
+        if (second && !strcmp(items + p, second)) b = 1;
+        p += len + 1;
+    }
+    return a && b;
+}
+
+static int deep_project(FILE *in, FILE *out) {
+    // Longest valid root plus six 255-byte components. Exercise cd, the
+    // normal editor protocol (OCF1) and a second read in the same session.
+    char component[256], path[2048] = GUEST_HOME "/", cwd_buf[2048], command[2060];
+    memset(component, 'x', 255);
+    component[255] = 0;
+    strcat(path, component);
+    uint32_t publish[] = {htonl(255), htonl(1 + 6 * 261 + 1)};
+    if (!root_list(in, out, "中文项目", NULL) || !fwrite(publish, sizeof publish, 1, in) ||
+        fputs(component, in) < 0 || fputc(6, in) == EOF) return 0;
+    for (int i = 0; i < 6; i++) {
+        uint32_t size = htonl(i < 5 ? 0xffffffffu : 1);
+        if (fputc(i, in) == EOF || fputc(255, in) == EOF ||
+            !fwrite(&size, 4, 1, in) || fputs(component, in) < 0) return 0;
+        if (i < 5) { strcat(path, "/"); strcat(path, component); }
+    }
+    unsigned rc, n;
+    if (fputc('a', in) == EOF || fflush(in) ||
+        !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &n) || rc || n) return 0;
+    snprintf(command, sizeof command, "cd %s", path);
+    if (!send_cmd_expect(in, out, command, 0, path, "")) return 0;
+    strcat(path, "/"); strcat(path, component);
+    if (strlen(path) != 1797) return 0;
+    for (int i = 0; i < 2; ++i) {
+        uint32_t edit[] = {htonl(0x4f434631), htonl(strlen(path)), htonl(i ? 0xffffffffu : 1)};
+        if (!fwrite(edit, sizeof edit, 1, in) || fputs(path, in) < 0 ||
+            (!i && fputc('b', in) == EOF) || fflush(in) ||
+            !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &n) || rc ||
+            n != (unsigned)i || (i && fgetc(out) != 'b')) return 0;
+    }
+    if (!send_cmd_expect(in, out, "cd " GUEST_HOME "/Demo", 0, GUEST_HOME "/Demo", "")) return 0;
+    puts("PROJECT_PATH_OK bytes=1797 cd=1 edit=1");
     return 1;
 }
 
@@ -643,6 +696,37 @@ static int check_large_project_exchange(void) {
         pos += fsz;
     }
     if (pos != size || !seen_file || !seen_out) LFAIL("snap_done");
+
+    // Real OCP1, including the UTF-8 root and parent reference. No OCX1
+    // filename rule or command quoting is involved in either direction.
+    const char utfroot[] = "中文项目";
+    const char names[] = "\2\0\6\xff\xff\xff\xff" "资料"
+                         "\1\11\0\0\0\6" "笔记.md" "内容";
+    req[1] = snap[1] = htonl(sizeof utfroot - 1);
+    req[2] = htonl(sizeof names - 1);
+    if (!root_list(in, out, "Demo", NULL) || !fwrite(req + 1, 8, 1, in) || fputs(utfroot, in) < 0 ||
+        !fwrite(names, sizeof names - 1, 1, in) || fflush(in) ||
+        !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc || size) LFAIL("utf8_put");
+    if (!send_cmd_expect(in, out, "wc -c /home/中文项目/资料/笔记.md", 0, GUEST_HOME "/Demo", "6\n"))
+        LFAIL("utf8_wc");
+    if (!root_list(in, out, "Demo", utfroot) || !fwrite(snap + 1, 8, 1, in) || fputs(utfroot, in) < 0 || fflush(in) ||
+        !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc || size != sizeof names - 1 ||
+        fread(snap_buf, 1, size, out) != size || memcmp(snap_buf, names, size)) LFAIL("utf8_snapshot");
+    const char *bad_roots[] = {"\xc0\xaf", "a\xe2\x80\xae", "\xed\xa0\x80", "..", "a/b", ".env"};
+    for (size_t i = 0; i < sizeof bad_roots / sizeof bad_roots[0]; ++i) {
+        req[1] = htonl(strlen(bad_roots[i]));
+        if (!fwrite(req, sizeof req, 1, in) || fputs(bad_roots[i], in) < 0 ||
+            !fwrite(names, sizeof names - 1, 1, in) || fflush(in) ||
+            !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 2 || size) LFAIL("utf8_reject");
+    }
+    puts("PROJECT_UTF8_OK bytes=6 rejected=6");
+    if (!deep_project(in, out)) LFAIL("deep");
+    uint32_t cancel[] = {0, 0};
+    if (!send_cmd_expect(in, out, "mkdir " GUEST_HOME "/é", 0, GUEST_HOME "/Demo", "") ||
+        !send_cmd_expect(in, out, "mkdir " GUEST_HOME "/e\u0301", 0, GUEST_HOME "/Demo", "") ||
+        !root_list(in, out, "é", "e\u0301") || !fwrite(cancel, sizeof cancel, 1, in) || fflush(in) ||
+        !send_cmd_expect(in, out, "pwd", 0, GUEST_HOME "/Demo", GUEST_HOME "/Demo")) LFAIL("alias");
+    puts("PROJECT_ALIAS_LIST_OK cancelled=1 next=1");
 
     // OCX1 small write/read alongside ordinary pwd.
     const unsigned char small[3] = {0, 255, 10};

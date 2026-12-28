@@ -287,16 +287,23 @@ class CompatChunkedStreamTest {
     @Test fun spoolBoundedStopsAtLimitAndLeavesNoTempFileAfterExecuteFailure() {
         val tempDir = Files.createTempDirectory("compat-spool-test").toFile()
         try {
-            val okSpool = File.createTempFile("out", ".tmp", tempDir)
-            assertEquals(1024L, CompatChunkedStream.spoolBounded(ByteArrayInputStream(ByteArray(1024)), okSpool, 1024))
-            val overSpool = File.createTempFile("over", ".tmp", tempDir)
-            assertNull(CompatChunkedStream.spoolBounded(ByteArrayInputStream(ByteArray(1025)), overSpool, 1024))
-            assertTrue(okSpool.delete())
-            assertTrue(overSpool.delete())
-            assertThrows(IOException::class.java) {
-                CompatChunkedStream.spoolBounded(byteArrayOf(1).inputStream(), okSpool)
+            val okSpool = CompatChunkedStream.reserve(tempDir)
+            val sink = java.nio.channels.Channels.newOutputStream(okSpool)
+            okSpool.use {
+                val bytes = ByteArray(1024)
+                val sha = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                assertEquals(1024L, CompatChunkedStream.spoolBounded(bytes.inputStream(), sink, 1024))
+                assertTrue(CompatChunkedStream.verify(it, 1024, sha) { false })
+                it.write(java.nio.ByteBuffer.wrap(byteArrayOf(1)), 0L)
+                assertFalse(CompatChunkedStream.verify(it, 1024, sha) { false })
             }
-            assertFalse(okSpool.exists())
+            assertThrows(IOException::class.java) { CompatChunkedStream.spoolBounded(byteArrayOf(1).inputStream(), sink) }
+            assertNull(CompatChunkedStream.spoolBounded(ByteArray(1025).inputStream(), ByteArrayOutputStream(), 1024))
+            if (File.separatorChar == '/') {
+                val link = Files.createSymbolicLink(tempDir.toPath().resolve("alias"), tempDir.toPath())
+                assertThrows(IOException::class.java) { CompatChunkedStream.reserve(link.toFile()).close() }
+                Files.delete(link)
+            }
 
             // End-to-end execute failure (broker refuses missing file) leaves 0 temp files in spoolDir.
             val req = (CompatStreamRequest.parse("apps --stream md2html < missing.md > out.html", "/home")

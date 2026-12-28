@@ -181,7 +181,11 @@ class CompatExportTest {
         var peak = baseline
         var checks = 0
         val start = System.nanoTime()
-        val receipt = CompatExport.html("${CompatFiles.HOME}/synthetic.html", source, length).use { export ->
+        val progress = mutableMapOf<Boolean, Long>()
+        val receipt = CompatExport.html("${CompatFiles.HOME}/synthetic.html", source.inputStream(), length) { writing, n ->
+            assertTrue(n > (progress[writing] ?: -1L))
+            progress[writing] = n
+        }.use { export ->
             export.save(host, uri, both) {
                 checks++
                 peak = maxOf(peak, used())
@@ -189,6 +193,7 @@ class CompatExportTest {
             }
         }
         val end = System.nanoTime()
+        assertEquals(mapOf(true to length, false to length), progress)
         assertEquals("已保存并核验", receipt.title)
         assertEquals(listOf("rw", "r"), modes)
         assertTrue(start < reopen && reopen < end)
@@ -212,15 +217,17 @@ class CompatExportTest {
     }
 
     @Test fun aLaterReplacementCannotChangeTheConversionBeingSaved() {
-        val spool = tmp.newFile()
+        val dir = tmp.newFolder()
+        val spool = CompatChunkedStream.reserve(dir)
         val bytes = ByteArray(4 * 1024 * 1024) { it.toByte() }
-        spool.writeBytes(bytes)
-        CompatExport.html("${CompatFiles.HOME}/page.html", spool, bytes.size.toLong()).use {
+        java.nio.channels.Channels.newOutputStream(spool).write(bytes)
+        val stream = java.nio.channels.Channels.newInputStream(spool.position(0))
+        CompatExport.html("${CompatFiles.HOME}/page.html", stream, bytes.size.toLong()).use {
             // An unlinked file stays readable via its open descriptor on Android/Linux.
             // Windows may keep the name reserved until the descriptor is closed.
             if (File.separatorChar == '/') {
-                assertFalse(spool.exists())
-                spool.writeText("replacement")
+                assertTrue(dir.listFiles()!!.isEmpty())
+                File(dir, "replacement").writeText("replacement")
             }
             assertEquals("已保存并核验", it.save(host, uri, both) { true }.title)
             assertArrayEquals(bytes, file.readBytes())
@@ -373,7 +380,7 @@ class CompatExportTest {
 
     @Test fun cancelBeforeOpenAndOverLimitInputNeverTouchProvider() {
         val spool = tmp.newFile("未保存 中文.html").apply { writeText("keep") }
-        CompatExport.html("${CompatFiles.HOME}/未保存 中文.html", spool, 4L).use {
+        CompatExport.html("${CompatFiles.HOME}/未保存 中文.html", spool.inputStream(), 4L).use {
             assertEquals("保存授权已失效", it.save(host, uri, both) { false }.title)
         }
         assertTrue(modes.isEmpty())

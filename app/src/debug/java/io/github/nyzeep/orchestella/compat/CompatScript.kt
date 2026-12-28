@@ -32,7 +32,7 @@ print(sum)"""
         if (parts.size < 2 || parts.first() !in listOf("home", "tmp")) return null
         val path = parts.joinToString("/", prefix = "/")
         val bytes = path.toByteArray()
-        return path.takeIf { bytes.size < 1024 && bytes.toString(Charsets.UTF_8) == path }
+        return path.takeIf { bytes.size <= CompatProtocol.PATH_BYTES && bytes.toString(Charsets.UTF_8) == path }
     }
 
     fun runCommand(path: String): String? {

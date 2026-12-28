@@ -8,7 +8,9 @@
 
 // This is a cooperative path mapper for our own programs, not a chroot. Keep
 // Android's working directory fixed and never pass a command path to execve.
-#define PATH_CAP 1024
+// /home/ + 255-byte project + 6 * (slash + 255-byte component) + NUL.
+// Command, argument, OCX1 and file-content limits remain independent.
+#define PATH_CAP 2048
 #define FILE_LIMIT (16 * 1024 * 1024)
 #define PROJECT_EACH (4u * 1024 * 1024)
 #define PROJECT_BYTES (8u * 1024 * 1024)

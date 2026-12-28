@@ -51,6 +51,9 @@ class ProjectRoundTripTest {
     private var extraCaseConflict = false
     private var disguisedParent = false
     private var racedName: String? = null
+    private var rename: Pair<String, String>? = null
+    private var afterFileCreated: (() -> Unit)? = null
+    private var writeOpens = 0
     private var beforeSecondWrite: (() -> Unit)? = null
     private var unknownLength = false
     private val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -97,12 +100,13 @@ class ProjectRoundTripTest {
                 val parent = idToFile[DocumentsContract.getDocumentId(parentUri)] ?: return null
                 val name = extras.getString(Document.COLUMN_DISPLAY_NAME) ?: return null
                 val mime = extras.getString(Document.COLUMN_MIME_TYPE) ?: "application/octet-stream"
-                val child = File(parent, name)
+                val child = File(parent, rename?.takeIf { it.first == name }?.second ?: name)
                 if (child.exists()) return null
                 val ok = if (mime == Document.MIME_TYPE_DIR) child.mkdir() else child.createNewFile()
                 if (!ok) return null
                 if (name == racedName) child.writeText("other writer")
                 val created = DocumentsContract.buildDocumentUriUsingTree(tree, idOf(child))
+                if (child.isFile) afterFileCreated?.invoke()
                 return android.os.Bundle().apply { putParcelable("uri", created) }
             }
 
@@ -152,6 +156,7 @@ class ProjectRoundTripTest {
                 val id = DocumentsContract.getDocumentId(uri)
                 val target = idToFile[id] ?: throw IOException("missing")
                 if (mode.contains("w")) {
+                    writeOpens++
                     if (target.name == "b.md") beforeSecondWrite?.invoke()
                     if (failWriteOnName == target.name) {
                         throw IOException(failWriteError)
@@ -385,11 +390,169 @@ class ProjectRoundTripTest {
         assertEquals(null, store.pending(target))
     }
 
+    @Test fun chineseProjectReopensWritesWithBackupAndExportsWithoutNormalizing() {
+        rootName = "中文项目"
+        val directory = File(backingRoot, "资料").apply { mkdir() }
+        val original = File(directory, "笔记.md").apply { writeText("原文") }
+        val secret = File(directory, ".env.local").apply { writeText("排除") }
+        val before = safTree().snapshot()
+        assertEquals(setOf("资料", "资料/笔记.md"), before.keys)
+        val edited = before + mapOf("资料/笔记.md" to "已修改".toByteArray(), "资料/说明.md" to "新增".toByteArray())
+        val target = Copy("utf8", edited)
+        val link = ProjectLink(tree, "中文项目", ProjectRules.digest(before), true, ProjectDiff.index(before))
+        target.copies[link.name] = edited
+        val store = ProjectLinks(app)
+        store.withGrant(tree, read or write) { store.set(target, link) }
+        assertEquals(link, ProjectLinks(app).get(target))
+        val result = store.writeBack(target, link, "backup-中文", before, edited, safTree())
+        assertEquals("已修改", original.readText())
+        assertEquals("排除", secret.readText())
+        assertEquals("原文", target.copies.getValue(result.backup)["资料/笔记.md"]!!.decodeToString())
+        assertEquals(ProjectRules.digest(edited), ProjectLinks(app).get(target)?.digest)
+        assertEquals(ProjectRules.digest(edited), ProjectRules.digest(safTree().snapshot()))
+        safTree().export("另存", edited)
+        assertEquals("新增", File(backingRoot, "另存/资料/说明.md").readText())
+        rename = "新建é" to "新建e\u0301"
+        assertThrows(ProjectProblem::class.java) { safTree().export("安全", mapOf("新建é" to byteArrayOf(42))) }
+        assertEquals(0L, File(backingRoot, "安全/新建e\u0301").length())
+        safTree().export("é", emptyMap())
+        assertThrows(PhoneDocuments.Occupied::class.java) { safTree().export("e\u0301", emptyMap()) }
+    }
+
+    @Test fun legacyLinksAndBothPendingFormatsStayReadOnlyAndVerifyExactRecoveryBytes() {
+        val prefs = app.getSharedPreferences("project_directories_v1", 0)
+        val old = mapOf("a" to "old".toByteArray())
+        val newer = mapOf("a" to "new".toByteArray())
+        File(backingRoot, "a").writeText("old")
+        val target = Copy("v1", newer)
+        target.copies["backup"] = old
+        target.copies["save"] = newer
+        val json = org.json.JSONObject().put("uri", tree.toString()).put("name", "copy")
+            .put("digest", ProjectRules.digest(old)).put("allowWrite", true)
+        val original = json.toString()
+        prefs.edit().putString("link.v1", original).commit()
+        app.contentResolver.takePersistableUriPermission(tree, read or write)
+        val store = ProjectLinks(app)
+        val link = requireNotNull(store.get(target))
+        assertTrue(link.legacy)
+        assertFalse(store.writable(link))
+        store.checkAccess(target, link)
+        assertThrows(ProjectProblem::class.java) { store.checkAccess(target, link, true) }
+        assertThrows(ProjectProblem::class.java) { store.writeBack(target, link, "reserve", old, newer, safTree()) }
+        assertFalse("reserve" in target.copies)
+        assertThrows(ProjectProblem::class.java) { link.revision(old) }
+        val save = ProjectExport("copy", "other", ProjectRules.digest(newer), null, link, link.digest)
+        assertEquals(newer, store.exportFiles(target, save) { old })
+        assertThrows(ProjectProblem::class.java) { store.exportFiles(target, save.copy(combine = true)) { old } }
+        json.put("backup", "backup").put("expected", ProjectRules.digest(newer))
+        prefs.edit().putString("pending.v1", json.toString()).commit()
+        val first = requireNotNull(store.pending(target))
+        assertEquals(null, first.staged)
+        assertEquals(old, store.recoveryFiles(target, first, first.backup))
+        assertTrue(store.inspect(target, first, safTree()).contains("写回前一致"))
+        json.put("staged", "save")
+        prefs.edit().putString("pending.v1", json.toString()).commit()
+        val second = requireNotNull(store.pending(target))
+        assertEquals(newer, store.recoveryFiles(target, second, "save"))
+        assertThrows(ProjectProblem::class.java) { store.recoveryFiles(target, first, "backup") }
+        val nonLegacy = mapOf("中文" to byteArrayOf())
+        target.copies["save"] = nonLegacy
+        json.put("expected", ProjectRules.digest(nonLegacy))
+        prefs.edit().putString("pending.v1", json.toString()).commit()
+        assertThrows(ProjectProblem::class.java) { store.recoveryFiles(target, store.pending(target)!!, "save") }
+        assertEquals(original, prefs.getString("link.v1", null))
+        assertEquals("old", File(backingRoot, "a").readText())
+    }
+
+    @Test fun malformedAndUnknownVersionsCannotBeReplacedOrRecoveredAsLegacy() {
+        val prefs = app.getSharedPreferences("project_directories_v1", 0)
+        val target = Copy("broken", emptyMap())
+        val hash = ProjectRules.digest(emptyMap())
+        fun raw() = org.json.JSONObject().put("uri", tree.toString()).put("name", "copy")
+            .put("digest", hash).put("backup", "backup").put("expected", hash)
+        val invalid = listOf<Any>(0, 3, "1", "2", false, 2.5, org.json.JSONObject.NULL)
+            .map { raw().put("digestVersion", it) } + listOf(raw().put("name", "中文"),
+                raw().put("base", org.json.JSONObject().put("文", hash)), raw().put("base", "bad"),
+                raw().put("base", org.json.JSONObject().put("a/b", hash)))
+        val store = ProjectLinks(app)
+        for (record in invalid) {
+            val data = record.toString()
+            prefs.edit().putString("link.broken", data).putString("pending.broken", data).commit()
+            assertEquals(null, store.get(target))
+            assertThrows(ProjectProblem::class.java) { store.pending(target) }
+            assertThrows(ProjectProblem::class.java) { store.set(target, ProjectLink(tree, "new", hash), null) }
+            assertEquals(data, prefs.getString("link.broken", null))
+        }
+    }
+
+    // Move a subtree while retaining the provider's opaque document IDs.
+    private fun movePreservingIds(from: File, to: File) {
+        val moved = idToFile.filterValues { it == from || it.toPath().startsWith(from.toPath()) }
+        check(from.renameTo(to))
+        for ((id, old) in moved) {
+            val fresh = to.toPath().resolve(from.toPath().relativize(old.toPath())).toFile()
+            fileToId.remove(old)
+            idToFile[id] = fresh
+            fileToId[fresh] = id
+        }
+    }
+
+    @Test fun stableIdsCannotRedirectWritesThroughMovedChineseAncestors() {
+        val top = File(backingRoot, "第一层")
+        val inner = File(top, "第二层").apply { mkdirs() }
+        File(inner, "原件.md").writeText("保留")
+        val before = safTree().snapshot()
+        val edits = before + ("第一层/第二层/原件.md" to "修改".toByteArray())
+        val renamed = File(backingRoot, "已改名")
+        assertThrows(IOException::class.java) {
+            safTree().update(ProjectRules.digest(before), edits) { movePreservingIds(top, renamed) }
+        }
+        assertEquals(0, writeOpens)
+        assertEquals("保留", File(renamed, "第二层/原件.md").readText())
+    }
+
+    @Test fun exportRechecksTheNewRootAgainstTheGrantAfterCreatingTheLeaf() {
+        val changed = File(backingRoot, "已移动")
+        afterFileCreated = { movePreservingIds(File(backingRoot, "新根"), changed) }
+        assertThrows(IOException::class.java) {
+            safTree().export("新根", mapOf("第一层" to null, "第一层/第二层" to null,
+                "第一层/第二层/新件" to byteArrayOf(42)))
+        }
+        assertEquals(0, writeOpens)
+        assertEquals(0L, File(changed, "第一层/第二层/新件").length())
+    }
+
+    @Test fun brokenOrFutureLinkDoesNotKeepUnrelatedNewGrants() {
+        val prefs = app.getSharedPreferences("project_directories_v1", 0)
+        val store = ProjectLinks(app)
+        val b = DocumentsContract.buildTreeDocumentUri(authority, "other")
+        val modes = read or write
+        app.contentResolver.takePersistableUriPermission(tree, modes)
+        for (raw in listOf("{", org.json.JSONObject().put("digestVersion", 3).put("uri", tree.toString()).toString())) {
+            prefs.edit().putString("link.future", raw).putInt("owned.$tree", modes).commit()
+            assertThrows(IOException::class.java) {
+                store.withGrant(b, read) { store.withGrant(b, modes) { throw IOException() } }
+            }
+            assertTrue(app.contentResolver.persistedUriPermissions.none { it.uri == b })
+            assertFalse(prefs.contains("owned.$b"))
+            assertTrue(app.contentResolver.persistedUriPermissions.any { it.uri == tree && it.isWritePermission })
+            assertEquals(modes, prefs.getInt("owned.$tree", 0))
+        }
+    }
+
+    @Test fun deletingAnInstanceClearsOnlyItsOwnWebSuggestion() {
+        val prefs = app.getSharedPreferences("project_directories_v1", 0)
+        prefs.edit().putString("web.a", "web-lab-abc123").putString("web.ab", "web-lab-abc123").commit()
+        ProjectLinks(app).deleted("a")
+        assertFalse(prefs.contains("web.a"))
+        assertTrue(prefs.contains("web.ab"))
+    }
+
     @Test fun unlinkClearsOnlyThisInstanceDuringCompetingGrant() {
         val store = ProjectLinks(app)
         val lite = Copy("lite", emptyMap())
         val reader = Copy("reader", emptyMap())
-        val link = ProjectLink(tree, "copy", "digest", true)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(emptyMap()), true)
         val other = link.copy(name = "other", allowWrite = false)
         store.withGrant(tree, read) { store.set(reader, other) }
         store.withGrant(tree, read or write) { store.set(lite, link) }

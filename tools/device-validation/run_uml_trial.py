@@ -46,7 +46,7 @@ def verify_full_payload(name, value):
         raise ValueError("Unexpected full UML " + name)
 
 
-def validate(directory):
+def validate(directory, *, write_fault=False):
     receipt = directory / "trial.json"
     if receipt.is_symlink() or not receipt.is_file():
         raise ValueError("Expected a regular trial receipt")
@@ -62,6 +62,12 @@ def validate(directory):
     if spec["os"] == "nixos" and (record.get("signer") != spec["trust"]
                                   or record.get("nixos") != preparation.nixos_inputs()):
         raise ValueError("Rebuild the signed NixOS system trial")
+    if write_fault or "void_write_fault" in record:
+        if (not write_fault or record.get("profile") != "void" or record["size"] != 768 * preparation.MiB
+                or set(record) != {"profile", "input", "probe", "size", "image", "gzip", "void_write_fault"}
+                or record["void_write_fault"] != preparation.recovery_inputs(write_fault=True)):
+            raise ValueError("Expected an explicitly selected disposable Void write fault")
+        spec = dict(spec, write_fault=True)
     if "void_recovery" in record:
         if spec["os"] != "void" or record["void_recovery"] != preparation.recovery_inputs():
             raise ValueError("Rebuild the Void recovery trial")
@@ -98,7 +104,9 @@ def verify_audit_profile(action, spec, record):
         raise ValueError("Trial profile, release lock or recovery mode mismatch")
 
 
-TRIAL_PREFIXES = ("OE_TRIAL_", "OE_NIXOS_", "OE_VOID_", "OE_XBPS_", "ORCHESTELLA/", "XBPS_SELF_UPDATE")
+TRIAL_PREFIXES = ("OE_TRIAL_", "OE_NIXOS_", "OE_VOID_", "OE_XBPS_", "ORCHESTELLA/",
+                  "ORCHESTELLA_GUEST_POWER_", "XBPS_SELF_UPDATE")
+FILE_RECEIPT = re.compile(r"^\s*[0-9a-f]{64}  /usr/", re.M)
 VOID_CUT_ERRORS = [
     "ERROR: [trans] failed to download `libcrypto3-3.5.10_1' package from `http://127.0.0.1:19223': I/O error",
     "Transaction failed! see above for errors.",
@@ -114,7 +122,7 @@ def guest_events(output):
     # Android can flush buffered UML startup diagnostics after the power line.
     # Neither these diagnostics nor the outer QEMU host may carry trial events.
     trailer = guest[powers[0].end():] + "\n" + host
-    if (any(prefix in trailer for prefix in TRIAL_PREFIXES)
+    if (any(prefix in trailer for prefix in TRIAL_PREFIXES) or FILE_RECEIPT.search(trailer)
             or re.search(r"RSA (?:signed|signature)|(?:updated|installed) successfully|building '"
                          r"|Transaction failed!|ERROR:|- runit:|: (?:unpacking|configuring)", trailer)):
         return []
@@ -125,7 +133,7 @@ def classify_void_interruption(output):
     """Separate pre-unpack download cuts from package transaction failures."""
     lines = output.splitlines()
     unpacked = re.search(r":\s*(?:unpacking|configuring)\b", output, re.I) is not None
-    if any(line.startswith("OE_VOID_ERROR") for line in lines):
+    if any(line.startswith(("OE_XBPS_WRITE_", "OE_VOID_ERROR")) for line in lines):
         return "package_transaction_interrupted" if unpacked else "error"
     failures = [line for line in lines if "Transaction failed!" in line or "ERROR:" in line]
     if "Transaction failed!" in output and failures != VOID_CUT_ERRORS:
@@ -141,6 +149,40 @@ def classify_void_interruption(output):
     if any(line.startswith("OE_VOID_RECOVERY ") for line in lines):
         return "completed_after_retry" if "OE_XBPS_RETRIED offset=32768" in lines else "completed"
     return "unknown"
+
+
+def write_fault_receipt(output, nonce):
+    """Require the actual unpack, mixed file hashes, refusal and late clean shutdown."""
+    lines = guest_events(output)
+    starts = [line for line in lines if line.startswith("OE_VOID_FAULT ")]
+    identities = [line for line in lines if line.startswith("OE_TRIAL_GUEST ")]
+    if len(starts) != 1 or len(identities) != 1:
+        return None
+    match = re.fullmatch(rf"OE_VOID_FAULT nonce={re.escape(nonce)} boot=([a-f0-9]{{32}}) pass=4", starts[0])
+    if not match or classify_void_interruption(output) != "package_transaction_interrupted":
+        return None
+    signatures = ["musl-1.2.6_2: verifying RSA signature...", "libcrypto3-3.5.10_1: verifying RSA signature..."]
+    expected = [
+        starts[0], identities[0], "OE_VOID_AGENT_MISSING=127", "OE_VOID_AGENT_UNAVAILABLE=65",
+        "14196 http://127.0.0.1:19223 (RSA signed)", "XBPS_SELF_UPDATE=approval_required",
+        "OE_XBPS_REFUSED_UNCHANGED", "OE_XBPS_APPROVED_DISPOSABLE", *signatures,
+        "OE_XBPS_DOWNLOAD_COMPLETE", *signatures, "musl-1.2.6_2: unpacking ...",
+        "libcrypto3-3.5.10_1: unpacking ...", "OE_XBPS_WRITE_EXIT=153",
+        "2ff1aa314c102ac044c36e55ae5cff389d40af9e080d72cfe9216bd26aff2596  /usr/lib/libc.so",
+        "c1fda58651a20ba578a6e5415178dc51ba97e580a1acc5f81aa9c289c7c980ac  /usr/lib/libcrypto.so.3",
+        "64fe425a2f1beb1a47eaa454fbee9c1fa090bea05bccbe5ddf8ec451f1fd0038  /usr/bin/xbps-install",
+        "OE_XBPS_DB_UNCHANGED_PARTIAL=4194304", "OE_XBPS_WRITE_QUARANTINED",
+        "ORCHESTELLA/READY 1", "ORCHESTELLA/OK power", "- runit: enter stage: /etc/runit/3",
+        "- runit: leave stage: /etc/runit/3", "- runit: power off...",
+    ]
+    events = [line for line in lines if line in expected or line.lstrip().startswith(TRIAL_PREFIXES)
+              or FILE_RECEIPT.match(line)
+              or re.search(r"ERROR:|Transaction failed!|RSA signed|: (?:unpacking|configuring)"
+                           r"|(?:installed|updated) successfully", line)]
+    if events != expected:
+        return None
+    return dict(boot=match[1], interruption_kind="package_transaction_interrupted",
+                partial_bytes=4194304, runit_stage3=True, disposition="discard_only")
 
 
 def recovery_receipt(output, nonce, number):
@@ -237,6 +279,10 @@ def system_receipt(output, nonce, number, backend="uml"):
 
 
 def passes(spec, userspace):
+    if spec.get("write_fault"):
+        if userspace:
+            raise ValueError("The Void write fault needs an isolated native runit boot")
+        return (4,)
     if not userspace and (spec["os"] == "nixos" or spec.get("recovery")):
         return (1, 2, 3)
     return (1, 2)
@@ -264,6 +310,14 @@ def complete(spec, rows, userspace):
         return False
     if len(rows) != len(passes(spec, userspace)):
         return False
+    if spec.get("write_fault"):
+        row = rows[0]
+        fault = row.get("fault") or {}
+        return (row.get("returncode") == 0 and row.get("boot") == 4 and spec["os"] == "void"
+                and fault.get("interruption_kind") == "package_transaction_interrupted"
+                and fault.get("disposition") == "discard_only" and fault.get("runit_stage3") is True
+                and fault.get("partial_bytes") == 4194304
+                and re.fullmatch("[a-f0-9]{32}", fault.get("boot", "")) is not None)
     if userspace or not (spec.get("recovery") or spec["os"] == "nixos"):
         return True
     if any(row.get("boot") != number or row.get("returncode") != 0
@@ -287,12 +341,14 @@ def complete(spec, rows, userspace):
 def check_output(output, spec, nonce, number, userspace):
     if "Kernel panic" in output or "UM_INIT_ERROR" in output:
         return False
-    if not userspace and (spec.get("recovery") or spec["os"] == "nixos"):
+    if not userspace and (spec.get("recovery") or spec.get("write_fault") or spec["os"] == "nixos"):
         # Both trial launchers pin ncpus=1. Keep the observed values in
         # guest_facts for diagnostics even when they disqualify this run.
         facts = guest_facts(output, spec)
         if not facts or facts["online"] != "0" or facts["affinity"] != "0":
             return False
+    if spec.get("write_fault"):
+        return not userspace and number == 4 and write_fault_receipt(output, nonce) is not None
     if not userspace and spec.get("recovery"):
         return recovery_receipt(output, nonce, number) is not None
     if not userspace and spec["os"] == "nixos":
@@ -612,12 +668,14 @@ class Phone:
 
     def boot(self, base, spec, nonce, number, userspace):
         entry = self._require_staged()
+        if number not in passes(spec, userspace):
+            raise ValueError("Pass not enabled for this trial")
         self.idle()
         init = "/oe-trial" if userspace else "/sbin/init"
         system = spec["os"] == "nixos" and not userspace
         if system:
             init = "/oe-nixos-init"
-        limit = 270 if system or spec.get("recovery") else 180
+        limit = 270 if system or spec.get("recovery") or spec.get("write_fault") else 180
         target = "systemd.unit=oe-trial.service" if spec["init"] == "systemd" and not userspace else ""
         # Keep the standalone probe deterministic. ADB is noninteractive and
         # init writes the receipt through /dev/console, which must reach fd 1.
@@ -649,6 +707,8 @@ class Phone:
             row["system"] = system_receipt(text, nonce, number)
         if not userspace and spec.get("recovery"):
             row["recovery"] = recovery_receipt(text, nonce, number)
+        if spec.get("write_fault"):
+            row["fault"] = write_fault_receipt(text, nonce)
         return row
 
     def release(self):
@@ -668,8 +728,12 @@ def main():
     parser.add_argument("--app-apk", type=Path, required=True)
     parser.add_argument("--trial", type=Path, required=True)
     parser.add_argument("--userspace", action="store_true")
+    parser.add_argument("--void-write-fault", action="store_true",
+                        help="Allow one disposable package write fault, never a normal recovery pass")
     args = parser.parse_args()
-    spec, record = validate(args.trial)
+    if args.void_write_fault and args.userspace:
+        parser.error("Cannot run the write fault in userspace mode")
+    spec, record = validate(args.trial, write_fault=args.void_write_fault)
     phone = Phone(args.adb, args.purpose)
     result = dict(profile=record["profile"], userspace_only=args.userspace, boots=[], passed=False)
     base = phone.preflight(args.app_apk)

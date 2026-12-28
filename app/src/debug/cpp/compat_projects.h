@@ -1,5 +1,6 @@
 #pragma once
 #include <linux/mman.h>
+#include "compat_app.h"
 
 // OCP1 uses the same name and body lengths as OCX1. The body starts with
 // a one-byte count, then (parent u8, leaf length u8, size u32 BE, leaf,
@@ -7,7 +8,7 @@
 // directories. No path supplied by the phone is passed to a syscall.
 #define PROJECT_COUNT 192
 #define PROJECT_DEPTH 6
-#define PROJECT_LEAF 60
+#define PROJECT_LEAF 255
 #define PROJECT_DIR 0xffffffffu
 #define PROJECT_CAP (1 + PROJECT_COUNT * (6 + PROJECT_LEAF) + PROJECT_BYTES)
 
@@ -24,6 +25,37 @@ struct ProjectEntry {
 static struct ProjectEntry tree[PROJECT_COUNT + 1];
 static unsigned project_count, project_bytes;
 
+// OCP1 is a private channel. ProjectRules enforces Unicode categories and
+// canonical/caseless uniqueness before PUT and after GET. The freestanding
+// broker also checks the encoding, separators and invisible control bytes
+// before any name reaches *at(). OCX1 keeps its independent ASCII contract.
+static int project_name(const char *name) {
+    unsigned n = length(name);
+    const unsigned char *s = (const unsigned char *)name;
+    if (!n || n > PROJECT_LEAF || !compat_valid_text(s, n)) return 0;
+    for (unsigned i = 0; i < n;) {
+        unsigned c = s[i++];
+        if (c < 0x80) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue;
+            if (i == 1 || (c != '.' && c != '-' && c != '_')) return 0;
+            if (c == '.' && (i == n || s[i] == '.')) return 0;
+            continue;
+        }
+        unsigned more = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        c &= 0x7f >> (more + 1);
+        while (more--) c = (c << 6) | (s[i++] & 63);
+        if (c <= 0xa0 || c == 0xad || (c >= 0x600 && c <= 0x605) ||
+            c == 0x61c || c == 0x6dd || c == 0x70f || c == 0x890 || c == 0x891 ||
+            c == 0x8e2 || c == 0x180e || (c >= 0x2000 && c <= 0x200f) ||
+            (c >= 0x2028 && c <= 0x202f) || (c >= 0x2060 && c <= 0x206f) ||
+            c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) || c == 0x110bd ||
+            c == 0x110cd || (c >= 0x13430 && c <= 0x1343f) ||
+            (c >= 0x1bca0 && c <= 0x1bca3) || (c >= 0x1d173 && c <= 0x1d17a) ||
+            (c >= 0xe0000 && c <= 0xe007f)) return 0;
+    }
+    return 1;
+}
+
 static int same_leaf(const char *a, const char *b) {
     while (*a && fold(*a, 1) == fold(*b, 1)) ++a, ++b;
     return *a == *b;
@@ -32,7 +64,7 @@ static int same_leaf(const char *a, const char *b) {
 static int add_entry(unsigned parent, const char *name, unsigned size, char *data) {
     if (parent > project_count || tree[parent].size != PROJECT_DIR) return -EINVAL;
     if (project_count == PROJECT_COUNT || tree[parent].depth == PROJECT_DEPTH) return -EFBIG;
-    if (!transfer_name(name) && !equal(name, ".gitignore") && !equal(name, ".editorconfig"))
+    if (!project_name(name) && !equal(name, ".gitignore") && !equal(name, ".editorconfig"))
         return -EINVAL;
     for (unsigned i = 1; i <= project_count; ++i) {
         if (tree[i].parent == parent && same_leaf(tree[i].name, name)) return -EINVAL;
@@ -216,17 +248,31 @@ static int publish_project(int home, const char *root) {
     return rc;
 }
 
-static int project_transfer(int home, const char *name, int snapshot, char *packet, unsigned *reply_size) {
-    // Also reject aliases a case-insensitive document provider would merge.
+// The app checks Unicode aliases in a bounded, NUL-delimited root listing.
+// Never wait on the pipe with a lock held. Compare the exact same listing
+// again under the project lock before opening any root or publishing a tree.
+static int project_roots(int home, const char *name, int snapshot, int approved) {
     struct Directory d;
     d.pos = d.count = 0;
+    unsigned pos = 0;
     int n;
     const char *other;
     while ((n = next_name(home, &d, &other)) > 0) {
-        if (same_leaf(other, name) && (!snapshot || !equal(other, name))) return -EEXIST;
+        if (name && same_leaf(other, name) && (!snapshot || !equal(other, name))) return -EEXIST;
+        if ((unsigned)n > PROJECT_LEAF || pos + n + 1 > sizeof(output)) return -EFBIG;
+        if (name && approved < 0 && !equal(other, name)) {
+            // Unnegotiated OCP1 cannot disambiguate non-ASCII siblings.
+            for (const char *p = other; *p; ++p) if ((unsigned char)*p >= 128) return -EINVAL;
+            for (const char *p = name; *p; ++p) if ((unsigned char)*p >= 128) return -EINVAL;
+        }
+        for (int j = 0; j <= n; ++j, ++pos) {
+            if (!name) output[pos] = other[j];
+            else if (approved >= 0 && (pos >= (unsigned)approved || output[pos] != other[j])) return -ESTALE;
+        }
     }
     if (n < 0) return n;
-    return snapshot ? snapshot_project(home, name, packet, reply_size) : publish_project(home, name);
+    if (!name) return (int)pos;
+    return approved < 0 || (unsigned)approved == pos ? 0 : -ESTALE;
 }
 
 static int project_status(int rc) {
@@ -249,6 +295,18 @@ static int project_request(void) {
     char name[PATH_CAP];
     if (!read_all((char *)fields, sizeof(fields))) return 2;
     unsigned n = __builtin_bswap32(fields[0]), size = __builtin_bswap32(fields[1]);
+    int approved = -1;
+    if (!n && !size) {
+        int home = guest_open("/home", DIRECTORY);
+        if (home < 0) return respond(project_status(home)) ? 0 : 1;
+        approved = project_roots(home, NULL, 0, -1);
+        close_fd(home);
+        if (approved < 0) return respond(project_status(approved)) ? 0 : 1;
+        if (!respond_bytes(0, output, (unsigned)approved) || !read_all((char *)fields, sizeof(fields))) return 2;
+        n = __builtin_bswap32(fields[0]);
+        size = __builtin_bswap32(fields[1]);
+        if (!n && !size) return 0; // explicit cancellation, no trailing reply
+    }
     int snapshot = size == READ_REQUEST;
     if (n >= PATH_CAP || (!snapshot && size > PROJECT_CAP) || !read_all(name, n)) return 2;
     name[n] = 0;
@@ -262,7 +320,7 @@ static int project_request(void) {
     tree[0].depth = 0;
     tree[0].size = PROJECT_DIR;
     tree[0].dir = -1;
-    int rc = length(name) != n || !transfer_name(name) ? -EINVAL : 0;
+    int rc = length(name) != n || !project_name(name) ? -EINVAL : 0;
     if (!rc && !snapshot) rc = decode_project(packet, size);
     // Exclusive against other projects and against ordinary shared command,
     // editor and OCX1 operations from every other compat session.
@@ -271,7 +329,8 @@ static int project_request(void) {
         int home = guest_open("/home", DIRECTORY);
         if (home < 0) rc = home;
         else {
-            rc = project_transfer(home, name, snapshot, packet, &reply_size);
+            rc = project_roots(home, name, snapshot, approved);
+            if (!rc) rc = snapshot ? snapshot_project(home, name, packet, &reply_size) : publish_project(home, name);
             close_fd(home);
         }
     }

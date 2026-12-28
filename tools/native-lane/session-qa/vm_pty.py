@@ -49,7 +49,7 @@ def check_report(text):
                  "control exit=0 signal=0"]
     # Exit 10 is a reaped nonzero guest exit, valid only on an intentional disconnect.
     interrupted = {len(expected) - 1}
-    markers = [line for line in lines if line.startswith(("pressure ", "tracer_loss ", "fixture_expired="))]
+    markers = [line for line in lines if line.startswith(("pressure ", "tracer_", "fixture_expired="))]
     for index, mode in enumerate(("stop", "disconnect")):
         if len(markers) < 3:
             raise ValueError("missing pressure receipts")
@@ -59,15 +59,15 @@ def check_report(text):
         expected.extend(["matched=qa# ", "matched=BUSY-OK", "control exit=0 signal=0"])
         interrupted.add(len(expected) - 1)
         expected.append(markers[index])
-    if markers[2:] not in (["tracer_loss code=13 empty=1"],
-                           ["tracer_loss code=12 empty=0", "fixture_expired=1 empty=1"]):
+    if markers[2] != "tracer_brief code=13 empty=1" or markers[3:] not in (
+            ["tracer_loss code=13 empty=1"], ["tracer_loss code=12 empty=0", "fixture_expired=1 empty=1"]):
         raise ValueError("unexpected tracer loss receipt")
     expected.extend(markers[2:])
     expected.extend(["ALPINE_PTY_OK uid=1001 sessions=2 children=0", "SESSION_LINUX_CONTROL_OK"])
     actual = [
         line for line in lines if line.startswith(("shell ", "install ", "reentry ", "control ", "matched=",
                                                     "persistence ", "ALPINE_", "SESSION_", "pressure ",
-                                                    "tracer_loss ", "fixture_expired="))
+                                                    "tracer_", "fixture_expired="))
     ]
     for index in interrupted:
         if len(actual) == len(expected) and actual[index] == "control exit=10 signal=0":

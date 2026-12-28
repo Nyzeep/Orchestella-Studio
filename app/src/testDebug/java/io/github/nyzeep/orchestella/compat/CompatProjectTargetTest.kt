@@ -71,7 +71,7 @@ class CompatProjectTargetTest {
 
     @Test fun emptyAndMaximumSizeProjectsHaveDifferentBodiesFromReadRequests() {
         val data = ByteArray(ProjectRules.EACH) { it.toByte() }
-        val large = (1..ProjectRules.COUNT).associate { it.toString().padStart(60, '0') to if (it <= 2) data else null }
+        val large = (1..ProjectRules.COUNT).associate { it.toString().padStart(255, '0') to if (it <= 2) data else null }
         var body = byteArrayOf()
         val target = CompatProjectTarget({ true }) { request ->
             val frame = packet { request.writeTo(this) }
@@ -88,6 +88,26 @@ class CompatProjectTargetTest {
         val read = target.snapshot("p")
         assertEquals(large.keys, read.keys)
         large.forEach { (name, bytes) -> assertArrayEquals(name, bytes, read[name]) }
+    }
+
+    @Test fun utf8WireLengthsCoverRootLeavesAndSupplementaryLetters() {
+        val root = "项目"
+        val files = mapOf("资料" to null, "资料/𠀀笔记.md" to "内容".toByteArray(), "字".repeat(85) to byteArrayOf())
+        var body = byteArrayOf()
+        val target = CompatProjectTarget({ true }) { request ->
+            val input = DataInputStream(packet { request.writeTo(this) }.inputStream())
+            input.readInt()
+            assertEquals(6, input.readInt())
+            val n = input.readInt()
+            assertArrayEquals(root.toByteArray(), ByteArray(6).also(input::readFully))
+            if (n < 0) request.reply(body) else {
+                body = input.readBytes()
+                assertEquals(n, body.size)
+                request.reply()
+            }
+        }
+        target.publish(root, files)
+        assertEquals(ProjectRules.digest(files), ProjectRules.digest(target.snapshot(root)))
     }
 
     @Test fun rejectsBadPathsBeforeTransportAndStaleSessionsBeforeAndAfterTransfer() {
@@ -136,6 +156,47 @@ class CompatProjectTargetTest {
             assertThrows(IOException::class.java) { target.snapshot("p") }
             assertThrows(IOException::class.java) { target.publish("p", emptyMap()) }
         }
+    }
+
+    @Test fun rootAndEntryAliasesRefuseOnlyTheirOwnFrame() {
+        val aliases = "é\u0000e\u0301\u0000".toByteArray()
+        for (root in listOf("é", "e\u0301")) {
+            val input = DataInputStream((header(aliases.size) + aliases + header(0)).inputStream())
+            val out = ByteArrayOutputStream()
+            val request = CompatProjectTarget.Request(root, null)
+            assertEquals(2, request.exchange(input, DataOutputStream(out)).exitCode)
+            assertEquals(20, out.size())
+            assertEquals(0, CompatProtocol.readReply(input, 0).exitCode)
+        }
+        val body = packet {
+            writeByte(2)
+            for (leaf in listOf("é", "e\u0301")) {
+                val bytes = leaf.toByteArray()
+                writeByte(0); writeByte(bytes.size); writeInt(-1); write(bytes)
+            }
+        }
+        val names = "测试\u0000".toByteArray()
+        val start = header(names.size) + names + header(body.size) + body
+        val input = DataInputStream((start + header(0)).inputStream())
+        val request = CompatProjectTarget.Request("测试", null)
+        assertEquals(2, request.exchange(input, DataOutputStream(ByteArrayOutputStream())).exitCode)
+        assertEquals(0, CompatProtocol.readReply(input, 0).exitCode)
+        assertThrows(java.io.EOFException::class.java) {
+            request.exchange(DataInputStream(start.copyOf(start.size - 1).inputStream()), DataOutputStream(ByteArrayOutputStream()))
+        }
+    }
+
+    @Test fun maximumDepthAndLeafBytesFitBothCwdAndEditor() {
+        val leaf = "界".repeat(85)
+        val cwd = "/home/" + List(6) { leaf }.joinToString("/")
+        val path = "$cwd/$leaf"
+        assertEquals(1797, path.toByteArray().size)
+        assertEquals(path, CompatScript.resolvePath(leaf, cwd))
+        assertTrue(CompatScript.frame(path, "编辑") != null)
+        val frame = packet {
+            writeInt(0x4f435331); writeInt(0); writeInt(cwd.toByteArray().size); writeInt(0); write(cwd.toByteArray())
+        }
+        assertEquals(cwd, CompatProtocol.readReply(DataInputStream(frame.inputStream()), 0).cwd)
     }
 
     @Test fun onlySuccessfulProjectSnapshotsCanExceedTheOriginalReplyLimit() {

@@ -99,9 +99,7 @@ class CompatSession(context: Context) : Closeable {
                 try {
                     withWatchdog(30) {
                         val output = DataOutputStream(owner.outputStream.buffered())
-                        request.writeTo(output)
-                        output.flush()
-                        request.readFrom(DataInputStream(owner.inputStream))
+                        request.exchange(DataInputStream(owner.inputStream), output)
                     }
                 } catch (_: IOException) {
                     onDisconnect()
@@ -728,6 +726,7 @@ class CompatSession(context: Context) : Closeable {
 
 /** Big-endian lengths mirror compat.c. Reject incorrect sizes before allocation. */
 internal object CompatProtocol {
+    const val PATH_BYTES = 2047 // compat_root.h PATH_CAP minus the trailing NUL
     private const val MAGIC = 0x4f435331 // OCS1
 
     // Reject a legacy ELF even if it sends a valid OCS1 success frame.
@@ -772,10 +771,10 @@ internal object CompatProtocol {
         val cwdSize = input.readInt()
         val size = input.readInt()
         val limit = if (code == 0) maxSuccessBytes else CompatFiles.LIMIT
-        if (code !in 0..255 || cwdSize !in 1..1023 || size !in 0..limit) {
+        if (code !in 0..255 || cwdSize !in 1..PATH_BYTES || size !in 0..limit) {
             throw IOException("Invalid session frame")
         }
-        val cwd = ByteArray(cwdSize).also { input.readFully(it) }.toString(Charsets.UTF_8)
+        val cwd = ByteArray(cwdSize).also { input.readFully(it) }.decodeToString(throwOnInvalidSequence = true)
         if (!cwd.startsWith('/') || cwd.any { it < ' ' }) throw IOException("Invalid session path")
         return Header(code, cwd, size)
     }

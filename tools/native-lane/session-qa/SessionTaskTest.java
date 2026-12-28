@@ -36,6 +36,14 @@ public final class SessionTaskTest {
                 return "control\npair=ok";
             }).endsWith("pair=ok");
             assert !outer.exists();
+            var mark = new java.io.File(pair, ".ready");
+            var sibling = new java.io.File(cache, "other");
+            assert sibling.createNewFile();
+            java.nio.file.Files.createSymbolicLink(mark.toPath(), sibling.toPath());
+            assert !RootSession.ready(pair);
+            assert mark.delete() && sibling.delete();
+            assert mark.createNewFile() && RootSession.ready(pair);
+            assert mark.delete();
             assert ProbeGate.run(cache, true, () -> "debian timeout=1 reaped=unknown").contains("timeout");
             assert outer.isFile();
             assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");

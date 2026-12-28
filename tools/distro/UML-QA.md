@@ -8,6 +8,52 @@ cross compiler on Linux. Build under a new directory on a Linux filesystem
 with support for Unix owners, modes and symlinks. Run preparation as root in
 an isolated build environment to preserve the original ownership.
 
+## Preflight
+
+The [registry](uml-trials-v1.json) supplies five direct sources. The Fedora,
+AlmaLinux, Rocky and openSUSE trials inherit their final artifact pins from
+the existing derivation locks. [Review the declared layouts](uml_rootfs_lint.py)
+alongside any pin change. All checks are read-only. Only `--urls-only` makes
+network requests. None of these checks opens an Android transport.
+
+```sh
+python3 -B tools/distro/preflight_uml.py --lint
+python3 -B tools/distro/preflight_uml.py --profile void --archive "$VOID_ROOTFS"
+python3 -B tools/distro/preflight_uml.py --profile void --directory "$UNPACKED_ROOT"
+python3 -B -m unittest discover -s tools/distro -p test_preflight_uml.py
+# Explicit, network-dependent diagnostics only
+python3 -B tools/distro/preflight_uml.py --urls-only --profile void
+python3 -B tools/distro/preflight_uml.py --urls-only
+```
+
+* `--lint` is the offline default. It rejects duplicate JSON fields, inconsistent
+  platform, variant, init, signer metadata and source pins. Preparation uses
+  the same gate before selecting the input.
+* `--urls-only` checks the registry URL, Ubuntu's dated pin and the recorded
+  upstream inputs of Rocky and openSUSE. Each uses its own expected size.
+  Fedora's filename and AlmaLinux's OCI reference have no pinned archive
+  URL. An explicit request for either exits 1. The all-source report lists
+  them as `no_pinned_url`. A failed probe exits 1 after reporting the rest.
+  The [manual workflow](../../.github/workflows/uml-source-preflight.yml)
+  is independent of offline CI and uses the same fixed choices.
+* The probe requests HEAD with identity encoding. An omitted length or
+  unsupported HEAD allows a one-byte range request. Each request has a
+  ten-second socket timeout. At most three redirects to reviewed HTTPS
+  hosts and two transient retries are allowed per URL. A missing snapshot,
+  unexpected mirror, changed size or longer Retry-After requires operator
+  review. Preserve signed archives. Never update locks from response headers.
+* `--archive` requires the complete byte count and SHA-256 before streaming
+  tar entries or reading selected squashfs paths. `--directory` checks the
+  required files in a quiescent POSIX build root. Neither runs a guest
+  executable, follows guest symlinks into the host or repairs modes. The
+  NixOS path checks the exact store link and content of init, activate and
+  Bash without creating /etc. The trial builder checks both stages before
+  adding its own files. These targeted checks do not certify every archive
+  entry, replace the signature checks below or demonstrate a successful boot.
+
+Design references include the [LinuxOnAndroid URL check](https://github.com/devwithzachary/LinuxOnAndroid/blob/main/scripts/test_distro_installations.sh)
+and the [Droidspaces offline metadata lint](https://github.com/Droidspaces/Droidspaces-rootfs-builder/blob/main/scripts/generate_rootfs_json.py).
+
 ## NixOS 26.11
 
 Use the Linux Containers ARM64 image, signed catalog and detached signature
@@ -98,6 +144,39 @@ package database or a mirror which lacks support for byte ranges.
 `run_uml_trial.py` tags Void receipts with `interruption_kind` and refuses to
 treat any output containing unpacking or configuring lines as a safe
 pre-unpack `download_interrupted` pass.
+
+### Disposable write interruption
+
+For the separate **destructive negative control**, pass `--void-write-fault`
+when preparing a **new** Void disposable trial with the same signed inputs.
+Use this flag again with `run_uml_offline.py` or, only in an authorized device
+window, `run_uml_trial.py`. Keep the clean recovery fixture intact. Never
+select a normal instance, a user backup, `--restore` or `--userspace` here.
+
+```sh
+python3 -B tools/distro/prepare_uml_trial.py void "$VOID_ROOTFS" "$OUT/write-fault" \
+  --void-agent "$OUT/agent/void-runit-agent" --void-repo "$XBPS_CACHE" --void-write-fault
+python3 -B tools/device-validation/run_uml_offline.py "$OUT/write-fault" "$FULL" "$IMAGE" \
+  "$RESULTS" --void-write-fault
+```
+
+The guest requires a separate pass 4 and a fresh disk. The same shutdown
+request is supplied with a missing agent, with a missing token file, and
+finally with a valid agent and token. Only the last case may acknowledge
+power and reach runit stage 3. Before the fixture approves the update it
+compares the package database, installer, libc and libcrypto digests. The
+download-only phase must also leave those files unchanged. The local
+repository then stops. A [file size limit](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
+on the installer child interrupts the signed update while unpacking
+libcrypto. The service requires exit 153, a new libc, the exact 4 MiB
+libcrypto prefix and the original package database and installer.
+
+A passing negative control means the disk must be discarded. Neither
+a clean filesystem check nor an unchanged package database qualifies
+this volume for a retry. Recover by staging a fresh copy of the verified
+pre-update trial, then run the normal three-boot recovery check above.
+This exercises isolation and cold recovery, without claiming in-place
+repair of a damaged XBPS transaction or an Android power loss.
 
 Observed full-profile boot warnings on Void musl (4 KiB host, 16 KiB guest):
 

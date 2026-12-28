@@ -30,9 +30,28 @@ class ProjectWorkflowTest {
             (0..192).associate { it.toString() to null },
             (1..7).associate { List(it) { "x" }.joinToString("/") to null },
         )) assertThrows(ProjectProblem::class.java) { ProjectRules.check(bad) }
-        for (bad in listOf("", ".git", ".ssh", ".env", "..", "x/..", "a\\b", "-x", "a.", "bad\n.txt", "a".repeat(61))) {
+        for (bad in listOf("", ".git", ".ssh", ".env", "..", "x/..", "a\\b", "-x", "a.", "bad\n.txt", "a".repeat(256),
+            "界".repeat(85) + "a", "x\u0085", "文\u200D件", "x\u202e", "\uD800", "a\uDC00", "\u0301a", "a\u2028b")) {
             assertThrows(IOException::class.java) { ProjectRules.checkName(bad) }
         }
+    }
+
+    @Test fun utf8BoundariesOrderAndCanonicalCollisionsAreIndependent() {
+        val name = "界".repeat(85)
+        val paths = (1..6).associate { List(it) { name }.joinToString("/") to null }
+        ProjectRules.check(paths)
+        assertEquals(ProjectRules.PATH_BYTES, paths.keys.last().toByteArray().size)
+        assertTrue(ProjectRules.order.compare("Ａ", "𠀀") < 0)
+        assertNotEquals(ProjectRules.digest(mapOf("甲" to null)), ProjectRules.digest(mapOf("乙" to null)))
+        for ((a, b) in listOf("É" to "e\u0301", "Straße" to "STRASSE", "音각" to "音\u1100\u1161\u11A8")) {
+            assertThrows(ProjectProblem::class.java) { ProjectRules.check(mapOf(a to null, b to null)) }
+            assertEquals(1, ProjectDiff.findCaseConflicts(listOf(a, b)).size)
+            assertThrows(ProjectProblem::class.java) { ProjectRules.changes(mapOf(a to null), mapOf(b to null)) }
+        }
+        val base = mapOf(name to byteArrayOf(1))
+        val combined = ProjectDiff.compare("p", "l", ProjectRules.digest(base), mapOf(name to byteArrayOf(2)),
+            mapOf(name to byteArrayOf(3)), ProjectDiff.index(base)).combined!!
+        assertArrayEquals(byteArrayOf(3), combined["界".repeat(83) + ".linux"])
     }
 
     @Test fun comparesBothSidesAndDoesNotPropagateDeletions() {

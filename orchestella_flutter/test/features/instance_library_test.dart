@@ -113,6 +113,45 @@ void main() {
   });
 
   testWidgets(
+    'Escape preserves IME composition and a held key does not dismiss search twice',
+    (tester) async {
+      final bridge = FakeWorkspaceBridgeService(initialSnapshot: _fixture(4));
+      await pumpApp(tester, bridge);
+      await tap(tester, 'dock_item_instances');
+      await tap(tester, 'instances_search_field');
+      final editor = tester.widget<TextField>(field);
+      const editing = TextEditingValue(
+        text: '研究环境',
+        selection: TextSelection.collapsed(offset: 4),
+        composing: TextRange(start: 2, end: 4),
+      );
+      tester.testTextInput.updateEditingValue(editing);
+      await tester.pumpAndSettle();
+      tester.view.physicalSize = const Size(892, 412);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 190);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(editor.controller!.value, editing);
+      expect(editor.focusNode!.hasPrimaryFocus, isTrue);
+      tester.testTextInput.updateEditingValue(
+        editing.copyWith(composing: TextRange.empty),
+      );
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.escape);
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.escape);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(editor.controller!.text, isEmpty);
+      expect(editor.focusNode!.hasPrimaryFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(editor.focusNode!.hasFocus, isFalse);
+    },
+  );
+
+  testWidgets(
     'shared-kernel terminal opens only on request and recovers from an unavailable tool',
     (tester) async {
       const channel = MethodChannel('orchestella/compat/v1');

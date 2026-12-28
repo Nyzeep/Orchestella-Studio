@@ -16,6 +16,7 @@ internal class AndroidProjectTree(
     private val valid: () -> Unit,
 ) {
     private val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+    private var selectedName: String? = null
     private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
         Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE)
 
@@ -55,10 +56,24 @@ internal class AndroidProjectTree(
 
     fun folderName(): String = rows(root, false).single().also {
         if (!it.directory) throw IOException()
-        if (it.name.startsWith('.') || it.name.isBlank()) {
+        if (!PhoneFolder.safeName(it.name)) {
             throw ProjectProblem("不能关联隐藏目录，请选用普通项目文件夹。")
         }
+        if (selectedName != null && selectedName != it.name) throw ProjectProblem("手机目录已改名，请重新选择。")
+        selectedName = it.name
     }.name
+
+    private fun verified(uri: Uri, name: String, directory: Boolean): Node =
+        rows(uri, false).single().also {
+            if (it.name != name || it.directory != directory) throw ProjectProblem("文件提供方返回的名称或类型已变化。")
+        }
+
+    private fun sibling(nodes: List<Node>, name: String): Node? {
+        val expected = ProjectRules.alias(name)
+        val matches = nodes.filter { ProjectRules.alias(it.name) == expected }
+        if (matches.size > 1) throw ProjectProblem("手机目录存在重名项。")
+        return matches.singleOrNull()
+    }
 
     private fun read(node: Node, max: Int): ByteArray {
         valid()
@@ -145,7 +160,8 @@ internal class AndroidProjectTree(
                 }
                 ProjectRules.checkName(entry.name)
                 val key = prefix + entry.name
-                if (!names.add(key.lowercase()) || !seen.add(entry.uri)) throw ProjectProblem("检测到重名项或循环引用。")
+                if (!names.add(ProjectRules.alias(key)) || !seen.add(entry.uri)) throw ProjectProblem("检测到重名项或循环引用。")
+                verified(entry.uri, entry.name, entry.directory)
                 nodes[key] = entry.uri
                 accept(key, entry)
                 if (entry.directory) visit(entry.uri, "$key/", level + 1)
@@ -157,7 +173,7 @@ internal class AndroidProjectTree(
 
     private fun create(parent: Uri, leaf: String, directory: Boolean, known: Collection<Uri>): Uri {
         val siblings = rows(parent, true)
-        if (siblings.any { it.name.equals(leaf, ignoreCase = true) }) throw PhoneDocuments.Occupied()
+        if (sibling(siblings, leaf) != null) throw PhoneDocuments.Occupied()
         valid()
         val raw = DocumentsContract.createDocument(
             resolver, parent, if (directory) Document.MIME_TYPE_DIR else "application/octet-stream", leaf,
@@ -165,33 +181,57 @@ internal class AndroidProjectTree(
         if (raw.scheme != tree.scheme || raw.authority != tree.authority) throw IOException()
         val child = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getDocumentId(raw))
         if (child in known || siblings.any { it.uri == child }) throw ProjectProblem("文件提供方返回了已有路径，已停止写入。")
-        val info = rows(child, false).single()
-        val match = rows(parent, true).singleOrNull { it.name.equals(leaf, ignoreCase = true) }
-        if (match?.uri != child || info.name != leaf || info.directory != directory ||
+        val info = verified(child, leaf, directory)
+        val match = sibling(rows(parent, true), leaf)
+        if (match?.uri != child || match.name != leaf || match.directory != directory ||
             (if (directory) rows(child, true).isNotEmpty() else read(info, 1).isNotEmpty())) {
             throw ProjectProblem("目标名称已占用或被系统更改，请检查目标文件夹。")
         }
         return child
     }
 
-    private fun populate(directory: Uri, old: Scan, entries: ProjectFiles, beforeFile: () -> Unit = {}) {
+    // Opaque document IDs can survive moves. Prove membership from the grant
+    // through every ancestor, including the new top-level directory on export.
+    private fun requireChild(parent: Uri, name: String, expected: Uri, directory: Boolean): Uri {
+        val row = sibling(rows(parent, true), name)
+        if (row?.uri != expected || row.name != name || row.directory != directory) {
+            throw ProjectProblem("手机项目中的目录或文件已移动或改名，请重新比较。")
+        }
+        verified(expected, name, directory)
+        return expected
+    }
+
+    private fun populate(directory: Uri, old: Scan, entries: ProjectFiles, beforeFile: () -> Unit = {},
+                         exportedRoot: String? = null) {
         val changes = ProjectRules.changes(old.files, entries)
         val paths = old.nodes.toMutableMap()
+        fun currentParent(path: String): Uri {
+            folderName()
+            var parent = if (exportedRoot == null) root else requireChild(root, exportedRoot, directory, true)
+            var prefix = ""
+            for (part in path.split('/').dropLast(1)) {
+                prefix += part
+                parent = requireChild(parent, part, paths.getValue(prefix), true)
+                prefix += "/"
+            }
+            return parent
+        }
         // Stable sort keeps parents before children. Only existing files can shrink.
         for (path in changes.sortedBy { (entries[it]?.size ?: 0) >= (old.files[it]?.size ?: 0) }) {
             valid()
             beforeFile()
             val bytes = entries[path]
-            val parent = paths.getValue(path.substringBeforeLast('/', ""))
+            val parent = currentParent(path)
             val leaf = path.substringAfterLast('/')
             val uri = paths[path]?.also {
-                val node = rows(parent, true).singleOrNull { child -> child.name.equals(leaf, ignoreCase = true) }
+                val node = sibling(rows(parent, true), leaf)
                 if (node?.uri != it || node.name != leaf || node.directory ||
-                    !read(node, ProjectRules.EACH).contentEquals(old.files[path])) {
+                    !read(verified(it, leaf, false), ProjectRules.EACH).contentEquals(old.files[path])) {
                     throw ProjectProblem("手机文件在保存时已变化。请检查已写入的项目和备份。")
                 }
             } ?: create(parent, leaf, bytes == null, paths.values).also { paths[path] = it }
             if (bytes != null) {
+                requireChild(currentParent(path), leaf, uri, false)
                 valid()
                 (resolver.openOutputStream(uri, "wt") ?: throw IOException()).use { sink ->
                     var offset = 0
@@ -202,7 +242,7 @@ internal class AndroidProjectTree(
                         offset += n
                     }
                 }
-                if (!read(rows(uri, false).single(), ProjectRules.EACH).contentEquals(bytes)) throw IOException()
+                if (!read(verified(uri, leaf, false), ProjectRules.EACH).contentEquals(bytes)) throw IOException()
             }
         }
         if (ProjectRules.digest(scan(directory).files) != ProjectRules.digest(entries)) {
@@ -214,9 +254,9 @@ internal class AndroidProjectTree(
         ProjectRules.checkRoot(name)
         folderName()
         ProjectRules.check(files)
-        if (rows(root, true).any { it.name.equals(name, ignoreCase = true) }) throw PhoneDocuments.Occupied()
         val directory = create(root, name, true, listOf(root))
-        populate(directory, Scan(emptyMap(), mapOf("" to directory)), files)
+        populate(directory, Scan(emptyMap(), mapOf("" to directory)), files, exportedRoot = name)
+        requireChild(root, name, directory, true)
     }
 
     fun update(expected: String, entries: ProjectFiles, beforeFile: () -> Unit = {}, beforeWrite: () -> Unit = {}) {

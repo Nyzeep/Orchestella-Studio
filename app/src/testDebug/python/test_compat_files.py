@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 
 
@@ -14,7 +15,7 @@ BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
 GUEST_HOME = b"/home/"
 EACH = 4 * 1024 * 1024
 COUNT = 192
-MAX_BODY = 1 + COUNT * 66 + 2 * EACH
+MAX_BODY = 1 + COUNT * (6 + 255) + 2 * EACH
 
 
 def transfer(name=b"", data=None):
@@ -145,6 +146,14 @@ class CompatFilesTest(CompatSessionCase):
 
 
 class CompatProjectsTest(CompatSessionCase):
+    def test_utf8_root_and_leaves_remain_byte_exact(self):
+        root, folder, leaf = (p.encode() for p in ("项目", "资料", "笔记e\u0301.md"))
+        tree = [(0, folder, None), (1, leaf, "你好".encode())]
+        put, (status, body) = self.session(project(root, tree), project(root))
+        self.assertEqual(((0, b""), 0), (put, status))
+        self.assertEqual({folder: None, folder + b"/" + leaf: "你好".encode()}, unpack(body))
+        self.assertEqual(self.session(project(root)), [(0, body)])
+
     def test_template_and_editor_share_the_terminal_tree(self):
         script = b"lua src/main.lua < data/input.txt > result.txt\nwc -c result.txt\n"
         lua = b"print(input():upper())\n"
@@ -170,23 +179,68 @@ class CompatProjectsTest(CompatSessionCase):
                          {**before, b"result.txt": b"HELLO\n", b"src/edited.lua": source, b"src/answer": b"42\n"})
         self.assertEqual(replies[-1][1], guest_root + b"/src")
         self.assertEqual(self.session(project(b"Demo")), [replies[12]])  # persistent after reconnect
+        # Legacy OCP1 remains sufficient when all other roots are ASCII.
+        self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(0, b""), (0, b"\x00")])
 
     def test_exact_limits_include_directories_and_binary_bytes(self):
         data = bytes(range(256)) * (EACH // 256)
-        records = [(i, b"d" * 60, None) for i in range(5)]
-        records += [(5, bytes([i]) * 60, data if i < 67 else b"") for i in range(65, 91)]
-        records += [(0, str(i).encode().zfill(60), None) for i in range(COUNT - len(records) - 1)]
-        records += [(COUNT - 1, b"z" * 60, b"")]
-        root = b"x" * 60
+        records = [(i, b"d" * 255, None) for i in range(5)]
+        records += [(5, bytes([i]) * 255, data if i < 67 else b"") for i in range(65, 91)]
+        records += [(0, str(i).encode().zfill(255), None) for i in range(COUNT - len(records) - 1)]
+        records += [(COUNT - 1, b"z" * 255, b"")]
+        root = "项".encode() * 85
         created, snapshot, pwd = self.session(project(root, records), project(root), command(b"pwd"))
         self.assertEqual((created, snapshot[0], pwd), ((0, b""), 0, (0, b"/home")))
         self.assertEqual(len(snapshot[1]), MAX_BODY)
         entries = unpack(snapshot[1])
         self.assertEqual(len(entries), COUNT)
-        self.assertEqual(entries[(b"d" * 60 + b"/") * 5 + b"B" * 60], data)
+        self.assertEqual(entries[(b"d" * 255 + b"/") * 5 + b"B" * 255], data)
         (self.home / root.decode() / "extra").write_bytes(b"x")
         self.assertEqual(self.session(project(root)), [(5, b"")])
-        self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(0, b""), (0, b"\x00")])
+        # An unrelated non-ASCII sibling requires the same negotiation as
+        # CompatProjectTarget.Request.exchange. No direct request may bypass it.
+        self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(2, b""), (2, b"")])
+        self.assertFalse((self.home / "empty").exists())
+        with subprocess.Popen([self.shell], cwd=self.base, env={}, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            def receive():
+                magic, code, cwd_size, size = struct.unpack(">4I", child.stdout.read(16))
+                self.assertEqual(magic, 0x4f435331)
+                self.assertEqual(cwd_size, len(GUEST_HOME) - 1)
+                self.assertEqual(child.stdout.read(cwd_size), GUEST_HOME[:-1])
+                self.assertLessEqual(size, 65536)
+                body = child.stdout.read(size)
+                self.assertEqual(len(body), size)
+                return code, body
+
+            def checked(records, siblings):
+                child.stdin.write(struct.pack(">3I", 0x4f435031, 0, 0))
+                child.stdin.flush()
+                code, listing = receive()
+                self.assertEqual(code, 0)
+                self.assertTrue(listing.endswith(b"\0"))
+                names = listing[:-1].split(b"\0")
+                self.assertCountEqual(names, siblings)
+                aliases = [unicodedata.normalize("NFC", name.decode()).lower().upper() for name in names]
+                self.assertEqual(aliases.count("EMPTY"), int(records is None))
+                # Root length and body length follow the approval, without a second magic.
+                child.stdin.write(project(b"empty", records)[4:])
+                child.stdin.flush()
+                return receive()
+
+            try:
+                self.assertEqual(receive()[0], 0)
+                self.assertEqual(checked([], [root]), (0, b""))
+                self.assertEqual(checked(None, [root, b"empty"]), (0, b"\x00"))
+                child.stdin.write(command(b"pwd"))
+                child.stdin.close()
+                self.assertEqual(receive(), (0, GUEST_HOME[:-1]))
+                self.assertEqual(child.wait(timeout=5), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        self.assertTrue((self.home / "empty").is_dir())
+        self.assertEqual((self.home / root.decode() / "extra").read_bytes(), b"x")
 
     def test_large_binary_is_usable_by_linux_after_reconnect_and_ordinary_io_stays_bounded(self):
         data = bytes(range(256)) * 8192 + b"\0OCP1\xff\n"
@@ -241,7 +295,10 @@ class CompatProjectsTest(CompatSessionCase):
 
     def test_invalid_packets_never_publish_or_desynchronize(self):
         bad = [b"", b".", b"..", b".git", b".ssh", b".env", b".config", b"a..b", b"a.", b"a/b",
-               b"a\\b", b"x\nid", b"x\0y", b"d" * 61, b"-a", b"\xff", b"/tmp", b"../escape", b"x > y"]
+               b"a\\b", b"x\nid", b"x\0y", b"a\xc0\xaf", b"\xed\xa0\x80", b"\xf4\x90\x80\x80",
+               "a\u202eb".encode(), "a\u0085".encode(), "a\U000e0001".encode(),
+               b"-a", b"\xff", b"/tmp", b"../escape", b"x > y"]
+        self.assertEqual(self.session(project(b"d" * 256, [])), [(2, b"")])
         rejected = [project(name, []) for name in bad + [b".gitignore", b".editorconfig"]]
         rejected += [project(b"p", [(0, b"dir", None), (1, name, b"")]) for name in bad]
         for records in (

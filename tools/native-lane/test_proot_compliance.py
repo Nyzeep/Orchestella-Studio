@@ -57,6 +57,29 @@ class ProotComplianceTest(unittest.TestCase):
     def setUp(self) -> None:
         self.manifest = pc.load_manifest()
 
+    def test_dynamic_soname_and_recipes_never_prove_static_runtime_members(self):
+        recipes = {"main/musl/APKBUILD": b"pkgver=1.2.5\npkgrel=21\n",
+                   "main/gcc/APKBUILD": b"pkgver=15.2.0\npkgrel=2\n"}
+        log = ("cc -o loader/loader loader.o -static -nostdlib\n"
+               "cc -o proot loader/loader-wrapped.o -static -ltalloc\n"
+               ">>> proot-static*: Create proot-static-5.4.0-r2.apk\n"
+               ">>> proot*: Tracing dependencies...\nso:libc.musl-aarch64.so.1\n"
+               ">>> proot*: Create proot-5.4.0-r2.apk\n")
+        facts = pc.runtime_mapping(recipes, log)
+        self.assertFalse(facts["build_root_verified"])
+        self.assertEqual(facts["release_gate"], "RELEASE_BLOCKED")
+        for row in facts["candidates"].values():
+            self.assertIsNone(row["installed_revision"])
+            self.assertIsNone(row["linked_members"])
+        for changed in ("-nostdlib", "-ltalloc", "loader/loader-wrapped.o", "proot*: Tracing"):
+            with self.assertRaises(ValueError):
+                pc.runtime_mapping(recipes, log.replace(changed, ""))
+        with self.assertRaises(ValueError):
+            pc.runtime_mapping(recipes, log + log)
+        recipes["main/gcc/APKBUILD"] += b"pkgrel=3\n"
+        with self.assertRaises(ValueError):
+            pc.runtime_mapping(recipes, log)
+
     def test_manifest_matches_tools_lock_and_stays_release_blocked(self) -> None:
         lock = json.loads((HERE / "tools.lock.json").read_text(encoding="utf-8"))["artifacts"]["proot-static"]
         pkg = self.manifest["pinned_package"]
