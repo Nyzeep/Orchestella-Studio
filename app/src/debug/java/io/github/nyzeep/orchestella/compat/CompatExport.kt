@@ -13,11 +13,8 @@ import android.system.ErrnoException
 import android.system.OsConstants
 import io.github.nyzeep.orchestella.PhoneDocuments
 import java.io.Closeable
-import java.io.File
 import java.io.IOException
 import java.io.InputStream
-import java.nio.file.Files
-import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 
@@ -27,6 +24,7 @@ internal class CompatExport private constructor(
     val mime: String,
     val size: Long,
     private val input: InputStream,
+    private val progress: ((writing: Boolean, bytes: Long) -> Unit)? = null,
 ) : Closeable {
     companion object {
         private val saving = ConcurrentHashMap.newKeySet<Pair<String, String>>()
@@ -37,13 +35,13 @@ internal class CompatExport private constructor(
             return CompatExport(file.name, mime, file.data.size.toLong(), file.data.inputStream())
         }
 
-        // The stream pump unlinks the spool in its finally block. Keep the read-only descriptor,
-        // never reopen a path from the shared /home after the picker returns.
-        fun html(path: String, spool: File, length: Long): CompatExport {
+        // Ownership of the open snapshot passes to the export until save or cancellation.
+        fun html(path: String, stream: InputStream, length: Long,
+                 progress: ((Boolean, Long) -> Unit)? = null): CompatExport {
+            require(length >= 0)
             val leaf = path.substringAfterLast('/')
             val name = if (leaf.endsWith(".html", ignoreCase = true)) leaf else "result.html"
-            val stream = Files.newInputStream(spool.toPath(), StandardOpenOption.READ, StandardOpenOption.DELETE_ON_CLOSE)
-            return CompatExport(name, "text/html", length, stream)
+            return CompatExport(name, "text/html", length, stream, progress)
         }
     }
 
@@ -134,6 +132,7 @@ internal class CompatExport private constructor(
         val sha = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(CompatStreamRequest.CHUNK_BYTES)
         var remaining = size
+        progress?.invoke(sink != null, 0L)
         while (remaining > 0) {
             checkAccess()
             val n = source.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
@@ -143,6 +142,7 @@ internal class CompatExport private constructor(
             sink?.write(buffer, 0, n)
             sha.update(buffer, 0, n)
             remaining -= n
+            progress?.invoke(sink != null, size - remaining)
         }
         checkAccess()
         if (source.read() != -1) throw PhoneDocuments.Incomplete()
@@ -150,5 +150,9 @@ internal class CompatExport private constructor(
     }
 
     private fun safeLabel(label: String) = label.isNotBlank() && label.length <= 255 &&
-        label.none { it.isISOControl() || it.category == CharCategory.FORMAT || it == '/' || it == '\\' }
+        label.toByteArray().size <= 255 && label.toByteArray().toString(Charsets.UTF_8) == label &&
+        label.codePoints().noneMatch {
+            Character.isISOControl(it) || Character.getType(it) == Character.FORMAT.toInt() ||
+                it == '/'.code || it == '\\'.code || it == 0x2028 || it == 0x2029
+        }
 }

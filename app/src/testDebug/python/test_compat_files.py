@@ -14,7 +14,7 @@ BIN_DIR = os.environ.get("ORCHESTELLA_COMPAT_BIN_DIR")
 GUEST_HOME = b"/home/"
 EACH = 4 * 1024 * 1024
 COUNT = 192
-MAX_BODY = 1 + COUNT * 66 + 2 * EACH
+MAX_BODY = 1 + COUNT * (6 + 255) + 2 * EACH
 
 
 def transfer(name=b"", data=None):
@@ -145,6 +145,14 @@ class CompatFilesTest(CompatSessionCase):
 
 
 class CompatProjectsTest(CompatSessionCase):
+    def test_utf8_root_and_leaves_remain_byte_exact(self):
+        root, folder, leaf = (p.encode() for p in ("项目", "资料", "笔记e\u0301.md"))
+        tree = [(0, folder, None), (1, leaf, "你好".encode())]
+        put, (status, body) = self.session(project(root, tree), project(root))
+        self.assertEqual(((0, b""), 0), (put, status))
+        self.assertEqual({folder: None, folder + b"/" + leaf: "你好".encode()}, unpack(body))
+        self.assertEqual(self.session(project(root)), [(0, body)])
+
     def test_template_and_editor_share_the_terminal_tree(self):
         script = b"lua src/main.lua < data/input.txt > result.txt\nwc -c result.txt\n"
         lua = b"print(input():upper())\n"
@@ -173,17 +181,17 @@ class CompatProjectsTest(CompatSessionCase):
 
     def test_exact_limits_include_directories_and_binary_bytes(self):
         data = bytes(range(256)) * (EACH // 256)
-        records = [(i, b"d" * 60, None) for i in range(5)]
-        records += [(5, bytes([i]) * 60, data if i < 67 else b"") for i in range(65, 91)]
-        records += [(0, str(i).encode().zfill(60), None) for i in range(COUNT - len(records) - 1)]
-        records += [(COUNT - 1, b"z" * 60, b"")]
-        root = b"x" * 60
+        records = [(i, b"d" * 255, None) for i in range(5)]
+        records += [(5, bytes([i]) * 255, data if i < 67 else b"") for i in range(65, 91)]
+        records += [(0, str(i).encode().zfill(255), None) for i in range(COUNT - len(records) - 1)]
+        records += [(COUNT - 1, b"z" * 255, b"")]
+        root = "项".encode() * 85
         created, snapshot, pwd = self.session(project(root, records), project(root), command(b"pwd"))
         self.assertEqual((created, snapshot[0], pwd), ((0, b""), 0, (0, b"/home")))
         self.assertEqual(len(snapshot[1]), MAX_BODY)
         entries = unpack(snapshot[1])
         self.assertEqual(len(entries), COUNT)
-        self.assertEqual(entries[(b"d" * 60 + b"/") * 5 + b"B" * 60], data)
+        self.assertEqual(entries[(b"d" * 255 + b"/") * 5 + b"B" * 255], data)
         (self.home / root.decode() / "extra").write_bytes(b"x")
         self.assertEqual(self.session(project(root)), [(5, b"")])
         self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(0, b""), (0, b"\x00")])
@@ -241,7 +249,10 @@ class CompatProjectsTest(CompatSessionCase):
 
     def test_invalid_packets_never_publish_or_desynchronize(self):
         bad = [b"", b".", b"..", b".git", b".ssh", b".env", b".config", b"a..b", b"a.", b"a/b",
-               b"a\\b", b"x\nid", b"x\0y", b"d" * 61, b"-a", b"\xff", b"/tmp", b"../escape", b"x > y"]
+               b"a\\b", b"x\nid", b"x\0y", b"a\xc0\xaf", b"\xed\xa0\x80", b"\xf4\x90\x80\x80",
+               "a\u202eb".encode(), "a\u0085".encode(), "a\U000e0001".encode(),
+               b"-a", b"\xff", b"/tmp", b"../escape", b"x > y"]
+        self.assertEqual(self.session(project(b"d" * 256, [])), [(2, b"")])
         rejected = [project(name, []) for name in bad + [b".gitignore", b".editorconfig"]]
         rejected += [project(b"p", [(0, b"dir", None), (1, name, b"")]) for name in bad]
         for records in (

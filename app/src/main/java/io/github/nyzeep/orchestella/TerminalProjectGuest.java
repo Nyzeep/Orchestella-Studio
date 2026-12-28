@@ -5,7 +5,7 @@ final class TerminalProjectGuest {
     private TerminalProjectGuest() {}
 
     static final String PROGRAM = TerminalProjectProtocol.limits("""
-            import hashlib, os, re, signal, stat, struct, sys
+            import hashlib, os, signal, stat, struct, sys, unicodedata as ud
 
             window = %WINDOW%
 
@@ -26,15 +26,20 @@ final class TerminalProjectGuest {
                 return hashlib.sha256(data).hexdigest()
 
             def valid(name):
-                return (re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,59}", name)
-                        and ".." not in name and not name.endswith("."))
+                return (name and len(name.encode("utf-8")) <= %LEAF%
+                        and (name[0].isalpha() or name[0].isdecimal())
+                        and ".." not in name and not name.endswith(".")
+                        and all(c in "_.-" or c.isalpha() or c.isdecimal() or ud.category(c)[0] == "M" for c in name))
+
+            def alias(name):
+                return ud.normalize("NFC", ud.normalize("NFC", name).lower().upper())
 
             def check(path, seen):
                 require(len(seen) < %COUNT% and path.count("/") < %DEPTH%, "SIZE")
                 for part in path.split("/"):
                     require(valid(part) or part in (".gitignore", ".editorconfig"), "UNSAFE")
-                require(path.lower() not in seen, "UNSAFE")
-                seen.add(path.lower())
+                require(alias(path) not in seen, "UNSAFE")
+                seen.add(alias(path))
 
             def receive(size, expected):
                 require(0 <= size <= %MAX_PACKET%, "SIZE")
@@ -53,7 +58,9 @@ final class TerminalProjectGuest {
                     require(1 <= length <= %MAX_PATH% and -1 <= count <= %EACH%, "SIZE")
                     total += max(0, count)
                     require(total <= %TOTAL% and offset + length + max(0, count) <= size, "SIZE")
-                    path = bytes(packet[offset:offset+length]).decode("ascii")
+                    path = bytes(packet[offset:offset+length]).decode("utf-8")
+                    require(not files or path > previous, "UNSAFE")
+                    previous = path
                     offset += length
                     check(path, seen)
                     parent = path.rpartition("/")[0]
@@ -85,7 +92,7 @@ final class TerminalProjectGuest {
                 found = False
                 with os.scandir(base) as children:
                     for item in children:
-                        if item.name.lower() == name.lower():
+                        if alias(item.name) == alias(name):
                             require(not writing, "EXISTS")
                             require(item.name == name, "UNSAFE")
                             found = True
@@ -142,8 +149,9 @@ final class TerminalProjectGuest {
 
             def records(files):
                 for path, data in sorted(files.items()):
-                    yield struct.pack(">ii", len(path), -1 if data is None else len(data))
-                    yield path.encode("ascii")
+                    key = path.encode("utf-8")
+                    yield struct.pack(">ii", len(key), -1 if data is None else len(data))
+                    yield key
                     if data:
                         yield data
 
@@ -237,11 +245,11 @@ final class TerminalProjectGuest {
             os.umask(0o077)
             reply("READY")
             try:
-                fields = read().decode("ascii").split(" ")
+                fields = read().decode("utf-8").split(" ")
                 method, name, checksum = fields[:3]
                 require((method == "PUT" and len(fields) == 5) or (method == "GET" and len(fields) == 3))
                 request = " ".join(fields[:2] + fields[3:])
-                require(valid(name) and digest(request.encode("ascii")) == checksum)
+                require(valid(name) and digest(request.encode("utf-8")) == checksum)
                 try:
                     mount = directory(None, sys.argv[1])
                     if method == "PUT":

@@ -644,6 +644,30 @@ static int check_large_project_exchange(void) {
     }
     if (pos != size || !seen_file || !seen_out) LFAIL("snap_done");
 
+    // Real OCP1, including the UTF-8 root and parent reference. No OCX1
+    // filename rule or command quoting is involved in either direction.
+    const char utfroot[] = "中文项目";
+    const char names[] = "\2\0\6\xff\xff\xff\xff" "资料"
+                         "\1\11\0\0\0\6" "笔记.md" "内容";
+    req[1] = snap[1] = htonl(sizeof utfroot - 1);
+    req[2] = htonl(sizeof names - 1);
+    if (!fwrite(req, sizeof req, 1, in) || fputs(utfroot, in) < 0 ||
+        !fwrite(names, sizeof names - 1, 1, in) || fflush(in) ||
+        !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc || size) LFAIL("utf8_put");
+    if (!send_cmd_expect(in, out, "wc -c /home/中文项目/资料/笔记.md", 0, GUEST_HOME "/Demo", "6\n"))
+        LFAIL("utf8_wc");
+    if (!fwrite(snap, sizeof snap, 1, in) || fputs(utfroot, in) < 0 || fflush(in) ||
+        !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc || size != sizeof names - 1 ||
+        fread(snap_buf, 1, size, out) != size || memcmp(snap_buf, names, size)) LFAIL("utf8_snapshot");
+    const char *bad_roots[] = {"\xc0\xaf", "a\xe2\x80\xae", "\xed\xa0\x80", "..", "a/b", ".env"};
+    for (size_t i = 0; i < sizeof bad_roots / sizeof bad_roots[0]; ++i) {
+        req[1] = htonl(strlen(bad_roots[i]));
+        if (!fwrite(req, sizeof req, 1, in) || fputs(bad_roots[i], in) < 0 ||
+            !fwrite(names, sizeof names - 1, 1, in) || fflush(in) ||
+            !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &size) || rc != 2 || size) LFAIL("utf8_reject");
+    }
+    puts("PROJECT_UTF8_OK bytes=6 rejected=6");
+
     // OCX1 small write/read alongside ordinary pwd.
     const unsigned char small[3] = {0, 255, 10};
     uint32_t ocx_w[3] = {htonl(0x4f435831), htonl(5), htonl(3)};

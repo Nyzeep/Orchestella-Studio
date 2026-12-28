@@ -31,7 +31,7 @@ internal class CompatProjectTarget(
         checkSession()
         val message = when (reply.exitCode) {
             0 -> return reply.files
-            2 -> "请检查目录和文件名，移除链接、特殊文件及仅大小写不同的重名项。"
+            2 -> "请检查目录和文件名，移除链接、特殊文件及大小写或规范化后重名的项目。"
             3 -> "找不到项目。请用 ls /home 检查目录名。"
             CompatFiles.EXISTS -> "已有同名项目或文件。请检查大小写，换一个项目名再试。"
             CompatFiles.TOO_LARGE -> "项目最多 ${ProjectRules.COUNT} 项、${ProjectRules.DEPTH} 层，每文件最多 4 MiB，总计最多 8 MiB。"
@@ -58,28 +58,29 @@ internal class CompatProjectTarget(
         init {
             ProjectRules.checkRoot(root)
             if (entries != null) ProjectRules.check(entries)
-            files = entries?.toSortedMap()
+            files = entries?.toSortedMap(ProjectRules.order)
         }
 
         fun writeTo(output: DataOutputStream) {
             val body = files?.let { 1 + it.entries.sumOf { (path, data) ->
-                6 + path.substringAfterLast('/').length + (data?.size ?: 0)
+                6 + path.substringAfterLast('/').toByteArray().size + (data?.size ?: 0)
             } }
+            val name = root.toByteArray()
             output.writeInt(MAGIC)
-            output.writeInt(root.length)
+            output.writeInt(name.size)
             output.writeInt(body ?: -1)
-            output.writeBytes(root)
+            output.write(name)
             if (files == null) return
             // Parents sort first and always reference an earlier record. Zero is the root.
             val dirs = mutableMapOf("" to 0)
             output.writeByte(files.size)
             files.entries.forEachIndexed { index, (path, data) ->
                 val parent = dirs[path.substringBeforeLast('/', "")] ?: malformed()
-                val leaf = path.substringAfterLast('/')
+                val leaf = path.substringAfterLast('/').toByteArray()
                 output.writeByte(parent)
-                output.writeByte(leaf.length)
+                output.writeByte(leaf.size)
                 output.writeInt(data?.size ?: -1)
-                output.writeBytes(leaf)
+                output.write(leaf)
                 if (data == null) dirs[path] = index + 1 else chunks(data.size) { offset, length ->
                     output.write(data, offset, length)
                 }
@@ -98,7 +99,7 @@ internal class CompatProjectTarget(
 
     companion object {
         private const val MAGIC = 0x4f435031 // OCP1
-        private const val LEAF = 60
+        private const val LEAF = ProjectRules.LEAF_BYTES
         const val MAX_BODY = 1 + ProjectRules.COUNT * (6 + LEAF) + ProjectRules.TOTAL
 
         private inline fun chunks(size: Int, transfer: (Int, Int) -> Unit) {
@@ -129,7 +130,7 @@ internal class CompatProjectTarget(
                 remaining -= 6 + length
                 if (length !in 1..LEAF || remaining < 0 || size !in -1..ProjectRules.EACH ||
                     size > remaining || size > budget) malformed()
-                val leaf = ByteArray(length).also(input::readFully).toString(Charsets.US_ASCII)
+                val leaf = ProjectRules.decode(ByteArray(length).also(input::readFully))
                 ProjectRules.checkName(leaf)
                 val path = prefix + leaf
                 if (path in files) malformed()

@@ -54,11 +54,19 @@ final class TerminalProjectShell {
                 esac
             }
             valid() {
-                case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*|*..*|*.) return 1;; esac
-                [ "${#1}" -le 60 ]
+                # LC_ALL=C keeps byte lengths and packet order stable. Use UTF-8
+                # only for the character test, without changing the path bytes.
+                [ "${#1}" -le %LEAF% ] || return 1
+                case "$1" in
+                    ''|*..*|*.|*[[:cntrl:][:space:]]*) return 1;;
+                    [!A-Za-z0-9]*|*[!A-Za-z0-9_.-]*)
+                        command -v grep >/dev/null || fail TOOLS
+                        printf '%s\\n' "$1" | LC_ALL=C.UTF-8 grep -aPqx '[\\p{L}\\p{Nd}][\\p{L}\\p{Nd}\\p{M}_.-]*';;
+                    *) return 0;;
+                esac
             }
             path_ok() {
-                case "$1" in ''|/*|*/|*//*|*[!A-Za-z0-9_./-]*) return 1;; esac
+                case "$1" in ''|/*|*/|*//*) return 1;; esac
                 IFS=/; set -- $1; IFS=' '
                 [ "$#" -le %DEPTH% ] || return 1
                 for part do
@@ -78,7 +86,7 @@ final class TerminalProjectShell {
             }
             slot() {
                 here
-                matches=$({ find -P . -mindepth 1 -maxdepth 1 -iname "$name" -printf x && printf /; } |
+                matches=$({ LC_ALL=C.UTF-8 find -P . -mindepth 1 -maxdepth 1 -iname "$name" -printf x && printf /; } |
                     head -c 3) || fail IO
                 if [ "$op" = PUT ]; then
                     [ "$matches" = / ] || fail EXISTS
@@ -100,7 +108,7 @@ final class TerminalProjectShell {
             # names. END distinguishes a complete traversal from truncation or a read error.
             list() {
                 { find -P . -xdev -mindepth 1 -maxdepth $((%DEPTH%+1)) \\
-                    -name '*[!A-Za-z0-9_.-]*' -printf '!\\n' -quit -o \\
+                    -name '*[[:space:][:cntrl:]]*' -printf '!\\n' -quit -o \\
                     -printf '%P %y %D %i %m %U %n %s %T@ %C@ %d\\n' && printf '/\\n'; } |
                     head -c $(((%MAX_PATH%+256)*%COUNT%+2)) >"$1" || fail IO
             }

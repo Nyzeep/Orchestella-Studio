@@ -6,12 +6,18 @@ import io.github.nyzeep.orchestella.ProjectRules
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.channels.Channels
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.StandardOpenOption
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -282,43 +288,60 @@ internal object CompatChunkedStream {
         return StreamResult(done.exitCode, sent, chunks, done.text().output, done.cwd)
     }
 
-    /**
-     * Pump an input stream into [outFile] with strict byte ceiling and bounded 64 KiB heap buffer.
-     * Returns byte count, or null if output exceeded [limit].
-     */
+    // Pin a fresh anonymous file for the entire conversion and any later export.
+    // Never truncate, reopen or delete a name another process may have replaced.
+    fun reserve(directory: File): FileChannel {
+        val dir = directory.toPath()
+        if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) throw IOException("Invalid cache directory")
+        return FileChannel.open(dir.resolve("compat-stream-" + UUID.randomUUID() + ".tmp"),
+            StandardOpenOption.READ, StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW,
+            StandardOpenOption.DELETE_ON_CLOSE, LinkOption.NOFOLLOW_LINKS)
+    }
+
     fun spoolBounded(
         stream: InputStream,
-        outFile: File,
+        sink: OutputStream,
         limit: Int = MAX_BYTES,
         cancelled: () -> Boolean = { false },
     ): Long? {
         val buffer = ByteArray(CHUNK_BYTES)
         var total = 0L
-        // Only write the file reserved by execute. A delayed reader must never
-        // recreate a deleted spool after an early provider/transport failure.
-        Files.newOutputStream(outFile.toPath(), StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING).use { sink ->
-            while (true) {
-                if (cancelled() || Thread.currentThread().isInterrupted) {
-                    throw IOException("Stream cancelled")
-                }
-                val remaining = limit - total
-                val toRead = minOf(buffer.size.toLong(), remaining + 1L).toInt()
-                val n = stream.read(buffer, 0, toRead)
-                if (n < 0) break
-                if (n == 0) throw IOException("Stream stalled")
-                if (n.toLong() > remaining) return null
-                sink.write(buffer, 0, n)
-                total += n
+        while (true) {
+            if (cancelled() || Thread.currentThread().isInterrupted) {
+                throw IOException("Stream cancelled")
             }
-            sink.flush()
+            val remaining = limit - total
+            val toRead = minOf(buffer.size.toLong(), remaining + 1L).toInt()
+            val n = stream.read(buffer, 0, toRead)
+            if (n < 0) break
+            if (n == 0) throw IOException("Stream stalled")
+            if (n.toLong() > remaining) return null
+            sink.write(buffer, 0, n)
+            total += n
         }
+        sink.flush()
         return total
+    }
+
+    fun verify(spool: FileChannel, size: Long, expected: ByteArray, stopping: () -> Boolean): Boolean {
+        if (size !in 0L..MAX_BYTES.toLong() || spool.size() != size) return false
+        val sha = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteBuffer.allocate(CHUNK_BYTES)
+        spool.position(0)
+        while (spool.position() < size) {
+            if (stopping() || spool.read(buffer) <= 0) return false
+            buffer.flip()
+            sha.update(buffer)
+            buffer.clear()
+        }
+        spool.position(0)
+        return spool.size() == size && sha.digest().contentEquals(expected)
     }
 
     /**
      * End-to-end streaming execution over an already-connected broker pipe and a
-     * trusted child launcher. Uses a private spool file in [spoolDir] (deleted in
-     * finally) so stdin and stdout run concurrently with 64 KiB bounded memory and
+     * trusted child launcher. Uses a delete-on-close spool in [spoolDir]
+     * so stdin and stdout run concurrently with 64 KiB bounded memory and
      * zero half-written artifacts ever appear in the workspace.
      */
     fun execute(
@@ -342,11 +365,12 @@ internal object CompatChunkedStream {
         } else null
         fun stopped() = cancelled() || source?.valid() == false
         val spool = try {
-            File.createTempFile("compat-stream-", ".tmp", spoolDir)
+            reserve(spoolDir)
         } catch (_: IOException) {
             return finish(1, "无法创建缓存，请检查可用空间。", cwd)
         }
         var currentCwd = cwd
+        var handedOff = false
         try {
             val child = try {
                 startChild(request.app, request.args)
@@ -362,9 +386,11 @@ internal object CompatChunkedStream {
             val stderrBytes = AtomicReference(ByteArray(0))
             val stdinErr = AtomicReference<String?>(null)
 
+            val expected = MessageDigest.getInstance("SHA-256")
             val stdoutReader = Thread({
                 try {
-                    val count = spoolBounded(child.inputStream, spool, MAX_BYTES, cancelled)
+                    val count = spoolBounded(DigestInputStream(child.inputStream, expected),
+                        Channels.newOutputStream(spool), MAX_BYTES, cancelled)
                     if (count == null) {
                         outOverflow.set(true)
                         child.destroyForcibly()
@@ -452,9 +478,11 @@ internal object CompatChunkedStream {
             if (outErr.get() != null || outBytes < 0L) {
                 return finish(1, "${request.app.manifestId} · 流式输出读取失败。", currentCwd)
             }
-            val writeResult = FileInputStream(spool).use { stream ->
-                writeFrom(brokerIn, brokerOut, request.output, outBytes, stream, ::stopped, currentCwd)
+            if (!verify(spool, outBytes, expected.digest(), ::stopped)) {
+                return finish(1, "输出缓存已变化，未保存。", currentCwd)
             }
+            val writeResult = writeFrom(brokerIn, brokerOut, request.output, outBytes,
+                Channels.newInputStream(spool), ::stopped, currentCwd)
             currentCwd = writeResult.cwd
             onCwd(currentCwd)
             if (writeResult.exitCode != 0) {
@@ -462,11 +490,12 @@ internal object CompatChunkedStream {
             }
             if (source != null && request.app == UpstreamCliApp.MD2HTML && offerHtml != null && !stopped()) {
                 val snapshot = try {
-                    CompatExport.html(request.output, spool, outBytes)
+                    CompatExport.html(request.output, Channels.newInputStream(spool.position(0)), outBytes)
                 } catch (_: IOException) {
                     return finish(0, "已保存 ${request.output}。无法暂存手机副本，请用项目菜单另存。", currentCwd)
                 }
                 offerHtml(snapshot)
+                handedOff = true
             }
             val inBytes = brokerRead.bytes
             val inChunks = brokerRead.chunks
@@ -477,7 +506,7 @@ internal object CompatChunkedStream {
                 currentCwd,
             )
         } finally {
-            spool.delete()
+            if (!handedOff) spool.close()
         }
     }
 }

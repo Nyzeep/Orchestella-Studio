@@ -91,7 +91,11 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         if (request != null || job?.isActive == true) return toast("请先完成当前操作。")
         val link = store.get(target)
         val actions = mutableListOf<Pair<String, () -> Unit>>()
-        val recovery = store.pending(target)
+        val recovery = try {
+            store.pending(target)
+        } catch (_: Exception) {
+            return message("无法识别恢复记录", "原记录和两端文件已保留。请先检查 Linux 备份目录。")
+        }
         if (recovery != null) {
             if (link == recovery.link) actions.add("检查手机写入进度" to {
                 work(target, "核对手机和恢复副本") {
@@ -133,9 +137,13 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
         if (link != null) actions.add("解除目录关联" to { forget(target, link) })
         val label = link?.let {
-            val mode = if (it.allowWrite) "写回前需确认" else "本实例只读"
+            val mode = when {
+                it.legacy -> "旧版关联只读，重新关联后可写回"
+                it.allowWrite -> "写回前需确认"
+                else -> "本实例只读"
+            }
             "手动同步 · $mode\n手机原件  ${sourceLabel(it.uri)}\nLinux 副本  ${target.basePath}/${it.name}\n两端独立保存，修改不会自动传到另一端。"
-        } ?: "关联后在 Linux 创建独立副本，修改后手动同步。只想临时读文件，可选「按需打开手机目录」。\n每个文件最多 4 MiB，共 8 MiB、192 项、6 层。仅支持符合规则的 ASCII 文件名。"
+        } ?: "关联后在 Linux 创建独立副本，修改后手动同步。只想临时读文件，可选「按需打开手机目录」。\n每个文件最多 4 MiB，共 8 MiB、192 项、6 层。支持中文，每个名称最多 255 个 UTF-8 字节。"
         val warning = recovery?.let {
             "上次写回未确认完成，手机目录可能只更新了部分文件。\n" +
                 "上次原件 ${sourceLabel(it.link.uri)} · 副本 ${target.basePath}/${it.link.name} (${it.expected.take(12)})\n" +
@@ -178,8 +186,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             if (store.get(target) != expected) throw ProjectProblem("当前关联已变化。")
             val phone = tree(target, uri)
             val files = phone.snapshot()
-            val base = phone.folderName().takeIf { it.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,30}")) } ?: "project"
-            val name = unique(base)
+            val base = phone.folderName().takeIf { runCatching { ProjectRules.checkRoot(it) }.isSuccess } ?: "project"
+            val name = ProjectRules.withSuffix(base, unique(""))
             val digest = ProjectRules.digest(files)
             val link = ProjectLink(uri, name, digest, flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0,
                 ProjectDiff.index(files))
@@ -210,6 +218,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             store.checkAccess(target, link)
             val phone = tree(target, link.uri).snapshot()
             val linux = target.snapshot(link.name)
+            ProjectRules.checkVersion(phone.keys, link.digestVersion)
+            ProjectRules.checkVersion(linux.keys, link.digestVersion)
             val report = ProjectDiff.compare(
                 sourceLabel = sourceLabel(link.uri),
                 copyPath = "${target.basePath}/${link.name}",
@@ -222,7 +232,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             val b = ProjectRules.digest(linux)
             store.checkAccess(target, link)
             val pending = store.pending(target) != null
-            if (!pending && report.state == ProjectRules.State.SAME && (a != link.digest || link.base == null)) {
+            if (!link.legacy && !pending && report.state == ProjectRules.State.SAME && (a != link.digest || link.base == null)) {
                 store.set(target, link.revision(phone), link)
             }
             val preview = report.formatPreview()
@@ -230,10 +240,21 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             val canCombine = report.combined != null
             val canWrite = !pending && store.writable(link) && !report.hasStructuralChange
             val state = report.state
+            val legacyCheck = if (link.legacy) {
+                val unchangedPhone = ProjectRules.matches(phone, link.digest, 1)
+                val unchangedLinux = ProjectRules.matches(linux, link.digest, 1)
+                when {
+                    unchangedPhone && unchangedLinux -> "两端均与旧记录一致。"
+                    unchangedPhone -> "仅手机原件与旧记录一致。"
+                    unchangedLinux -> "仅 Linux 副本与旧记录一致。"
+                    else -> "两端均未通过旧记录核验。"
+                }
+            } else null
             val save = OeDialogAction("另存 Linux 副本") { pick(target, plan) }
             val next: () -> Unit = {
                 when {
                     pending -> previewDialog("请先核对上次写回", "返回「项目目录」可检查进度和另存恢复副本。\n\n$preview", save)
+                    legacyCheck != null -> previewDialog("旧版关联只读", "$legacyCheck 请先另存需要保留的修改，再重新关联手机目录。\n\n$preview", save)
                     state == ProjectRules.State.SAME -> previewDialog("两端内容一致", preview, OeDialogAction("知道了"))
                     state == ProjectRules.State.CONFLICT && canCombine -> previewDialog(
                         "两端都有修改",

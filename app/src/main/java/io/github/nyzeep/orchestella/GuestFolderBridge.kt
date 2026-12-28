@@ -332,7 +332,7 @@ internal class GuestFolderBridge(
                 finally: os.close(parent)
                 print(root+"/project")
             def valid(part):
-                return bool(part and not part.startswith(".") and part==part.strip()
+                return bool(part and len(part.encode("utf-8"))<=255 and not part.startswith(".") and part==part.strip()
                             and "/" not in part and "\\" not in part and part.isprintable())
             try:
                 if args[0]=="checkout": checkout(name)

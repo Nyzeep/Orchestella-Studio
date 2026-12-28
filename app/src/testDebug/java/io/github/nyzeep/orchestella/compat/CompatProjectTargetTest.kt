@@ -71,7 +71,7 @@ class CompatProjectTargetTest {
 
     @Test fun emptyAndMaximumSizeProjectsHaveDifferentBodiesFromReadRequests() {
         val data = ByteArray(ProjectRules.EACH) { it.toByte() }
-        val large = (1..ProjectRules.COUNT).associate { it.toString().padStart(60, '0') to if (it <= 2) data else null }
+        val large = (1..ProjectRules.COUNT).associate { it.toString().padStart(255, '0') to if (it <= 2) data else null }
         var body = byteArrayOf()
         val target = CompatProjectTarget({ true }) { request ->
             val frame = packet { request.writeTo(this) }
@@ -88,6 +88,26 @@ class CompatProjectTargetTest {
         val read = target.snapshot("p")
         assertEquals(large.keys, read.keys)
         large.forEach { (name, bytes) -> assertArrayEquals(name, bytes, read[name]) }
+    }
+
+    @Test fun utf8WireLengthsCoverRootLeavesAndSupplementaryLetters() {
+        val root = "项目"
+        val files = mapOf("资料" to null, "资料/𠀀笔记.md" to "内容".toByteArray(), "字".repeat(85) to byteArrayOf())
+        var body = byteArrayOf()
+        val target = CompatProjectTarget({ true }) { request ->
+            val input = DataInputStream(packet { request.writeTo(this) }.inputStream())
+            input.readInt()
+            assertEquals(6, input.readInt())
+            val n = input.readInt()
+            assertArrayEquals(root.toByteArray(), ByteArray(6).also(input::readFully))
+            if (n < 0) request.reply(body) else {
+                body = input.readBytes()
+                assertEquals(n, body.size)
+                request.reply()
+            }
+        }
+        target.publish(root, files)
+        assertEquals(ProjectRules.digest(files), ProjectRules.digest(target.snapshot(root)))
     }
 
     @Test fun rejectsBadPathsBeforeTransportAndStaleSessionsBeforeAndAfterTransfer() {

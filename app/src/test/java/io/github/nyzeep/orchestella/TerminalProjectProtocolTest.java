@@ -48,7 +48,7 @@ public class TerminalProjectProtocolTest {
             assertThrows(IOException.class, () -> mock("").snapshot(name));
             assertThrows(IOException.class, () -> mock("").publish(name, Map.of()));
         }
-        for (String path : List.of("a/b", ".env", ".ssh", ".git", "a;id", "x\\b", "a\rb", "x".repeat(61))) {
+        for (String path : List.of("a/b", ".env", ".ssh", ".git", "a;id", "x\\b", "a\rb", "x".repeat(256))) {
             assertThrows(IOException.class, () -> mock("").publish("work", Map.of(path, new byte[0])));
         }
         assertThrows(IOException.class, () -> mock("").publish("work", Map.of("A", new byte[0], "a", new byte[0])));
@@ -264,6 +264,26 @@ public class TerminalProjectProtocolTest {
         @Override public void close() throws Exception {
             hub.close();
             if (!server.waitFor(2, TimeUnit.SECONDS)) server.destroyForcibly();
+        }
+    }
+
+    @Test(timeout = 30000) public void linuxKeepsUtf8BytesAcrossPublishEditAndReopen() throws Exception {
+        try (Guest guest = new Guest(true)) {
+            var files = new LinkedHashMap<String, byte[]>();
+            files.put("资料", null);
+            files.put("资料/笔记.md", "手机".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            files.put("𠀀", new byte[0]);
+            files.put("각", new byte[]{3, 2, 1});
+            files.put("Ａ", new byte[]{1});
+            files.put("词".repeat(85), null);
+            files.put("e\u0301", null);
+            guest.put("中文项目", files);
+            assertEquals(ProjectRules.INSTANCE.digest(files), ProjectRules.INSTANCE.digest(guest.get("中文项目")));
+            Path root = guest.base.resolve("中文项目");
+            Files.write(root.resolve("资料/笔记.md"), "来宾修改".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertArrayEquals(Files.readAllBytes(root.resolve("资料/笔记.md")), guest.get("中文项目").get("资料/笔记.md"));
+            Files.createDirectory(root.resolve("É"));
+            assertThrows(IOException.class, () -> guest.get("中文项目"));
         }
     }
 

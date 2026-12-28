@@ -1,5 +1,6 @@
 #pragma once
 #include <linux/mman.h>
+#include "compat_app.h"
 
 // OCP1 uses the same name and body lengths as OCX1. The body starts with
 // a one-byte count, then (parent u8, leaf length u8, size u32 BE, leaf,
@@ -7,7 +8,7 @@
 // directories. No path supplied by the phone is passed to a syscall.
 #define PROJECT_COUNT 192
 #define PROJECT_DEPTH 6
-#define PROJECT_LEAF 60
+#define PROJECT_LEAF 255
 #define PROJECT_DIR 0xffffffffu
 #define PROJECT_CAP (1 + PROJECT_COUNT * (6 + PROJECT_LEAF) + PROJECT_BYTES)
 
@@ -24,6 +25,37 @@ struct ProjectEntry {
 static struct ProjectEntry tree[PROJECT_COUNT + 1];
 static unsigned project_count, project_bytes;
 
+// OCP1 is a private channel. ProjectRules enforces Unicode categories and
+// canonical/caseless uniqueness before PUT and after GET. The freestanding
+// broker also checks the encoding, separators and invisible control bytes
+// before any name reaches *at(). OCX1 keeps its independent ASCII contract.
+static int project_name(const char *name) {
+    unsigned n = length(name);
+    const unsigned char *s = (const unsigned char *)name;
+    if (!n || n > PROJECT_LEAF || !compat_valid_text(s, n)) return 0;
+    for (unsigned i = 0; i < n;) {
+        unsigned c = s[i++];
+        if (c < 0x80) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue;
+            if (i == 1 || (c != '.' && c != '-' && c != '_')) return 0;
+            if (c == '.' && (i == n || s[i] == '.')) return 0;
+            continue;
+        }
+        unsigned more = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        c &= 0x7f >> (more + 1);
+        while (more--) c = (c << 6) | (s[i++] & 63);
+        if (c <= 0xa0 || c == 0xad || (c >= 0x600 && c <= 0x605) ||
+            c == 0x61c || c == 0x6dd || c == 0x70f || c == 0x890 || c == 0x891 ||
+            c == 0x8e2 || c == 0x180e || (c >= 0x2000 && c <= 0x200f) ||
+            (c >= 0x2028 && c <= 0x202f) || (c >= 0x2060 && c <= 0x206f) ||
+            c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) || c == 0x110bd ||
+            c == 0x110cd || (c >= 0x13430 && c <= 0x1343f) ||
+            (c >= 0x1bca0 && c <= 0x1bca3) || (c >= 0x1d173 && c <= 0x1d17a) ||
+            (c >= 0xe0000 && c <= 0xe007f)) return 0;
+    }
+    return 1;
+}
+
 static int same_leaf(const char *a, const char *b) {
     while (*a && fold(*a, 1) == fold(*b, 1)) ++a, ++b;
     return *a == *b;
@@ -32,7 +64,7 @@ static int same_leaf(const char *a, const char *b) {
 static int add_entry(unsigned parent, const char *name, unsigned size, char *data) {
     if (parent > project_count || tree[parent].size != PROJECT_DIR) return -EINVAL;
     if (project_count == PROJECT_COUNT || tree[parent].depth == PROJECT_DEPTH) return -EFBIG;
-    if (!transfer_name(name) && !equal(name, ".gitignore") && !equal(name, ".editorconfig"))
+    if (!project_name(name) && !equal(name, ".gitignore") && !equal(name, ".editorconfig"))
         return -EINVAL;
     for (unsigned i = 1; i <= project_count; ++i) {
         if (tree[i].parent == parent && same_leaf(tree[i].name, name)) return -EINVAL;
@@ -262,7 +294,7 @@ static int project_request(void) {
     tree[0].depth = 0;
     tree[0].size = PROJECT_DIR;
     tree[0].dir = -1;
-    int rc = length(name) != n || !transfer_name(name) ? -EINVAL : 0;
+    int rc = length(name) != n || !project_name(name) ? -EINVAL : 0;
     if (!rc && !snapshot) rc = decode_project(packet, size);
     // Exclusive against other projects and against ordinary shared command,
     // editor and OCX1 operations from every other compat session.
