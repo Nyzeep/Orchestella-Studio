@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 
 FEATURES = Path(__file__).resolve().parents[1] / "features"
@@ -265,6 +266,256 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("unverified", value["container_run"])
         self.assertNotEqual("ready", value["state"])
 
+    def test_code_uml_bus_reads_one_generation_and_releases_all_handles(self):
+        import ctypes as c
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        failure = module["Failure"]
+        first = bytes(range(16))
+        for state, before, after, expected in (
+                (b"active", first, first, first.hex()),
+                (b"inactive", b"", b"", None),
+                (b"activating", first, first, None),
+                (b"active", first, first[::-1], "restart-required"),
+                (b"active", b"\0" * 16, b"\0" * 16, "service-not-active"),
+                (b"active", first[:15], first[:15], "service-not-active"),
+                (b"active", b"", b"", "service-not-active")):
+            with self.subTest(state=state, expected=expected):
+                sd = mock.Mock()
+                buffers = [c.create_string_buffer(v) for v in (before, after)]
+                values = iter(zip(buffers, (before, after)))
+
+                def set_pointer(out):
+                    c.cast(out, c.POINTER(c.c_void_p))[0] = 1
+                    return 0
+
+                def array(message, kind, data, length):
+                    self.assertEqual(b"y", kind)
+                    buf, value = next(values)
+                    c.cast(data, c.POINTER(c.c_void_p))[0] = c.addressof(buf)
+                    c.cast(length, c.POINTER(c.c_size_t))[0] = len(value)
+                    return 1
+
+                def basic(message, kind, data):
+                    self.assertEqual(b"s", kind)
+                    c.cast(data, c.POINTER(c.c_char_p))[0] = state
+                    return 1
+
+                sd.sd_bus_open_system.side_effect = set_pointer
+                sd.sd_bus_is_ready.side_effect = [0, 0, 1]
+                sd.sd_bus_process.side_effect = [1, 0]
+                sd.sd_bus_wait.return_value = 1
+                sd.sd_bus_set_method_call_timeout.return_value = 0
+                sd.sd_bus_get_property.side_effect = lambda *args: set_pointer(args[-2])
+                sd.sd_bus_message_read_array.side_effect = array
+                sd.sd_bus_message_read_basic.side_effect = basic
+                with mock.patch.object(c, "CDLL", return_value=sd):
+                    if expected in ("service-not-active", "restart-required"):
+                        with self.assertRaisesRegex(failure, expected):
+                            module["_code_bus_invocation"](time.monotonic() + 1, lambda: None)
+                    else:
+                        self.assertEqual(expected, module["_code_bus_invocation"](time.monotonic() + 1, lambda: None))
+                sd.sd_bus_wait.assert_called_once()
+                self.assertTrue(0 < sd.sd_bus_wait.call_args.args[1] <= 50000)
+                calls = sd.sd_bus_get_property.call_args_list
+                if expected != "service-not-active":
+                    self.assertEqual([b"InvocationID", b"ActiveState", b"InvocationID"], [x.args[4] for x in calls])
+                for call in calls:
+                    self.assertEqual((b"org.freedesktop.systemd1",
+                                      b"/org/freedesktop/systemd1/unit/orchestella_2dcode_2dserver_2eservice",
+                                      b"org.freedesktop.systemd1.Unit"), call.args[1:4])
+                self.assertEqual(len(calls), sd.sd_bus_message_unref.call_count)
+                sd.sd_bus_close.assert_called_once()
+                sd.sd_bus_unref.assert_called_once()
+                budgets = [x.args[1] for x in sd.sd_bus_set_method_call_timeout.call_args_list]
+                self.assertEqual(sorted(budgets, reverse=True), budgets)
+                self.assertTrue(all(0 < v <= 1000000 for v in budgets))
+
+    def test_code_uml_bus_absent_falls_back_once_but_timeout_and_malformed_state_fail_closed(self):
+        import ctypes
+        import errno
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        controller = module["Controller"]
+        ctl = controller.__new__(controller)
+        ctl.testing, ctl.job = False, None
+        ctl.is_uml_runtime = mock.Mock(return_value=True)
+        ctl.distro = mock.Mock(return_value=dict(distro="debian", distro_version="13", architecture="arm64"))
+        ctl.run = mock.Mock(return_value=(0, "ActiveState=active\nInvocationID=" + "a" * 32 + "\n"))
+        with mock.patch.object(ctypes, "CDLL", side_effect=FileNotFoundError(errno.ENOENT, "absent")):
+            self.assertEqual("a" * 32, ctl.code_invocation())
+            self.assertEqual(1, ctl.run.call_count)
+            self.assertTrue(0.82 < ctl.run.call_args.kwargs["timeout"] <= 1)
+        ctl.run.reset_mock()
+        for err in (errno.ENOMEM, errno.EACCES):
+            with mock.patch.object(ctypes, "CDLL", side_effect=OSError(err, "unavailable")):
+                with self.assertRaisesRegex(module["Failure"], "command-failed"):
+                    ctl.code_invocation()
+        sd = mock.Mock()
+        with mock.patch.object(ctypes, "CDLL", return_value=sd):
+            for err, reason in ((errno.ETIMEDOUT, "command-timeout"), (errno.EIO, "command-failed")):
+                sd.sd_bus_open_system.return_value = -err
+                with self.assertRaisesRegex(module["Failure"], reason):
+                    ctl.code_invocation()
+            with self.assertRaisesRegex(module["Failure"], "command-timeout"):
+                ctl.code_invocation(time.monotonic() - 1)
+            sd.sd_bus_open_system.side_effect = lambda out: setattr(out._obj, "value", 1) or 0
+            sd.sd_bus_is_ready.return_value = 0
+            sd.sd_bus_process.return_value = 0
+            sd.sd_bus_wait.return_value = 0
+            with mock.patch.object(time, "monotonic", side_effect=lambda: 2 if sd.sd_bus_wait.called else 0):
+                with self.assertRaisesRegex(module["Failure"], "command-timeout"):
+                    ctl.code_invocation()
+            sd.sd_bus_get_property.assert_not_called()
+            sd.sd_bus_close.assert_called_once()
+            sd.sd_bus_unref.assert_called_once()
+            with mock.patch.object(ctl, "check_cancel", side_effect=[None, None, module["Cancelled"]()]):
+                with self.assertRaises(module["Cancelled"]):
+                    ctl.code_invocation()
+            self.assertEqual(2, sd.sd_bus_close.call_count)
+        ctl.run.assert_not_called()
+        ctl.is_uml_runtime.return_value = False
+        with mock.patch.object(ctypes, "CDLL", side_effect=AssertionError):
+            self.assertEqual("a" * 32, ctl.code_invocation())
+            self.assertEqual(0.7, ctl.run.call_args.kwargs["timeout"])
+
+    def test_code_uml_start_timeout_retries_within_deadline_never_changes_generation(self):
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        failure = module["Failure"]
+        controller = module["Controller"]
+        ctl = controller.__new__(controller)
+        ctl.job = None
+        ctl._uml_code_bus = mock.Mock(return_value=True)
+        ctl.code_health = mock.Mock()
+        ctl.code_invocation = mock.Mock(side_effect=[failure("command-timeout"), "a" * 32, "a" * 32])
+        deadline = time.monotonic() + 3
+        self.assertEqual("a" * 32, ctl._verify_code_start(deadline))
+        self.assertEqual([mock.call(deadline)] * 3, ctl.code_invocation.call_args_list)
+        ctl.code_health.assert_called_once()
+        for values in ([None], ["a" * 32, "b" * 32], ["a" * 32, failure("command-timeout"), "b" * 32]):
+            ctl.code_invocation = mock.Mock(side_effect=values)
+            with self.assertRaisesRegex(failure, "service-not-active"):
+                ctl._verify_code_start(time.monotonic() + 3)
+        ctl.code_invocation = mock.Mock(side_effect=module["Cancelled"]())
+        with self.assertRaises(module["Cancelled"]):
+            ctl._verify_code_start(time.monotonic() + 3)
+        ctl.code_invocation = mock.Mock(return_value="a" * 32)
+        ctl.code_health = mock.Mock(side_effect=failure("code-server-auth-failed"))
+        with self.assertRaisesRegex(failure, "code-server-auth-failed"):
+            ctl._verify_code_start(time.monotonic() + 3)
+        ctl.code_health.assert_called_once()
+        ctl.code_health = mock.Mock()
+        with mock.patch.object(time, "monotonic", side_effect=lambda: 2 if ctl.code_health.called else 0):
+            with self.assertRaisesRegex(failure, "command-timeout"):
+                ctl._verify_code_start(1)
+        # QEMU must preserve the pre-existing initial timeout and authentication retry rules.
+        ctl._uml_code_bus.return_value = False
+        ctl.code_invocation = mock.Mock(side_effect=failure("command-timeout"))
+        with self.assertRaisesRegex(failure, "command-timeout"):
+            ctl._verify_code_start(time.monotonic() + 3)
+        ctl.code_invocation.assert_called_once_with()
+        ctl.code_invocation = mock.Mock(return_value="a" * 32)
+        ctl.code_health = mock.Mock(side_effect=[failure("code-server-auth-failed"), None])
+        self.assertEqual("a" * 32, ctl._verify_code_start(time.monotonic() + 3))
+        self.assertEqual(2, ctl.code_health.call_count)
+
+    def test_code_uml_unavailable_read_allows_stop_but_never_open(self):
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        controller = module["Controller"]
+        ctl = controller.__new__(controller)
+        ctl._uml_code_bus = mock.Mock(return_value=True)
+        ctl._reconcile_if_unchanged = mock.Mock(side_effect=lambda _, **changes: changes)
+        stored = dict(state="ready", installed=True, generation="g", authenticationConfigured=True,
+                      health="authenticated-http", code_invocation="a" * 32)
+        for reason in ("command-failed", "command-timeout"):
+            ctl.code_invocation = mock.Mock(side_effect=module["Failure"](reason))
+            denied = ctl._code_status(stored, None)
+            self.assertEqual("failed", denied["state"])
+            self.assertEqual("none", denied["generation"])
+            self.assertEqual("verification-pending", denied["phase"])
+            self.assertFalse(denied["authenticationConfigured"])
+            self.assertTrue(denied["installed"])
+            self.assertEqual("ready", stored["state"])
+            ctl._reconcile_if_unchanged.assert_not_called()
+        ctl.port_open = mock.Mock(return_value=True)
+        ctl.code_port = mock.Mock(return_value=8080)
+        ctl.code_invocation = mock.Mock(return_value="a" * 32)
+        self.assertEqual(stored, ctl._code_status(stored, None))
+        for value, reason in ((None, "service-not-active"), ("b" * 32, "restart-required")):
+            ctl.code_invocation = mock.Mock(return_value=value)
+            invalid = ctl._code_status(stored, None)
+            self.assertEqual(reason, invalid["reason"])
+            self.assertFalse(invalid["authenticationConfigured"])
+            self.assertEqual("none", invalid["generation"])
+            self.assertEqual("failed", invalid["state"])
+        self.assertEqual(2, ctl._reconcile_if_unchanged.call_count)
+
+    def test_code_invalid_http_and_non_object_health_are_controlled_failures(self):
+        import http.client
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        controller = module["Controller"]
+        ctl = controller.__new__(controller)
+        ctl.testing, ctl.job = False, None
+        ctl.profile = "code-server"
+        ctl.credentials = mock.Mock(return_value="temporary")
+        for error in (http.client.BadStatusLine("invalid"), http.client.IncompleteRead(b"partial")):
+            with mock.patch.object(http.client, "HTTPConnection") as connection:
+                connection.return_value.getresponse.side_effect = error
+                with self.assertRaisesRegex(module["Failure"], "code-server-unhealthy"):
+                    ctl.code_health()
+                connection.return_value.close.assert_called_once()
+        with mock.patch.object(http.client, "HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.length, response.read.return_value = 123, b"workbench"
+            with self.assertRaisesRegex(module["Failure"], "code-server-unhealthy"):
+                ctl.code_health()
+            connection.return_value.close.assert_called_once()
+        for body in (b"[]", b"true", b"null", b"1"):
+            ctl.http = mock.Mock(side_effect=[(302, {}, b""), (200, {}, body)])
+            with self.assertRaisesRegex(module["Failure"], "code-server-unhealthy"):
+                ctl.code_health()
+            self.assertEqual(2, ctl.http.call_count)
+
+    def test_code_uml_authentication_pins_config_and_probe_does_not_persist_read_failure(self):
+        from types import SimpleNamespace
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        ctl = module["Controller"](SimpleNamespace(test_root=self.root, test_runner="unused",
+                                                   profile="code-server", worker=False, action="status"))
+        self.code_archive()
+        pin = ctl.code_pin()
+        config = self.root / "home/orchestella/.config/code-server/config.yaml"
+        config.parent.mkdir(parents=True)
+        config.write_text("bind-addr: 127.0.0.1:8080\nauth: password\ncert: false\npassword: " +
+                          hashlib.sha256(os.urandom(32)).hexdigest() + "\n", encoding="utf-8")
+        original = config.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        installed = self.root / "opt/orchestella/code-server" / pin["version"]
+        installed.mkdir(parents=True)
+        (installed / ".orchestella-input.json").write_text(json.dumps(dict(sha256=pin["sha256"])))
+        ctl.run = mock.Mock(return_value=(0, ""))
+        ctl._uml_code_bus = mock.Mock(return_value=True)
+        ctl.code_invocation = mock.Mock(return_value="a" * 32)
+        ctl.port_open = mock.Mock(return_value=True)
+        ctl.save(state="starting", installed=True, generation="a" * 32)
+        with mock.patch.object(ctl, "code_health", side_effect=lambda *_: config.write_bytes(original + b"# changed\n")):
+            with self.assertRaisesRegex(module["Failure"], "auth-unverified"):
+                ctl.start_code()
+        self.assertNotEqual("ready", ctl.state()["state"])
+        with self.assertRaisesRegex(module["Failure"], "auth-unverified"):
+            ctl.code_health(expected_config=digest)
+        config.write_bytes(original)
+        with mock.patch.object(ctl, "code_health") as health:
+            ctl.start_code()
+            self.assertEqual(digest, health.call_args.args[1])
+        for action in ("status", "probe"):
+            ctl.options.action = action
+            with mock.patch.object(ctl, "code_invocation", side_effect=module["Failure"]("command-timeout")):
+                denied, rc = ctl.command()
+                self.assertEqual((0, "failed", True, "none"), (rc, denied["state"], denied["installed"], denied["generation"]))
+                self.assertFalse(denied["authenticationConfigured"])
+                self.assertFalse(denied.get("runtime_verified", False))
+            recovered, rc = ctl.command()
+            self.assertEqual((0, "ready", "a" * 32), (rc, recovered["state"], recovered["generation"]))
+            self.assertTrue(recovered["authenticationConfigured"])
+
     def test_code_same_boot_restart_requires_fresh_authentication(self):
         self.code_archive()
         with socket.socket() as available:
@@ -275,6 +526,15 @@ class ProfileContracts(unittest.TestCase):
             self.wait("code-server", {"installed"})
             self.ctl("start", "code-server")
             first = self.wait("code-server", {"ready"})
+            for action in ("status", "probe") * 2:
+                rc, active = self.ctl(action, "code-server")
+                self.assertEqual(0, rc)
+                self.assertEqual("ready", active["state"])
+                self.assertTrue(active["authenticationConfigured"])
+                self.assertEqual(first["generation"], active["generation"])
+                self.assertNotIn("code_invocation", active)
+                if action == "probe":
+                    self.assertTrue(active["runtime_verified"])
             self.ctl("expose", "code-server")
             self.assertTrue(self.wait("code-server", {"ready"})["exposed"])
             # Same boot, active unit and reachable port, different systemd invocation.

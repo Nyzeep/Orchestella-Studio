@@ -98,6 +98,116 @@ class Cancelled(Failure):
         super().__init__("cancelled")
 
 
+def _code_bus_invocation(deadline, check_cancel):
+    """One system bus connection, no subprocess per poll. Only missing ABI permits fallback."""
+    library = "/usr/lib/aarch64-linux-gnu/libsystemd.so.0"
+    try:
+        import ctypes as c
+        systemd = c.CDLL(library)
+        ptr, string = c.c_void_p, c.c_char_p
+
+        def api(name, result, *arguments):
+            fn = getattr(systemd, "sd_bus_" + name)
+            fn.argtypes, fn.restype = arguments, result
+            return fn
+
+        connect = api("open_system", c.c_int, c.POINTER(ptr))
+        ready = api("is_ready", c.c_int, ptr)
+        process = api("process", c.c_int, ptr, c.POINTER(ptr))
+        wait = api("wait", c.c_int, ptr, c.c_uint64)
+        close = api("close", None, ptr)
+        release = api("unref", ptr, ptr)
+        set_timeout = api("set_method_call_timeout", c.c_int, ptr, c.c_uint64)
+        get = api("get_property", c.c_int, ptr, string, string, string, string, ptr, c.POINTER(ptr), string)
+        unref = api("message_unref", ptr, ptr)
+        array = api("message_read_array", c.c_int, ptr, c.c_char, c.POINTER(ptr), c.POINTER(c.c_size_t))
+        basic = api("message_read_basic", c.c_int, ptr, c.c_char, c.POINTER(string))
+    except (ModuleNotFoundError, AttributeError):
+        return NotImplemented
+    except OSError as error:
+        # dlopen may omit errno. Verify actual absence instead of retrying access or resource errors.
+        if error.errno == errno.ENOENT:
+            return NotImplemented
+        if error.errno is None:
+            try:
+                os.stat(library)
+            except FileNotFoundError:
+                return NotImplemented
+            except OSError:
+                pass
+        raise Failure("command-failed") from None
+    except (ImportError, MemoryError):
+        raise Failure("command-failed") from None
+
+    bus = ptr()
+    unit = UNITS["code-server"][0].replace("-", "_2d").replace(".", "_2e")
+    path = ("/org/freedesktop/systemd1/unit/" + unit).encode("ascii")
+
+    def check(rc):
+        if time.monotonic() >= deadline or rc == -errno.ETIMEDOUT:
+            raise Failure("command-timeout")
+        if rc < 0:
+            raise Failure("command-failed")
+        return rc
+
+    def remaining_us():
+        check_cancel()
+        remaining = int((deadline - time.monotonic()) * 1_000_000)
+        if remaining <= 0:
+            raise Failure("command-timeout")
+        return remaining
+
+    def read(key, signature):
+        check(set_timeout(bus, remaining_us()))
+        message = ptr()
+        try:
+            check(get(bus, b"org.freedesktop.systemd1", path, b"org.freedesktop.systemd1.Unit",
+                      key, None, c.byref(message), signature))
+            if not message:
+                raise Failure("service-not-active")
+            if signature == b"s":
+                value = string()
+                if basic(message, b"s", c.byref(value)) <= 0 or not value.value:
+                    raise Failure("service-not-active")
+                return value.value
+            data, size = ptr(), c.c_size_t()
+            if array(message, b"y", c.byref(data), c.byref(size)) <= 0 or size.value not in (0, 16):
+                raise Failure("service-not-active")
+            if size.value and not data:
+                raise Failure("service-not-active")
+            return c.string_at(data, size.value) if size.value else b""
+        finally:
+            if message:
+                unref(message)
+
+    try:
+        remaining_us()
+        check(connect(c.byref(bus)))
+        if not bus:
+            raise Failure("command-failed")
+        # Method timeouts alone do not bound the initial authentication / Hello.
+        while not check(ready(bus)):
+            remaining_us()
+            if not check(process(bus, None)):
+                check(wait(bus, min(50_000, remaining_us())))
+        # The unit may restart between two property reads on the same connection.
+        before = read(b"InvocationID", b"ay")
+        state = read(b"ActiveState", b"s")
+        after = read(b"InvocationID", b"ay")
+        check(0)
+        if state != b"active":
+            return None
+        if before != after:
+            raise Failure("restart-required")
+        if not any(after):
+            raise Failure("service-not-active")
+        return after.hex()
+    finally:
+        if bus:
+            close(bus)
+            release(bus)
+
+
 def atomic_json(path, value, sync=True):
     atomic_bytes(path, (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode(), 0o600, sync=sync)
 
@@ -1458,14 +1568,19 @@ class Controller:
             raise Failure("invalid-input-pin")
         return pin
 
-    def credentials(self):
+    def credentials(self, *, with_digest=False):
         path = self.path(self.home + "/.config/code-server/config.yaml")
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 4096:
             raise Failure("unsafe-code-server-config")
         if not self.testing and (path.stat().st_uid != self.user()[0] or stat.S_IMODE(path.stat().st_mode) != 0o600):
             raise Failure("unsafe-code-server-config")
+        config = path.read_bytes()
         values = {}
-        for line in path.read_text().splitlines():
+        try:
+            lines = config.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            raise Failure("unsafe-code-server-config") from None
+        for line in lines:
             if not line.strip() or line.lstrip().startswith("#"):
                 continue
             if ":" not in line:
@@ -1479,6 +1594,9 @@ class Controller:
         password = values["password"]
         if len(set(password)) < 8 or any(password == password[:period] * (64 // period) for period in (1, 2, 4, 8, 16, 32)):
             raise Failure("weak-service-credential")
+        if with_digest:
+            import hashlib
+            return password, hashlib.sha256(config).hexdigest()
         return password
 
     def verified_archive(self, pin, filename, redirect_hosts, deadline_seconds=600):
@@ -1675,52 +1793,100 @@ class Controller:
                 return True
         return False
 
-    def http(self, method, path, port, headers=None, body=None, address="127.0.0.1"):
+    def http(self, method, path, port, headers=None, body=None, address="127.0.0.1", deadline=None):
         import http.client
 
         if not path.startswith("/") or "?" in path or "#" in path:
             raise Failure("unsafe-health-endpoint")
-        connection = http.client.HTTPConnection(address, port, timeout=1)
+        if deadline is not None:
+            self.check_cancel()
+        timeout = 1 if deadline is None else min(1, deadline - time.monotonic())
+        if timeout <= 0:
+            raise Failure("command-timeout")
+        connection = http.client.HTTPConnection(address, port, timeout=timeout)
         try:
             connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
+            length = response.length
             data = response.read(MAX_OUTPUT + 1)
             if len(data) > MAX_OUTPUT:
                 raise Failure("health-response-too-large")
+            if self.profile == "code-server" and length is not None and len(data) != length:
+                raise Failure("code-server-unhealthy")
             return response.status, dict(response.getheaders()), data
+        except http.client.HTTPException:
+            if self.profile != "code-server":
+                raise
+            raise Failure("code-server-unhealthy") from None
         finally:
             connection.close()
 
-    def code_health(self):
-        from http.cookies import SimpleCookie
+    def code_health(self, deadline=None, expected_config=None):
+        from http.cookies import CookieError, SimpleCookie
         import urllib.parse
 
-        password = self.credentials()
+        if expected_config is None:
+            password = self.credentials()
+        else:
+            password, digest = self.credentials(with_digest=True)
+            if digest != expected_config:
+                raise Failure("auth-unverified")
         port = self.code_port()
-        status, _, _ = self.http("GET", "/", port, {"Accept": "text/html"})
+        status, _, _ = self.http("GET", "/", port, {"Accept": "text/html"}, deadline=deadline)
         if status not in (302, 303, 401, 403):
             raise Failure("code-server-auth-failed")
-        status, _, data = self.http("GET", "/healthz", port, {"Accept": "application/json"})
-        if status != 200 or json.loads(data).get("status") != "alive":
+        status, _, data = self.http("GET", "/healthz", port, {"Accept": "application/json"}, deadline=deadline)
+        health = json.loads(data) if status == 200 else None
+        if not isinstance(health, dict) or health.get("status") != "alive":
             raise Failure("code-server-unhealthy")
-        status, headers, _ = self.http("POST", "/login", port, {"Content-Type": "application/x-www-form-urlencoded"}, urllib.parse.urlencode({"password": password}).encode())
+        status, headers, _ = self.http("POST", "/login", port, {"Content-Type": "application/x-www-form-urlencoded"},
+                                       urllib.parse.urlencode({"password": password}).encode(), deadline=deadline)
         cookie = SimpleCookie()
-        cookie.load(headers.get("Set-Cookie", headers.get("set-cookie", "")))
+        try:
+            cookie.load(headers.get("Set-Cookie", headers.get("set-cookie", "")))
+        except CookieError:
+            raise Failure("code-server-auth-failed") from None
         suffix = read_json(self.directory / "code-server-cookie.json", {}).get("suffix", "")
         if not re.fullmatch("[0-9a-f]{32}", suffix):
             raise Failure("auth-unverified")
         cookie_name = "code-server-session-" + suffix
         session = cookie.get(cookie_name)
-        if status not in (302, 303) or session is None or len(session.value) > 4096:
+        if status not in (302, 303) or session is None or not session.value or len(session.value) > 4096:
             raise Failure("code-server-auth-failed")
-        status, _, data = self.http("GET", "/", port, {"Cookie": cookie_name + "=" + session.value, "Accept": "text/html"})
+        status, _, data = self.http("GET", "/", port, {"Cookie": cookie_name + "=" + session.value, "Accept": "text/html"},
+                                    deadline=deadline)
         if status != 200 or not any(marker in data.lower() for marker in (b"vscode", b"workbench")):
             raise Failure("code-server-auth-failed")
 
-    def code_invocation(self):
+    def _uml_code_bus(self):
+        return (not self.testing and self.is_uml_runtime() and
+                self.distro() == {"distro": "debian", "distro_version": "13", "architecture": "arm64"})
+
+    def code_invocation(self, deadline=None):
         # A unit can restart within the same boot and reuse the same loopback port.
+        self.check_cancel()
+        timeout = 0.7
+        if self._uml_code_bus():
+            # Keep the whole lookup (including library discovery) within one helper budget.
+            timeout = 1
+            end = time.monotonic() + timeout
+            deadline = end if deadline is None else min(end, deadline)
+            if deadline <= time.monotonic():
+                raise Failure("command-timeout")
+            value = _code_bus_invocation(deadline, self.check_cancel)
+            self.check_cancel()
+            if deadline <= time.monotonic():
+                raise Failure("command-timeout")
+            if value is not NotImplemented:
+                return value
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise Failure("command-timeout")
         _, output = self.run(["systemctl", "show", "--property=ActiveState,InvocationID", UNITS["code-server"][0]],
-                             timeout=0.7, merge_stderr=False)
+                             timeout=timeout, merge_stderr=False)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise Failure("command-timeout")
         fields = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
         if fields.get("ActiveState") != "active":
             return None
@@ -1736,8 +1902,7 @@ class Controller:
                 and self.port_open(self.code_port()))
 
     def start_code(self):
-        import hashlib
-        self.credentials()
+        _, config_digest = self.credentials(with_digest=True)
         pin = self.code_pin()
         installed = self.path("/opt/orchestella/code-server/" + pin["version"])
         if read_json(installed / ".orchestella-input.json", {}).get("sha256") != pin["sha256"]:
@@ -1748,6 +1913,20 @@ class Controller:
         self.save(phase="code-server-service", health="unverified")
         self.run(["systemctl", "start", UNITS[self.profile][0]], timeout=20, reason="code-server-start-failed")
         deadline = time.monotonic() + (3 if self.testing else 120)
+        invocation = self._verify_code_start(deadline, config_digest)
+        if self.credentials(with_digest=True)[1] != config_digest:
+            raise Failure("auth-unverified")
+        self.check_cancel()
+        if self._uml_code_bus() and time.monotonic() >= deadline:
+            raise Failure("command-timeout")
+        self.save(state="ready", phase="authenticated-http", reason="none", health="authenticated-http", code_server_version=pin["version"],
+                  service_origin="http://127.0.0.1:8080", guest_relay=False, guest_relay_address="none", authenticationConfigured=True,
+                  code_invocation=invocation, config_sha256=config_digest)
+
+    def _verify_code_start(self, deadline, config_digest=None):
+        if self._uml_code_bus():
+            return self._verify_uml_code_start(deadline, config_digest)
+        # Preserve the existing authentication and retry policy for other runtimes.
         reason = "code-server-unhealthy"
         while time.monotonic() < deadline:
             self.check_cancel()
@@ -1758,17 +1937,65 @@ class Controller:
                 self.code_health()
                 if self.code_invocation() != invocation:
                     raise Failure("service-not-active")
-                break
+                return invocation
             except (Failure, OSError, ValueError) as error:
                 reason = error.reason if isinstance(error, Failure) else "code-server-unhealthy"
                 time.sleep(0.1)
-        else:
-            raise Failure(reason)
-        self.check_cancel()
-        self.save(state="ready", phase="authenticated-http", reason="none", health="authenticated-http", code_server_version=pin["version"],
-                  service_origin="http://127.0.0.1:8080", guest_relay=False, guest_relay_address="none", authenticationConfigured=True,
-                  code_invocation=invocation,
-                  config_sha256=hashlib.sha256(self.path(self.home + "/.config/code-server/config.yaml").read_bytes()).hexdigest())
+        raise Failure(reason)
+
+    def _verify_uml_code_start(self, deadline, config_digest):
+        reason = "code-server-unhealthy"
+        invocation = None
+        while time.monotonic() < deadline:
+            self.check_cancel()
+            try:
+                current = self.code_invocation(deadline)
+                if not current or (invocation and current != invocation):
+                    raise Failure("service-not-active")
+                invocation = current
+                self.check_cancel()
+                self.code_health(deadline, config_digest)
+                if self.code_invocation(deadline) != invocation:
+                    raise Failure("service-not-active")
+                if time.monotonic() >= deadline:
+                    raise Failure("command-timeout")
+                return invocation
+            except (Failure, OSError, ValueError) as error:
+                reason = error.reason if isinstance(error, Failure) else "code-server-unhealthy"
+                if reason not in ("command-timeout", "code-server-unhealthy"):
+                    raise
+                time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+        raise Failure(reason)
+
+    def _code_status(self, state, ready_probe):
+        try:
+            invocation = self.code_invocation()
+        except Failure as error:
+            if not self._uml_code_bus() or error.reason == "cancelled":
+                raise
+            if error.reason in ("command-timeout", "command-failed"):
+                # A failed read must neither authorize OPEN nor erase a verified generation on disk.
+                # Keep installed=true so the user can still request STOP through the ordinary UI.
+                return dict(state, state="failed", phase="verification-pending", reason=error.reason,
+                            generation="none", authenticationConfigured=False, health="unverified")
+            if error.reason not in ("restart-required", "service-not-active"):
+                raise
+            return self._reconcile_if_unchanged(
+                ready_probe, state="failed", phase="restart-required", reason=error.reason,
+                generation="none", authenticationConfigured=False, health="unverified")
+        if not invocation or invocation != state.get("code_invocation"):
+            return self._reconcile_if_unchanged(
+                ready_probe, state="installed" if invocation and not self._uml_code_bus() else "failed",
+                phase="restart-required" if invocation else "stopped",
+                reason="restart-required" if invocation else "service-not-active",
+                generation="none", authenticationConfigured=False, health="unverified")
+        if not self.port_open(self.code_port()):
+            # The unit can remain active after its HTTP listener disappears.
+            return self._reconcile_if_unchanged(
+                ready_probe, state="failed", phase="restart-required",
+                reason="code-server-unhealthy", generation="none",
+                authenticationConfigured=False, health="unverified")
+        return state
 
     def relay_profile(self, expose):
         if self.profile != "code-server":
@@ -2750,19 +2977,7 @@ class Controller:
                     state = self._reconcile_if_unchanged(ready_probe, state="failed", reason="auth-unverified",
                                                          authenticationConfigured=False, health="unverified")
                 else:
-                    invocation = self.code_invocation()
-                    if not invocation or invocation != state.get("code_invocation"):
-                        state = self._reconcile_if_unchanged(
-                            ready_probe, state="installed" if invocation else "failed",
-                            phase="restart-required" if invocation else "stopped",
-                            reason="restart-required" if invocation else "service-not-active",
-                            generation="none", authenticationConfigured=False, health="unverified")
-                    elif not self.port_open(self.code_port()):
-                        # The unit can remain active after its HTTP listener disappears.
-                        state = self._reconcile_if_unchanged(
-                            ready_probe, state="failed", phase="restart-required",
-                            reason="code-server-unhealthy", generation="none",
-                            authenticationConfigured=False, health="unverified")
+                    state = self._code_status(state, ready_probe)
             if state["state"] in ("awaiting-frame", "ready") and self.profile in ("desktop-labwc", "docker-engine"):
                 ready_probe = self._reconcile_token(state)
                 if not all(self.units_active(self.profile, timeout=0.7)):
