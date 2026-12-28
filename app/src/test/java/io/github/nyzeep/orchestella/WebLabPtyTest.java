@@ -44,13 +44,21 @@ public class WebLabPtyTest {
     private class Guest implements AutoCloseable {
         final Process proc;
         final WebLabGuest web;
+        boolean dropStart;
+        boolean dropStop;
+        boolean disconnected;
         Guest() throws Exception {
             var builder = new ProcessBuilder("/usr/bin/script", "-qefc", "/bin/sh -i", "/dev/null")
                     .directory(root.toFile());
             builder.environment().clear();
             builder.environment().put("PATH", "/usr/bin:/bin");
             proc = builder.start();
-            web = new WebLabGuest(proc.getInputStream(), new OutputStream() {
+            web = new WebLabGuest(new java.io.FilterInputStream(proc.getInputStream()) {
+                @Override public int read(byte[] data, int offset, int count) throws IOException {
+                    if (disconnected) throw new IOException("cancelled wait");
+                    return super.read(data, offset, count);
+                }
+            }, new OutputStream() {
                 @Override public void write(int b) { throw new AssertionError(); }
                 @Override public void write(byte[] bytes) throws IOException {
                     assertTrue(bytes.length <= 2048);
@@ -59,6 +67,10 @@ public class WebLabPtyTest {
                     }
                     proc.getOutputStream().write(bytes);
                     proc.getOutputStream().flush();
+                    String command = new String(bytes, UTF_8);
+                    if ((dropStart && command.startsWith("START ")) || (dropStop && command.equals("STOP\n"))) {
+                        disconnected = true;
+                    }
                 }
             }, () -> true);
         }
@@ -68,12 +80,48 @@ public class WebLabPtyTest {
         }
     }
 
+    @Test(timeout = 15000) public void cancellingAfterStartStillOwnsThePidAndDrainsLateReadyBeforeStop() throws Exception {
+        try (Guest guest = new Guest()) {
+            guest.dropStart = true;
+            assertThrows(IOException.class, () -> guest.web.start(NAME, PAGE));
+            int pid = guest.web.pendingPid();
+            assertTrue(pid > 1);
+            try (Guest check = new Guest()) {
+                assertThrows(IOException.class, () -> check.web.verifyStopped(pid));
+            }
+            guest.disconnected = false;
+            guest.web.stop();
+            assertEquals(0, guest.web.pendingPid());
+        }
+    }
+
+    @Test(timeout = 15000) public void lostStopRequiresProcessExitAndVacantPortTogether() throws Exception {
+        int pid;
+        try (Guest guest = new Guest()) {
+            guest.web.start(NAME, PAGE);
+            guest.dropStop = true;
+            assertThrows(IOException.class, guest.web::stop);
+            pid = guest.web.pendingPid();
+            assertTrue(pid > 1);
+            assertTrue(guest.proc.waitFor(3, TimeUnit.SECONDS));
+        }
+        try (ServerSocket occupied = new ServerSocket(); Guest check = new Guest()) {
+            occupied.setReuseAddress(true);
+            occupied.bind(new InetSocketAddress("127.0.0.1", 8000));
+            assertThrows(IOException.class, () -> check.web.verifyStopped(pid));
+        }
+        try (Guest check = new Guest()) { check.web.verifyStopped(pid); }
+    }
+
     @Test(timeout = 20000) public void savePreviewStopAndReopenSameProject() throws Exception {
         byte[] changed = "<p>在手机上保存</p>".getBytes(UTF_8);
+        var mode = java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--");
+        Files.setPosixFilePermissions(index, mode);
         try (Guest editor = new Guest()) {
             editor.web.save(NAME, PAGE, changed);
         }
         assertArrayEquals(changed, Files.readAllBytes(index));
+        assertEquals(mode, Files.getPosixFilePermissions(index));
         for (int pass = 0; pass < 2; pass++) {
             try (Guest guest = new Guest()) {
                 var ticket = guest.web.start(NAME, changed);

@@ -911,7 +911,7 @@ public final class UmlPasstNetworkTest {
                     tmp.newFolder("network-expiry").toPath(), "expiry", "boot", TOKEN,
                     () -> "/fake/libuml_passt.so", 10, () -> {},
                     createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false),
-                    new FakeRouteMonitor(null, null), registry);
+                    new FakeRouteMonitor("test-link", null), registry);
             network.restoreBeforePublish();
             network.start();
             try {
@@ -932,9 +932,23 @@ public final class UmlPasstNetworkTest {
                 assertThrows(IOException.class, () -> new Socket("127.0.0.1", live.hostPort()).close());
                 assertThrows(IOException.class, () -> service.open(permission::get));
                 var finalPage = service.open(() -> true);
-                network.closeAfterGuestExit();
+                service.endWeb(731);
                 assertFalse(finalPage.isActive());
-                assertThrows(IOException.class, () -> new Socket("127.0.0.1", finalPage.hostPort()).close());
+                var lan = rule("attempt", Protocol.TCP, freePort(), 8000, true);
+                assertThrows(IOException.class, () -> network.addRule(lan));
+                assertThrows(IOException.class, () -> service.open(() -> true));
+                assertThrows(IOException.class, () -> network.verifyWebExit(pid -> { throw new IOException(); }));
+                assertThrows(IOException.class, () -> network.addRule(lan));
+                network.verifyWebExit(pid -> assertEquals(731, pid));
+                network.addRule(lan);
+                assertTrue(network.isApplied(lan));
+                network.removeRule(lan);
+                var replacement = network.reserveService(8000).open(() -> true);
+                service.close();
+                assertTrue(replacement.isActive());
+                network.closeAfterGuestExit();
+                assertFalse(replacement.isActive());
+                assertThrows(IOException.class, () -> new Socket("127.0.0.1", replacement.hostPort()).close());
             } finally {
                 network.closeAfterGuestExit();
                 assertEquals(0, registry.activeEndpointCount());

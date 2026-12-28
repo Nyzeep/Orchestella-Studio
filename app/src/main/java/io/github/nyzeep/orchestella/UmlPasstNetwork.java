@@ -723,9 +723,31 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         }
     }
 
+    @FunctionalInterface
+    interface ExitCheck { void verify(int pid) throws IOException; }
+
+    void verifyWebExit(ExitCheck check) throws IOException {
+        PrivateService previous;
+        int pid;
+        synchronized (lock) {
+            previous = services.get(WebLabGuest.PORT);
+            if (previous == null || previous.pendingPid == 0) return;
+            pid = previous.pendingPid;
+        }
+        // A slow PTY cannot block unrelated forwarding or launch teardown.
+        check.verify(pid);
+        synchronized (lock) {
+            if (previous.pendingPid == pid) {
+                previous.pendingPid = 0;
+                previous.close();
+            }
+        }
+    }
+
     final class PrivateService implements AutoCloseable {
         private final int port;
         private ServiceListener listener;
+        private int pendingPid;
 
         private PrivateService(int port) { this.port = port; }
 
@@ -733,7 +755,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             if (!current.getAsBoolean()) throw new IOException("stale service");
             synchronized (lock) {
                 Attempt owner = readyAttempt();
-                if (owner == null || services.get(port) != this || listener != null) {
+                if (owner == null || services.get(port) != this || listener != null || pendingPid != 0) {
                     throw new IOException("service unavailable");
                 }
                 requirePrivate(port);
@@ -757,10 +779,18 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             }
         }
 
+        void endWeb(int unconfirmedPid) {
+            synchronized (lock) {
+                if (port != WebLabGuest.PORT || services.get(port) != this) return;
+                if (pendingPid == 0) pendingPid = unconfirmedPid;
+                close();
+            }
+        }
+
         @Override public void close() {
             synchronized (lock) {
                 disconnect();
-                services.remove(port, this);
+                if (pendingPid == 0) services.remove(port, this);
             }
         }
     }

@@ -66,7 +66,7 @@ final class WebLabGuest {
     }
 
     private static final String PROGRAM = """
-            import errno, fcntl, hashlib, http.client, http.server, os, re, secrets, select, signal, stat, sys, time
+            import errno, fcntl, hashlib, http.client, http.server, os, re, secrets, select, signal, socket, stat, sys, time
             def reply(text):
                 print("WEB:" + text)
             def need(ok, code="UNSAFE"):
@@ -94,6 +94,7 @@ final class WebLabGuest {
                 return bytes(body)
             def save(body):
                 need(original.st_mode & 0o200 and os.fstat(directory).st_mode & 0o200, "READONLY")
+                need(not original.st_mode & 0o7000)
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 tmp = ".web-" + secrets.token_hex(12)
                 out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
@@ -101,6 +102,8 @@ final class WebLabGuest {
                     with os.fdopen(out, "wb") as stream:
                         stream.write(body)
                         stream.flush()
+                        need(os.fstat(stream.fileno()).st_gid == original.st_gid)
+                        os.fchmod(stream.fileno(), stat.S_IMODE(original.st_mode))
                         os.fsync(stream.fileno())
                         staged = os.fstat(stream.fileno())
                     need(os.path.samestat(staged, os.lstat(tmp, dir_fd=directory)))
@@ -110,7 +113,7 @@ final class WebLabGuest {
                     tmp = None
                     os.fsync(directory)
                     check = os.open("index.html", flags, dir_fd=directory)
-                    need(read_file(check) == body, "CHANGED")
+                    need(read_file(check) == body and os.fstat(check).st_mode == original.st_mode, "CHANGED")
                     reply("SAVED " + digest(body))
                 finally:
                     if tmp:
@@ -162,8 +165,22 @@ final class WebLabGuest {
                             signal.alarm(0)
                 reply("STOPPED")
             try:
-                reply("REQUEST")
+                reply("REQUEST " + str(os.getpid()))
                 action, name, expected, size, checksum = sys.stdin.buffer.readline(256).decode("ascii").split()
+                if action == "CHECK":
+                    # The original single-process helper must be gone, even if START was
+                    # delayed and it had not bound the port when its owner disconnected.
+                    need(name.isdecimal() and 1 < int(name) <= 4194304)
+                    try:
+                        os.kill(int(name), 0)
+                    except ProcessLookupError:
+                        with socket.socket() as probe:
+                            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            probe.bind(("127.0.0.1", 8000))
+                            probe.listen(1)
+                        reply("EXITED " + name)
+                        sys.exit(0)
+                    need(False, "PENDING")
                 need(re.fullmatch("web-lab-[0-9a-f]{6}", name))
                 directory = None
                 for part in (sys.argv[1], "exchange", name, "public"):
@@ -197,6 +214,8 @@ final class WebLabGuest {
     private final InputStream input;
     private final OutputStream output;
     private final BooleanSupplier current;
+    // Set before writing START. EOF and a local PTY close are not stop receipts.
+    private int pendingPid;
 
     WebLabGuest(InputStream input, OutputStream output, BooleanSupplier current) {
         this.input = new BufferedInputStream(input);
@@ -207,17 +226,19 @@ final class WebLabGuest {
     static boolean valid(String name) { return name != null && name.matches("web-lab-[0-9a-f]{6}"); }
 
     Ticket start(String name, byte[] expected) throws IOException {
-        begin(name, expected);
+        validate(name, expected);
+        pendingPid = begin();
         send(("START " + name + " " + digest(expected) + " 0 -\n").getBytes(US_ASCII));
         String receipt = reply();
-        if (!receipt.matches("READY [a-f0-9]{64} [a-f0-9]{32}")) throw invalid();
+        if (!ready(receipt)) throw invalid();
         String[] fields = receipt.split(" ");
         return new Ticket(fields[1], fields[2]);
     }
 
     void save(String name, byte[] expected, byte[] next) throws IOException {
         checkPage(next);
-        begin(name, expected);
+        validate(name, expected);
+        begin();
         String sum = digest(next);
         send(("SAVE " + name + " " + digest(expected) + " " + next.length + " " + sum + "\n").getBytes(US_ASCII));
         sendParts(next, "NEXT ", true);
@@ -225,14 +246,35 @@ final class WebLabGuest {
     }
 
     void stop() throws IOException {
+        if (pendingPid == 0) return;
         output.write("STOP\n".getBytes(US_ASCII));
         output.flush();
-        expect("STOPPED");
+        String result = reply();
+        // Cancelling the wait can leave READY in the private channel ahead of STOPPED.
+        if (ready(result)) result = reply();
+        if (!result.equals("STOPPED")) throw invalid();
+        pendingPid = 0;
     }
 
-    private void begin(String name, byte[] expected) throws IOException {
+    int pendingPid() { return pendingPid; }
+
+    void verifyStopped(int pid) throws IOException {
+        if (pid < 2 || pid > 4194304) throw invalid();
+        begin();
+        send(("CHECK " + pid + " - 0 -\n").getBytes(US_ASCII));
+        expect("EXITED " + pid);
+    }
+
+    private static boolean ready(String receipt) {
+        return receipt.matches("READY [a-f0-9]{64} [a-f0-9]{32}");
+    }
+
+    private static void validate(String name, byte[] expected) throws IOException {
         if (!valid(name)) throw new Problem("请选择原始网页模板目录。");
         checkPage(expected);
+    }
+
+    private int begin() throws IOException {
         byte[] code = PROGRAM.getBytes(US_ASCII);
         byte[] body = Base64.getEncoder().encode(code);
         send(PREPARE.replace("%SUM%", digest(code)).replace("%LENGTH%", Integer.toString(body.length)).getBytes(US_ASCII));
@@ -243,7 +285,11 @@ final class WebLabGuest {
             remaining -= line.length() + 1;
         }
         sendParts(body, "PART ", false);
-        expect("REQUEST");
+        String request = reply();
+        if (!request.matches("REQUEST [1-9][0-9]{0,6}")) throw invalid();
+        int pid = Integer.parseInt(request.substring(8));
+        if (pid <= 1 || pid > 4194304) throw invalid();
+        return pid;
     }
 
     static void checkPage(byte[] page) throws Problem {
@@ -280,8 +326,13 @@ final class WebLabGuest {
         String line = line(160);
         if (!line.startsWith("WEB:")) throw invalid();
         return switch (line.substring(4)) {
-            case "BUSY" -> throw new Problem("实例内的 8000 端口已占用。请先停止原服务。");
-            case "CHANGED" -> throw new Problem("网页已更改，请重新读取后再操作。");
+            case "PENDING" -> throw new Problem("上一次预览尚未确认停止。请稍后再试或正常关闭实例。");
+            case "BUSY", "CHANGED" -> {
+                // Bind refusal or revision mismatch precedes serving any page.
+                pendingPid = 0;
+                throw new Problem(line.equals("WEB:BUSY") ? "实例内的 8000 端口已占用。请先停止原服务。"
+                        : "网页已更改，请重新读取后再操作。");
+            }
             case "READONLY" -> throw new Problem("当前网页或目录只读，不能保存。");
             case "UNSAFE" -> throw new Problem("请核对网页目录、文件权限和软链接。");
             default -> line.substring(4);

@@ -80,7 +80,10 @@ class GuestDesktopPolicyTest {
         val uml = ExecutionStrategy.USER_MODE_KERNEL
         val qemu = ExecutionStrategy.SOFTWARE_VIRTUALIZATION
         assertEquals(listOf(DESKTOP), policy.supported(uml, "ubuntu", "24.04", "full-smp-arm64", true))
-        assertEquals(listOf(DESKTOP, "code-server"), policy.supported(uml, "debian", "13", "full-smp-arm64", true))
+        assertEquals(listOf(DESKTOP, "code-server"), policy.supported(uml, "debian", "13", "full-smp-arm64", true, "orchdev"))
+        for (user in listOf(null, "root", "nobody", "", "bad/path")) {
+            assertEquals(listOf(DESKTOP), policy.supported(uml, "debian", "13", "full-smp-arm64", true, user))
+        }
         assertTrue(policy.supported(uml, "debian", "12", "full-smp-arm64", true).isEmpty())
         assertTrue(policy.supported(uml, "debian", "13", "full-smp-arm64", false).isEmpty())
         assertTrue(policy.supported(uml, "debian", "13", "fast-up-arm64", true).isEmpty())

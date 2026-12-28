@@ -89,7 +89,8 @@ internal object GuestDesktopPolicy {
         return Request(id, profile, action, boot, page).takeIf { !it.opening || profile == DESKTOP }
     }
 
-    fun supported(strategy: ExecutionStrategy?, distro: String, version: String, kernel: String?, fullQa: Boolean): List<String> {
+    fun supported(strategy: ExecutionStrategy?, distro: String, version: String, kernel: String?, fullQa: Boolean,
+                  defaultUser: String? = null): List<String> {
         if (strategy != ExecutionStrategy.USER_MODE_KERNEL && strategy != ExecutionStrategy.SOFTWARE_VIRTUALIZATION) {
             return emptyList()
         }
@@ -97,6 +98,7 @@ internal object GuestDesktopPolicy {
         val allowed = GuestFeatureSessionPolicy.supportedProfilesFor(strategy, distro, kernel, fullQa)
             .filter { it in profiles }
         return if (strategy == ExecutionStrategy.USER_MODE_KERNEL &&
+            GuestFeatureSessionPolicy.editorAccount(defaultUser) &&
             GuestFeatureSessionPolicy.privateServices(fullQa, distro, version, kernel)
         ) allowed + "code-server" else allowed
     }

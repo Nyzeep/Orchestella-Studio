@@ -20,11 +20,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** A failed save must never silently rebase the draft on a newer disk revision. */
+internal class WebLabDraft(
+    private val instance: String, private val boot: String, private val tab: Any,
+    val name: String, original: ByteArray, val text: String,
+) {
+    val original = original.copyOf()
+    fun recover(id: String, generation: String, owner: Any) =
+        takeIf { instance == id && boot == generation && tab === owner }
+}
 
 /** Reopening a project remembers a name, never a port, grant, byte array or launch. */
 internal class WebLabWorkspace(
@@ -36,14 +48,20 @@ internal class WebLabWorkspace(
     private val host get() = OeDialogHost.attach(activity)
     private var job: Job? = null
     private var dialog: OeDialogHost.Handle? = null
+    private var draft: WebLabDraft? = null
 
     init { activity.lifecycle.addObserver(this) }
 
-    override fun onStop(owner: LifecycleOwner) = release()
+    override fun onStop(owner: LifecycleOwner) = dismiss()
 
-    fun release() {
+    private fun dismiss() {
         job?.cancel()
         dialog?.dismiss()
+    }
+
+    fun release() {
+        draft = null
+        dismiss()
     }
 
     private fun session(target: TerminalProjectTarget): UmlInstanceLauncher.Session? {
@@ -68,6 +86,7 @@ internal class WebLabWorkspace(
     }
 
     fun show(target: TerminalProjectTarget) {
+        if (recover(target, "上次保存没有得到确认。")) return
         val last = prefs.getString("web." + target.bindingKey, null)?.takeIf(WebLabGuest::valid).orEmpty()
         display(OeDialogSpec("打开本地网页", "输入 ${target.basePath} 下的网页模板目录名。先读取页面，检查 Python 3，不自动安装或运行。",
             input = OeDialogInput("项目目录名", last, monospace = true),
@@ -123,19 +142,42 @@ internal class WebLabWorkspace(
             negative = OeDialogAction("返回终端"), modal = true))
     }
 
-    private fun edit(target: TerminalProjectTarget, name: String, page: ByteArray) {
+    private fun recover(target: TerminalProjectTarget, detail: String): Boolean {
+        if (!supports(target)) return false
+        val saved = draft?.recover(target.bindingKey, target.bound.generation, target.bound) ?: return false
+        display(OeDialogSpec("保留了本次草稿", "$detail\n\n${saved.name} 的草稿只保留在当前终端。可以继续编辑或选中文字复制。原件发生变化时不会自动覆盖。",
+            positive = OeDialogAction("继续编辑") {
+                if (supports(target) && draft === saved) edit(target, saved.name, saved.original, saved.text)
+            },
+            neutral = OeDialogAction("放弃草稿并重读", destructive = true) {
+                if (supports(target) && draft === saved) {
+                    draft = null
+                    open(target, saved.name)
+                }
+            },
+            negative = OeDialogAction("返回终端"), modal = true))
+        return true
+    }
+
+    private fun edit(target: TerminalProjectTarget, name: String, page: ByteArray, initial: String = page.decodeToString()) {
+        if (!supports(target)) return
         display(OeDialogSpec("编辑网页", "$name/public/index.html · UTF-8 · 最多 32 KiB",
-            input = OeDialogInput(initial = page.decodeToString(), monospace = true, multiline = true),
+            input = OeDialogInput(initial = initial, monospace = true, multiline = true),
             positive = OeDialogAction("保存") { text ->
+                if (!supports(target)) return@OeDialogAction
+                val pending = WebLabDraft(target.bindingKey, target.bound.generation, target.bound, name, page, text)
+                draft = pending
                 val next = text.toByteArray()
                 work(target, name, "核对原网页并保存") {
                     transaction(target) {
+                        WebLabGuest.checkPage(next)
                         val child = target.openGuestPort()
                         try { wire(child, target).save(name, page, next) } finally { child.close() }
                         if (!next.contentEquals(target.snapshot(name)["public/index.html"])) {
                             throw ProjectProblem("保存后项目位置或内容发生变化，请重新打开项目核对。")
                         }
                     }
+                    if (draft === pending) draft = null
                     project(target, name, next, "已保存并读回")
                 }
             },
@@ -160,18 +202,23 @@ internal class WebLabWorkspace(
         var guest: WebLabGuest? = null
         var window: WebLabPreview? = null
         val done = CompletableDeferred<Unit>()
+        val owner = currentCoroutineContext()
         try {
             val (ticket, forward, page) = transaction(target) { running ->
                 val network = running.portForwardingEngine() as? UmlPasstNetwork
                     ?: throw ProjectProblem("转发通道尚未就绪，请稍后重试。")
+                network.verifyWebExit { pid ->
+                    val probe = target.openGuestPort()
+                    try { wire(probe, target).verifyStopped(pid) } finally { probe.close() }
+                }
                 val lease = try { network.reserveService(WebLabGuest.PORT) }
                     catch (_: IOException) { throw ProjectProblem("请检查实例 8000 的局域网规则或已有预览。未修改转发规则。") }
                 guard = lease
                 val child = target.openGuestPort().also { port = it }
                 val wire = wire(child, target)
-                val ticket = wire.start(name, expected)
                 guest = wire
-                val forward = lease.open { target.current() && running.privateServicesAvailable() }
+                val ticket = wire.start(name, expected)
+                val forward = lease.open { owner.isActive && target.current() && running.privateServicesAvailable() }
                 Triple(ticket, forward, ticket.read(forward.hostPort(), expected))
             }
             dialog?.dismiss()
@@ -191,11 +238,14 @@ internal class WebLabWorkspace(
                     try {
                         guard?.disconnect()
                         guest?.let { wire ->
-                            withTimeoutOrNull(5000) { runInterruptible { wire.stop() } }
-                                ?: throw ProjectProblem("已关闭手机入口，实例内停止超时。请检查 8000 端口。")
+                            val confirmed = try {
+                                withTimeoutOrNull(5000) { runInterruptible { wire.stop() } }
+                            } catch (_: IOException) { null }
+                            if (confirmed == null) throw ProjectProblem(
+                                "已关闭手机入口，来宾停服待核实。再次预览会复查原进程和端口，确认前继续禁止局域网转发。")
                         }
                     } finally {
-                        try { port?.close() } finally { guard?.close() }
+                        try { port?.close() } finally { guard?.endWeb(guest?.pendingPid() ?: 0) }
                     }
                 }
             }
@@ -233,7 +283,7 @@ internal class WebLabWorkspace(
                     is WebLabGuest.Problem, is DebianSetup.Problem, is ProjectProblem -> error.message.orEmpty()
                     else -> "未能确认操作结果。请检查独立终端、网页文件和本机转发通道。"
                 }
-                if (supports(target)) display(OeDialogSpec("网页操作未完成", detail,
+                if (supports(target) && !recover(target, detail)) display(OeDialogSpec("网页操作未完成", detail,
                     positive = OeDialogAction("重新打开项目") { open(target, name) },
                     negative = OeDialogAction("返回终端"), modal = true))
             } finally { waiting.dismiss() }

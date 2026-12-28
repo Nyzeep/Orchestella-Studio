@@ -16,15 +16,16 @@ internal object LocalEditorReadiness {
             (session as? UmlInstanceLauncher.Session)?.editorService() == null) return false
         return supportsForwarding(expected, session.capabilityMatrix().executionStrategy(),
             instance.distro().id(), instance.distro().version(), instance.kernelProfile(),
-            session.kernelProfile(), DesktopEntryPolicy.isolatedWaylandProfile)
+            session.kernelProfile(), DesktopEntryPolicy.isolatedWaylandProfile, instance.defaultUser())
     }
 
     // Component admission alone does not provide the editor's private forwarding transport.
     fun supportsForwarding(
         expected: ExecutionStrategy?, live: ExecutionStrategy?, distro: String, version: String,
         storedKernel: String? = null, liveKernel: String? = null, fullW04: Boolean = false,
+        user: String? = null,
     ) = live == expected && (expected != ExecutionStrategy.USER_MODE_KERNEL || storedKernel == liveKernel) &&
-        "code-server" in GuestDesktopPolicy.supported(expected, distro, version, liveKernel, fullW04)
+        "code-server" in GuestDesktopPolicy.supported(expected, distro, version, liveKernel, fullW04, user)
 
     fun parse(payload: String?): GuestFeatureStatus? = try {
         GuestFeatureStatus.parse(payload).takeIf { it.profile() == "code-server" }

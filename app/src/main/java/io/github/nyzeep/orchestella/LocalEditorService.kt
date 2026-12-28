@@ -24,7 +24,7 @@ internal class LocalEditorService(
             // Require explicit booleans even if an older helper would default a missing field to false.
             val json = JSONObject(requireNotNull(payload))
             return json.opt("distro") == "debian" && json.opt("distro_version") == "13" &&
-                json.opt("architecture") == "arm64" && json.opt("user") == user && user != "root" &&
+                json.opt("architecture") == "arm64" && json.opt("user") == user && GuestFeatureSessionPolicy.editorAccount(user) &&
                 json.opt("service_origin") == "http://127.0.0.1:8080" && json.opt("exposed") == false &&
                 json.opt("code_server_version") == "4.141.0" && json.opt("input_sha256") == SHA &&
                 json.opt("runtime_verified") == true && json.opt("job_active") == false
@@ -53,11 +53,14 @@ internal class LocalEditorService(
     // Called under the authenticated client's monitor, including status reconciliation. A lost
     // START acknowledgement must leave the exclusion in place until a confirmed STOP or VM exit.
     fun before(client: BridgeClient, action: String) {
-        if (action == "START") {
+        if (action == "INSTALL") {
+            instance(client)
+            reservation?.disconnect()
+        } else if (action == "START") {
             instance(client)
             val network = session.portForwardingEngine() as? UmlPasstNetwork ?: throw IOException("missing relay")
             if (reservation == null) reservation = network.reserveService(PORT)
-        } else if (action == "STOP" || action == "CANCEL" || action == "INSTALL") {
+        } else if (action == "STOP" || action == "CANCEL") {
             reservation?.disconnect()
         }
     }

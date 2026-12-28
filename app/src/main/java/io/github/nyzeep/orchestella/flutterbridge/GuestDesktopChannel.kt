@@ -123,7 +123,7 @@ internal class GuestDesktopChannel(
         val strategy = if (declared.isAbsent) ExecutionStrategy.SOFTWARE_VIRTUALIZATION else declared.strategy()
         val fullQa = DesktopEntryPolicy.isolatedWaylandProfile
         fun profiles(kernel: String?) = GuestDesktopPolicy.supported(
-            strategy, target.distro().id(), target.distro().version(), kernel, fullQa,
+            strategy, target.distro().id(), target.distro().version(), kernel, fullQa, target.defaultUser(),
         )
         val allowed = profiles(target.kernelProfile())
         fun unsupported() = GuestDesktopPolicy.unsupportedDesktop(

@@ -39,6 +39,7 @@ import io.github.nyzeep.orchestella.InstanceDetailActionRules
 import io.github.nyzeep.orchestella.InstanceHardwareConfigEditor
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.LaunchDiagnosticStore
+import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.LocalEditorActivity
 import io.github.nyzeep.orchestella.LocalEditorReadiness
 import io.github.nyzeep.orchestella.OfflineInstanceStopReset
@@ -1245,9 +1246,12 @@ class AndroidWorkspaceHostPort(
                 title = "实例内代码编辑器",
                 description = when {
                     !running -> "请先启动实例，再检查是否支持 code-server。"
+                    session is UmlInstanceLauncher.Session && session.editorService() != null &&
+                        !GuestFeatureSessionPolicy.editorAccount(target?.defaultUser()) ->
+                        "编辑器需要实例普通用户。请在新建 Debian 13 实例时填写非 root 的 Linux 用户名。现有实例仍可使用终端。"
                     !editorSupported -> LocalEditorReadiness.UNSUPPORTED
                     session is UmlInstanceLauncher.Session ->
-                        "在上方切换到 code-server，安装并启动。登录密码见实例普通用户的 ~/.config/code-server/config.yaml。仅此手机可访问。"
+                        "在上方切换到 code-server，安装并启动。登录密码见 /home/${target?.defaultUser()}/.config/code-server/config.yaml。仅此手机可访问。"
                     else -> "在上方组件卡片切换到 code-server，安装并启动服务。打开本地编辑器时会检查认证与转发。"
                 },
                 statusLabel = when {

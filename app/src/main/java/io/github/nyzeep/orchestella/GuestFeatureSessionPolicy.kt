@@ -1,6 +1,7 @@
 package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
+import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig
 
 /**
  * Single source of truth for optional feature profile admission and bridge rejection formatting
@@ -27,6 +28,9 @@ object GuestFeatureSessionPolicy {
     @JvmStatic
     fun privateServices(fullW04: Boolean, distro: String?, version: String?, kernel: String?) =
         fullW04 && distro == "debian" && version == "13" && kernel == "full-smp-arm64"
+
+    fun editorAccount(user: String?) =
+        InstanceUserConfig.isValidUsername(user) && user != "root" && user != "nobody"
 
     /**
      * Returns the ordered list of guest feature profile IDs permitted on [GuestFeaturesActivity]

@@ -21,8 +21,10 @@ class LocalEditorReentryTest {
         assertFalse(LocalEditorReadiness.supportsForwarding(software, software, "ubuntu", "26.04.1"))
         val full = "full-smp-arm64"
         fun allowed(stored: String?, live: String?, w04: Boolean = true, distro: String = "debian", version: String = "13") =
-            LocalEditorReadiness.supportsForwarding(uml, uml, distro, version, stored, live, w04)
+            LocalEditorReadiness.supportsForwarding(uml, uml, distro, version, stored, live, w04, "orchdev")
         assertTrue(allowed(full, full))
+        assertFalse(LocalEditorReadiness.supportsForwarding(uml, uml, "debian", "13", full, full, true, "root"))
+        assertFalse(LocalEditorReadiness.supportsForwarding(uml, uml, "debian", "13", full, full, true))
         assertFalse(allowed(full, full, false))
         assertFalse(allowed(full, full, version = "12"))
         assertFalse(allowed(full, full, distro = "ubuntu", version = "24.04"))
