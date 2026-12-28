@@ -39,9 +39,7 @@ class CompatProjectNativeTest {
                 }
                 assertEquals("/home", read().cwd)
                 val target = CompatProjectTarget({ child.isAlive }) { request ->
-                    request.writeTo(output)
-                    output.flush()
-                    request.readFrom(input)
+                    request.exchange(input, output)
                 }
                 val binary = ByteArray(2 * 1024 * 1024 + 7) { it.toByte() }
                 target.publish("Demo", mapOf("dir/file" to binary, "dir" to null))
@@ -58,6 +56,12 @@ class CompatProjectNativeTest {
                 assertEquals(0, read().data.size)
                 assertArrayEquals(small, read().data)
                 assertEquals("${target.basePath}/Demo", command("pwd"))
+                assertEquals("", command("mkdir /home/é"))
+                assertEquals("", command("mkdir /home/e\u0301"))
+                for (name in listOf("é", "e\u0301")) {
+                    org.junit.Assert.assertThrows(java.io.IOException::class.java) { target.snapshot(name) }
+                    assertEquals("/home/Demo", command("pwd"))
+                }
                 output.close()
                 assertTrue(child.waitFor(5, TimeUnit.SECONDS))
                 assertEquals(0, child.exitValue())

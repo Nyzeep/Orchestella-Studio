@@ -61,12 +61,34 @@ internal class CompatProjectTarget(
             files = entries?.toSortedMap(ProjectRules.order)
         }
 
-        fun writeTo(output: DataOutputStream) {
+        // First request the bounded list of immediate /home names. The broker
+        // releases the directory before waiting and checks the listing again
+        // under its exclusive lock. A refused list ends with a zero-length pair.
+        fun exchange(input: DataInputStream, output: DataOutputStream): Reply {
+            output.writeInt(MAGIC)
+            output.writeLong(0)
+            output.flush()
+            val header = CompatProtocol.readHeader(input, CompatFiles.LIMIT)
+            val names = ByteArray(header.size).also(input::readFully)
+            if (header.code != 0) return Reply(header.code)
+            try {
+                ProjectRules.checkRootSlot(root, files != null, names)
+            } catch (_: ProjectProblem) {
+                output.writeLong(0)
+                output.flush()
+                return Reply(2)
+            }
+            writeTo(output, checked = true)
+            output.flush()
+            return readFrom(input)
+        }
+
+        fun writeTo(output: DataOutputStream, checked: Boolean = false) {
             val body = files?.let { 1 + it.entries.sumOf { (path, data) ->
                 6 + path.substringAfterLast('/').toByteArray().size + (data?.size ?: 0)
             } }
             val name = root.toByteArray()
-            output.writeInt(MAGIC)
+            if (!checked) output.writeInt(MAGIC)
             output.writeInt(name.size)
             output.writeInt(body ?: -1)
             output.write(name)
@@ -93,7 +115,10 @@ internal class CompatProjectTarget(
                 if (header.size != 0) malformed()
                 return Reply(header.code)
             }
-            return Reply(0, decode(input, header.size))
+            // Only policy failures with an entirely consumed frame keep the
+            // session. A short read or malformed framing still disconnects.
+            val accepted = decode(input, header.size) ?: return Reply(2)
+            return Reply(0, accepted)
         }
     }
 
@@ -114,7 +139,7 @@ internal class CompatProjectTarget(
 
         private fun malformed(): Nothing = throw ProjectProblem("项目数据不完整或格式无效。请重新读取。")
 
-        private fun decode(input: DataInputStream, bodySize: Int): ProjectFiles {
+        private fun decode(input: DataInputStream, bodySize: Int): ProjectFiles? {
             if (bodySize == 0) malformed()
             var remaining = bodySize - 1
             var budget = ProjectRules.TOTAL
@@ -130,8 +155,21 @@ internal class CompatProjectTarget(
                 remaining -= 6 + length
                 if (length !in 1..LEAF || remaining < 0 || size !in -1..ProjectRules.EACH ||
                     size > remaining || size > budget) malformed()
-                val leaf = ProjectRules.decode(ByteArray(length).also(input::readFully))
-                ProjectRules.checkName(leaf)
+                val raw = ByteArray(length).also(input::readFully)
+                val leaf = try {
+                    ProjectRules.decode(raw).also(ProjectRules::checkName)
+                } catch (_: ProjectProblem) {
+                    val scratch = ByteArray(8192)
+                    chunks(remaining, { _, n ->
+                        var left = n
+                        while (left > 0) {
+                            val amount = minOf(left, scratch.size)
+                            input.readFully(scratch, 0, amount)
+                            left -= amount
+                        }
+                    })
+                    return null
+                }
                 val path = prefix + leaf
                 if (path in files) malformed()
                 if (size == -1) {
@@ -146,7 +184,7 @@ internal class CompatProjectTarget(
                 }
             }
             if (remaining != 0) malformed()
-            ProjectRules.check(files)
+            try { ProjectRules.check(files) } catch (_: ProjectProblem) { return null }
             return files
         }
     }

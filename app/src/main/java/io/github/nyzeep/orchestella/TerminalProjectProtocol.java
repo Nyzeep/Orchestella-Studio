@@ -246,6 +246,18 @@ final class TerminalProjectProtocol {
         // Bind the byte count too. A damaged count must fail before either peer
         // can wait for a credit or data the other peer will never send.
         send(request + " " + digest((request + meta).getBytes(UTF_8)) + meta + "\n");
+        if (boot.equals(PREFIX + "SHELL")) {
+            String[] fields = line().split(" ", -1);
+            if (fields.length != 2 || !fields[0].equals(PREFIX + "ROOTS")
+                    || !fields[1].matches("[1-9][0-9]{0,4}")) throw new ProjectProblem(INVALID);
+            int length = Integer.parseInt(fields[1]);
+            if (length > 65537) throw new ProjectProblem(INVALID);
+            byte[] names = new byte[length];
+            input.readFully(names);
+            if (names[length - 1] != '/') throw new ProjectProblem(INVALID);
+            ProjectRules.INSTANCE.checkRootSlot(name, method.equals("PUT"), java.util.Arrays.copyOf(names, length - 1));
+            send("ALLOW " + digest(names) + "\n");
+        }
     }
 
     static String limits(String script) {

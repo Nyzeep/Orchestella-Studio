@@ -312,7 +312,7 @@ class CompatProtocolTest {
         malformed(code = 256)
         malformed(code = -1)
         malformed(pathSize = 0)
-        malformed(pathSize = 1024, data = "/".repeat(1024))
+        malformed(pathSize = 2048, data = "/".repeat(2048))
         malformed(size = -1)
         malformed(size = 65537, data = "/".repeat(65538))
         malformed(size = 1) // truncated output

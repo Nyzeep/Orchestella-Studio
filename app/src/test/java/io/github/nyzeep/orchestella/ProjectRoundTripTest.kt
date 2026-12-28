@@ -52,6 +52,8 @@ class ProjectRoundTripTest {
     private var disguisedParent = false
     private var racedName: String? = null
     private var rename: Pair<String, String>? = null
+    private var afterFileCreated: (() -> Unit)? = null
+    private var writeOpens = 0
     private var beforeSecondWrite: (() -> Unit)? = null
     private var unknownLength = false
     private val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
@@ -104,6 +106,7 @@ class ProjectRoundTripTest {
                 if (!ok) return null
                 if (name == racedName) child.writeText("other writer")
                 val created = DocumentsContract.buildDocumentUriUsingTree(tree, idOf(child))
+                if (child.isFile) afterFileCreated?.invoke()
                 return android.os.Bundle().apply { putParcelable("uri", created) }
             }
 
@@ -153,6 +156,7 @@ class ProjectRoundTripTest {
                 val id = DocumentsContract.getDocumentId(uri)
                 val target = idToFile[id] ?: throw IOException("missing")
                 if (mode.contains("w")) {
+                    writeOpens++
                     if (target.name == "b.md") beforeSecondWrite?.invoke()
                     if (failWriteOnName == target.name) {
                         throw IOException(failWriteError)
@@ -478,6 +482,61 @@ class ProjectRoundTripTest {
             assertThrows(ProjectProblem::class.java) { store.pending(target) }
             assertThrows(ProjectProblem::class.java) { store.set(target, ProjectLink(tree, "new", hash), null) }
             assertEquals(data, prefs.getString("link.broken", null))
+        }
+    }
+
+    // Move a subtree while retaining the provider's opaque document IDs.
+    private fun movePreservingIds(from: File, to: File) {
+        val moved = idToFile.filterValues { it == from || it.toPath().startsWith(from.toPath()) }
+        check(from.renameTo(to))
+        for ((id, old) in moved) {
+            val fresh = to.toPath().resolve(from.toPath().relativize(old.toPath())).toFile()
+            fileToId.remove(old)
+            idToFile[id] = fresh
+            fileToId[fresh] = id
+        }
+    }
+
+    @Test fun stableIdsCannotRedirectWritesThroughMovedChineseAncestors() {
+        val top = File(backingRoot, "第一层")
+        val inner = File(top, "第二层").apply { mkdirs() }
+        File(inner, "原件.md").writeText("保留")
+        val before = safTree().snapshot()
+        val edits = before + ("第一层/第二层/原件.md" to "修改".toByteArray())
+        val renamed = File(backingRoot, "已改名")
+        assertThrows(IOException::class.java) {
+            safTree().update(ProjectRules.digest(before), edits) { movePreservingIds(top, renamed) }
+        }
+        assertEquals(0, writeOpens)
+        assertEquals("保留", File(renamed, "第二层/原件.md").readText())
+    }
+
+    @Test fun exportRechecksTheNewRootAgainstTheGrantAfterCreatingTheLeaf() {
+        val changed = File(backingRoot, "已移动")
+        afterFileCreated = { movePreservingIds(File(backingRoot, "新根"), changed) }
+        assertThrows(IOException::class.java) {
+            safTree().export("新根", mapOf("第一层" to null, "第一层/第二层" to null,
+                "第一层/第二层/新件" to byteArrayOf(42)))
+        }
+        assertEquals(0, writeOpens)
+        assertEquals(0L, File(changed, "第一层/第二层/新件").length())
+    }
+
+    @Test fun brokenOrFutureLinkDoesNotKeepUnrelatedNewGrants() {
+        val prefs = app.getSharedPreferences("project_directories_v1", 0)
+        val store = ProjectLinks(app)
+        val b = DocumentsContract.buildTreeDocumentUri(authority, "other")
+        val modes = read or write
+        app.contentResolver.takePersistableUriPermission(tree, modes)
+        for (raw in listOf("{", org.json.JSONObject().put("digestVersion", 3).put("uri", tree.toString()).toString())) {
+            prefs.edit().putString("link.future", raw).putInt("owned.$tree", modes).commit()
+            assertThrows(IOException::class.java) {
+                store.withGrant(b, read) { store.withGrant(b, modes) { throw IOException() } }
+            }
+            assertTrue(app.contentResolver.persistedUriPermissions.none { it.uri == b })
+            assertFalse(prefs.contains("owned.$b"))
+            assertTrue(app.contentResolver.persistedUriPermissions.any { it.uri == tree && it.isWritePermission })
+            assertEquals(modes, prefs.getInt("owned.$tree", 0))
         }
     }
 

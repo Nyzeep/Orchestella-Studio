@@ -58,6 +58,27 @@ internal object ProjectRules {
         if (!it.toByteArray().contentEquals(bytes)) throw ProjectProblem("项目路径不是有效的 UTF-8。")
     }
 
+    // GNU sh and the freestanding broker have no portable Unicode normalizer.
+    // Authorize a bounded NUL-framed list and bind it to a second guest scan.
+    fun checkRootSlot(name: String, writing: Boolean, names: ByteArray) {
+        val wanted = alias(name)
+        var found = false
+        var start = 0
+        for (end in names.indices) {
+            if (names[end] != 0.toByte()) continue
+            if (end - start !in 1..LEAF_BYTES) throw ProjectProblem("项目根目录列表无效。")
+            val other = decode(names.copyOfRange(start, end))
+            if ('/' in other) throw ProjectProblem("项目根目录名称无效。")
+            if (alias(other) == wanted) {
+                if (writing || found || other != name) throw ProjectProblem("项目根目录存在同名、大小写或 Unicode 规范化冲突。")
+                found = true
+            }
+            start = end + 1
+        }
+        if (start != names.size) throw ProjectProblem("项目根目录列表不完整。")
+        if (!writing && !found) throw ProjectProblem("未找到 Linux 项目，请检查目录名。")
+    }
+
     fun fits(name: String) = name.length <= LEAF_BYTES && name.toByteArray().size <= LEAF_BYTES
 
     fun withSuffix(name: String, suffix: String): String {

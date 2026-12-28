@@ -89,13 +89,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun showOptions(target: ProjectTarget) {
         if (!target.current()) return message("会话已更换", "请重新打开项目目录。")
         if (request != null || job?.isActive == true) return toast("请先完成当前操作。")
-        val link = store.get(target)
         val actions = mutableListOf<Pair<String, () -> Unit>>()
-        val recovery = try {
-            store.pending(target)
-        } catch (_: Exception) {
-            return message("无法识别恢复记录", "原记录和两端文件已保留。请先检查 Linux 备份目录。")
-        }
+        val blocked = store.blocked(target)
+        val link = if (blocked) null else store.get(target)
+        val recovery = if (blocked) null else store.pending(target)
         if (recovery != null) {
             if (link == recovery.link) actions.add("检查手机写入进度" to {
                 work(target, "核对手机和恢复副本") {
@@ -131,8 +128,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
         actions.add(phoneFolder.label() to { phoneFolder.show(target) })
-        actions.add("关联手机项目目录" to { pick(target, null) })
-        actions.add("只读关联手机目录" to { pick(target, null, readOnly = true) })
+        if (!blocked) {
+            actions.add("关联手机项目目录" to { pick(target, null) })
+            actions.add("只读关联手机目录" to { pick(target, null, readOnly = true) })
+        }
         actions.add("从开发模板新建" to { templates(target) })
         actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
         if (link != null) actions.add("解除目录关联" to { forget(target, link) })
@@ -144,7 +143,9 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             }
             "手动同步 · $mode\n手机原件  ${sourceLabel(it.uri)}\nLinux 副本  ${target.basePath}/${it.name}\n两端独立保存，修改不会自动传到另一端。"
         } ?: "关联后在 Linux 创建独立副本，修改后手动同步。只想临时读文件，可选「按需打开手机目录」。\n每个文件最多 4 MiB，共 8 MiB、192 项、6 层。支持中文，每个名称最多 255 个 UTF-8 字节。"
-        val warning = recovery?.let {
+        val warning = if (blocked) {
+            "关联或恢复记录无法识别，已保留记录并暂停同步。请检查 Linux 备份目录，仍可手动另存其他项目。\n\n"
+        } else recovery?.let {
             "上次写回未确认完成，手机目录可能只更新了部分文件。\n" +
                 "上次原件 ${sourceLabel(it.link.uri)} · 副本 ${target.basePath}/${it.link.name} (${it.expected.take(12)})\n" +
                 "写回前备份 ${target.basePath}/${it.backup} (${it.link.digest.take(12)})\n" +
@@ -183,6 +184,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
 
     private fun connect(target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?) {
         work(target, "读取手机项目") {
+            if (store.blocked(target)) throw ProjectProblem("关联或恢复记录异常，未切换关联。")
             if (store.get(target) != expected) throw ProjectProblem("当前关联已变化。")
             val phone = tree(target, uri)
             val files = phone.snapshot()

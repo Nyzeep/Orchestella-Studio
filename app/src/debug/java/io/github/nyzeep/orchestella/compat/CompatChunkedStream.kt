@@ -173,7 +173,7 @@ internal object CompatChunkedStream {
         onChunk: (ByteArray, Int, Int) -> Unit,
     ): StreamResult {
         val pathBytes = path.toByteArray(Charsets.UTF_8)
-        require(pathBytes.size in 1..1023) { "Invalid stream path" }
+        require(pathBytes.size in 1..CompatProtocol.PATH_BYTES) { "Invalid stream path" }
         output.writeInt(MAGIC_READ)
         output.writeInt(pathBytes.size)
         output.write(pathBytes)
@@ -233,7 +233,7 @@ internal object CompatChunkedStream {
         cwd: String = CompatFiles.HOME,
     ): StreamResult {
         val pathBytes = path.toByteArray(Charsets.UTF_8)
-        require(pathBytes.size in 1..1023) { "Invalid stream path" }
+        require(pathBytes.size in 1..CompatProtocol.PATH_BYTES) { "Invalid stream path" }
         if (totalSize < 0 || totalSize > MAX_BYTES) {
             return StreamResult(CompatFiles.TOO_LARGE, 0L, 0, "File or output too large", cwd)
         }

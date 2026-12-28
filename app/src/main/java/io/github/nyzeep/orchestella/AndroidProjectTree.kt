@@ -190,15 +190,38 @@ internal class AndroidProjectTree(
         return child
     }
 
-    private fun populate(directory: Uri, old: Scan, entries: ProjectFiles, beforeFile: () -> Unit = {}) {
+    // Opaque document IDs can survive moves. Prove membership from the grant
+    // through every ancestor, including the new top-level directory on export.
+    private fun requireChild(parent: Uri, name: String, expected: Uri, directory: Boolean): Uri {
+        val row = sibling(rows(parent, true), name)
+        if (row?.uri != expected || row.name != name || row.directory != directory) {
+            throw ProjectProblem("手机项目中的目录或文件已移动或改名，请重新比较。")
+        }
+        verified(expected, name, directory)
+        return expected
+    }
+
+    private fun populate(directory: Uri, old: Scan, entries: ProjectFiles, beforeFile: () -> Unit = {},
+                         exportedRoot: String? = null) {
         val changes = ProjectRules.changes(old.files, entries)
         val paths = old.nodes.toMutableMap()
+        fun currentParent(path: String): Uri {
+            folderName()
+            var parent = if (exportedRoot == null) root else requireChild(root, exportedRoot, directory, true)
+            var prefix = ""
+            for (part in path.split('/').dropLast(1)) {
+                prefix += part
+                parent = requireChild(parent, part, paths.getValue(prefix), true)
+                prefix += "/"
+            }
+            return parent
+        }
         // Stable sort keeps parents before children. Only existing files can shrink.
         for (path in changes.sortedBy { (entries[it]?.size ?: 0) >= (old.files[it]?.size ?: 0) }) {
             valid()
             beforeFile()
             val bytes = entries[path]
-            val parent = paths.getValue(path.substringBeforeLast('/', ""))
+            val parent = currentParent(path)
             val leaf = path.substringAfterLast('/')
             val uri = paths[path]?.also {
                 val node = sibling(rows(parent, true), leaf)
@@ -208,6 +231,7 @@ internal class AndroidProjectTree(
                 }
             } ?: create(parent, leaf, bytes == null, paths.values).also { paths[path] = it }
             if (bytes != null) {
+                requireChild(currentParent(path), leaf, uri, false)
                 valid()
                 (resolver.openOutputStream(uri, "wt") ?: throw IOException()).use { sink ->
                     var offset = 0
@@ -231,10 +255,8 @@ internal class AndroidProjectTree(
         folderName()
         ProjectRules.check(files)
         val directory = create(root, name, true, listOf(root))
-        populate(directory, Scan(emptyMap(), mapOf("" to directory)), files)
-        verified(directory, name, true)
-        val saved = sibling(rows(root, true), name)
-        if (saved?.uri != directory || saved.name != name || !saved.directory) throw ProjectProblem("另存目录已变化，请核对目标。")
+        populate(directory, Scan(emptyMap(), mapOf("" to directory)), files, exportedRoot = name)
+        requireChild(root, name, directory, true)
     }
 
     fun update(expected: String, entries: ProjectFiles, beforeFile: () -> Unit = {}, beforeWrite: () -> Unit = {}) {

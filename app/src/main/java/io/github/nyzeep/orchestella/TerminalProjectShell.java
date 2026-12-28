@@ -84,6 +84,15 @@ final class TerminalProjectShell {
                     [ "$(identity "$mount")" = "$mnt" ] &&
                     [ "$(identity "$mount/exchange")" = "$base" ] || fail BASE
             }
+            root_list() {
+                # Keep raw filenames out of shell variables. A slash cannot be
+                # a leaf, so it authenticates completion of find, even on EOF.
+                { find -P . -mindepth 1 -maxdepth 1 -printf '%f\\000' && printf /; } |
+                    head -c 65538 >"$work/names" || fail IO
+                roots_size=$(stat -c %s "$work/names") || fail IO
+                [ "$roots_size" -le 65537 ] || fail SIZE
+                roots_sum=$(hash "$work/names") || fail IO
+            }
             slot() {
                 here
                 matches=$({ LC_ALL=C.UTF-8 find -P . -mindepth 1 -maxdepth 1 -iname "$name" -printf x && printf /; } |
@@ -93,6 +102,11 @@ final class TerminalProjectShell {
                 else
                     [ -e "./$name" ] || fail MISSING
                     [ "$matches" = x/ ] && safe "./$name" || fail UNSAFE
+                fi
+                if [ -n "${approved:-}" ]; then
+                    root_list
+                    [ "$approved" = "$roots_sum" ] || fail VERIFY
+                    rm -- "$work/names" || fail IO
                 fi
             }
             clean() (
@@ -301,6 +315,12 @@ final class TerminalProjectShell {
             exec 8<"$tmp"
             work=/proc/self/fd/8
             [ "$(identity "$work/.")" = "$tid" ] || fail BASE
+            root_list
+            reply "ROOTS $roots_size"
+            dd if="$work/names" bs=65536 status=none || fail IO
+            IFS= read -r ok && [ "$ok" = "ALLOW $roots_sum" ] || exit 1
+            approved=$roots_sum
+            rm -- "$work/names" || fail IO
             if [ "$op" = PUT ]; then put; else get; fi
             clean || fail IO
             trap - 0

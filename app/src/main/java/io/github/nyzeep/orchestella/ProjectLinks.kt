@@ -66,7 +66,10 @@ internal class ProjectLinks(context: Context) {
         }
     } catch (_: Exception) { null }
 
-    fun get(target: ProjectTarget) = decode(prefs.getString("link." + target.bindingKey, null))
+    fun get(target: ProjectTarget) = decode(prefs.all["link." + target.bindingKey] as? String)
+    fun blocked(target: ProjectTarget): Boolean =
+        (prefs.contains("link." + target.bindingKey) && get(target) == null) ||
+            runCatching { pending(target) }.isFailure
     fun last(target: ProjectTarget) = prefs.getString("last." + target.bindingKey, null)
 
     fun pending(target: ProjectTarget): PendingWrite? {
@@ -102,6 +105,7 @@ internal class ProjectLinks(context: Context) {
     }
 
     fun checkAccess(target: ProjectTarget, link: ProjectLink, write: Boolean = false) {
+        if (blocked(target)) throw ProjectProblem("无法识别关联或恢复记录，已暂停同步。")
         if (!target.current() || get(target) != link) throw ProjectProblem("会话或关联已变化，请重新打开。")
         val grant = resolver.persistedUriPermissions.firstOrNull { it.uri == link.uri }
         if (grant?.isReadPermission != true) throw PhoneDocuments.AccessDenied()
@@ -234,7 +238,7 @@ internal class ProjectLinks(context: Context) {
     fun set(target: ProjectTarget, value: ProjectLink?, expected: ProjectLink? = get(target)) = synchronized(lock) {
         if (!target.current()) throw IOException()
         val old = get(target)
-        if (old == null && prefs.contains("link." + target.bindingKey)) {
+        if (blocked(target)) {
             throw ProjectProblem("无法识别原关联记录，已保留原记录。")
         }
         if (old == null && value == null) return@synchronized
@@ -258,9 +262,12 @@ internal class ProjectLinks(context: Context) {
             val existing = (if (previous?.isReadPermission == true) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
                 (if (previous?.isWritePermission == true) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
             resolver.takePersistableUriPermission(uri, modes)
-            val owned = prefs.getInt("owned.$uri", 0) or (modes and existing.inv())
+            val added = modes and existing.inv()
+            val owned = prefs.getInt("owned.$uri", 0) or added
             if (owned != 0) prefs.edit().putInt("owned.$uri", owned).apply()
-            inFlight[uri] = (inFlight[uri] ?: 0) + 1
+            val active = inFlight.getOrPut(uri) { Grant() }
+            active.count++
+            active.added = active.added or added
         }
         try {
             if (resolver.persistedUriPermissions.none {
@@ -270,26 +277,33 @@ internal class ProjectLinks(context: Context) {
             operation()
         } finally {
             synchronized(lock) {
-                val remaining = inFlight.getValue(uri) - 1
-                if (remaining > 0) inFlight[uri] = remaining else inFlight.remove(uri)
-                releaseUnused(uri)
+                val active = inFlight.getValue(uri)
+                if (--active.count == 0) {
+                    inFlight.remove(uri)
+                    releaseUnused(uri, active.added)
+                }
             }
         }
     }
 
-    private fun releaseUnused(uri: Uri) {
+    private fun releaseUnused(uri: Uri, added: Int = 0) {
         val modes = prefs.getInt("owned.$uri", 0)
         if (modes == 0 || inFlight.containsKey(uri)) return
-        val users = prefs.all.mapNotNull { (key, data) ->
-            if (key.startsWith("link.") || key.startsWith("pending.")) {
-                (decode(data as? String) ?: return).takeIf { it.uri == uri }
-            } else null
+        var retained = 0
+        for ((key, data) in prefs.all) {
+            if (!key.startsWith("link.") && !key.startsWith("pending.")) continue
+            val link = decode(data as? String)
+            if (link == null) {
+                // Unknown formats may still own pre-existing modes. Never let
+                // an unreadable record keep an unrelated, newly acquired grant.
+                val owner = runCatching { JSONObject(data as String).get("uri") as String }.getOrNull()
+                if (owner.isNullOrBlank() || owner == uri.toString()) retained = retained or (modes and added.inv())
+            } else if (link.uri == uri) {
+                retained = retained or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                if (link.allowWrite) retained = retained or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            }
         }
-        val release = when {
-            users.isEmpty() -> modes
-            users.none { it.allowWrite } -> modes and Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            else -> 0
-        }
+        val release = modes and retained.inv()
         if (release == 0) return
         try {
             resolver.releasePersistableUriPermission(uri, release)
@@ -304,6 +318,7 @@ internal class ProjectLinks(context: Context) {
     private companion object {
         val hash = Regex("[0-9a-f]{64}")
         val lock = Any()
-        val inFlight = mutableMapOf<Uri, Int>()
+        class Grant(var count: Int = 0, var added: Int = 0)
+        val inFlight = mutableMapOf<Uri, Grant>()
     }
 }

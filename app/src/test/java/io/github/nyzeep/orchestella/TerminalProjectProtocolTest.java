@@ -135,10 +135,12 @@ public class TerminalProjectProtocolTest {
         sent.reset();
         String boot = "OE_PROJECT:" + (withoutPython ? "SHELL" : "BOOT") + "\r\n";
         String ready = (withoutPython ? "OE_PROJECT:LOAD\r\n" : "") + "OE_PROJECT:READY\r\n";
+        if (withoutPython) ready += "OE_PROJECT:ROOTS 6\ndemo\0/";
+        final String handshake = ready;
         String empty = "OE_PROJECT:DATA 0 " + ProjectRules.INSTANCE.digest(Map.of()) + "\r\nOE_PROJECT:DONE\r\n";
         assertTrue(mock(marker + boot + ready + empty).snapshot("demo").isEmpty());
-        assertThrows(IOException.class, () -> mock(marker.repeat(20) + boot + ready + empty).snapshot("demo"));
-        assertThrows(IOException.class, () -> mock(boot + marker + ready + empty).snapshot("demo"));
+        assertThrows(IOException.class, () -> mock(marker.repeat(20) + boot + handshake + empty).snapshot("demo"));
+        assertThrows(IOException.class, () -> mock(boot + marker + handshake + empty).snapshot("demo"));
     }
 
     @Test public void malformedRepliesCannotProduceASnapshotOrPublishReceipt() throws Exception {
@@ -287,6 +289,17 @@ public class TerminalProjectProtocolTest {
         }
     }
 
+    @Test(timeout = 30000) public void linuxRefusesCanonicalAliasesOfTheProjectRoot() throws Exception {
+        try (Guest guest = new Guest()) {
+            guest.put("é", Map.of("文件", new byte[]{1}));
+            assertThrows(IOException.class, () -> guest.put("e\u0301", Map.of()));
+            Files.createDirectory(guest.base.resolve("e\u0301"));
+            assertThrows(IOException.class, () -> guest.get("é"));
+            assertThrows(IOException.class, () -> guest.get("e\u0301"));
+            assertArrayEquals(new byte[]{1}, Files.readAllBytes(guest.base.resolve("é/文件")));
+        }
+    }
+
     @Test(timeout = 30000) public void linuxRunsActualTextLabOnlyOnExplicitRequest() throws Exception {
         try (Guest guest = new Guest()) {
             ProjectTemplate sample = ProjectTemplates.INSTANCE.available(false).stream()
@@ -427,14 +440,20 @@ public class TerminalProjectProtocolTest {
             int bytes = data.length + 8 + "payload".length();
             int[] sentBytes = {0};
             boolean[] sending = {false};
+            boolean[] approved = {!withoutPython};
             guest.exchange("blob", files, row -> {
                 if (row.startsWith("PUT ")) sending[0] = true;
+                else if (sending[0] && !approved[0]) {
+                    assertTrue(row.matches("ALLOW [0-9a-f]{64}\n"));
+                    approved[0] = true;
+                }
                 else if (sending[0] && sentBytes[0] < bytes) {
                     assertEquals(Math.min(window, bytes - sentBytes[0]), row.length());
                     sentBytes[0] += row.length();
                 }
                 return row;
             }, () -> true);
+            assertTrue(approved[0]);
             assertEquals(bytes, sentBytes[0]);
 
             for (int attempt = 1; attempt <= 3; attempt++) {

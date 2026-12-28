@@ -248,17 +248,31 @@ static int publish_project(int home, const char *root) {
     return rc;
 }
 
-static int project_transfer(int home, const char *name, int snapshot, char *packet, unsigned *reply_size) {
-    // Also reject aliases a case-insensitive document provider would merge.
+// The app checks Unicode aliases in a bounded, NUL-delimited root listing.
+// Never wait on the pipe with a lock held. Compare the exact same listing
+// again under the project lock before opening any root or publishing a tree.
+static int project_roots(int home, const char *name, int snapshot, int approved) {
     struct Directory d;
     d.pos = d.count = 0;
+    unsigned pos = 0;
     int n;
     const char *other;
     while ((n = next_name(home, &d, &other)) > 0) {
-        if (same_leaf(other, name) && (!snapshot || !equal(other, name))) return -EEXIST;
+        if (name && same_leaf(other, name) && (!snapshot || !equal(other, name))) return -EEXIST;
+        if ((unsigned)n > PROJECT_LEAF || pos + n + 1 > sizeof(output)) return -EFBIG;
+        if (name && approved < 0 && !equal(other, name)) {
+            // Unnegotiated OCP1 cannot disambiguate non-ASCII siblings.
+            for (const char *p = other; *p; ++p) if ((unsigned char)*p >= 128) return -EINVAL;
+            for (const char *p = name; *p; ++p) if ((unsigned char)*p >= 128) return -EINVAL;
+        }
+        for (int j = 0; j <= n; ++j, ++pos) {
+            if (!name) output[pos] = other[j];
+            else if (approved >= 0 && (pos >= (unsigned)approved || output[pos] != other[j])) return -ESTALE;
+        }
     }
     if (n < 0) return n;
-    return snapshot ? snapshot_project(home, name, packet, reply_size) : publish_project(home, name);
+    if (!name) return (int)pos;
+    return approved < 0 || (unsigned)approved == pos ? 0 : -ESTALE;
 }
 
 static int project_status(int rc) {
@@ -281,6 +295,18 @@ static int project_request(void) {
     char name[PATH_CAP];
     if (!read_all((char *)fields, sizeof(fields))) return 2;
     unsigned n = __builtin_bswap32(fields[0]), size = __builtin_bswap32(fields[1]);
+    int approved = -1;
+    if (!n && !size) {
+        int home = guest_open("/home", DIRECTORY);
+        if (home < 0) return respond(project_status(home)) ? 0 : 1;
+        approved = project_roots(home, NULL, 0, -1);
+        close_fd(home);
+        if (approved < 0) return respond(project_status(approved)) ? 0 : 1;
+        if (!respond_bytes(0, output, (unsigned)approved) || !read_all((char *)fields, sizeof(fields))) return 2;
+        n = __builtin_bswap32(fields[0]);
+        size = __builtin_bswap32(fields[1]);
+        if (!n && !size) return 0; // explicit cancellation, no trailing reply
+    }
     int snapshot = size == READ_REQUEST;
     if (n >= PATH_CAP || (!snapshot && size > PROJECT_CAP) || !read_all(name, n)) return 2;
     name[n] = 0;
@@ -303,7 +329,8 @@ static int project_request(void) {
         int home = guest_open("/home", DIRECTORY);
         if (home < 0) rc = home;
         else {
-            rc = project_transfer(home, name, snapshot, packet, &reply_size);
+            rc = project_roots(home, name, snapshot, approved);
+            if (!rc) rc = snapshot ? snapshot_project(home, name, packet, &reply_size) : publish_project(home, name);
             close_fd(home);
         }
     }
