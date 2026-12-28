@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -269,6 +271,43 @@ class TrialTest(unittest.TestCase):
             phone.release()
         self.assertEqual(1, call.call_count)
         self.assertNotIn("rm ", call.call_args.args[0])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX shell permissions")
+    def test_archive_is_private_before_the_separate_transfer_process_starts(self):
+        phone = runner.Phone("no-device-transport", "w04")
+        (self.path / "cache").mkdir()
+        packed = self.path / "root.ext4.gz"
+        raw = b"isolated test data"
+        packed.write_bytes(gzip.compress(raw))
+        record = dict(size=len(raw), image=hashlib.sha256(raw).hexdigest(), gzip=runner.digest(packed))
+        local_run = runner.sp.run
+
+        def shell(script, timeout=30):
+            return local_run(["sh", "-c", script], cwd=self.path, timeout=timeout, check=True,
+                             capture_output=True, text=True).stdout.strip()
+
+        def transfer(args, *, stdin, **kwargs):
+            archive = self.path / phone.leaf / "disk.gz"
+            self.assertIn("of=" + phone.leaf + "/disk.gz", args)
+            self.assertTrue(archive.is_file())
+            self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+            archive.write_bytes(stdin.read())
+
+        with patch.object(phone, "private", side_effect=shell), patch.object(runner.sp, "run", side_effect=transfer):
+            phone.stage(self.path, record)
+        for name in ("disk.gz", "disk"):
+            self.assertEqual((self.path / phone.leaf / name).stat().st_mode & 0o777, 0o600)
+
+        phone = runner.Phone("no-device-transport", "w04")
+
+        def changed_mode(*args, **kwargs):
+            transfer(*args, **kwargs)
+            (self.path / phone.leaf / "disk.gz").chmod(0o644)
+
+        with patch.object(phone, "private", side_effect=shell), patch.object(runner.sp, "run", side_effect=changed_mode):
+            with self.assertRaisesRegex(RuntimeError, "archive permissions"):
+                phone.stage(self.path, record)
+        self.assertFalse((self.path / phone.leaf / "disk").exists())
 
     def test_android_and_offline_require_the_same_pinned_full_profile(self):
         for name in ("kernel", "stub"):

@@ -403,11 +403,16 @@ class Phone:
         name = self.leaf + "/disk.gz"
         self.private("umask 077; mkdir " + self.leaf)
         self.owned = True
-        self.private("umask 077; mkdir " + self.leaf + "/tmp")
+        # exec-in starts a separate run-as process with its own umask.
+        # Create the destination privately before dd can open it for writing.
+        self.private(f"umask 077; mkdir {self.leaf}/tmp && set -C && : > {name} && "
+                     f'test "$(stat -c %a {name})" = 600')
         with (directory / "root.ext4.gz").open("rb") as source:
             sp.run([self.adb, *self.target, "exec-in", "run-as", self.package,
                     "dd", "of=" + name, "bs=65536"], stdin=source, stdout=sp.DEVNULL,
                    stderr=sp.PIPE, check=True, timeout=1800)
+        if self.private(f"stat -c %a {name}") != "600":
+            raise RuntimeError("Unexpected archive permissions")
         if self.private(f"sha256sum {name}", 240).split()[0] != record["gzip"]:
             raise RuntimeError("Incomplete compressed image")
         disk = self.leaf + "/disk"
