@@ -164,8 +164,16 @@ public final class DistccTcpVsockBridgeTest {
 
     @Test(timeout = 10000)
     public void halfCloseDeliversTheWholeResponseAfterClientShutdown() throws Exception {
+        assertPlainResponse(DistccFixture.response());
+    }
+
+    @Test(timeout = 10000)
+    public void plainChannelCanFinishWithNoResponseBytes() throws Exception {
+        assertPlainResponse(new byte[0]);
+    }
+
+    private static void assertPlainResponse(byte[] response) throws Exception {
         byte[] request = DistccFixture.request();
-        byte[] response = DistccFixture.response();
         List<DistccTcpVsockBridge.ConnectionStats> stats = new CopyOnWriteArrayList<>();
         try (DistccTcpVsockBridge bridge = new DistccTcpVsockBridge(
                 LOOPBACK, 0, () -> new FakeDistccChannel(request, response), 4, 5000, 0, stats::add)) {
@@ -182,6 +190,7 @@ public final class DistccTcpVsockBridgeTest {
             assertEquals(DistccTcpVsockBridge.Outcome.COMPLETED, stats.get(0).outcome());
             assertEquals(request.length, stats.get(0).bytesFromClient());
             assertEquals(response.length, stats.get(0).bytesToClient());
+            assertEquals(DistccTcpVsockBridge.ConnectionStats.NO_FAILURE, stats.get(0).failureCode());
         }
     }
 

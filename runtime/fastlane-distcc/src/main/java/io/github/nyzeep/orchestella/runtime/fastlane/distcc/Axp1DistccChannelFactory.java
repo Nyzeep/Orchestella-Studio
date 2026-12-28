@@ -9,6 +9,7 @@ import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Exception;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Limits;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Role;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Transport;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -136,7 +137,26 @@ public final class Axp1DistccChannelFactory
 
         @Override
         public InputStream inputStream() {
-            return connection.dataInput();
+            // AXP1 permits an empty half-close, but a distcc peer owes a reply.
+            // Even a full peer close can send a clean EOF before our first write.
+            return new FilterInputStream(connection.dataInput()) {
+                @Override
+                public int read() throws IOException {
+                    return checkEof(super.read());
+                }
+
+                @Override
+                public int read(byte[] bytes, int offset, int length) throws IOException {
+                    return checkEof(super.read(bytes, offset, length));
+                }
+
+                private int checkEof(int result) throws Axp1Exception {
+                    if (result < 0 && connection.stats().dataBytesIn() == 0) {
+                        throw new Axp1Exception(Axp1Error.CLOSED, "AXP1 peer closed without a distcc response");
+                    }
+                    return result;
+                }
+            };
         }
 
         @Override

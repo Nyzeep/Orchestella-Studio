@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.runtime.fastlane.distcc;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 
 import io.github.nyzeep.orchestella.runtime.fastlane.FastLaneChannel;
@@ -9,6 +10,7 @@ import io.github.nyzeep.orchestella.runtime.fastlane.FastLaneException;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Capabilities;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Connection;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Error;
+import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Exception;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Limits;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Role;
 import io.github.nyzeep.orchestella.runtime.fastlane.distcc.axp1.Axp1Transport;
@@ -16,6 +18,8 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
@@ -74,6 +78,79 @@ public final class Axp1DistccChannelFactoryTest {
         // error used to surface later as an unexplained host-side write failure.
         if (guestFailure.get() != null) {
             throw new AssertionError("guest half failed", guestFailure.get());
+        }
+    }
+
+    @Test(timeout = 5_000)
+    public void peerExitBeforeFirstWriteFailsTheResponseRead() throws Exception {
+        assertReadFailure(Axp1Connection::close, Axp1Error.CLOSED);
+    }
+
+    @Test(timeout = 5_000)
+    public void resetBeforeResponseKeepsItsReason() throws Exception {
+        assertReadFailure(connection -> connection.reset(Axp1Error.TIMEOUT), Axp1Error.TIMEOUT);
+    }
+
+    private static void assertReadFailure(GuestAction action, Axp1Error expected) throws Exception {
+        try (Pipe pipe = new Pipe()) {
+            Thread server = guest(pipe, TOKEN, capabilities(true, TRIPLE), action);
+            Axp1DistccChannelFactory factory = new Axp1DistccChannelFactory(
+                    pipe::clientChannel, TOKEN, capabilities(true, TRIPLE), TRIPLE, LIMITS);
+            try (FastLaneChannel channel = factory.open()) {
+                InputStream response = channel.inputStream();
+                assertEquals(0, response.read(new byte[0]));
+                Axp1Exception failure = assertThrows(Axp1Exception.class, response::read);
+                assertEquals(expected, failure.code());
+            }
+            server.join(2_000L);
+        }
+    }
+
+    @Test(timeout = 5_000)
+    public void eofWithoutResponseAfterRequestHalfCloseFailsTheBridge() throws Exception {
+        assertBridgeResponse(new byte[0], DistccTcpVsockBridge.Outcome.CHANNEL_FAILED,
+                Axp1DistccChannelFactory.AXP1_CLOSED);
+    }
+
+    @Test(timeout = 5_000)
+    public void responseAfterRequestHalfCloseCompletesTheBridge() throws Exception {
+        assertBridgeResponse(new byte[] {0}, DistccTcpVsockBridge.Outcome.COMPLETED,
+                DistccTcpVsockBridge.ConnectionStats.NO_FAILURE);
+    }
+
+    private static void assertBridgeResponse(
+            byte[] reply, DistccTcpVsockBridge.Outcome outcome, String reason) throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        BlockingQueue<DistccTcpVsockBridge.ConnectionStats> stats = new LinkedBlockingQueue<>();
+        AtomicReference<Throwable> guestFailure = new AtomicReference<>();
+        try (Pipe pipe = new Pipe();
+                DistccTcpVsockBridge bridge = new DistccTcpVsockBridge(
+                        loopback, 0, new Axp1DistccChannelFactory(
+                                pipe::clientChannel, TOKEN, capabilities(true, TRIPLE), TRIPLE, LIMITS),
+                        1, 0, 0, stats::add)) {
+            Thread server = guest(pipe, TOKEN, capabilities(true, TRIPLE), connection -> {
+                // Drain the request first so no transport write failure can mask an empty reply.
+                assertArrayEquals(new byte[] {1}, connection.dataInput().readAllBytes());
+                connection.dataOutput().write(reply);
+                connection.closeWrite();
+            }, guestFailure);
+            bridge.start();
+            try (Socket client = new Socket(loopback, bridge.port())) {
+                client.setSoTimeout(2_000);
+                client.getOutputStream().write(1);
+                client.shutdownOutput();
+                assertArrayEquals(reply, client.getInputStream().readAllBytes());
+            }
+            server.join(1_000L);
+            if (guestFailure.get() != null) {
+                throw new AssertionError("guest failed", guestFailure.get());
+            }
+            DistccTcpVsockBridge.ConnectionStats result = stats.poll(1, TimeUnit.SECONDS);
+            assertNotNull(result);
+            assertEquals(1L, result.bytesFromClient());
+            assertEquals(reply.length, result.bytesToClient());
+            assertEquals(outcome, result.outcome());
+            assertEquals(reason, result.failureCode());
         }
     }
 
