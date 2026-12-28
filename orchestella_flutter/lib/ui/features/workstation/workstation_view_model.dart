@@ -147,6 +147,8 @@ class WorkstationViewModel extends ChangeNotifier {
   bool get bridgeDisconnected => _repository.bridgeDisconnected;
   String? get connectionError => _repository.connectionError;
   CommandFeedback get commandFeedback => _repository.commandFeedback;
+  String? takeStopFailure(String requestId) =>
+      _repository.takeStopFailure(requestId);
 
   OpticalThemeData _theme = OpticalThemeData.darkDefault();
   final history = ResourceHistory();

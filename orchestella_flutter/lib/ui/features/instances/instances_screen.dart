@@ -50,6 +50,81 @@ class _InstancesScreenState extends State<InstancesScreen> {
   String? _bannerMessage;
   final _backupOwner = Object();
   bool _bannerIsError = false;
+  final _stopReceipts = <String, CommandResult>{};
+  final _stopErrors = <String, String>{};
+
+  @override
+  void didUpdateWidget(InstancesScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.viewModel, oldWidget.viewModel)) {
+      _stopReceipts.clear();
+      _stopErrors.clear();
+      return;
+    }
+    _reconcileStops();
+  }
+
+  void _reconcileStops() {
+    if (_stopReceipts.isEmpty && _stopErrors.isEmpty) return;
+    final vm = widget.viewModel;
+    final guests = vm.snapshot?.instances ?? const <InstanceSummary>[];
+    bool finished(String id) => !guests.any(
+      (item) =>
+          item.id == id &&
+          item.status != InstanceStatus.stopped &&
+          item.status != InstanceStatus.suspended,
+    );
+    _stopErrors.removeWhere((id, _) => finished(id));
+    _stopReceipts.removeWhere((id, receipt) {
+      final message = vm.takeStopFailure(receipt.requestId);
+      if (finished(id)) return true;
+      if (message == null) return false;
+      _stopErrors[id] = message;
+      return true;
+    });
+  }
+
+  Future<void> _stop(String id) async {
+    final vm = widget.viewModel;
+    final reply = await vm.stopInstanceById(id);
+    if (!mounted ||
+        !identical(vm, widget.viewModel) ||
+        reply.status == CommandStatus.deduplicated) {
+      return;
+    }
+    setState(() {
+      _stopErrors.remove(id);
+      _stopReceipts.remove(id);
+      _bannerMessage = null;
+      if (reply.status == CommandStatus.accepted) {
+        _stopReceipts[id] = reply;
+        _reconcileStops();
+      } else if (reply.status == CommandStatus.completed) {
+        _bannerIsError = false;
+        _bannerMessage = reply.message ?? '实例已停止';
+      } else {
+        _stopErrors[id] = reply.message ?? '停止实例失败，请刷新后核对。';
+      }
+    });
+  }
+
+  Widget? _stopNotice(InstanceSummary item) {
+    final id = item.id;
+    final error = _stopErrors[id];
+    if (error != null) {
+      return OpticalErrorBanner(
+        key: ValueKey('instance_stop_error_$id'),
+        message: error,
+        onDismiss: () => setState(() => _stopErrors.remove(id)),
+      );
+    }
+    final receipt = _stopReceipts[id];
+    if (receipt == null || !item.canStop) return null;
+    return OpticalInfoBanner(
+      key: ValueKey('instance_stop_pending_$id'),
+      message: receipt.message ?? '正在等待实例停止结果',
+    );
+  }
 
   void _savePosition() {
     if (_scroll.hasClients) {
@@ -342,15 +417,7 @@ class _InstancesScreenState extends State<InstancesScreen> {
               : '已将「$label」设为当前焦点实例';
         });
       case 'stop':
-        final res = await widget.viewModel.stopInstanceById(item.id);
-        if (mounted) {
-          setState(() {
-            _bannerMessage = res.message ?? '已提交停止请求';
-            _bannerIsError =
-                res.status == CommandStatus.failed ||
-                res.status == CommandStatus.rejected;
-          });
-        }
+        await _stop(item.id);
       case 'clone':
         final res = await widget.viewModel.cloneInstanceById(item.id);
         if (mounted) {
@@ -571,19 +638,8 @@ class _InstancesScreenState extends State<InstancesScreen> {
               vm.openInstanceDetail(item.id);
             }
           },
-          onStop: item.canStop
-              ? () async {
-                  final res = await vm.stopInstanceById(item.id);
-                  if (mounted) {
-                    setState(() {
-                      _bannerIsError =
-                          res.status == CommandStatus.failed ||
-                          res.status == CommandStatus.rejected;
-                      _bannerMessage = _bannerIsError ? res.message : null;
-                    });
-                  }
-                }
-              : null,
+          onStop: item.canStop ? () => _stop(item.id) : null,
+          stopNotice: _stopNotice(item),
           onOpenDetail: () => vm.openInstanceDetail(item.id),
           onOpenMenu: () => _openActionMenu(item),
         );
@@ -665,6 +721,7 @@ class _InstanceListCard extends StatelessWidget {
     required this.reduceMotion,
     required this.onPrimaryAction,
     required this.onStop,
+    required this.stopNotice,
     required this.onOpenDetail,
     required this.onOpenMenu,
   });
@@ -676,6 +733,7 @@ class _InstanceListCard extends StatelessWidget {
   final bool reduceMotion;
   final VoidCallback onPrimaryAction;
   final VoidCallback? onStop;
+  final Widget? stopNotice;
   final VoidCallback onOpenDetail;
   final VoidCallback onOpenMenu;
 
@@ -825,6 +883,7 @@ class _InstanceListCard extends StatelessWidget {
               ),
             ],
           ),
+          ?stopNotice,
           SessionCommands(
             primary: prism.FilledButton.icon(
               key: ValueKey('instance_primary_${instance.id}'),

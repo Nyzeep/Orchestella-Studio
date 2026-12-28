@@ -65,6 +65,12 @@ class WorkspaceRepository extends ChangeNotifier {
   CommandFeedback _commandFeedback = const CommandFeedback.idle();
   CommandFeedback get commandFeedback => _commandFeedback;
 
+  // Native failures can precede the method reply or share a Flutter frame.
+  // Consume by request, and bound unclaimed events from other entry points.
+  static const _stopFailureLimit = 64;
+  final _stopFailures = <String, String>{};
+  String? takeStopFailure(String requestId) => _stopFailures.remove(requestId);
+
   int _requestSequence = 0;
   int? _restartSnapshotVersion;
   final Set<String> _inFlightActionKeys = <String>{};
@@ -852,6 +858,17 @@ class WorkspaceRepository extends ChangeNotifier {
     String? action,
   }) {
     if (action == null && backups.handle(result)) return;
+    if (action == null &&
+        result.status == CommandStatus.failed &&
+        result.errorCode == 'STOP_FAILED') {
+      _stopFailures.putIfAbsent(
+        result.requestId,
+        () => result.message ?? '停止实例失败，请刷新后核对。',
+      );
+      if (_stopFailures.length > _stopFailureLimit) {
+        _stopFailures.remove(_stopFailures.keys.first);
+      }
+    }
     switch (result.status) {
       case CommandStatus.completed:
         _commandFeedback = CommandFeedback(
@@ -896,6 +913,7 @@ class WorkspaceRepository extends ChangeNotifier {
 
   @override
   void dispose() {
+    _stopFailures.clear();
     backups.dispose();
     if (_attached) {
       _bridge.detachCallbacks();

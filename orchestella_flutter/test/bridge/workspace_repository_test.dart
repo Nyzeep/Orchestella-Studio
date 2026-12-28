@@ -41,6 +41,30 @@ class _RouteFeedbackBridge extends FakeWorkspaceBridgeService {
 
 void main() {
   group('WorkspaceRepository Pigeon bridge contract', () {
+    test('unclaimed stop failures are bounded and consumed once', () async {
+      final bridge = FakeWorkspaceBridgeService();
+      final repo = WorkspaceRepository(bridge: bridge);
+      await repo.initialize();
+      for (var i = 0; i < 65; i++) {
+        bridge.pushCommandEvent(
+          CommandResult(
+            requestId: 'stop-$i',
+            status: CommandStatus.failed,
+            resultingVersion: 1,
+            errorCode: 'STOP_FAILED',
+            message: '停止未确认 $i',
+            retryable: false,
+          ),
+        );
+      }
+      expect(repo.takeStopFailure('stop-0'), isNull);
+      expect(repo.takeStopFailure('stop-1'), '停止未确认 1');
+      expect(repo.takeStopFailure('stop-1'), isNull);
+      expect(repo.takeStopFailure('stop-64'), '停止未确认 64');
+      repo.dispose();
+      expect(repo.takeStopFailure('stop-2'), isNull);
+    });
+
     test('transport exceptions never masquerade as archive receipts', () async {
       final bridge = PigeonWorkspaceBridgeService(hostApi: _FailingHost());
       final result = await bridge.importInstanceArchive();
