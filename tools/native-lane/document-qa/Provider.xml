@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.nyzeep.orchestella.qa.streamstore">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <permission android:name="io.github.nyzeep.orchestella.qa.streamstore.ISSUE"
+        android:protectionLevel="signature" />
+    <queries><package android:name="io.github.nyzeep.orchestella.qa.streamcheck" /></queries>
+    <application android:allowBackup="false" android:label="流式提供方 QA" android:debuggable="true">
+        <activity android:name=".Issue" android:exported="true"
+            android:permission="io.github.nyzeep.orchestella.qa.streamstore.ISSUE" />
+        <provider android:name=".Store" android:exported="true"
+            android:authorities="io.github.nyzeep.orchestella.qa.streamstore.documents"
+            android:permission="android.permission.MANAGE_DOCUMENTS" android:grantUriPermissions="true">
+            <intent-filter><action android:name="android.content.action.DOCUMENTS_PROVIDER" /></intent-filter>
+        </provider>
+    </application>
+</manifest>

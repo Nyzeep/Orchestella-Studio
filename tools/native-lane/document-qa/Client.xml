@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="io.github.nyzeep.orchestella.qa.streamcheck">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <uses-permission android:name="io.github.nyzeep.orchestella.qa.streamstore.ISSUE" />
+    <queries><package android:name="io.github.nyzeep.orchestella.qa.streamstore" /></queries>
+    <application android:allowBackup="false" android:debuggable="true" android:label="流式核验 QA">
+        <activity android:name=".Check" android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
