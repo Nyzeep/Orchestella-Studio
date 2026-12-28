@@ -158,6 +158,42 @@ void main() {
     },
   );
 
+  for (final (code, state) in const [
+    ('PROCESS_MONITOR_ON', '已开启'),
+    ('PROCESS_MONITOR_OFF', '已关闭'),
+    ('PROCESS_MONITOR_UNSUPPORTED', '不适用'),
+    ('PROCESS_MONITOR_UNKNOWN', '未知'),
+    ('content://example/private.txt', '未知'),
+    (null, '未知'),
+  ]) {
+    testWidgets(
+      'process monitor is read-only and scoped to a fixed code ($code)',
+      (tester) async {
+        final calls = <String>[];
+        await open(tester, (call) async {
+          calls.add(call.method);
+          if (call.method != 'compat.read') return null;
+          return {'eligible': false, 'details': '测试预检', 'processMonitor': code};
+        });
+        await tap(tester, 'dock_item_config');
+        await tap(tester, 'settings_nav_compat');
+        final target = workspaceTarget('process_monitor');
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('子进程监控 · $state'), findsOneWidget);
+        expect(find.bySemanticsLabel(RegExp('子进程监控 · $state')), findsOneWidget);
+        expect(find.textContaining('private.txt'), findsNothing);
+        expect(
+          find.textContaining(
+            state == '未知' ? 'PROCESS_MONITOR_UNKNOWN' : code!,
+          ),
+          findsOneWidget,
+        );
+        expect(calls, ['compat.read']);
+      },
+    );
+  }
+
   for (final eligible in [true, false]) {
     testWidgets('compatibility preflight respects eligibility $eligible', (
       tester,
