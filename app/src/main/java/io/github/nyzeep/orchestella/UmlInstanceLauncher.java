@@ -1385,6 +1385,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
             final UmlLaunchSpec spec;
             final String kernelProfileId;
+            boolean privateServices = false;
             final boolean archGuest;
             final UmlGpuCapabilityEvaluator.Assessment umlGpuPreLaunch;
             final StartedGpuBackend startedGpu;
@@ -1400,6 +1401,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         binaries.runtimeProfile().distroId(), binaries.runtimeProfile().version(),
                         plan.bootMode() == UmlBootPlan.BootMode.ASSEMBLED_REBOOT);
                 kernelProfileId = binaries.runtimeProfile().profileDescriptor().profileId();
+                privateServices = GuestFeatureSessionPolicy.privateServices(
+                        BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
+                                && "io.github.nyzeep.orchestella.qa.w04".equals(BuildConfig.APPLICATION_ID),
+                        binaries.runtimeProfile().distroId(), binaries.runtimeProfile().version(), kernelProfileId);
                 archGuest = "arch".equals(binaries.runtimeProfile().distroId());
                 UmlDistroCapabilityCatalog.KernelProfile kernelProfile =
                         binaries.runtimeProfile().profileDescriptor().profile();
@@ -1802,6 +1807,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             if (archGuest && BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
                     && ArchPowerGuard.isProbeHost(parameters.hostname)) {
                 session.archGuard = ArchPowerGuard.create(session, parameters.instanceId, generation);
+            }
+            if (privateServices && network != null && instanceStore != null) {
+                session.editor = new LocalEditorService(session, parameters.instanceId, instanceStore);
             }
             liveSessionRef.set(session);
             if (session.displayChannel != null && userGpuEnabled && umlGpuPreLaunch.available()
@@ -2648,6 +2656,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         private final String instanceId;
         private final String generation;
         private final String kernelProfile;
+        private LocalEditorService editor;
         private final UmlProcessHandle handle;
         private final UmlPasstNetwork network;
         private final Path ephemeralRootDir;
@@ -3370,6 +3379,22 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                             .build();
             return FullLinuxContract.CapabilityMatrix.from(
                     declaration, FullLinuxContract.CapabilityMatrix.USER_MODE_KERNEL_ALLOWED_CAPABILITIES);
+        }
+
+        @Override
+        public ServiceForward openServiceForward(int guestPort) throws IOException {
+            if (editor == null || guestPort != LocalEditorService.PORT || closed.get() || !handle.isAlive()) {
+                throw new IOException("private service unavailable");
+            }
+            return editor.open();
+        }
+
+        boolean privateServicesAvailable() {
+            return editor != null && !closed.get() && handle.isAlive() && isCurrentGeneration();
+        }
+
+        public LocalEditorService editorService() {
+            return privateServicesAvailable() ? editor : null;
         }
 
         @Override

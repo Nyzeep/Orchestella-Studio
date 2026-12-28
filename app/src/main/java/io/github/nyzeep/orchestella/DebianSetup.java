@@ -24,6 +24,9 @@ final class DebianSetup {
                 editor() { nano --version || vim --version || vi --version; }
                 probe editor
                 """),
+        WEB(List.of("python3"), """
+                probe /usr/bin/python3 -ISB -c 'import http.server,hashlib,secrets,select,fcntl'
+                """),
         SERVER(List.of("python3", "curl", "iproute2"), """
                 probe python3 -ISB -c 'import http.server,sqlite3; sqlite3.connect(":memory:").execute("SELECT 1")'
                 probe curl --version

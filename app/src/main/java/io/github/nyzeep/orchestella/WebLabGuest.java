@@ -1,0 +1,307 @@
+package io.github.nyzeep.orchestella;
+
+import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Proxy;
+import java.net.URL;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.function.BooleanSupplier;
+
+/** One launch-owned PTY. Only the fixed helper runs. The edited page travels as bytes, never shell input. */
+final class WebLabGuest {
+    static final int PORT = 8000;
+    static final int LIMIT = 32 * 1024;
+    private static final int WINDOW = 1536;
+
+    static final class Problem extends IOException {
+        Problem(String message) { super(message); }
+    }
+
+    // Neither the authorization value nor the independent response marker is put in a URL or log.
+    static final class Ticket {
+        private final String auth;
+        private final String marker;
+
+        Ticket(String auth, String marker) {
+            this.auth = auth;
+            this.marker = marker;
+        }
+
+        byte[] read(int port, byte[] expected) throws IOException {
+            URL url = new URL("http://127.0.0.1:" + port + "/");
+            var http = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
+            try {
+                http.setUseCaches(false);
+                http.setInstanceFollowRedirects(false);
+                http.setConnectTimeout(2000);
+                http.setReadTimeout(3000);
+                http.setRequestProperty("Connection", "close");
+                http.setRequestProperty("Accept-Encoding", "identity");
+                http.setRequestProperty("Authorization", "Bearer " + auth);
+                if (http.getResponseCode() != 200 || !marker.equals(http.getHeaderField("X-Web-Lab"))
+                        || !"text/html; charset=utf-8".equals(http.getContentType())
+                        || http.getContentLengthLong() != expected.length || expected.length > LIMIT) {
+                    throw new Problem("收到的页面与本次启动不符。已拒绝预览。");
+                }
+                try (var stream = new DataInputStream(http.getInputStream())) {
+                    byte[] received = new byte[expected.length];
+                    stream.readFully(received);
+                    if (!Arrays.equals(received, expected)) throw new Problem("页面内容已变化，请重新打开项目。");
+                    return received;
+                }
+            } finally {
+                http.disconnect();
+            }
+        }
+    }
+
+    private static final String PROGRAM = """
+            import errno, fcntl, hashlib, http.client, http.server, os, re, secrets, select, signal, stat, sys, time
+            def reply(text):
+                print("WEB:" + text)
+            def need(ok, code="UNSAFE"):
+                if not ok:
+                    reply(code)
+                    sys.exit(1)
+            def safe(info):
+                return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
+            def read_file(fd):
+                info = os.fstat(fd)
+                need(stat.S_ISREG(info.st_mode) and safe(info) and info.st_uid == os.geteuid() and info.st_nlink == 1)
+                with os.fdopen(os.dup(fd), "rb") as stream:
+                    stream.seek(0)
+                    return stream.read(32769)
+            def digest(data):
+                return hashlib.sha256(data).hexdigest()
+            def upload(size):
+                need(0 < size <= 32768)
+                body = bytearray()
+                while len(body) < size:
+                    reply("NEXT " + str(len(body)))
+                    block = sys.stdin.buffer.read(min(size-len(body), 1536))
+                    need(block)
+                    body.extend(block)
+                return bytes(body)
+            def save(body):
+                need(original.st_mode & 0o200 and os.fstat(directory).st_mode & 0o200, "READONLY")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                tmp = ".web-" + secrets.token_hex(12)
+                out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+                try:
+                    with os.fdopen(out, "wb") as stream:
+                        stream.write(body)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                        staged = os.fstat(stream.fileno())
+                    need(os.path.samestat(staged, os.lstat(tmp, dir_fd=directory)))
+                    need(os.path.samestat(original, os.lstat("index.html", dir_fd=directory))
+                         and read_file(fd) == page, "CHANGED")
+                    os.replace(tmp, "index.html", src_dir_fd=directory, dst_dir_fd=directory)
+                    tmp = None
+                    os.fsync(directory)
+                    check = os.open("index.html", flags, dir_fd=directory)
+                    need(read_file(check) == body, "CHANGED")
+                    reply("SAVED " + digest(body))
+                finally:
+                    if tmp:
+                        os.unlink(tmp, dir_fd=directory)
+            class Page(http.server.BaseHTTPRequestHandler):
+                def setup(self):
+                    self.request.settimeout(2)
+                    super().setup()
+                def log_message(self, *args):
+                    pass
+                def do_GET(self):
+                    global last
+                    if (self.path != "/" or "Origin" in self.headers or
+                            self.headers.get_all("Authorization") != ["Bearer " + auth] or
+                            not re.fullmatch(r"127[.]0[.]0[.]1:[0-9]{1,5}", self.headers.get("Host", ""))):
+                        self.send_error(403)
+                        return
+                    self.send_response(200)
+                    self.send_header("X-Web-Lab", marker)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'")
+                    self.send_header("Content-Length", str(len(page)))
+                    self.end_headers()
+                    self.wfile.write(page)
+                    last = time.monotonic()
+            def serve():
+                global auth, marker, last
+                auth, marker = secrets.token_hex(32), secrets.token_hex(16)
+                with http.server.HTTPServer(("127.0.0.1", 8000), Page) as server:
+                    signal.alarm(5)
+                    probe = http.client.HTTPConnection("127.0.0.1", 8000, timeout=2)
+                    probe.request("GET", "/", headers={"Authorization": "Bearer " + auth})
+                    server.handle_request()
+                    response = probe.getresponse()
+                    need(response.status == 200 and response.getheader("X-Web-Lab") == marker and response.read() == page)
+                    probe.close()
+                    signal.alarm(0)
+                    reply("READY " + auth + " " + marker)
+                    last = time.monotonic()
+                    while time.monotonic() - last < 25:
+                        ready = select.select([server, sys.stdin], [], [], 1)[0]
+                        if sys.stdin in ready:
+                            need(sys.stdin.buffer.readline(8) == b"STOP\\n")
+                            break
+                        if server in ready:
+                            signal.alarm(5)
+                            server.handle_request()
+                            signal.alarm(0)
+                reply("STOPPED")
+            try:
+                reply("REQUEST")
+                action, name, expected, size, checksum = sys.stdin.buffer.readline(256).decode("ascii").split()
+                need(re.fullmatch("web-lab-[0-9a-f]{6}", name))
+                directory = None
+                for part in (sys.argv[1], "exchange", name, "public"):
+                    directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    need(safe(os.fstat(directory)))
+                flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                fd = os.open("index.html", flags, dir_fd=directory)
+                original = os.fstat(fd)
+                page = read_file(fd)
+                need(0 < len(page) <= 32768 and digest(page) == expected, "CHANGED")
+                if action == "SAVE":
+                    data = upload(int(size))
+                    need(digest(data) == checksum)
+                    save(data)
+                else:
+                    need(action == "START" and size == "0")
+                    serve()
+            except OSError as error:
+                reply("BUSY" if error.errno == errno.EADDRINUSE else "UNSAFE")
+                sys.exit(1)
+            """;
+
+    private static final String PREPARE = "exec /bin/sh -c 'PATH=/usr/bin:/bin; export PATH; "
+            + "stty -echo -echonl raw -iexten -ixoff min 1 time 0 || exit 1; "
+            + "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -ISBu -c \"$1\" /mnt 2>/dev/null' sh '"
+            + "import base64,hashlib,sys; print(\"\\nWEB:\"+\"BOOT\"); n=%LENGTH%; "
+            + "part=lambda p: (print(\"WEB:PART \"+str(p)) if p else None) or sys.stdin.buffer.read(min(n-p,1536)); "
+            + "code=base64.b64decode(b\"\".join(part(p) for p in range(0,n,1536)),validate=True); "
+            + "hashlib.sha256(code).hexdigest()==\"%SUM%\" or sys.exit(1); exec(code)'\r";
+
+    private final InputStream input;
+    private final OutputStream output;
+    private final BooleanSupplier current;
+
+    WebLabGuest(InputStream input, OutputStream output, BooleanSupplier current) {
+        this.input = new BufferedInputStream(input);
+        this.output = output;
+        this.current = current;
+    }
+
+    static boolean valid(String name) { return name != null && name.matches("web-lab-[0-9a-f]{6}"); }
+
+    Ticket start(String name, byte[] expected) throws IOException {
+        begin(name, expected);
+        send(("START " + name + " " + digest(expected) + " 0 -\n").getBytes(US_ASCII));
+        String receipt = reply();
+        if (!receipt.matches("READY [a-f0-9]{64} [a-f0-9]{32}")) throw invalid();
+        String[] fields = receipt.split(" ");
+        return new Ticket(fields[1], fields[2]);
+    }
+
+    void save(String name, byte[] expected, byte[] next) throws IOException {
+        checkPage(next);
+        begin(name, expected);
+        String sum = digest(next);
+        send(("SAVE " + name + " " + digest(expected) + " " + next.length + " " + sum + "\n").getBytes(US_ASCII));
+        sendParts(next, "NEXT ", true);
+        expect("SAVED " + sum);
+    }
+
+    void stop() throws IOException {
+        output.write("STOP\n".getBytes(US_ASCII));
+        output.flush();
+        expect("STOPPED");
+    }
+
+    private void begin(String name, byte[] expected) throws IOException {
+        if (!valid(name)) throw new Problem("请选择原始网页模板目录。");
+        checkPage(expected);
+        byte[] code = PROGRAM.getBytes(US_ASCII);
+        byte[] body = Base64.getEncoder().encode(code);
+        send(PREPARE.replace("%SUM%", digest(code)).replace("%LENGTH%", Integer.toString(body.length)).getBytes(US_ASCII));
+        int remaining = 16384;
+        while (true) {
+            String line = line(Math.min(4096, remaining));
+            if (line.equals("WEB:BOOT")) break;
+            remaining -= line.length() + 1;
+        }
+        sendParts(body, "PART ", false);
+        expect("REQUEST");
+    }
+
+    static void checkPage(byte[] page) throws Problem {
+        if (page.length == 0 || page.length > LIMIT || !Arrays.equals(page, new String(page, UTF_8).getBytes(UTF_8))) {
+            throw new Problem("请使用非空的 UTF-8 网页，大小不超过 32 KiB。");
+        }
+    }
+
+    private void sendParts(byte[] bytes, String prefix, boolean first) throws IOException {
+        for (int pos = 0; pos < bytes.length; pos += WINDOW) {
+            if (first || pos != 0) expect(prefix + pos);
+            send(Arrays.copyOfRange(bytes, pos, Math.min(pos + WINDOW, bytes.length)));
+        }
+    }
+
+    private void send(byte[] bytes) throws IOException {
+        if (Thread.currentThread().isInterrupted() || !current.getAsBoolean()) throw invalid();
+        output.write(bytes);
+        output.flush();
+    }
+
+    private String line(int limit) throws IOException {
+        StringBuilder line = new StringBuilder();
+        for (int i = 0; i < limit; i++) {
+            int b = input.read();
+            if (b < 0) break;
+            if (b == '\n') return line.toString();
+            if (b != '\r') line.append((char) b);
+        }
+        throw invalid();
+    }
+
+    private String reply() throws IOException {
+        String line = line(160);
+        if (!line.startsWith("WEB:")) throw invalid();
+        return switch (line.substring(4)) {
+            case "BUSY" -> throw new Problem("实例内的 8000 端口已占用。请先停止原服务。");
+            case "CHANGED" -> throw new Problem("网页已更改，请重新读取后再操作。");
+            case "READONLY" -> throw new Problem("当前网页或目录只读，不能保存。");
+            case "UNSAFE" -> throw new Problem("请核对网页目录、文件权限和软链接。");
+            default -> line.substring(4);
+        };
+    }
+
+    private void expect(String expected) throws IOException {
+        if (!reply().equals(expected)) throw invalid();
+    }
+
+    private static Problem invalid() { return new Problem("网页操作未确认。请重新检查实例和项目文件。"); }
+
+    private static String digest(byte[] data) {
+        try {
+            byte[] hash = MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder hex = new StringBuilder();
+            for (byte b : hash) hex.append(Integer.toHexString(0x100 | (b & 255)).substring(1));
+            return hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+    }
+}

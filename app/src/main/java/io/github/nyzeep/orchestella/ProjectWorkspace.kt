@@ -34,6 +34,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val host get() = OeDialogHost.attach(activity)
     private val phoneFolder = PhoneFolderWorkspace(activity)
     private val peripherals by lazy { UsbWorkspace(activity) }
+    private val web = WebLabWorkspace(activity, projectBusy) { create(it, ProjectTemplates.web) }
     private val setup = DebianWorkspace(activity,
         projects = { store },
         templates = ::templates,
@@ -66,7 +67,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
 
     fun usb(target: ProjectTarget) = peripherals.show(target)
 
-    fun changedInstance() = setup.release()
+    fun changedInstance() {
+        web.release()
+        setup.release()
+    }
 
     fun show(target: ProjectTarget) {
         if (target !is TerminalProjectTarget || target.bound.umlProfile == null) {
@@ -123,6 +127,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             })
         }
         if (target is TerminalProjectTarget && target.server != null) {
+            if (web.supports(target)) actions.add("打开本地网页项目" to { web.show(target) })
             actions.add("${target.server.title} 开发与服务器" to { setup.show(target) })
         }
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
@@ -433,6 +438,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 val done: () -> Unit = {
                     if (target is TerminalProjectTarget && target.server != null && starter === ProjectTemplates.notes) {
                         setup.created(target, name)
+                    } else if (starter === ProjectTemplates.web && target is TerminalProjectTarget && web.supports(target)) {
+                        web.created(target, name)
                     } else {
                         created(target, name, "项目已创建", "进入目录后运行 sh run.sh。说明见 README.md。")
                     }

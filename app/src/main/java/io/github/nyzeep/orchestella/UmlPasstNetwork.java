@@ -131,6 +131,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     // Guarded by lock. Only persisted user rules have an entry, never transient SSH leases.
     // Pause follows the saved rule ID through edits, not the previous port or description.
     private final Map<String, InactiveReason> inactive = new LinkedHashMap<>();
+    private final Map<String, Integer> lanPorts = new LinkedHashMap<>();
+    private final Map<Integer, PrivateService> services = new LinkedHashMap<>();
     private final SecureRandom random = new SecureRandom();
     private final NetworkLimitPolicy limitPolicy;
     private final SocketPortForwarder forwarding;
@@ -477,7 +479,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         Attempt candidate = null;
         Thread readiness = null;
         try {
-            relayLease = acquireRelayPortLease();
+            relayLease = acquireRelayPortLease("passt-relay-");
             int port = relayLease.hostPort();
             reservedPort = port;
             pidFile = Files.createTempFile(runtimeDir, "passt-", ".pid");
@@ -512,6 +514,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                     // A replacement helper authenticates separately. Retire the
                     // old LAN grant before waiting for an unexpectedly dead pump.
                     if (candidate.ready && !candidate.intentionalCancel) lan.invalidateCurrent();
+                    if (attempt == candidate) disconnectServices();
                     candidate.cancelled = true;
                     candidate.process.stopPump();
                     candidate.process.close();
@@ -550,12 +553,12 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         return candidate != null && candidate.ready;
     }
 
-    private LoopbackEndpointRegistry.EndpointLease acquireRelayPortLease() throws IOException {
+    private LoopbackEndpointRegistry.EndpointLease acquireRelayPortLease(String prefix) throws IOException {
         final int ordinal;
         synchronized (lock) {
             ordinal = ++relayLeaseSeq;
         }
-        String relayRuleId = "passt-relay-" + ordinal;
+        String relayRuleId = prefix + ordinal;
         for (int attempt = 0; attempt < 16; attempt++) {
             int port;
             try (ServerSocket pickPort = new ServerSocket()) {
@@ -697,8 +700,154 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         }
     }
 
+    // Keep the LAN exclusion for the guest process lifetime. A browser may come and go,
+    // and the passt authentication epoch can change without the service stopping.
+    PrivateService reserveService(int port) throws IOException {
+        synchronized (lock) {
+            requireListeners();
+            if (port != 8000 && port != 8080) throw new IOException("unsupported private service");
+            if (services.containsKey(port)) throw new IOException("private service already reserved");
+            requirePrivate(port);
+            PrivateService service = new PrivateService(port);
+            services.put(port, service);
+            return service;
+        }
+    }
+
+    private void requirePrivate(int port) throws IOException {
+        if (lanPorts.containsValue(port)) throw new IOException("guest service already shared");
+        for (PortForwardingRule rule : store.loadRules(instanceId)) {
+            if (rule.protocol() == Protocol.TCP && rule.isLanExposed() && rule.guestPort() == port) {
+                throw new IOException("saved LAN rule targets private service");
+            }
+        }
+    }
+
+    final class PrivateService implements AutoCloseable {
+        private final int port;
+        private ServiceListener listener;
+
+        private PrivateService(int port) { this.port = port; }
+
+        ExecutionSession.ServiceForward open(BooleanSupplier current) throws IOException {
+            if (!current.getAsBoolean()) throw new IOException("stale service");
+            synchronized (lock) {
+                Attempt owner = readyAttempt();
+                if (owner == null || services.get(port) != this || listener != null) {
+                    throw new IOException("service unavailable");
+                }
+                requirePrivate(port);
+                for (int retry = 0; retry < 4; retry++) {
+                    var lease = acquireRelayPortLease("private-" + port + "-");
+                    try {
+                        listener = new ServiceListener(this, owner, lease, current);
+                        return listener;
+                    } catch (IOException | RuntimeException failure) {
+                        releasePort(lease);
+                        if (!(failure instanceof BindException)) throw failure;
+                    }
+                }
+                throw new IOException("no private listener available");
+            }
+        }
+
+        void disconnect() {
+            synchronized (lock) {
+                if (listener != null) listener.close();
+            }
+        }
+
+        @Override public void close() {
+            synchronized (lock) {
+                disconnect();
+                services.remove(port, this);
+            }
+        }
+    }
+
+    private void releasePort(LoopbackEndpointRegistry.EndpointLease lease) {
+        endpointRegistry.release(lease);
+        RESERVED_RELAY_PORTS.remove(lease.hostPort());
+    }
+
+    private final class ServiceListener implements ExecutionSession.ServiceForward {
+        private final PrivateService service;
+        private final Attempt owner;
+        private final LoopbackEndpointRegistry.EndpointLease lease;
+        private final BooleanSupplier current;
+        private final PortForwardingRule rule;
+        private final SocketPortForwarder relay;
+
+        ServiceListener(PrivateService service, Attempt owner, LoopbackEndpointRegistry.EndpointLease lease,
+                BooleanSupplier current) throws IOException {
+            this.service = service;
+            this.owner = owner;
+            this.lease = lease;
+            this.current = current;
+            rule = PortForwardingRule.defaultRule(lease.ruleId(), Protocol.TCP, lease.hostPort(), service.port);
+            relay = new SocketPortForwarder(ignored -> connect(), limitPolicy.umlMaxConnections(),
+                    limitPolicy.umlTcpIdleTimeoutMs());
+            try {
+                relay.addRule(rule);
+            } catch (IOException | RuntimeException failure) {
+                relay.close();
+                throw failure;
+            }
+        }
+
+        private Socket connect() throws IOException {
+            if (!isActive()) throw new IOException("private service revoked");
+            try {
+                Socket socket = openAuthenticatedGuestLoopback(service.port);
+                if (isActive()) return socket;
+                closeQuietly(socket);
+                throw new IOException("private service replaced");
+            } catch (IOException failure) {
+                // Never leave a browser or a WebSocket attached after a failed F1 proof.
+                close();
+                throw failure;
+            }
+        }
+
+        @Override public int hostPort() { return lease.hostPort(); }
+
+        @Override public boolean isActive() {
+            // Registry and PTY callbacks must never run under the engine lock.
+            if (!current.getAsBoolean()) {
+                close();
+                return false;
+            }
+            synchronized (lock) {
+                return service.listener == this && readyAttempt() == owner && relay.isApplied(rule)
+                        && endpointRegistry.ownerOf(LOOPBACK, hostPort()) == lease;
+            }
+        }
+
+        @Override public void close() {
+            synchronized (lock) {
+                if (service.listener != this) return;
+                service.listener = null;
+                relay.close();
+                releasePort(lease);
+            }
+        }
+    }
+
+    private void disconnectServices() {
+        for (PrivateService service : services.values()) service.disconnect();
+    }
+
     private Socket connectGuest(PortForwardingRule rule) throws IOException {
-        return connectAuthenticatedGuest("F1", rule.guestPort(), false);
+        Socket socket = connectAuthenticatedGuest("F1", rule.guestPort(), false);
+        synchronized (lock) {
+            // A hot retarget can race an accepted connection's F1 handshake.
+            if (rule.isLanExposed() && (services.containsKey(rule.guestPort())
+                    || !Objects.equals(lanPorts.get(rule.id()), rule.guestPort()))) {
+                closeQuietly(socket);
+                throw new IOException("LAN forwarding target changed");
+            }
+        }
+        return socket;
     }
 
     private SocketPortForwarder.UdpRelaySession connectUdpGuest(PortForwardingRule rule) throws IOException {
@@ -821,6 +970,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             if (intentional) attempt.intentionalCancel = true;
             if (!attempt.cancelled) {
                 attempt.cancelled = true;
+                disconnectServices();
                 attempt.process.stopPump();
             }
         }
@@ -840,6 +990,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             // A stuck helper must not retain user-facing listeners, accepted
             // clients or LAN power leases while the supervisor awaits a reap.
             loopbackReadyListener = null;
+            disconnectServices();
+            services.clear();
+            lanPorts.clear();
             if (listenersStarted) {
                 lan.close();
                 forwarding.close();
@@ -924,6 +1077,9 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     private void applyRuleWithLeaseLocked(PortForwardingRule target, PortForwardingRule previous)
             throws IOException {
+        if (target.isLanExposed() && target.protocol() == Protocol.TCP && services.containsKey(target.guestPort())) {
+            throw new IOException("此端口正在用于仅本机可访问的服务。请先停止服务。");
+        }
         if (target.isLanExposed() && readyAttempt() == null) {
             throw new IOException("实例转发通道尚未就绪，请复查后重新确认局域网访问");
         }
@@ -942,6 +1098,11 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 throw failure;
             }
             ownedEndpoints.put(target.id(), acquired);
+            if (target.isLanExposed() && target.protocol() == Protocol.TCP) {
+                lanPorts.put(target.id(), target.guestPort());
+            } else {
+                lanPorts.remove(target.id());
+            }
             if (existing != null && existing != acquired) endpointRegistry.release(existing);
         });
         inactive.remove(target.id());
@@ -986,6 +1147,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 && lease.hostPort() == rule.hostPort()
                 && Objects.equals(lease.bindAddress(), rule.bindAddress())) {
             ownedEndpoints.remove(rule.id());
+            lanPorts.remove(rule.id());
             endpointRegistry.release(lease);
         }
     }

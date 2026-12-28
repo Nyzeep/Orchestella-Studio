@@ -26,7 +26,7 @@ internal object ProjectTemplates {
             "README.md" to "# 轻量 Linux · Lua\n\n用 `edit src/main.lua` 编辑，运行 `sh run.sh`，在 result.txt 查看输出。\n",
         ),
     )
-    private val python = ProjectTemplate(
+    val web = ProjectTemplate(
         "web-lab", "本地网页 · Python", "用 Python 3 预览静态网页。仅监听实例内的 127.0.0.1:8000，按 Ctrl+C 停止。",
         source(
             "public" to null,
@@ -39,7 +39,7 @@ internal object ProjectTemplates {
                 |""".trimMargin(),
             "run.sh" to "set -eu\nexec python3 -I -m http.server 8000 --bind 127.0.0.1 --directory public\n",
             "check.py" to "from urllib.request import urlopen\nwith urlopen('http://127.0.0.1:8000/', timeout=3) as response:\n    print(response.status, len(response.read()))\n",
-            "README.md" to "# 本地网页\n\n在项目目录运行 `sh run.sh`。另开实例终端进入本项目，运行 `python3 -I check.py` 验证 HTTP 200。用 Ctrl+C 停止。不要在 public 中放私密文件或软链接。\n",
+            "README.md" to "# 本地网页\n\n编辑 public/index.html。支持手机预览的实例可在「项目目录」打开本项目，确认 Python 3 后预览静态页面。预览不执行项目脚本，只显示启动时的 HTML 和内联样式。\n\n也可以先检查 run.sh，在终端手动运行 `sh run.sh`，按 Ctrl+C 停止。不要在 public 中放私密文件或软链接。\n",
         ),
     )
     val notes = ProjectTemplate(
@@ -200,5 +200,5 @@ internal object ProjectTemplates {
         ),
     )
 
-    fun available(lite: Boolean): List<ProjectTemplate> = if (lite) listOf(lua, stats) else listOf(python, stats, notes, docker)
+    fun available(lite: Boolean): List<ProjectTemplate> = if (lite) listOf(lua, stats) else listOf(web, stats, notes, docker)
 }

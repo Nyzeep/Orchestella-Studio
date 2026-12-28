@@ -23,6 +23,11 @@ object GuestFeatureSessionPolicy {
     private val UML_QA_UBUNTU_PROFILES = listOf("desktop-labwc")
     private val DESKTOP_READY_STATES = setOf("installed", "starting", "awaiting-frame", "ready")
 
+    // The generic QA flag also covers builds without W04's verified service path.
+    @JvmStatic
+    fun privateServices(fullW04: Boolean, distro: String?, version: String?, kernel: String?) =
+        fullW04 && distro == "debian" && version == "13" && kernel == "full-smp-arm64"
+
     /**
      * Returns the ordered list of guest feature profile IDs permitted on [GuestFeaturesActivity]
      * for the given instance [strategy], [distroId], [kernelProfile], and build flag.
@@ -64,6 +69,11 @@ object GuestFeatureSessionPolicy {
     }
 
     // Saved selections are not authority: the live strategy and build must still admit the profile.
+    @JvmStatic
+    fun automaticProfile(strategy: FullLinuxContract.ExecutionStrategy?, isolatedQaBuild: Boolean, profile: String) =
+        allowsAutomaticOptionalFeatures(strategy, isolatedQaBuild) &&
+            (strategy != FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL || profile != "code-server")
+
     @JvmStatic
     fun allowsAutomaticOptionalFeatures(
         strategy: FullLinuxContract.ExecutionStrategy?,

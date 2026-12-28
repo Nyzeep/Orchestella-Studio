@@ -118,6 +118,10 @@ class GuestFeatureSessionPolicyTest {
         val qemu = FullLinuxContract.ExecutionStrategy.SOFTWARE_VIRTUALIZATION
         assertFalse(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(uml, false))
         assertTrue(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(uml, true))
+        // A saved wizard choice cannot claim an interactive editor or skip the LAN interlock.
+        assertFalse(GuestFeatureSessionPolicy.automaticProfile(uml, true, "code-server"))
+        assertTrue(GuestFeatureSessionPolicy.automaticProfile(qemu, false, "code-server"))
+        assertFalse(GuestFeatureSessionPolicy.automaticProfile(uml, false, "docker-engine"))
         assertTrue(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(qemu, false))
         assertFalse(GuestFeatureSessionPolicy.allowsAutomaticOptionalFeatures(null, true))
     }

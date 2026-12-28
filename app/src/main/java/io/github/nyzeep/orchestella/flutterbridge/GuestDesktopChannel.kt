@@ -191,6 +191,10 @@ internal class GuestDesktopChannel(
         if (profile !in profiles(session.kernelProfile())) {
             return failure("运行环境与实例配置不一致，请返回实例列表核对。")
         }
+        val editor = if (profile == "code-server" && strategy == ExecutionStrategy.USER_MODE_KERNEL) {
+            (session as? UmlInstanceLauncher.Session)?.editorService()
+                ?: return failure("当前启动不支持私有编辑器。")
+        } else null
         val offline = action == Action.INSTALL && hostOffline()
         // An ambiguous mutation may have been accepted. Only retry reads of the same boot.
         fun transient(message: String): () -> Map<String, Any?> = {
@@ -223,7 +227,15 @@ internal class GuestDesktopChannel(
                 // Re-check ownership after waiting for any in-flight bridge RPC.
                 synchronized(client) {
                     if (!sameBoot()) return failure(changed)
-                    client.feature(operation.name, profile)
+                    try {
+                        editor?.before(client, operation.name)
+                    } catch (_: IOException) {
+                        return failure("请检查本次启动及指向实例 8080 的局域网规则。未启动编辑器，也未更改规则。")
+                    }
+                    if (!sameBoot()) return failure(changed)
+                    client.feature(operation.name, profile).also {
+                        if (it.accepted()) editor?.observe(client, it.payload())
+                    }
                 }
             } catch (_: IOException) {
                 return transient("未收到控制回执，请刷新状态确认结果。")

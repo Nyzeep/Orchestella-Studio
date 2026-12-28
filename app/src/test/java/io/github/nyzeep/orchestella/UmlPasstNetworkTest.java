@@ -11,6 +11,7 @@ import io.github.nyzeep.orchestella.runtime.contract.Protocol;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlNetworkProfile;
 import io.github.nyzeep.orchestella.runtime.network.FilePortForwardingStore;
+import io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry;
 import io.github.nyzeep.orchestella.runtime.network.PortConflictDetector;
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingManager;
 import io.github.nyzeep.orchestella.runtime.network.PortForwardingStore;
@@ -821,6 +822,126 @@ public final class UmlPasstNetworkTest {
         }
     }
 
+    @Test(timeout = 20000)
+    public void privateServiceRejectsSavedAndLiveLanAndRevokesOnRouteChange() throws Exception {
+        var routes = new FakeRouteMonitor("first", null);
+        var registry = new LoopbackEndpointRegistry();
+        var directory = tmp.newFolder("network-private").toPath();
+        var store = new FilePortForwardingStore(directory);
+        var lan = rule("shared", Protocol.TCP, freePort(), 8080, true);
+        var other = rule("other", Protocol.TCP, freePort(), 8001, true);
+        var local = rule("mine", Protocol.TCP, freePort(), 8080, false);
+        store.saveRules("private", List.of(lan, local));
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            var network = new UmlPasstNetwork(tmp.newFolder("runtime-private").toPath(),
+                    directory, "private", "boot-one", TOKEN, () -> "/fake/libuml_passt.so", 10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false), routes, registry);
+            try {
+                network.restoreBeforePublish();
+                network.start();
+                assertTrue(network.awaitReady(5000));
+                assertThrows(IOException.class, () -> network.reserveService(18080));
+                assertThrows(IOException.class, () -> network.reserveService(8080));
+                assertEquals(List.of(lan, local), store.loadRules("private"));
+                store.saveRules("private", List.of(local));
+                network.addRule(lan);
+                assertThrows(IOException.class, () -> network.reserveService(8080));
+                assertTrue(network.isApplied(lan));
+                network.removeRule(lan);
+                // Race the same two operations, without assuming which will acquire the lock first.
+                var start = new CountDownLatch(1);
+                var shared = new java.util.concurrent.FutureTask<>(() -> {
+                    start.await();
+                    try {
+                        network.addRule(lan);
+                        return true;
+                    } catch (IOException denied) {
+                        return false;
+                    }
+                });
+                new Thread(shared).start();
+                start.countDown();
+                UmlPasstNetwork.PrivateService winner = null;
+                try { winner = network.reserveService(8080); } catch (IOException denied) { /* LAN won */ }
+                assertEquals(winner == null, shared.get(3, TimeUnit.SECONDS));
+                if (winner != null) winner.close();
+                else network.removeRule(lan);
+                try (var service = network.reserveService(8080)) {
+                    assertThrows(IOException.class, () -> network.addRule(lan));
+                    network.addRule(other);
+                    var changed = PortForwardingRule.builder(other).guestPort(8080).build();
+                    assertThrows(IOException.class, () -> network.replaceRule(other, changed));
+                    assertTrue(network.isApplied(other));
+                    var forward = service.open(() -> true);
+                    int port = forward.hostPort();
+                    assertTrue(forward.isActive());
+                    var lease = registry.ownerOf("127.0.0.1", port);
+                    assertEquals("private", lease.instanceId());
+                    assertEquals("boot-one", lease.generation());
+                    assertEquals("guest:8080", echoRoundTrip(port, "hello"));
+                    assertEquals(List.of(local), store.loadRules("private"));
+                    routes.current.set(new UmlPasstNetwork.HostRoute("second", null));
+                    routes.callback.run();
+                    assertFalse(forward.isActive());
+                    assertTrue(lease.isReleased());
+                    assertThrows(IOException.class, () -> new Socket("127.0.0.1", port).close());
+                    assertTrue(network.awaitReady(5000));
+                    assertThrows(IOException.class, () -> network.addRule(lan));
+                    try (var fresh = service.open(() -> true)) {
+                        forward.close();
+                        assertTrue(fresh.isActive());
+                    }
+                    assertTrue(network.isApplied(local));
+                }
+                network.addRule(lan);
+                assertTrue(network.isApplied(lan));
+            } finally {
+                network.closeAfterGuestExit();
+                assertEquals(0, registry.activeEndpointCount());
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
+    public void stalledF1WithdrawalAndGuestExitReleaseEveryPrivateSocket() throws Exception {
+        var registry = new LoopbackEndpointRegistry();
+        var permission = new AtomicBoolean(true);
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            var network = new UmlPasstNetwork(tmp.newFolder("runtime-expiry").toPath(),
+                    tmp.newFolder("network-expiry").toPath(), "expiry", "boot", TOKEN,
+                    () -> "/fake/libuml_passt.so", 10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false),
+                    new FakeRouteMonitor(null, null), registry);
+            network.restoreBeforePublish();
+            network.start();
+            try {
+                assertTrue(network.awaitReady(5000));
+                var service = network.reserveService(8000);
+                relay.stallF1 = true;
+                var stalled = service.open(permission::get);
+                try (var child = new Socket("127.0.0.1", stalled.hostPort())) {
+                    child.setSoTimeout(4000);
+                    assertEquals(-1, child.getInputStream().read());
+                }
+                assertFalse(stalled.isActive());
+                relay.stallF1 = false;
+                var live = service.open(permission::get);
+                assertEquals("guest:8000", echoRoundTrip(live.hostPort(), "ok"));
+                permission.set(false);
+                assertFalse(live.isActive());
+                assertThrows(IOException.class, () -> new Socket("127.0.0.1", live.hostPort()).close());
+                assertThrows(IOException.class, () -> service.open(permission::get));
+                var finalPage = service.open(() -> true);
+                network.closeAfterGuestExit();
+                assertFalse(finalPage.isActive());
+                assertThrows(IOException.class, () -> new Socket("127.0.0.1", finalPage.hostPort()).close());
+            } finally {
+                network.closeAfterGuestExit();
+                assertEquals(0, registry.activeEndpointCount());
+            }
+        }
+    }
+
     private static UmlPasstNetwork.PasstLauncher createFakeRelayLauncher(
             FakeRelayServer relay,
             AtomicInteger spawnCount,
@@ -928,6 +1049,7 @@ public final class UmlPasstNetworkTest {
         private final String token;
         private final boolean acceptLoop;
         private final List<ServerSocket> sockets = new ArrayList<>();
+        private volatile boolean stallF1;
         private volatile boolean closed;
 
         FakeRelayServer(String token, boolean acceptLoop) {
@@ -981,6 +1103,10 @@ public final class UmlPasstNetworkTest {
                             (parts[0] + ":" + nonce + ":" + guestPort + ":" + token)
                                     .getBytes(StandardCharsets.US_ASCII));
                     if (!expectedProof.equals(parts[2])) return;
+                    if (stallF1) {
+                        reader.readLine();
+                        return;
+                    }
                     out.write("OK\n".getBytes(StandardCharsets.US_ASCII));
                     out.flush();
 

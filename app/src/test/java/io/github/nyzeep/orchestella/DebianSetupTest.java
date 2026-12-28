@@ -38,6 +38,15 @@ public class DebianSetupTest {
         assertNull(ServerWorkspacePolicy.select("fast", "ubuntu", "24.04"));
     }
 
+    @Test public void webLabPlansOnlyPythonAndReadOnlyNeverOffersInstallation() throws Exception {
+        var report = guest("OE_ENV:TOOLS 0\nOE_ENV:PLAN 123\n").inspect(DebianSetup.Profile.WEB);
+        assertEquals(List.of("python3"), report.missing);
+        assertEquals(123L, report.downloadBytes);
+        assertTrue(report.canInstall());
+        assertFalse(guest("USER", "OE_ENV:TOOLS U\n").inspect(DebianSetup.Profile.WEB).canInstall());
+        assertFalse(sent.toString(US_ASCII).contains("--yes"));
+    }
+
     @Test public void readyDeveloperChecksLocallyWithoutApt() throws Exception {
         DebianSetup.Report state = guest("OE_ENV:TOOLS 1111\nOE_ENV:VERIFIED\n")
                 .inspect(DebianSetup.Profile.DEVELOPMENT);

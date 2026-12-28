@@ -58,7 +58,9 @@ public final class GuestFeatureSelections {
                 java.util.Collections.sort(profiles);
                 for (String profile : profiles) {
                     if (!currentOwner.getAsBoolean()) return;
-                    if (!PROFILES.contains(profile)) continue;
+                    if (!PROFILES.contains(profile) || !GuestFeatureSessionPolicy.automaticProfile(
+                            session.capabilityMatrix().executionStrategy(), BuildConfig.IS_ISOLATED_QA_BUILD,
+                            profile)) continue;
                     GuestFeatureSelectionDriver.drive(profile, new GuestFeatureSelectionDriver.Port() {
                         @Override
                         public boolean ready() { return client.isReady(); }

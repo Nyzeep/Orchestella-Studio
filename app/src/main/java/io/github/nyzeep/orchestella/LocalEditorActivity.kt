@@ -77,6 +77,7 @@ class LocalEditorActivity : AppCompatActivity() {
     private lateinit var header: LinearLayout
     private var web: WebView? = null
     private lateinit var lanButton: MaterialButton
+    private lateinit var signOut: MaterialButton
     private var id: String? = null
     @Volatile private var forward: ExecutionSession.ServiceForward? = null
     @Volatile private var lan: LocalTcpRelay? = null
@@ -104,7 +105,7 @@ class LocalEditorActivity : AppCompatActivity() {
                                 else -> "仅本机访问 · 使用 code-server 密码登录"
                             }
                             lanButton.text = if (lan?.binding() != null) "关闭局域网协作" else "开启局域网协作"
-                            lanButton.isEnabled = alive && authenticated
+                            lanButton.isEnabled = ownedSession is QemuInstanceLauncher.Session && alive && authenticated
                         }
                     }
                 } finally {
@@ -146,12 +147,29 @@ class LocalEditorActivity : AppCompatActivity() {
             }
         }
         val inset = resources.getDimensionPixelSize(R.dimen.oe_space_xl)
+        signOut = MaterialButton(this).apply {
+            text = "注销此登录"
+            OeLegacyViewStyle.action(this)
+            setOnClickListener {
+                OeDialogHost.attach(this@LocalEditorActivity).show(OeDialogSpec(
+                    title = "已保存文件？",
+                    message = "注销此页面的登录。其他客户端仍可使用原密码。要停止服务，请返回「功能」页停止 code-server。",
+                    positive = OeDialogAction("注销") {
+                        val endpoint = policy ?: return@OeDialogAction
+                        val url = endpoint.origin().resolve("/logout").toString()
+                        if (allowed(url, false)) web?.loadUrl(url)
+                    },
+                    negative = OeDialogAction("取消"),
+                ))
+            }
+        }
         val gap = resources.getDimensionPixelSize(R.dimen.oe_space_sm)
         header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(inset, 0, inset, 0)
             addView(status, LinearLayout.LayoutParams(0, -2, 1f))
             addView(lanButton, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(signOut, LinearLayout.LayoutParams(0, -2, 1f))
             visibility = View.GONE
         }
         column = LinearLayout(this).apply {
@@ -234,33 +252,46 @@ class LocalEditorActivity : AppCompatActivity() {
                 if (instance.id() != selectedId || !LocalEditorReadiness.supported(instance, session)) {
                     error(LocalEditorReadiness.UNSUPPORTED)
                 }
-                if (session !is QemuInstanceLauncher.Session) error(LocalEditorReadiness.UNSUPPORTED)
+                if (session !is QemuInstanceLauncher.Session && session !is UmlInstanceLauncher.Session) {
+                    error(LocalEditorReadiness.UNSUPPORTED)
+                }
                 canManage = true
                 ownedSession = session
                 val client = session.bridgeClient() ?: error("控制通道不可用")
-                if (!client.isReady) error("控制通道尚未认证")
+                val ready = if (session is UmlInstanceLauncher.Session) client.isControlAuthenticated else client.isReady
+                if (!ready) error("控制通道尚未认证")
                 val state = client.feature("STATUS", "code-server")
                 val checked = if (state.accepted()) LocalEditorReadiness.parse(state.payload()) else null
                 if (!LocalEditorReadiness.ready(checked)) error(LocalEditorReadiness.guidance(checked, true))
                 if (closed || ExecutionSessionRegistry.get(id) !== session) error("实例已更换，请重新检查。")
                 editorGeneration = checked!!.generation()
                 authenticated = true
-                needsRevocation = true
-                if (!client.feature("EXPOSE", "code-server").accepted()) error("未能建立实例内的编辑器转发，请检查服务。")
-                var exposed = false
-                for (attempt in 0 until 30) {
-                    if (closed) error("页面已关闭")
-                    val next = client.feature("STATUS", "code-server")
-                    if (next.accepted() && LocalEditorReadiness.ready(LocalEditorReadiness.parse(next.payload()), editorGeneration)) {
-                        exposed = true
-                        break
+                if (session is UmlInstanceLauncher.Session) {
+                    forward = try {
+                        session.openServiceForward(LocalEditorService.PORT)
+                    } catch (_: java.io.IOException) {
+                        error("请检查 code-server 4.141.0 的普通用户、认证和本机连接，并核对是否有指向 8080 的局域网规则。")
                     }
-                    Thread.sleep(200)
+                } else {
+                    needsRevocation = true
+                    if (!client.feature("EXPOSE", "code-server").accepted()) error("未能建立实例内的编辑器转发，请检查服务。")
+                    var exposed = false
+                    for (attempt in 0 until 30) {
+                        if (closed) error("页面已关闭")
+                        val next = client.feature("STATUS", "code-server")
+                        if (next.accepted() && LocalEditorReadiness.ready(LocalEditorReadiness.parse(next.payload()), editorGeneration)) {
+                            exposed = true
+                            break
+                        }
+                        Thread.sleep(200)
+                    }
+                    if (!exposed || closed || ExecutionSessionRegistry.get(id) !== session) error("未能核验本次编辑器转发，请重新检查。")
+                    forward = session.openServiceForward(18080)
                 }
-                if (!exposed || closed || ExecutionSessionRegistry.get(id) !== session) error("未能核验本次编辑器转发，请重新检查。")
-                forward = session.openServiceForward(18080)
                 policy = EndpointPolicy.loopback("http", forward!!.hostPort())
-                if (!healthy() || !currentAuthentication()) error("编辑器转发或本次认证检查未通过，请重新检查。")
+                if (closed || !healthy() || !currentAuthentication() || forward?.isActive != true) {
+                    error("编辑器转发或本次认证检查未通过，请重新检查。")
+                }
                 val selected = policy ?: error("服务访问范围已撤销")
                 main.post { openEditor(selected) }
             } catch (failure: Exception) {
@@ -286,6 +317,13 @@ class LocalEditorActivity : AppCompatActivity() {
             }
         }
         if (!current()) return
+        val privateOnly = ownedSession is UmlInstanceLauncher.Session
+        lanButton.visibility = if (privateOnly) View.GONE else View.VISIBLE
+        signOut.visibility = if (privateOnly) View.VISIBLE else View.GONE
+        if (privateOnly && !foreground) {
+            disconnectPrivate()
+            return
+        }
         try {
             val page = WebView(this)
             web = page
@@ -353,6 +391,7 @@ class LocalEditorActivity : AppCompatActivity() {
     private fun allowed(address: String, resource: Boolean): Boolean {
         return try {
             if (closed || owner !== this || !cookiesReady) return false
+            if (ownedSession is UmlInstanceLauncher.Session && forward?.isActive != true) return false
             val expected = policy ?: return false
             if (resource) expected.requireAllowedEditorResource(address) else expected.requireAllowedEditorNavigation(address)
             true
@@ -362,23 +401,54 @@ class LocalEditorActivity : AppCompatActivity() {
     private fun currentAuthentication(): Boolean = try {
         val session = ownedSession
         val client = if (session != null && ExecutionSessionRegistry.get(id) === session) session.bridgeClient() else null
-        val result = client?.feature("STATUS", "code-server")
-        result != null && result.accepted() && editorGeneration != null &&
-            LocalEditorReadiness.ready(LocalEditorReadiness.parse(result.payload()), editorGeneration)
+        if (session is UmlInstanceLauncher.Session) {
+            client != null && editorGeneration != null &&
+                session.editorService()?.authenticated(client, editorGeneration) == true
+        } else {
+            val result = client?.feature("STATUS", "code-server")
+            result != null && result.accepted() && editorGeneration != null &&
+                LocalEditorReadiness.ready(LocalEditorReadiness.parse(result.payload()), editorGeneration)
+        }
     } catch (_: Exception) { false }
 
     private fun healthy(): Boolean {
         return try {
             val endpoint = policy ?: return false
-            val connection = URL(endpoint.origin().toString() + "/healthz").openConnection(Proxy.NO_PROXY) as HttpURLConnection
-            try { connection.connectTimeout = 1000; connection.readTimeout = 1000; connection.instanceFollowRedirects = false; connection.useCaches = false; connection.responseCode == 200 }
-            finally { connection.disconnect() }
+            val origin = endpoint.origin().toString()
+            fun request(path: String, check: (HttpURLConnection) -> Boolean): Boolean {
+                val connection = URL(origin + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                try {
+                    connection.connectTimeout = 2000
+                    connection.readTimeout = 2000
+                    connection.instanceFollowRedirects = false
+                    connection.useCaches = false
+                    connection.setRequestProperty("Connection", "close")
+                    return check(connection)
+                } finally { connection.disconnect() }
+            }
+            val uml = ownedSession is UmlInstanceLauncher.Session
+            request("healthz") {
+                it.responseCode == 200 && (!uml || it.inputStream.bufferedReader().use { reader ->
+                    val body = CharArray(1025)
+                    var count = 0
+                    while (count < body.size) {
+                        val n = reader.read(body, count, body.size - count)
+                        if (n < 0) break
+                        count += n
+                    }
+                    count < body.size && JSONObject(String(body, 0, count)).opt("status") == "alive"
+                })
+            } && (!uml || request("") {
+                it.setRequestProperty("Accept", "text/html")
+                it.responseCode in setOf(302, 303, 401, 403)
+            })
         } catch (_: Exception) { false }
     }
 
     private fun enableLan() {
         work.execute {
             try {
+                if (ownedSession !is QemuInstanceLauncher.Session) return@execute
                 authenticated = currentAuthentication()
                 if (!authenticated || !healthy() || closed || !foreground) error("认证或服务健康状态未通过")
                 val target = forward ?: error("本地转发不存在")
@@ -455,8 +525,18 @@ class LocalEditorActivity : AppCompatActivity() {
     override fun onStop() {
         foreground = false
         main.removeCallbacks(health)
+        if (ownedSession is UmlInstanceLauncher.Session) disconnectPrivate()
         try { closeLan() } catch (_: Exception) { work.execute { cleanup() } }
         super.onStop()
+    }
+
+    private fun disconnectPrivate() {
+        cookiesReady = false
+        disposeWeb()
+        work.execute {
+            val revoked = cleanup()
+            main.post { if (!closed) showProblem("离开页面后已断开本机编辑器连接。请重新检查并登录。", revoked) }
+        }
     }
 
     private fun retireEditor() {

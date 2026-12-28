@@ -94,8 +94,11 @@ internal object GuestDesktopPolicy {
             return emptyList()
         }
         if (!(distro == "debian" && version == "13" || distro == "ubuntu" && version == "24.04")) return emptyList()
-        return GuestFeatureSessionPolicy.supportedProfilesFor(strategy, distro, kernel, fullQa)
+        val allowed = GuestFeatureSessionPolicy.supportedProfilesFor(strategy, distro, kernel, fullQa)
             .filter { it in profiles }
+        return if (strategy == ExecutionStrategy.USER_MODE_KERNEL &&
+            GuestFeatureSessionPolicy.privateServices(fullQa, distro, version, kernel)
+        ) allowed + "code-server" else allowed
     }
 
     /** Explanation only. Profile admission still uses supported() on both stored and live configurations. */

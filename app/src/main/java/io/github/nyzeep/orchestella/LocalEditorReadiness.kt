@@ -12,14 +12,19 @@ internal object LocalEditorReadiness {
     fun supported(instance: InstanceLifecycle.Instance, session: ExecutionSession): Boolean {
         val declared = instance.executionIdentity().strategy()
         val expected = if (declared.isAbsent) ExecutionStrategy.SOFTWARE_VIRTUALIZATION else declared.strategy()
+        if (expected == ExecutionStrategy.USER_MODE_KERNEL &&
+            (session as? UmlInstanceLauncher.Session)?.editorService() == null) return false
         return supportsForwarding(expected, session.capabilityMatrix().executionStrategy(),
-            instance.distro().id(), instance.distro().version())
+            instance.distro().id(), instance.distro().version(), instance.kernelProfile(),
+            session.kernelProfile(), DesktopEntryPolicy.isolatedWaylandProfile)
     }
 
     // Component admission alone does not provide the editor's private forwarding transport.
-    fun supportsForwarding(expected: ExecutionStrategy?, live: ExecutionStrategy?, distro: String, version: String) =
-        expected == ExecutionStrategy.SOFTWARE_VIRTUALIZATION && live == expected &&
-            "code-server" in GuestDesktopPolicy.supported(expected, distro, version, null, false)
+    fun supportsForwarding(
+        expected: ExecutionStrategy?, live: ExecutionStrategy?, distro: String, version: String,
+        storedKernel: String? = null, liveKernel: String? = null, fullW04: Boolean = false,
+    ) = live == expected && (expected != ExecutionStrategy.USER_MODE_KERNEL || storedKernel == liveKernel) &&
+        "code-server" in GuestDesktopPolicy.supported(expected, distro, version, liveKernel, fullW04)
 
     fun parse(payload: String?): GuestFeatureStatus? = try {
         GuestFeatureStatus.parse(payload).takeIf { it.profile() == "code-server" }

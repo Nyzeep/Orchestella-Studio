@@ -681,7 +681,6 @@ class AndroidWorkspaceHostPort(
         return try {
             val intent = Intent(activity, LocalEditorActivity::class.java)
                 .putExtra("instanceId", record.id)
-                .putExtra("bridgeToken", record.bridgeToken)
             activity.startActivity(intent)
             HostActionOutcome(accepted = true, completed = true, message = "已打开原生本地编辑器")
         } catch (ex: Exception) {
@@ -1247,6 +1246,8 @@ class AndroidWorkspaceHostPort(
                 description = when {
                     !running -> "请先启动实例，再检查是否支持 code-server。"
                     !editorSupported -> LocalEditorReadiness.UNSUPPORTED
+                    session is UmlInstanceLauncher.Session ->
+                        "在上方切换到 code-server，安装并启动。登录密码见实例普通用户的 ~/.config/code-server/config.yaml。仅此手机可访问。"
                     else -> "在上方组件卡片切换到 code-server，安装并启动服务。打开本地编辑器时会检查认证与转发。"
                 },
                 statusLabel = when {
