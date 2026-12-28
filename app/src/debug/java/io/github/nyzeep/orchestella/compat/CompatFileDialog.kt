@@ -72,7 +72,8 @@ internal fun FileDialog(step: FileStep, onPick: (String) -> Unit, saveHtml: () -
         text = {
             when (step) {
                 is FileStep.Offer -> Text(
-                    "${step.html.name} · ${step.html.size} 字节\n\n可用系统选择器另存为新文件。终端进入后台时将断开手机目录的只读共享。",
+                    "${step.html.name} · ${step.html.size} 字节\n\n尚未保存到手机。另存时如遇同名，文件服务可能改名。" +
+                        "进入后台会断开手机目录的只读共享。",
                     Modifier.verticalScroll(rememberScrollState()),
                 )
                 is FileStep.Choose -> LazyColumn(Modifier.fillMaxWidth()) {

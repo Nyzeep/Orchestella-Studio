@@ -25,6 +25,21 @@ class _LifecycleBridge extends FakeWorkspaceBridgeService {
   int portReads = 0;
   bool failPortRead = false;
   Completer<void>? delayNextPortRead;
+  final stopRequests = <CommandRequest>[];
+  bool earlyStopFailure = false;
+
+  void failStop(String requestId, String message) {
+    pushCommandEvent(
+      CommandResult(
+        requestId: requestId,
+        status: CommandStatus.failed,
+        resultingVersion: currentSnapshot.version,
+        errorCode: 'STOP_FAILED',
+        message: message,
+        retryable: true,
+      ),
+    );
+  }
 
   CommandResult _accepted(String message) => CommandResult(
     requestId: 'fixture-lifecycle',
@@ -37,7 +52,9 @@ class _LifecycleBridge extends FakeWorkspaceBridgeService {
   @override
   Future<CommandResult> stopInstance(CommandRequest request) async {
     stopInstanceCalls.add(request.instanceId);
-    return _accepted('已发送正常关机请求');
+    stopRequests.add(request);
+    if (earlyStopFailure) failStop(request.requestId, '控制通道未就绪');
+    return _accepted('已发送正常关机请求')..requestId = request.requestId;
   }
 
   void listening(bool value) {
@@ -118,6 +135,106 @@ void main() {
 
   prism.Switch ruleSwitch(WidgetTester tester) =>
       tester.widget(find.byKey(const ValueKey('detail_pf_toggle_fixture')));
+
+  testWidgets(
+    'list stop failure stays with its request and never marks the guest stopped',
+    (tester) async {
+      final bridge = _LifecycleBridge('qemu')..move(InstanceStatus.running);
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+      await tap(tester, 'dock_item_instances');
+      await tap(tester, 'instance_stop_btn_$_id');
+      final first = bridge.stopRequests.single;
+      expect(workspaceTarget('instance_stop_pending_$_id'), findsOneWidget);
+      bridge.failStop('unrelated', '来自别的请求');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('来自别的请求'), findsNothing);
+      bridge.failStop(first.requestId, '等待实例停止超时（错误码：STOP_TIMEOUT）');
+      await tester.pumpAndSettle();
+      expect(workspaceTarget('instance_stop_pending_$_id'), findsNothing);
+      expect(
+        find.descendant(
+          of: workspaceTarget('instance_card_$_id'),
+          matching: find.textContaining('STOP_TIMEOUT'),
+        ),
+        findsOneWidget,
+      );
+      expect(workspaceTarget('instance_stop_btn_$_id'), findsOneWidget);
+      expect(bridge.stopInstanceCalls, [_id]);
+      await tap(tester, 'instance_stop_btn_$_id');
+      expect(find.textContaining('STOP_TIMEOUT'), findsNothing);
+      bridge.failStop(first.requestId, '旧请求');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('旧请求'), findsNothing);
+      bridge.failStop(bridge.stopRequests.last.requestId, '控制通道未就绪');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('控制通道未就绪'), findsOneWidget);
+      bridge.move(InstanceStatus.stopped);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('控制通道未就绪'), findsNothing);
+      expect(workspaceTarget('instance_stop_pending_$_id'), findsNothing);
+      expect(bridge.stopInstanceCalls, [_id, _id]);
+    },
+  );
+
+  testWidgets('two stop failures before a frame reach both cards', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(940, 1040));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final bridge = _LifecycleBridge('qemu')..move(InstanceStatus.running);
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    await tap(tester, 'dock_item_instances');
+    const ids = [_id, 'inst-ubuntu'];
+    for (final id in ids) {
+      await tap(tester, 'instance_stop_btn_$id');
+      expect(workspaceTarget('instance_stop_pending_$id'), findsOneWidget);
+    }
+    // Deliberately do not pump between native events. Flutter can coalesce
+    // both notifications into the same rebuild.
+    for (final request in bridge.stopRequests) {
+      bridge.failStop(request.requestId, '停止未确认 ${request.instanceId}');
+    }
+    await tester.pumpAndSettle();
+    for (final id in ids) {
+      expect(workspaceTarget('instance_stop_pending_$id'), findsNothing);
+      expect(
+        find.descendant(
+          of: workspaceTarget('instance_card_$id'),
+          matching: find.textContaining('停止未确认 $id'),
+        ),
+        findsOneWidget,
+      );
+    }
+    expect(bridge.stopInstanceCalls, ids);
+  });
+
+  testWidgets('menu stop keeps a failure delivered before the accepted reply', (
+    tester,
+  ) async {
+    final bridge = _LifecycleBridge('qemu')
+      ..move(InstanceStatus.running)
+      ..earlyStopFailure = true;
+    await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+    await tester.pumpAndSettle();
+    await tap(tester, 'dock_item_instances');
+    await tap(tester, 'instance_more_$_id');
+    await tap(tester, 'menu_action_stop');
+    expect(find.textContaining('控制通道未就绪'), findsOneWidget);
+    expect(find.textContaining('已发送正常关机请求'), findsNothing);
+    final dismiss = find.descendant(
+      of: workspaceTarget('instance_stop_error_$_id'),
+      matching: find.byTooltip('关闭提示'),
+    );
+    await tester.ensureVisible(dismiss);
+    await tester.tap(dismiss);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('控制通道未就绪'), findsNothing);
+    await tap(tester, 'dock_item_workstation');
+    await tap(tester, 'dock_item_instances');
+    expect(find.textContaining('控制通道未就绪'), findsNothing);
+  });
 
   testWidgets('paused UML SSH has a recovery hint and no stale command', (
     tester,

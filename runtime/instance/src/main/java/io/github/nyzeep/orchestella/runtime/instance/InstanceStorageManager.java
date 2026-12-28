@@ -4,7 +4,10 @@ import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract;
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -811,6 +814,28 @@ public final class InstanceStorageManager {
     public static StorageContract.InstanceExportMetadata inspectArchiveMetadata(
             InputStream archiveInputStream) throws IOException {
         Objects.requireNonNull(archiveInputStream, "archiveInputStream");
+        // ZipInputStream returns no entries for both a non-ZIP stream and a valid
+        // empty ZIP. Preserve the prefix even for providers without mark/reset.
+        try (DataInputStream input = new DataInputStream(new BufferedInputStream(archiveInputStream, Integer.BYTES))) {
+            input.mark(Integer.BYTES);
+            int signature;
+            try {
+                signature = Integer.reverseBytes(input.readInt());
+            } catch (EOFException shortHeader) {
+                throw new IOException("Archive is truncated (too small to be a ZIP)", shortHeader);
+            }
+            // Local file header, ordinary or ZIP64 end record, and spanning marker.
+            if (signature != 0x04034b50 && signature != 0x06054b50
+                    && signature != 0x06064b50 && signature != 0x08074b50) {
+                throw new IOException("Archive is not a valid ZIP (unrecognized signature)");
+            }
+            input.reset();
+            return inspectZipEntries(input);
+        }
+    }
+
+    private static StorageContract.InstanceExportMetadata inspectZipEntries(
+            InputStream archiveInputStream) throws IOException {
         try (ZipInputStream zip = new ZipInputStream(archiveInputStream)) {
             ZipEntry entry;
             while ((entry = zip.getNextEntry()) != null) {

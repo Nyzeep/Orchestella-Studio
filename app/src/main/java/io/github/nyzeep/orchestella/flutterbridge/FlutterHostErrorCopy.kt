@@ -1,10 +1,12 @@
 package io.github.nyzeep.orchestella.flutterbridge
 
+import io.github.nyzeep.orchestella.ArchPowerGuard
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.file.NoSuchFileException
 import java.security.NoSuchAlgorithmException
 import java.util.concurrent.TimeoutException
@@ -18,8 +20,7 @@ import java.util.zip.ZipException
  * contract tests while ensuring user-facing surfaces receive natural Simplified
  * Chinese copy with an actionable next step and a sanitized diagnostic code.
  * Raw exception messages, SAF URIs, and private filesystem paths are NEVER
- * forwarded into user-facing text; sanitized diagnostic details are preserved
- * for Logcat via [MappedError.logLine].
+ * forwarded into user-facing text. Only codes and exception types are logged.
  */
 internal object FlutterHostErrorCopy {
 
@@ -96,29 +97,18 @@ internal object FlutterHostErrorCopy {
     }
 
     private val PREFLIGHT_CODE_PATTERN = Regex("\\[([A-Z][A-Z0-9_]{2,63})]")
-    private val CONTENT_URI_PATTERN = Regex("""content://\S+""", RegexOption.IGNORE_CASE)
-    private val FILE_URI_PATTERN = Regex("""file://\S+""", RegexOption.IGNORE_CASE)
-    private val UNIX_PRIVATE_PATH_PATTERN = Regex(
-        """/(?:data|storage|sdcard|mnt|proc|sys|Users|home|tmp|var|run)(?:/[^\s"',;:\])]*)?""",
-    )
-    private val WINDOWS_PATH_PATTERN = Regex("""[A-Za-z]:\\[^\s"',;:\])]*""")
-    private val WHITESPACE_PATTERN = Regex("""\s+""")
-
-    private const val MAX_DIAGNOSTIC_CHARS = 240
     private const val MAX_CAUSE_DEPTH = 6
 
     @JvmStatic
     fun map(operation: Operation, error: Throwable?): MappedError {
-        val diagnostic = buildDiagnosticDetail(error)
-        if (error == null) {
-            return defaultError(operation, diagnostic)
-        }
+        if (error == null) return defaultError(operation, "null")
         val causes = causeChain(error)
+        val diagnostic = diagnosticTypes(causes)
         val rawMessages = causes.mapNotNull { it.message?.trim()?.takeIf(String::isNotEmpty) }
 
         return when (operation) {
             Operation.WALLPAPER_PICKER -> mapWallpaperError(causes, diagnostic)
-            Operation.STOP_INSTANCE -> mapStopError(causes, rawMessages, diagnostic)
+            Operation.STOP_INSTANCE -> mapStopError(causes, diagnostic)
             Operation.EXPORT_PRECHECK -> mapExportPrecheckError(causes, rawMessages, diagnostic)
             Operation.EXPORT -> mapArchiveError(operation, causes, rawMessages, diagnostic)
             Operation.IMPORT_INSPECT -> mapArchiveError(operation, causes, rawMessages, diagnostic)
@@ -138,21 +128,9 @@ internal object FlutterHostErrorCopy {
     fun recentsLogLine(error: Throwable?): String =
         "RECENTS_IO failed [code=RECENTS_IO]: ${buildDiagnosticDetail(error)}"
 
-    @JvmStatic
-    fun sanitizeDiagnosticText(raw: String?): String {
-        if (raw.isNullOrBlank()) return "(no message)"
-        var cleaned = raw
-            .replace(CONTENT_URI_PATTERN, "[uri]")
-            .replace(FILE_URI_PATTERN, "[file-uri]")
-            .replace(WINDOWS_PATH_PATTERN, "[path]")
-            .replace(UNIX_PRIVATE_PATH_PATTERN, "[path]")
-            .replace(WHITESPACE_PATTERN, " ")
-            .trim()
-        if (cleaned.length > MAX_DIAGNOSTIC_CHARS) {
-            cleaned = cleaned.take(MAX_DIAGNOSTIC_CHARS) + "..."
-        }
-        return cleaned
-    }
+    private fun List<Throwable>.timedOut() = any { it is TimeoutException || it is SocketTimeoutException }
+
+    private fun List<Throwable>.interrupted() = any { it is InterruptedIOException || it is InterruptedException }
 
     private fun mapWallpaperError(causes: List<Throwable>, diagnostic: String): MappedError {
         val op = Operation.WALLPAPER_PICKER
@@ -194,12 +172,15 @@ internal object FlutterHostErrorCopy {
         }
     }
 
-    private fun mapStopError(
-        causes: List<Throwable>,
-        messages: List<String>,
-        diagnostic: String,
-    ): MappedError {
+    internal fun archBlockReason(blocked: ArchPowerGuard.Blocked): String = when (blocked.message) {
+        ArchPowerGuard.BUSY -> ArchPowerGuard.BUSY
+        ArchPowerGuard.RECOVER -> ArchPowerGuard.RECOVER
+        else -> ArchPowerGuard.UNKNOWN
+    }
+
+    private fun mapStopError(causes: List<Throwable>, diagnostic: String): MappedError {
         val op = Operation.STOP_INSTANCE
+        val blocked = causes.filterIsInstance<ArchPowerGuard.Blocked>().firstOrNull()
         return when {
             causes.any { it is SecurityException } ->
                 MappedError(
@@ -212,7 +193,7 @@ internal object FlutterHostErrorCopy {
                     isCancelled = false,
                     diagnosticDetail = diagnostic,
                 )
-            causes.any { it is TimeoutException || it is java.net.SocketTimeoutException } ->
+            causes.timedOut() ->
                 MappedError(
                     operation = op,
                     code = op.defaultOuterCode,
@@ -223,7 +204,7 @@ internal object FlutterHostErrorCopy {
                     isCancelled = false,
                     diagnosticDetail = diagnostic,
                 )
-            causes.any { it is InterruptedIOException || it is InterruptedException } ->
+            causes.interrupted() ->
                 MappedError(
                     operation = op,
                     code = op.defaultOuterCode,
@@ -245,14 +226,18 @@ internal object FlutterHostErrorCopy {
                     isCancelled = false,
                     diagnosticDetail = diagnostic,
                 )
-            messages.any { containsAny(it, "Arch 升级", "ARCH_UPGRADE") } ->
+            blocked != null ->
                 MappedError(
                     operation = op,
                     code = op.defaultOuterCode,
-                    detailCode = "STOP_ARCH_BUSY",
-                    headline = "正在核对 Arch 升级状态",
-                    nextStep = "请等待当前升级核对完成后再关机",
-                    retryable = true,
+                    detailCode = when (archBlockReason(blocked)) {
+                        ArchPowerGuard.BUSY -> "STOP_ARCH_BUSY"
+                        ArchPowerGuard.RECOVER -> "STOP_ARCH_RECOVERY"
+                        else -> "STOP_ARCH_UNCONFIRMED"
+                    },
+                    headline = "当前无法安全完成关机",
+                    nextStep = archBlockReason(blocked).removeSuffix("。"),
+                    retryable = false,
                     isCancelled = false,
                     diagnosticDetail = diagnostic,
                 )
@@ -344,8 +329,67 @@ internal object FlutterHostErrorCopy {
         diagnostic: String,
     ): MappedError {
         val isExport = op == Operation.EXPORT
-        // 1. Explicit cancellation from InstanceStorageManager (:339, :930, :995).
-        if (messages.any { containsAny(it, "archive export cancelled", "archive import cancelled") }) {
+        // Entry names are untrusted and can themselves contain any other error phrase.
+        if (messages.any {
+                it.startsWith("unsafe archive entry name:") ||
+                    it.startsWith("invalid archive entry name:") ||
+                    it == "archive contains an entry with an empty name"
+            }
+        ) {
+            return MappedError(
+                operation = op,
+                code = op.defaultOuterCode,
+                detailCode = "ARCHIVE_ENTRY_UNSAFE",
+                headline = "备份归档包含不安全的文件路径，已拒绝导入",
+                nextStep = "请使用本应用重新导出的备份包",
+                retryable = false,
+                isCancelled = false,
+                diagnosticDetail = diagnostic,
+            )
+        }
+        if (causes.any { it is SecurityException }) {
+            return MappedError(
+                operation = op,
+                code = op.defaultOuterCode,
+                detailCode = if (isExport) "SAF_WRITE_PERMISSION_DENIED" else "SAF_READ_PERMISSION_DENIED",
+                headline = if (isExport) "缺少目标位置的写入权限" else "缺少所选备份文件的读取权限",
+                nextStep = "请重新授权或换用本机文件后重试",
+                retryable = true,
+                isCancelled = false,
+                diagnosticDetail = diagnostic,
+            )
+        }
+        // SocketTimeoutException extends InterruptedIOException. Check the entire
+        // cause chain before any message-based SAF open/stream fallback.
+        if (causes.timedOut()) {
+            return MappedError(
+                operation = op,
+                code = op.defaultOuterCode,
+                detailCode = if (isExport) "EXPORT_TIMEOUT" else "IMPORT_TIMEOUT",
+                headline = if (isExport) "等待备份导出超时" else "等待备份导入超时",
+                nextStep = "请先核对文件和实例状态，确认未完成后再试",
+                retryable = true,
+                isCancelled = false,
+                diagnosticDetail = diagnostic,
+            )
+        }
+        if (causes.interrupted()) {
+            return MappedError(
+                operation = op,
+                code = op.defaultOuterCode,
+                detailCode = if (isExport) "EXPORT_INTERRUPTED" else "IMPORT_INTERRUPTED",
+                headline = if (isExport) "备份导出已中断" else "备份导入已中断",
+                nextStep = "请确认文件状态后重试",
+                retryable = true,
+                isCancelled = false,
+                diagnosticDetail = diagnostic,
+            )
+        }
+        // InstanceStorageManager emits a plain IOException with one exact,
+        // operation-specific sentinel. A provider path or filename is not a receipt.
+        val cancelled = if (isExport) "archive export cancelled" else "archive import cancelled"
+        val leaf = causes.last()
+        if (leaf.javaClass == IOException::class.java && leaf.cause == null && leaf.message == cancelled) {
             return MappedError(
                 operation = op,
                 code = if (isExport) "EXPORT_CANCELLED" else "IMPORT_CANCELLED",
@@ -529,26 +573,6 @@ internal object FlutterHostErrorCopy {
                 code = op.defaultOuterCode,
                 detailCode = "ARCHIVE_DUPLICATE_ENTRY",
                 headline = "备份归档包含重复条目，已拒绝导入",
-                nextStep = "请使用本应用重新导出的备份包",
-                retryable = false,
-                isCancelled = false,
-                diagnosticDetail = diagnostic,
-            )
-        }
-        if (messages.any {
-                containsAny(
-                    it,
-                    "empty name",
-                    "unsafe archive entry name",
-                    "invalid archive entry name",
-                )
-            }
-        ) {
-            return MappedError(
-                operation = op,
-                code = op.defaultOuterCode,
-                detailCode = "ARCHIVE_ENTRY_UNSAFE",
-                headline = "备份归档包含不安全的文件路径，已拒绝导入",
                 nextStep = "请使用本应用重新导出的备份包",
                 retryable = false,
                 isCancelled = false,
@@ -789,18 +813,6 @@ internal object FlutterHostErrorCopy {
                 diagnosticDetail = diagnostic,
             )
         }
-        if (causes.any { it is SecurityException }) {
-            return MappedError(
-                operation = op,
-                code = op.defaultOuterCode,
-                detailCode = if (isExport) "SAF_WRITE_PERMISSION_DENIED" else "SAF_READ_PERMISSION_DENIED",
-                headline = if (isExport) "缺少目标位置的写入权限" else "缺少所选备份文件的读取权限",
-                nextStep = "请重新授权或换用本机文件后重试",
-                retryable = true,
-                isCancelled = false,
-                diagnosticDetail = diagnostic,
-            )
-        }
         if (causes.any { it is FileNotFoundException || it is NoSuchFileException }) {
             return MappedError(
                 operation = op,
@@ -820,18 +832,6 @@ internal object FlutterHostErrorCopy {
                 detailCode = "ARCHIVE_CORRUPT_ZIP",
                 headline = "备份归档结构损坏，无法解压读取",
                 nextStep = "请重新导出或更换完整的备份 ZIP 文件",
-                retryable = true,
-                isCancelled = false,
-                diagnosticDetail = diagnostic,
-            )
-        }
-        if (causes.any { it is InterruptedIOException || it is InterruptedException }) {
-            return MappedError(
-                operation = op,
-                code = op.defaultOuterCode,
-                detailCode = if (isExport) "EXPORT_INTERRUPTED" else "IMPORT_INTERRUPTED",
-                headline = if (isExport) "备份导出已中断" else "备份导入已中断",
-                nextStep = "请确认文件状态后重试",
                 retryable = true,
                 isCancelled = false,
                 diagnosticDetail = diagnostic,
@@ -888,15 +888,9 @@ internal object FlutterHostErrorCopy {
         return result
     }
 
-    private fun buildDiagnosticDetail(error: Throwable?): String {
-        if (error == null) return "null"
-        val chainSummary = causeChain(error).joinToString(" <- ") { cause ->
-            "${cause.javaClass.simpleName}: ${sanitizeDiagnosticText(cause.message)}"
-        }
-        val topFrame = error.stackTrace.firstOrNull()?.let { frame ->
-            " @ ${frame.className.substringAfterLast('.')}.${frame.methodName}:${frame.lineNumber}"
-        }.orEmpty()
-        val full = chainSummary + topFrame
-        return if (full.length > MAX_DIAGNOSTIC_CHARS) full.take(MAX_DIAGNOSTIC_CHARS) + "..." else full
-    }
+    internal fun buildDiagnosticDetail(error: Throwable?): String =
+        if (error == null) "null" else diagnosticTypes(causeChain(error))
+
+    private fun diagnosticTypes(causes: List<Throwable>): String =
+        causes.joinToString(" <- ") { it.javaClass.simpleName.ifEmpty { "Throwable" }.take(64) }
 }

@@ -10,7 +10,7 @@ import re
 import struct
 import zipfile
 
-from check_compat_release import INTERNAL_LIBS
+from check_compat_release import INTERNAL_LIBS, SESSION_QA_PAYLOADS, session_qa_manifest, session_qa_name
 from verify_three_apk_isolation import ANDROID_NS, QA_DEX_PROBE_RE, parse_axml_manifest, parse_dex_defined_classes
 
 BASE = "io.github.nyzeep.orchestella"
@@ -32,8 +32,7 @@ TOOLS = INTERNAL_LIBS
 REQUIRED = TOOLS | {"libapp.so", "libflutter.so", "libdroidlayer_qemu.so", "libgvproxy.so", "libuml_kernel.so"}
 INTERNAL = {
     "libuml_kernel_full.so", "libuml_stub_full.so", "libuml_vk_host.so", "libvulkan_orchestella.so",
-    "libproot.so", "libloader.so", "libroots.so", "libsession.so", "libsample.so",
-}
+} | SESSION_QA_PAYLOADS
 BLOCKED = {"MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE", "WRITE_EXTERNAL_STORAGE", "REQUEST_INSTALL_PACKAGES",
            "QUERY_ALL_PACKAGES", "SYSTEM_ALERT_WINDOW", "WRITE_SECURE_SETTINGS"}
 
@@ -49,6 +48,7 @@ def require(condition, code):
 
 def check_manifest(root):
     require(root.get("package") == PACKAGE, "PACKAGE")
+    require(not session_qa_manifest(root), "INTERNAL_COMPONENT")
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-preview\.g[0-9a-f]{7,40}",
                          root.get(A + "versionName", "")), "VERSION")
     require(root.find("instrumentation") is None and root.get(A + "sharedUserId") is None, "INSTRUMENTATION_OR_SHARED_UID")
@@ -103,6 +103,7 @@ def check(archive):
             entries = parse_dex_defined_classes(archive.read(name))
             require(entries, "EMPTY_DEX")
             for entry in entries:
+                require(not session_qa_name(entry[1:-1].replace("/", ".")), "INTERNAL_CLASS")
                 require(not QA_DEX_PROBE_RE.fullmatch(entry) and not entry.startswith((
                     "Lio/github/nyzeep/orchestella/bench/", "Lio/github/nyzeep/orchestella/GatewaySlotProbeProvider",
                 )), "INTERNAL_CLASS")

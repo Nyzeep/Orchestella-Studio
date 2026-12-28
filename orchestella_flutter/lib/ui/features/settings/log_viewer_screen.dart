@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/services/workspace_bridge_service.dart'
+    show workspaceFailureMessage;
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
@@ -12,6 +14,7 @@ import '../../core/surfaces/catalog_view.dart';
 import '../../core/surfaces/optical_surface_card.dart';
 import '../../core/theme/optical_tokens.dart';
 import '../workstation/workstation_view_model.dart';
+import 'log_summary.dart';
 
 /// Phase 2 Stage 2C — Unified Diagnostics Log Viewer replacing `LogViewerActivity`.
 class LogViewerScreen extends StatefulWidget {
@@ -98,7 +101,14 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
       if (!mounted || loadId != _loadId) return;
       setState(() {
         _loading = false;
-        _feedback = '读取日志失败：$e';
+        _snapshot = null;
+        _feedback = switch (e) {
+          PlatformException(code: 'LOGCAT_READ_FAILED') =>
+            '读取日志失败，请检查系统权限（错误码：LOGCAT_READ_FAILED）',
+          PlatformException(code: 'CONSOLE_READ_FAILED') =>
+            '读取日志失败，请检查实例状态（错误码：CONSOLE_READ_FAILED）',
+          _ => workspaceFailureMessage('读取日志失败', e),
+        };
       });
     }
   }
@@ -136,13 +146,29 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
     if (source.kind == 'guest' && !_hasGuest) return _loadLogs();
     final res = await widget.viewModel.exportLogs(source.kind, _target);
     if (!mounted || !identical(source, _snapshot)) return;
-    setState(() => _feedback = res.message ?? '已分享日志');
+    setState(() {
+      if (res.errorCode == 'LOGCAT_READ_FAILED' ||
+          res.errorCode == 'CONSOLE_READ_FAILED') {
+        _snapshot = null;
+        _feedback = '读取日志失败，请刷新后重试（错误码：${res.errorCode}）';
+      } else {
+        _feedback = res.message ?? '已打开分享面板';
+      }
+    });
   }
 
-  void _copyLogs(List<LogEntryData> entries) {
-    final text = entries.map((e) => e.message).join('\n');
-    Clipboard.setData(ClipboardData(text: text));
-    setState(() => _feedback = '已复制 ${entries.length} 行日志');
+  Future<void> _copyLogs(List<LogEntryData> entries) async {
+    final source = _snapshot;
+    if (source == null) return;
+    final text = safeLogSummary(source.kind, entries);
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted || !identical(source, _snapshot)) return;
+      setState(() => _feedback = '已复制 ${entries.length} 行日志的诊断摘要');
+    } catch (error) {
+      if (!mounted || !identical(source, _snapshot)) return;
+      setState(() => _feedback = workspaceFailureMessage('复制摘要失败', error));
+    }
   }
 
   @override
@@ -253,7 +279,7 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                   size: 16,
                   color: theme.text,
                 ),
-                label: Text('复制', style: TextStyle(color: theme.text)),
+                label: Text('复制摘要', style: TextStyle(color: theme.text)),
               ),
             ),
             ConstrainedBox(
@@ -266,7 +292,7 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                   size: 16,
                   color: theme.onPrimary,
                 ),
-                label: Text('导出日志', style: TextStyle(color: theme.onPrimary)),
+                label: Text('分享摘要', style: TextStyle(color: theme.onPrimary)),
               ),
             ),
             IconButton(
@@ -297,7 +323,7 @@ class _LogViewerScreenState extends State<LogViewerScreen> {
                 child: Padding(
                   padding: const EdgeInsets.all(20),
                   child: Text(
-                    '暂无匹配的日志记录。',
+                    ready ? '暂无匹配的日志记录。' : '日志不可用，请刷新后重试。',
                     style: TextStyle(
                       color: OpticalThemeData.legibleOn(
                         theme.terminalFg,

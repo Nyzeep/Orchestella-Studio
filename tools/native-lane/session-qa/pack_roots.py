@@ -1,13 +1,49 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Prepare an offline fixture from the same pinned inputs as the RAM control."""
 import os
+import io
+import tarfile
 from pathlib import Path
 import shutil
 import stat
 import struct
 import tempfile
 
-from vm_roots import prepare
+from vm_roots import PINS, prepare
+from build import checked
+
+
+def alpine_fixture(inputs):
+    """Build a single deterministic image, without extracting links on the host."""
+    root = checked((inputs / "alpine.tar.gz").read_bytes(), PINS["alpine.tar.gz"])
+    tree = checked((inputs / "tree.apk").read_bytes(), PINS["tree.apk"])
+    sink = io.BytesIO()
+    entry(sink, "alpine", 1, 0)
+    links = []
+    with tarfile.open(fileobj=io.BytesIO(root), mode="r:gz") as archive:
+        for item in sorted(archive.getmembers(), key=lambda m: m.name):
+            name = item.name.removeprefix("./")
+            if not name or name == "." or name.startswith("dev/"):
+                continue
+            if name.startswith("/") or ".." in name.split("/") or name == "tmp/tree.apk":
+                raise ValueError("invalid Alpine path")
+            name = "alpine/" + name
+            if item.isdir():
+                entry(sink, name, 1, 0)
+            elif item.isfile():
+                entry(sink, name, 2 if item.mode & 0o100 else 3, item.size)
+                shutil.copyfileobj(archive.extractfile(item), sink)
+            elif item.issym():
+                links.append((name, item.linkname.encode("utf-8")))
+            else:
+                raise ValueError("unsupported Alpine entry")
+    entry(sink, "alpine/tmp/tree.apk", 3, len(tree))
+    sink.write(tree)
+    for name, target in links:
+        entry(sink, name, 4, len(target))
+        sink.write(target)
+    sink.write(b"\0")
+    return sink.getvalue()
 
 
 def fixture(inputs, output):

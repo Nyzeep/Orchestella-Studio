@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Explicit isolated test build only. Never add companion visibility to normal builds.
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+    if (project.findProperty('orchestella.buildChannel') != 'qa' ||
+            project.findProperty('orchestella.buildPurpose') != 'litefiles') {
+        throw new GradleException('Alpine QA requires the isolated litefiles host')
+    }
+    project.pluginManager.withPlugin('com.android.application') {
+        project.androidComponents.finalizeDsl { android ->
+            def source = project.file('src/debug/AndroidManifest.xml').getText('UTF-8')
+            if (source.count('<application>') != 1) throw new GradleException('Unexpected debug manifest')
+            def host = project.layout.buildDirectory.file('generated/liteHost/AndroidManifest.xml').get().asFile
+            host.parentFile.mkdirs()
+            host.setText(source.replace('<application>', '''<queries>
+        <package android:name="io.github.nyzeep.orchestella.qa.litealpine" />
+    </queries>
+    <uses-permission android:name="io.github.nyzeep.orchestella.qa.litealpine.OPEN" />
+    <application>'''), 'UTF-8')
+            android.sourceSets.getByName('debug').manifest.srcFile(host)
+        }
+    }
+}

@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import struct
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import proot_compliance as pc
@@ -64,11 +66,11 @@ class ProotComplianceTest(unittest.TestCase):
         self.assertEqual(pkg["member"], lock["member"])
         self.assertEqual(pkg["datahash"], pkg["gzip_streams"][2]["sha256"])
         self.assertEqual(self.manifest["release_gate"], "RELEASE_BLOCKED")
-        self.assertFalse(pkg["signature"]["verified_against_keyring"])
+        self.assertTrue(pkg["signature"]["verified_against_keyring"])
         self.assertGreaterEqual(len(self.manifest["release_blockers"]), 5)
-        for item in self.manifest["pending_offline_archives"]:
-            self.assertEqual(item["status"], "PENDING_OFFLINE_ARCHIVE")
-            self.assertIsNone(item["sha256"])
+        self.assertEqual(len(self.manifest["archives"]), 8)
+        for item in self.manifest["archives"]:
+            self.assertRegex(item["sha256"], "^[a-f0-9]{64}$")
 
     def test_plan_resolves_exact_upstream_urls_and_alpine_key_id(self) -> None:
         plan = pc.emit_plan(self.manifest, "./archive")
@@ -78,18 +80,112 @@ class ProotComplianceTest(unittest.TestCase):
         self.assertIn("https://alpinelinux.org/keys/", plan)
         self.assertIn("RELEASE_BLOCKED", plan)
 
-    def test_sbom_template_keeps_unconfirmed_versions_honest(self) -> None:
-        sbom = pc.emit_sbom_template(self.manifest)
+    def test_sbom_keeps_unconfirmed_versions_honest(self) -> None:
+        sbom = pc.emit_sbom(self.manifest)
         self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
-        self.assertEqual(sbom["releaseGate"], "RELEASE_BLOCKED")
+        self.assertIn("RELEASE_BLOCKED", sbom["comment"])
         by_name = {p["name"]: p for p in sbom["packages"]}
-        self.assertEqual(by_name["proot"]["versionInfo"], "5.4.0-r2")
-        self.assertIn("PENDING", by_name["talloc"]["versionInfo"])
-        self.assertIn("PENDING", by_name["musl"]["versionInfo"])
-        self.assertEqual(by_name["libgcc_runtime"]["versionInfo"], "15.2.0 (compiler .comment)")
+        self.assertEqual(by_name["proot-static"]["versionInfo"], "5.4.0-r2")
+        self.assertEqual(by_name["talloc-static"]["versionInfo"], "2.4.3-r0")
+        self.assertEqual(by_name["uthash-dev"]["versionInfo"], "2.3.0-r0")
+        for name in ("musl", "libgcc"):
+            self.assertNotIn("versionInfo", by_name[name])
+            self.assertEqual(by_name[name]["licenseDeclared"], "NOASSERTION")
+        ids = {p["SPDXID"] for p in sbom["packages"]}
+        self.assertEqual(ids, {r["relatedSpdxElement"] for r in sbom["relationships"]})
 
     def test_status_exits_nonzero_while_blocked(self) -> None:
         self.assertEqual(pc.main(["status"]), 2)
+
+    def assert_invalid_inventory(self, manifest):
+        # Run before reading any file. A missing cache must not hide a schema failure.
+        apk = Path(os.environ.get("PROOT_QA_APK", HERE / "cache/proot-static.apk"))
+        for result in (pc.verify_apk(apk, manifest), pc.verify_archive(apk, HERE, manifest)):
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["release_gate"], "RELEASE_BLOCKED")
+            self.assertEqual(result["errors"], ["invalid QA inventory"])
+        with self.assertRaisesRegex(ValueError, "invalid QA inventory"):
+            pc.emit_sbom(manifest)
+        with self.assertRaisesRegex(ValueError, "invalid QA inventory"):
+            pc.qa_notice(HERE, manifest)
+
+    def test_each_binary_and_component_must_appear_exactly_once(self):
+        for field in ("extracted_binaries", "components"):
+            entries = self.manifest[field]
+            for invalid in ([], None, [{}], entries + [{}]):
+                with self.subTest(field=field, invalid=invalid):
+                    self.assert_invalid_inventory({**self.manifest, field: invalid})
+            incomplete = self.manifest.copy()
+            del incomplete[field]
+            self.assert_invalid_inventory(incomplete)
+            for index, entry in enumerate(entries):
+                rest = entries[:index] + entries[index + 1:]
+                for invalid in (rest, entries + [entry], rest + [rest[0]]):
+                    with self.subTest(field=field, index=index, length=len(invalid)):
+                        self.assert_invalid_inventory({**self.manifest, field: invalid})
+
+    def test_component_identity_and_embedded_loader_cannot_be_reassigned(self):
+        for field, index, key, value in (
+            ("extracted_binaries", 0, "apk_lib_name", "libother.so"),
+            ("extracted_binaries", 0, "source_member", "usr/bin/other"),
+            ("extracted_binaries", 1, "slice_offset", 0),
+            ("components", 1, "source", "proot"),
+            ("components", 0, "name", "libgcc"),
+            ("components", 3, "version", "unverified"),
+            ("components", 4, "license", "MIT"),
+        ):
+            changed = pc.load_manifest()
+            changed[field][index][key] = value
+            with self.subTest(field=field, key=key):
+                self.assert_invalid_inventory(changed)
+        for field in ("extracted_binaries", "components"):
+            self.manifest[field].reverse()
+        sbom = pc.emit_sbom(self.manifest)
+        ids = {p["SPDXID"] for p in sbom["packages"]}
+        self.assertEqual(len(ids), 5)
+        self.assertTrue(all(r["spdxElementId"] in ids | {"SPDXRef-DOCUMENT"} and
+                            r["relatedSpdxElement"] in ids for r in sbom["relationships"]))
+
+    def test_incomplete_manifest_cli_does_not_publish_a_partial_sbom(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "invalid.json"
+            path.write_text(json.dumps({**self.manifest, "components": []}), encoding="utf-8")
+            with patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(pc.main(["--manifest", str(path), "sbom"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("RELEASE_BLOCKED", err.getvalue())
+
+    def test_missing_or_swapped_recipe_is_rejected_before_checking_any_archive(self):
+        for item in self.manifest["archives"]:
+            if "recipe" not in item:
+                continue
+            for recipe in (None, "community/other"):
+                changed = pc.load_manifest()
+                entry = next(a for a in changed["archives"] if a["id"] == item["id"])
+                if recipe is None:
+                    del entry["recipe"]
+                else:
+                    entry["recipe"] = recipe
+                with patch.object(pc, "verify_apk", return_value={"ok": True, "errors": []}):
+                    result = pc.verify_archive(Path("unused"), Path("absent"), changed)
+                self.assertFalse(result["ok"])
+                self.assertIn("invalid source recipe mapping", result["errors"])
+
+    def test_exact_patch_names_and_bytes_are_required(self):
+        names = ("clone3", "fix-basename", "gcc15", "loongarch64", "riscv64", "tests-musl-compat")
+        patches = {n + ".patch": n.encode() for n in names}
+        sums = {n: hashlib.sha512(data).hexdigest() for n, data in patches.items()}
+        self.assertEqual(pc.verify_patches(sums, patches), sorted(patches))
+        for name in patches:
+            for replacement in ({}, {"other.patch": patches[name]}, {name: b"changed"}):
+                bad = {k: v for k, v in patches.items() if k != name} | replacement
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    pc.verify_patches(sums, bad)
+        with self.assertRaises(ValueError):
+            pc.verify_patches({n: v for n, v in sums.items() if n != "gcc15.patch"}, patches)
+        with self.assertRaises(ValueError):
+            pc.verify_patches(sums | {"extra.patch": "0" * 128}, patches)
 
     def test_elf_parser_accepts_16k_static_pie_and_rejects_bad_binaries(self) -> None:
         expected = {
@@ -120,6 +216,19 @@ class ProotComplianceTest(unittest.TestCase):
         self.assertTrue(any("dt_needed_count" in e for e in errs))
         self.assertTrue(any("has_pt_interp" in e for e in errs))
 
+    def test_missing_signature_member_and_truncated_or_invalid_apks_are_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "broken.apk"
+            with tarfile.open(path, "w:gz") as tf:
+                for name in (".PKGINFO", self.manifest["pinned_package"]["member"]):
+                    tf.addfile(tarfile.TarInfo(name), io.BytesIO())
+            result = pc.verify_apk(path, self.manifest)
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("missing APK member: .SIGN" in e for e in result["errors"]))
+            for data in (path.read_bytes()[:-3], b"not gzip", b""):
+                path.write_bytes(data)
+                self.assertEqual(pc.verify_apk(path, self.manifest)["release_gate"], "RELEASE_BLOCKED")
+
     def test_verify_apk_rejects_tampered_bytes_and_validates_cached_apk_if_present(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             bad = Path(td) / "tampered.apk"
@@ -135,7 +244,7 @@ class ProotComplianceTest(unittest.TestCase):
             self.assertEqual(res["release_gate"], "RELEASE_BLOCKED")
             self.assertTrue(any("apk bytes" in e or "apk sha256" in e for e in res["errors"]))
 
-        cached = HERE.parents[3] / "Orchestella_dev/tools/native-lane/cache/proot-static.apk"
+        cached = Path(os.environ.get("PROOT_QA_APK", HERE / "cache/proot-static.apk"))
         if cached.is_file():
             res = pc.verify_apk(cached, self.manifest)
             self.assertTrue(res["ok"], res["errors"])
@@ -143,6 +252,19 @@ class ProotComplianceTest(unittest.TestCase):
             self.assertEqual(res["apk_sha256"], hashlib.sha256(cached.read_bytes()).hexdigest())
             self.assertEqual(res["binaries"]["libproot.so"]["min_pt_load_align"], 65536)
             self.assertEqual(res["binaries"]["libloader.so"]["min_pt_load_align"], 65536)
+            with tempfile.TemporaryDirectory() as td:
+                result = pc.verify_archive(cached, Path(td), self.manifest)
+                self.assertFalse(result["ok"])
+                self.assertFalse(result["signature_verified"])
+            if os.environ.get("PROOT_QA_ARCHIVE"):
+                folder = Path(os.environ["PROOT_QA_ARCHIVE"])
+                result = pc.verify_archive(cached, folder, self.manifest)
+                self.assertTrue(result["ok"], result["errors"])
+                self.assertTrue(result["signature_verified"])
+                self.assertEqual(len(result["patches_verified"]), 6)
+                self.assertIn(b"GNU LESSER GENERAL PUBLIC LICENSE", pc.qa_notice(folder, self.manifest))
+                self.manifest["archives"][2]["sha256"] = "0" * 64
+                self.assertFalse(pc.verify_archive(cached, folder, self.manifest)["ok"])
             self.assertEqual(res["binaries"]["libproot.so"]["gnu_build_id_sha1"], "e1e25d5798098f7fd346b0e37a630cd4512a291f")
 
 

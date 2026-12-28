@@ -1,6 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 
 import '../bridge/orchestella_bridge.g.dart';
+
+// Pigeon can include a native exception, arguments and stack in a transport
+// error. Only a known failure category may leave this boundary.
+String workspaceFailureMessage(String action, Object error) {
+  final hint = switch (error) {
+    TimeoutException() => '等待超时，请刷新后确认结果（错误码：BRIDGE_TIMEOUT）',
+    PlatformException(code: 'PERMISSION') =>
+      '请检查系统授权后重试（错误码：BRIDGE_PERMISSION）',
+    _ => '请返回工作站刷新并核对结果（错误码：BRIDGE_DISCONNECTED）',
+  };
+  return '$action，$hint';
+}
 
 /// Host bridge abstraction separating Flutter presentation from Pigeon IPC.
 abstract class WorkspaceBridgeService {
@@ -524,22 +538,13 @@ class PigeonWorkspaceBridgeService implements WorkspaceBridgeService {
   }) async {
     try {
       return await action();
-    } on PlatformException catch (e) {
-      return CommandResult(
-        requestId: requestId,
-        status: CommandStatus.failed,
-        resultingVersion: 0,
-        errorCode: e.code,
-        message: e.message ?? '宿主桥接通道异常',
-        retryable: true,
-      );
     } catch (e) {
       return CommandResult(
         requestId: requestId,
         status: CommandStatus.failed,
         resultingVersion: 0,
         errorCode: 'BRIDGE_DISCONNECTED',
-        message: '与宿主通信中断：$e',
+        message: workspaceFailureMessage('宿主未返回指令结果', e),
         retryable: true,
       );
     }

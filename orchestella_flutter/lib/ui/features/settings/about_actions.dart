@@ -80,7 +80,13 @@ class _AboutActionsState extends State<AboutActions> {
     try {
       await _channel.invokeMethod<void>(destination, version);
     } on PlatformException catch (e) {
-      _notify(e.message ?? '无法打开链接');
+      _notify(switch (e.code) {
+        'PREVIEW_CHANNEL' => '体验版请从原安装来源获取更新',
+        'STALE_UPDATE' => '请重新检查更新',
+        'NO_BROWSER' => '没有可用的浏览器',
+        'DENIED' => '系统未允许打开链接',
+        _ => '无法打开链接',
+      });
     } on MissingPluginException {
       _notify('无法打开链接');
     }

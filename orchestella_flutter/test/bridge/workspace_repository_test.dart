@@ -1,10 +1,23 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/data/repositories/workspace_repository.dart';
+import 'package:orchestella_flutter/data/services/workspace_bridge_service.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
+
+class _FailingHost extends OrchestellaHostApi {
+  @override
+  Future<CommandResult> importInstanceArchive() async {
+    throw PlatformException(
+      code: 'IMPORT_CANCELLED',
+      message: 'private.zip',
+      details: 'content://example/1',
+    );
+  }
+}
 
 class _RouteFeedbackBridge extends FakeWorkspaceBridgeService {
   _RouteFeedbackBridge()
@@ -28,6 +41,47 @@ class _RouteFeedbackBridge extends FakeWorkspaceBridgeService {
 
 void main() {
   group('WorkspaceRepository Pigeon bridge contract', () {
+    test('unclaimed stop failures are bounded and consumed once', () async {
+      final bridge = FakeWorkspaceBridgeService();
+      final repo = WorkspaceRepository(bridge: bridge);
+      await repo.initialize();
+      for (var i = 0; i < 65; i++) {
+        bridge.pushCommandEvent(
+          CommandResult(
+            requestId: 'stop-$i',
+            status: CommandStatus.failed,
+            resultingVersion: 1,
+            errorCode: 'STOP_FAILED',
+            message: '停止未确认 $i',
+            retryable: false,
+          ),
+        );
+      }
+      expect(repo.takeStopFailure('stop-0'), isNull);
+      expect(repo.takeStopFailure('stop-1'), '停止未确认 1');
+      expect(repo.takeStopFailure('stop-1'), isNull);
+      expect(repo.takeStopFailure('stop-64'), '停止未确认 64');
+      repo.dispose();
+      expect(repo.takeStopFailure('stop-2'), isNull);
+    });
+
+    test('transport exceptions never masquerade as archive receipts', () async {
+      final bridge = PigeonWorkspaceBridgeService(hostApi: _FailingHost());
+      final result = await bridge.importInstanceArchive();
+      expect(result.errorCode, 'BRIDGE_DISCONNECTED');
+      expect(result.message, isNot(contains('private.zip')));
+      expect(result.message, isNot(contains('content://')));
+      expect(
+        workspaceFailureMessage('读取失败', TimeoutException('private.zip')),
+        contains('BRIDGE_TIMEOUT'),
+      );
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      final reply = await repo.importInstanceArchive();
+      expect(reply.errorCode, 'ARCHIVE_UNKNOWN');
+      expect(reply.retryable, isFalse);
+    });
+
     test('detail route preserves pending workstation feedback; other route errors still publish', () async {
       final bridge = _RouteFeedbackBridge();
       final repo = WorkspaceRepository(bridge: bridge);

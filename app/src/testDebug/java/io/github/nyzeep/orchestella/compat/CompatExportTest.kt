@@ -12,11 +12,16 @@ import android.database.MatrixCursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.system.ErrnoException
+import android.system.OsConstants
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import io.github.nyzeep.orchestella.PhoneDocuments
 import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.Random
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
@@ -63,7 +68,7 @@ class CompatExportTest {
             override fun query(uri: Uri, cols: Array<out String>?, where: String?,
                                args: Array<out String>?, order: String?) =
                 MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply {
-                    addRow(arrayOf(displayName, size))
+                    addRow(arrayOf<Any?>(displayName, size))
                 }
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
                 modes.add(mode)
@@ -106,7 +111,104 @@ class CompatExportTest {
         val receipt = save(bytes)
         assertEquals("已保存并核验", receipt.title)
         assertTrue(receipt.text.contains("报告 (1).html"))
+        assertTrue(receipt.text.contains("保存名称与建议名称不同"))
+        assertTrue(receipt.text.contains("SHA-256"))
         assertEquals(listOf("rw", "r"), modes)
+    }
+
+    @Test fun htmlMimeIsConsistentAndOtherFilesStayOpaque() {
+        for (name in listOf("报告.html", "报告.HTML", "报告.html.bin")) {
+            CompatExport.document(PhoneDocuments.Document(name, byteArrayOf())).use {
+                assertEquals(if (name.endsWith(".bin")) "application/octet-stream" else "text/html", it.mime)
+                assertEquals(name, it.name)
+            }
+        }
+    }
+
+    @Test fun partialWriteFailuresPreserveSourceAndRequireANewEmptyDestination() {
+        val bytes = ByteArray(3 * CompatStreamRequest.CHUNK_BYTES) { it.toByte() }
+        for (fault in listOf("space", "revoked", "provider")) {
+            file = tmp.newFile()
+            modes.clear()
+            val failed = save(bytes) {
+                if (file.length() > 0) when (fault) {
+                    "space" -> throw IOException(ErrnoException("write", OsConstants.ENOSPC))
+                    "revoked" -> write = false
+                    else -> throw IOException("disconnected")
+                }
+                true
+            }
+            assertEquals(if (fault == "space") "保存空间不足" else "保存未完成", failed.title)
+            assertTrue(failed.text.contains("工作区结果已保留"))
+            assertEquals(listOf("rw"), modes)
+            val partial = file
+            write = true
+            assertEquals(CompatStreamRequest.CHUNK_BYTES.toLong(), partial.length())
+            assertEquals("未覆盖文件", save(bytes).title)
+            file = tmp.newFile()
+            assertEquals("已保存并核验", save(bytes).title)
+            assertArrayEquals(bytes, file.readBytes())
+            assertEquals(CompatStreamRequest.CHUNK_BYTES.toLong(), partial.length())
+        }
+    }
+
+    // Dedicated disk exercise. No change to the interactive broker's 4 MiB cap.
+    // Run 128 MiB first. Select 1024 only after the failure cases and small tier pass.
+    @Test fun streamedSnapshotReopensAndChecksEveryByte() {
+        val mib = System.getenv("ORCHESTELLA_STREAM_MIB")?.toInt() ?: 1
+        require(mib in setOf(1, 128, 1024))
+        val length = mib.toLong() shl 20
+        val source = tmp.newFile()
+        val expected = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        val random = Random(214)
+        source.outputStream().buffered().use { stream ->
+            repeat(mib * 16) {
+                random.nextBytes(buffer)
+                stream.write(buffer)
+                expected.update(buffer)
+            }
+        }
+        assertEquals(length, source.length())
+        val runtime = Runtime.getRuntime()
+        fun used() = runtime.totalMemory() - runtime.freeMemory()
+        var reopen = 0L
+        onRead = {
+            reopen = System.nanoTime()
+            assertEquals(length, file.length())
+        }
+        val baseline = used()
+        var peak = baseline
+        var checks = 0
+        val start = System.nanoTime()
+        val receipt = CompatExport.html("${CompatFiles.HOME}/synthetic.html", source, length).use { export ->
+            export.save(host, uri, both) {
+                checks++
+                peak = maxOf(peak, used())
+                true
+            }
+        }
+        val end = System.nanoTime()
+        assertEquals("已保存并核验", receipt.title)
+        assertEquals(listOf("rw", "r"), modes)
+        assertTrue(start < reopen && reopen < end)
+        assertTrue(checks >= 4 * length / buffer.size)
+        val actual = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                actual.update(buffer, 0, n)
+            }
+        }
+        val sha = actual.digest()
+        assertArrayEquals(expected.digest(), sha)
+        val hex = sha.joinToString("") { "%02x".format(it) }
+        println(String.format(Locale.ROOT,
+            "STREAM_OK bytes=%d chunk=%d checks=%d write_MiB_s=%.2f reopen_MiB_s=%.2f " +
+                "sampled_heap_baseline=%d sampled_heap_peak=%d sha256=%s",
+            length, buffer.size, checks, mib * 1e9 / (reopen - start), mib * 1e9 / (end - reopen),
+            baseline, peak, hex))
     }
 
     @Test fun aLaterReplacementCannotChangeTheConversionBeingSaved() {

@@ -40,6 +40,37 @@ import java.util.function.Predicate
  * reboot can issue a new grant. Saved loopback rules never appear on LAN.
  */
 internal object LanSshServer {
+    internal enum class Notice(val text: String) {
+        EXIT("实例 SSH 已退出，局域网接入已关闭"),
+        LISTENER("监听意外关闭，请重新检查端口"),
+        CHANGED("实例或网络已变化，局域网接入已关闭"),
+        REBIND("新网络端口绑定失败，局域网接入已关闭"),
+        CANCELLED("已取消局域网 SSH 的启动"),
+        OFFLINE("局域网已断开，正在等待可信 Wi-Fi 或有线私网恢复"),
+        WAIT_RESTART("实例异常退出，等待重启后自动恢复局域网 SSH"),
+        CLEANUP("局域网已关闭，本机临时转发清理未确认，请正常关闭实例"),
+        RUNTIME_WAIT("实例已恢复，正在等待转发引擎与终端通道就绪后自动恢复 SSH"),
+        NETWORK_WAIT("实例已恢复，等待局域网重新连接后重试 SSH"),
+        SERVICE_WAIT("实例已恢复，正在等待 SSH 服务就绪后重试"),
+        EXPIRED("等待局域网重连超时，请手动重新开启局域网 SSH"),
+        RUNTIME_FAILED("无法确认实例和转发通道已就绪，请核对状态后手动开启局域网 SSH"),
+        SERVICE_FAILED("自动恢复局域网 SSH 失败，请检查服务与网络后手动开启"),
+    }
+
+    private class InvalidAccess(val field: String) : IOException("SSH_INVALID_INPUT")
+
+    private fun invalidAccess(error: IllegalArgumentException): IOException {
+        val reason = error.message.orEmpty()
+        return InvalidAccess(when {
+            reason.startsWith("请填写") -> "account"
+            reason.startsWith("端口须") -> "port"
+            reason.startsWith("最大并发") -> "clients"
+            reason.startsWith("空闲超时") -> "idle"
+            reason.contains("转发") -> "forward"
+            reason.contains("子网") || reason.contains("IPv4") -> "subnet"
+            else -> "key"
+        })
+    }
     private const val TTL_MS = 120_000L
     private val cleanup: ScheduledExecutorService = Executors.newScheduledThreadPool(2) { task ->
         Thread(task, "ssh-lan-lifecycle").apply { isDaemon = true }
@@ -303,7 +334,7 @@ internal object LanSshServer {
         private val scriptSupplier: () -> String,
     ) {
         private val leases = ConcurrentHashMap<String, Lease>()
-        private val notices = ConcurrentHashMap<String, String>()
+        private val notices = ConcurrentHashMap<String, Notice>()
         private val resumeProfiles = ConcurrentHashMap<String, LanSshPolicy.Access>()
         private val pendingRecoveries = ConcurrentHashMap<String, PendingRecovery>()
         // Serialize revocation with lease publication. Never wait on guest, network or lease
@@ -417,7 +448,7 @@ internal object LanSshServer {
                 }
                 monitorRegistration = monitor.register(this)
                 guest = grant.runtime.openGuest(grant.access, script, Runnable {
-                    revoke("实例 SSH 已退出，局域网接入已关闭", intentional = false, guestExited = true)
+                    revoke(Notice.EXIT, intentional = false, guestExited = true)
                 })
                 val service = checkNotNull(guest)
                 val readySupplier = BooleanSupplier {
@@ -444,7 +475,7 @@ internal object LanSshServer {
                     endpointOps,
                     LongSupplier { clockMs() },
                     BooleanSupplier { valid() },
-                    Runnable { revoke("监听意外关闭，请重新检查端口", intentional = false) },
+                    Runnable { revoke(Notice.LISTENER, intentional = false) },
                     IntConsumer { count -> leaseRegistry.updateLanSshClientCount(grant.id, count) },
                 )
                 relay = listener
@@ -468,7 +499,7 @@ internal object LanSshServer {
                 // covers orderly stop intent, replacement of the QEMU gateway, and missed link polls.
                 watchdog = scheduler.scheduleWithFixedDelay({
                     if (!instanceValid() || !service.renew()) {
-                        revoke("实例或网络已变化，局域网接入已关闭", intentional = false, guestExited = true)
+                        revoke(Notice.CHANGED, intentional = false, guestExited = true)
                         return@scheduleWithFixedDelay
                     }
                     val observedLink = monitor.currentLink()
@@ -486,7 +517,7 @@ internal object LanSshServer {
                 if (link == null) {
                     if (networkState != NetworkState.WAITING_FOR_NETWORK) {
                         networkState = NetworkState.WAITING_FOR_NETWORK
-                        notices[grant.id] = "局域网已断开，正在等待可信 Wi-Fi 或有线私网恢复"
+                        notices[grant.id] = Notice.OFFLINE
                         relay?.suspendListener()
                         leaseRegistry.updateLanSshClientCount(grant.id, 0)
                     }
@@ -502,9 +533,9 @@ internal object LanSshServer {
                     notices.remove(grant.id)
                     leaseRegistry.updateLanSshClientCount(grant.id, relay?.activeClientCount() ?: 0)
                 } catch (_: IOException) {
-                    revoke("新网络端口绑定失败，局域网接入已关闭", intentional = false)
+                    revoke(Notice.REBIND, intentional = false)
                 } catch (_: RuntimeException) {
-                    revoke("新网络端口绑定失败，局域网接入已关闭", intentional = false)
+                    revoke(Notice.REBIND, intentional = false)
                 }
             }
 
@@ -513,10 +544,10 @@ internal object LanSshServer {
             }
 
             fun requestStop() {
-                if (ready) stop(null, intentional = true) else revoke("已取消局域网 SSH 的启动", intentional = true)
+                if (ready) stop(null, intentional = true) else revoke(Notice.CANCELLED, intentional = true)
             }
 
-            private fun revoke(reason: String, intentional: Boolean, guestExited: Boolean = false) {
+            private fun revoke(reason: Notice, intentional: Boolean, guestExited: Boolean = false) {
                 if (guestExited && !intentional) {
                     endedByGuestExit = true
                 }
@@ -533,9 +564,7 @@ internal object LanSshServer {
                         resumeProfiles[grant.id] === grant.access
                 if (!willPreserveAutoResume) {
                     resumeProfiles.remove(grant.id, grant.access)
-                    if (reason.isNotEmpty()) {
-                        notices[grant.id] = reason
-                    }
+                    notices[grant.id] = reason
                 }
                 ended.set(true)
                 // Close accepted peers synchronously, without blocking a connectivity
@@ -553,7 +582,7 @@ internal object LanSshServer {
 
             @Synchronized
             fun stop(
-                reason: String? = null,
+                reason: Notice? = null,
                 intentional: Boolean = false,
                 capturedStopIntent: PersistentTerminalSessionPool.StopIntent? = null,
                 guestExited: Boolean = false,
@@ -583,7 +612,7 @@ internal object LanSshServer {
                 runCatching { monitorRegistration?.close() }
                 leaseRegistry.unregisterLanSsh(grant.id)
                 if (shouldPreserveAutoResume) {
-                    notices[grant.id] = "实例异常退出，等待重启后自动恢复局域网 SSH"
+                    notices[grant.id] = Notice.WAIT_RESTART
                 } else if (reason != null) {
                     notices[grant.id] = reason
                 } else {
@@ -592,7 +621,7 @@ internal object LanSshServer {
                 try {
                     guest?.close()
                 } catch (_: Exception) {
-                    notices[grant.id] = "局域网已关闭，本机临时转发清理未确认，请正常关闭实例"
+                    notices[grant.id] = Notice.CLEANUP
                 } finally {
                     leases.remove(grant.id, this)
                 }
@@ -611,7 +640,7 @@ internal object LanSshServer {
             return mapOf(
                 "active" to activeMap,
                 "networkState" to stateName,
-                "message" to notices[id],
+                "message" to notices[id]?.text,
                 "activeIds" to leases.values.mapNotNull { if (!it.isEnded()) it.grant.id else null },
                 "autoResumeArmed" to resumeProfiles.containsKey(id),
             )
@@ -665,7 +694,7 @@ internal object LanSshServer {
                     allowedSubnets,
                 )
             } catch (invalid: IllegalArgumentException) {
-                throw IOException(invalid.message)
+                throw invalidAccess(invalid)
             }
             val runtime = runtimeLookup.inspect(id)
             val link = monitor.currentLink()
@@ -785,11 +814,12 @@ internal object LanSshServer {
                     return false
                 }
                 if (remainingReadinessAttempts > 0) {
-                    notices[instanceId] = "实例已恢复，正在等待转发引擎与终端通道就绪后自动恢复 SSH"
+                    notices[instanceId] = Notice.RUNTIME_WAIT
                     scheduleReadinessRetry(pending, remainingReadinessAttempts - 1)
                     return false
                 }
-                notices[instanceId] = notReady.message ?: "自动恢复局域网 SSH 失败"
+                if (notReady is InterruptedException) Thread.currentThread().interrupt()
+                notices[instanceId] = Notice.RUNTIME_FAILED
                 pending.cancel()
                 return false
             }
@@ -797,7 +827,7 @@ internal object LanSshServer {
             val link = pending.monitor.currentLink()
             if (!pending.isCurrent()) return false
             if (link == null) {
-                notices[instanceId] = "实例已恢复，等待局域网重新连接后重试 SSH"
+                notices[instanceId] = Notice.NETWORK_WAIT
                 armPendingNetworkWatcher(pending, runtime)
                 return false
             }
@@ -822,11 +852,12 @@ internal object LanSshServer {
                     remainingReadinessAttempts > 0 &&
                     resumeProfiles.containsKey(instanceId)
                 ) {
-                    notices[instanceId] = "实例已恢复，正在等待 SSH 服务就绪后重试"
+                    notices[instanceId] = Notice.SERVICE_WAIT
                     scheduleReadinessRetry(pending, remainingReadinessAttempts - 1)
                     return false
                 }
-                notices[instanceId] = failure.message ?: "自动恢复局域网 SSH 失败"
+                if (failure is InterruptedException) Thread.currentThread().interrupt()
+                notices[instanceId] = Notice.SERVICE_FAILED
                 pending.cancel()
                 false
             }
@@ -909,7 +940,7 @@ internal object LanSshServer {
                 val expiry = runCatching {
                     scheduler.schedule({
                         if (pending.isCurrent()) {
-                            notices[pending.instanceId] = "等待局域网重连超时，请手动重新开启局域网 SSH"
+                            notices[pending.instanceId] = Notice.EXPIRED
                             pending.cancel()
                         }
                     }, pendingNetworkTimeoutMs, TimeUnit.MILLISECONDS)
@@ -1084,10 +1115,11 @@ internal object LanSshServer {
             result.error("BUSY", "局域网地址不可用或端口已被占用，请换一个端口", null)
         } catch (_: SecurityException) {
             result.error("PERMISSION", "系统未允许此应用访问局域网，请检查网络权限", null)
+        } catch (failure: InvalidAccess) {
+            result.error("SSH_INVALID_INPUT", "请检查局域网 SSH 配置", mapOf("field" to failure.field))
         } catch (failure: LanSshGuest.PrerequisiteException) {
-            result.error("SSH_UNAVAILABLE", failure.message, mapOf("reason" to failure.reason))
-        } catch (failure: IOException) {
-            result.error("SSH_UNAVAILABLE", failure.message, null)
+            val reason = failure.reason.takeIf { it in setOf("server", "service", "docker", "hostkey") }
+            result.error("SSH_UNAVAILABLE", "请检查实例内的 SSH 服务和依赖", mapOf("reason" to reason))
         } catch (_: Exception) {
             result.error("SSH_UNAVAILABLE", "SSH 服务不可用，请检查实例和网络后重试", null)
         }

@@ -18,6 +18,38 @@ ANDROID = "{http://schemas.android.com/apk/res/android}"
 
 
 class SessionTest(unittest.TestCase):
+    def test_alpine_companion_requires_private_qa_signature_and_no_permissions(self):
+        manifest = ET.parse(HERE / "AlpineManifest.xml").getroot()
+        package = "io.github.nyzeep.orchestella.qa.litealpine"
+        self.assertEqual(manifest.get("package"), package)
+        self.assertIsNone(manifest.get(ANDROID + "sharedUserId"))
+        self.assertFalse(any(node.tag.startswith("uses-permission") for node in manifest))
+        self.assertEqual(manifest.find("uses-sdk").get(ANDROID + "targetSdkVersion"), "36")
+        permission = manifest.find("permission")
+        self.assertEqual(permission.get(ANDROID + "name"), package + ".OPEN")
+        self.assertEqual(permission.get(ANDROID + "protectionLevel"), "signature")
+        app = manifest.find("application")
+        self.assertEqual(app.get(ANDROID + "allowBackup"), "false")
+        self.assertEqual([node.tag for node in app], ["activity"])
+        self.assertEqual(app[0].get(ANDROID + "permission"), package + ".OPEN")
+        self.assertIsNone(app[0].find("intent-filter"))
+
+    def test_alpine_only_rejects_other_roots_and_partial_receipts(self):
+        from build import build
+        from vm_pty import check_report as check_pty
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            (path / "alpine.tar.gz").write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                build(path / "apk", path / "out", alpine=path)
+            with self.assertRaisesRegex(ValueError, "one fixture"):
+                build(path / "apk", path / "out", roots=path, alpine=path)
+            self.assertFalse((path / "out").exists())
+        for report in ("", "matched=32 96", "ALPINE_PTY_OK uid=1001 sessions=2 children=0",
+                       "control exit=12 signal=0\nSESSION_LINUX_CONTROL_OK"):
+            with self.assertRaises(ValueError):
+                check_pty(report)
+
     def test_session_task_survives_rotation_and_resets_after_failure(self):
         sdk = Path(os.environ.get("ANDROID_HOME", "")) / "platforms/android-36/android.jar"
         if not sdk.is_file() or not shutil.which("javac") or not shutil.which("java"):
@@ -25,16 +57,35 @@ class SessionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out:
             subprocess.run(["javac", "--release", "11", "-encoding", "UTF-8", "-classpath", sdk,
                             "-d", out, HERE / "SessionActivity.java", HERE / "RootSession.java",
+                            HERE / "AlpineTerminal.java", HERE / "AlpineActivity.java",
                             HERE / "SessionTaskTest.java"], check=True)
-            subprocess.run(["java", "-ea", "-classpath", out,
+            subprocess.run(["java", "-ea", "-classpath", os.pathsep.join((out, str(sdk))),
                             "io.github.nyzeep.orchestella.qa.litesession.SessionTaskTest"], check=True)
 
-    def test_root_process_streams_are_scoped_across_timeout(self):
-        source = (HERE / "RootSession.java").read_text(encoding="utf-8")
-        before_wait = source.split("Process process = builder.start();")[1].split("if (!process.waitFor(")[0]
-        self.assertIn("try (var input = new DataInputStream(process.getInputStream());", before_wait)
-        self.assertIn("var error = process.getErrorStream())", before_wait)
-        self.assertIn("process.getOutputStream().close();", before_wait)
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
+                         "needs non-root Linux")
+    def test_diagnostics_stop_after_unconfirmed_reap_or_pre_exec_timeout(self):
+        # Fake only the wait result after a real exit, or stall the child
+        # before exec while the error pipe would still block a reader.
+        with tempfile.TemporaryDirectory() as work:
+            probe = Path(work) / "libroots.so"
+            tracer = probe.with_name("libproot.so")
+            tracer.write_text("#!/bin/sh\nexit 0\n")
+            tracer.chmod(0o700)
+            for symbol, body, expected in (
+                ("waitpid", "int __real_waitpid(int,int*,int); int __wrap_waitpid(int p,int*s,int f) "
+                 "{return p==-1 ? 0 : __real_waitpid(p,s,f);}", "reaped=blocked"),
+                ("setsid", "#include <unistd.h>\nint __wrap_setsid(void){sleep(30); return -1;}", "timeout=1"),
+            ):
+                subprocess.run(["cc", "-Wall", "-Werror", "-O2", HERE / "root_probe.c",
+                                "-Wl,--wrap=" + symbol, "-x", "c", "-", "-o", probe], input=body,
+                               text=True, check=True)
+                result = subprocess.run([probe, "alpine", "diag"], cwd=work, capture_output=True,
+                                        env={}, timeout=15, text=True)
+                self.assertEqual(result.returncode, 9, result.stdout)
+                self.assertIn(expected, result.stdout)
+                self.assertNotIn("diag_shell_v9", result.stdout)
+                self.assertNotIn("diag=end", result.stdout)
 
     def test_ram_init_requires_pid_one_before_any_side_effect(self):
         # Inspect the entry point only. Never run the VM init on the host.
@@ -239,6 +290,13 @@ class SessionTest(unittest.TestCase):
             self.assertIn("debian_siginfo_exit exit=-1 signal=31 reaped=ok\n", diag_sig.stdout)
             self.assertNotIn(work, diag_sig.stdout)
             self.assertNotIn("/usr/lib/aarch64-linux-gnu", diag_sig.stdout.split("debian_siginfo=captured\n", 1)[1])
+            subprocess.run(["cc", "-Wall", "-Werror", HERE / "root_probe.c", "-Wl,--wrap=ptrace",
+                            "-x", "c", "-", "-o", probe], check=True,
+                           input=b"#include <errno.h>\nlong __wrap_ptrace(int op,...){errno=EPERM;return -1;}")
+            denied = subprocess.run([probe, "debian", "diag"], cwd=work, env={}, text=True,
+                                    timeout=10, stdout=subprocess.PIPE)
+            self.assertIn("child_step=traceme child_errno=1", denied.stdout)
+            self.assertNotIn("child_step=exec", denied.stdout)
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and os.getuid() != 0,
                          "needs a non-root Linux C compiler")

@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Unit tests for device_audit.py (no ADB device required)."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import device_audit as audit
 
@@ -95,13 +96,13 @@ class DeviceAuditTest(unittest.TestCase):
             fake_dev_token = "SYNTH" + "9988" + "ZZ"
             pkg = "io.github.nyzeep.orchestella.qa.w04"
 
-            def fake_adb(*args):
-                if args == ("devices",):
+            def fake_adb(adb, *args):
+                if args == ("devices", "-l"):
                     return (
                         "* daemon not running; starting now at tcp:5037\n"
                         "* daemon started successfully\n"
                         "List of devices attached\n"
-                        f"{fake_dev_token}\tdevice\n"
+                        f"{fake_dev_token}\tdevice usb:1-1 transport_id:42\n"
                     )
                 return ""
 
@@ -148,7 +149,7 @@ class DeviceAuditTest(unittest.TestCase):
 
             def make_run_as(state="STOPPED", leftover=""):
                 def fake_run_as(cmd, timeout=60):
-                    if "find files shared_prefs" in cmd:
+                    if "find files shared_prefs no_backup" in cmd:
                         return f"{'a' * 64}  files/instances/i1.properties\n"
                     if cmd.startswith("cat "):
                         return f"state={state}\n"
@@ -157,15 +158,55 @@ class DeviceAuditTest(unittest.TestCase):
                     raise AssertionError(f"unexpected run_as cmd: {cmd}")
                 return fake_run_as
 
-            snap = audit.snapshot(fake_adb, make_sh(), make_run_as(),
-                                  package=pkg, apk_path=apk, expected_instances=1)
+            def take(sh, private, count=1):
+                with patch.object(audit, "adb_cmd", side_effect=fake_adb):
+                    phone = audit.LoggedPhone("no-device-transport", "w04")
+                    self.assertEqual(phone.target, ("-t", "42"))
+                    phone.shell = sh
+                    phone.private = private
+                    phone.call = Mock(return_value="")
+                    return audit.snapshot(phone, apk_path=apk, expected_instances=count)
+
+            snap = take(make_sh(), make_run_as())
             encoded = json.dumps(snap)
             self.assertNotIn(fake_dev_token, encoded)
-            self.assertEqual(snap["serial_sha256_12"],
-                             hashlib.sha256(fake_dev_token.encode("utf8")).hexdigest()[:12])
+            self.assertNotIn(hashlib.sha256(fake_dev_token.encode()).hexdigest()[:12], encoded)
+            self.assertNotIn("serial", encoded)
+            self.assertEqual(snap["device_alias"], audit.DEVICE_ALIAS)
             self.assertEqual(audit.compare_snapshots(snap, dict(snap)), [])
+            self.assertIn("device_alias", audit.compare_snapshots(snap, dict(snap, device_alias="other")))
             self.assertIn("files_sha256_digest",
                           audit.compare_snapshots(snap, dict(snap, files_sha256_digest="0" * 64)))
+            out = Path(d) / "out"
+            argv = ["audit", "before", "--out-dir", str(out), "--apk", str(apk)]
+            with patch.object(audit.sys, "argv", argv), patch.object(audit, "LoggedPhone"), \
+                    patch.object(audit, "snapshot", return_value=snap), \
+                    patch("sys.stdout", new_callable=io.StringIO) as printed:
+                audit.main()
+                for text in (printed.getvalue(), (out / "before.json").read_text(encoding="utf8")):
+                    self.assertNotIn(fake_dev_token, text)
+                    self.assertNotIn(hashlib.sha256(fake_dev_token.encode()).hexdigest()[:12], text)
+                with self.assertRaisesRegex(RuntimeError, "already exists"):
+                    audit.main()
+
+            # A changed preference belongs to the user. Preserve both receipts,
+            # block the handoff and never attempt to restore settings from before.
+            changed = dict(snap, settings="free\n0\n1\n1.25\n60000")
+            argv[1] = "after"
+            with patch.object(audit.sys, "argv", argv), patch.object(audit, "LoggedPhone") as phone, \
+                    patch.object(audit, "snapshot", return_value=changed), \
+                    patch("sys.stdout", new_callable=io.StringIO) as printed:
+                with self.assertRaisesRegex(RuntimeError, "settings"):
+                    audit.main()
+                self.assertNotIn("AFTER_MATCHES_BEFORE=True", printed.getvalue())
+                self.assertEqual(phone.return_value.method_calls, [])
+                self.assertEqual(json.loads((out / "before.json").read_text(encoding="utf8")), snap)
+                self.assertEqual(json.loads((out / "after.json").read_text(encoding="utf8")), changed)
+            for incomplete in ("", None, "  ", "free\n0\n1\n1.0", "free\n0\n1\n\n60000"):
+                invalid = dict(snap, settings=incomplete)
+                self.assertIn("settings", audit.compare_snapshots(invalid, invalid))
+            del invalid["settings"]
+            self.assertIn("settings", audit.compare_snapshots(invalid, invalid))
 
             for kwargs in (
                 {"pkgs": f"package:{pkg}\npackage:io.github.nyzeep.orchestella.extra"},
@@ -174,17 +215,92 @@ class DeviceAuditTest(unittest.TestCase):
                 {"dev_sha": "0" * 64},
             ):
                 with self.subTest(kwargs=kwargs), self.assertRaises(RuntimeError):
-                    audit.snapshot(fake_adb, make_sh(**kwargs), make_run_as(),
-                                   package=pkg, apk_path=apk, expected_instances=1)
+                    take(make_sh(**kwargs), make_run_as())
             with self.assertRaises(RuntimeError):
-                audit.snapshot(fake_adb, make_sh(), make_run_as(state="RUNNING"),
-                               package=pkg, apk_path=apk, expected_instances=1)
+                take(make_sh(), make_run_as(state="RUNNING"))
             with self.assertRaises(RuntimeError):
-                audit.snapshot(fake_adb, make_sh(), make_run_as(leftover="cache/trial-deadbeef"),
-                               package=pkg, apk_path=apk, expected_instances=1)
+                take(make_sh(), make_run_as(leftover="cache/trial-deadbeef"))
             with self.assertRaises(RuntimeError):
-                audit.snapshot(fake_adb, make_sh(), make_run_as(),
-                               package=pkg, apk_path=apk, expected_instances=2)
+                take(make_sh(), make_run_as(), 2)
+
+    def test_transport_change_is_rejected_without_disclosing_identifiers(self):
+        first = "fixtureA device transport_id:4"
+        for second in ("fixtureB device transport_id:4", "fixtureA device transport_id:5",
+                       "fixtureA unauthorized", first + "\n" + first, "", "fixtureA device"):
+            with self.subTest(second=second), patch.object(audit, "adb_cmd", side_effect=[first, second]):
+                phone = audit.LoggedPhone("no-device-transport", "w04")
+                with self.assertRaises(RuntimeError) as err:
+                    phone.check_identity()
+                self.assertNotIn("fixture", str(err.exception))
+
+    def test_rejects_repository_and_redirected_output_before_device_or_creation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            checkout = root / "tree"
+            checkout.mkdir()
+            (checkout / ".git").write_text("gitdir: ../metadata")
+            for folder in (checkout, audit.REPO, audit.HERE, checkout / ".git"):
+                out = folder / "missing" / "child"
+                with self.subTest(folder=folder), patch.object(audit, "adb_cmd") as call, \
+                        patch.object(audit.sys, "argv", ["audit", "before", "--out-dir", str(out),
+                                                         "--apk", "unused"]), self.assertRaises(RuntimeError):
+                    audit.main()
+                call.assert_not_called()
+                self.assertFalse(out.parent.exists())
+            outside = root / "external"
+            outside.mkdir()
+            sentinel = outside / "before.json"
+            sentinel.write_bytes(b"unchanged")
+            with self.assertRaises(FileExistsError):
+                audit.write_new(sentinel, {})
+            self.assertEqual(sentinel.read_bytes(), b"unchanged")
+            link = root / "link"
+            try:
+                link.symlink_to(checkout, target_is_directory=True)
+            except OSError:
+                self.skipTest("Cannot create a directory link")
+            with self.assertRaises(RuntimeError):
+                audit.external_directory(link / "child")
+            self.assertFalse((checkout / "child").exists())
+            link.unlink()
+            link.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(RuntimeError):
+                audit.write_new(link / "result.json", {})
+            self.assertFalse((outside / "result.json").exists())
+
+    def trial(self, profile):
+        spec = audit.qa.preparation.profiles()[profile]
+        record = dict(profile=profile, input=spec["sha256"], size=2304 * 1024**2,
+                      image="a" * 64, gzip="b" * 64, probe="c" * 64)
+        if profile == "void":
+            spec = dict(spec, recovery=True)
+            record.update(size=768 * 1024**2, void_recovery=audit.qa.preparation.recovery_inputs())
+        else:
+            record.update(signer=spec["trust"], nixos=audit.qa.preparation.nixos_inputs())
+        return spec, record
+
+    def test_audit_action_profile_version_and_recovery_must_agree_before_staging(self):
+        with tempfile.TemporaryDirectory() as d:
+            for profile, other in (("void", "nixos"), ("nixos", "void")):
+                spec, record = self.trial(profile)
+                audit.qa.verify_audit_profile(profile, spec, record)
+                for action, active, data in (
+                    (other, spec, record), (profile, dict(spec, os=other), record),
+                    (profile, spec, dict(record, profile=other)), (profile, dict(spec, init="other"), record),
+                    (profile, spec, dict(record, input="a" * 64)), (profile, spec, dict(record, size=42)),
+                    (profile, dict(spec, recovery=profile != "void"), record),
+                    (profile, dict(spec, url="wrong-release"), record),
+                    (profile, spec, dict(record, void_recovery={})),
+                    (profile, spec, {k: v for k, v in record.items() if k not in ("void_recovery", "signer")}),
+                ):
+                    factory = Mock()
+                    with self.subTest(profile=profile, action=action), \
+                            patch.object(audit.qa, "validate", return_value=(active, data)), \
+                            self.assertRaises(ValueError):
+                        audit.run_trial(action, adb="no-device-transport", purpose="w04", apk_path="unused",
+                                        trial_dir=d, out_dir=Path(d) / "out", phone_factory=factory)
+                    factory.assert_not_called()
+                    self.assertFalse((Path(d) / "out").exists())
 
     def test_run_trial_always_releases_on_boot_error(self):
         class FakePhone:
@@ -216,8 +332,8 @@ class DeviceAuditTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out_dir = Path(d) / "out"
             out_dir.mkdir()
-            with patch.object(audit.qa, "validate",
-                              return_value=({"os": "nixos", "init": "systemd"}, {"image": "a" * 64})), \
+            with patch.object(audit.qa, "validate", return_value=self.trial("nixos")), \
+                    patch.object(audit, "check_cold_host"), \
                     patch.object(audit.qa, "passes", return_value=(1, 2, 3)):
                 with self.assertRaisesRegex(RuntimeError, "boom"):
                     audit.run_trial("nixos", adb="fake", purpose="w04",
@@ -226,6 +342,69 @@ class DeviceAuditTest(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertTrue(created[0].released)
         self.assertFalse(created[0].owned)
+
+    def test_nixos_third_boot_only_from_separate_verified_restore(self):
+        spec, record = self.trial("nixos")
+        for failure in ("", "space", "missing", "collision", "stage"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as d, \
+                    patch.object(audit.qa, "validate", return_value=(spec, record)), \
+                    patch.object(audit, "check_cold_host"), \
+                    patch.object(audit.qa, "complete", return_value=True), patch("sys.stdout", new=io.StringIO()):
+                root = Path(d)
+                first, second = Mock(), Mock()
+                for n, phone in enumerate((first, second)):
+                    phone.leaf = "cache/trial-" + str(0 if failure == "collision" else n)
+                    phone.target = ("-t", "3")
+                    phone.owned = False
+                    phone.preflight.return_value = "/qa/lib/"
+                    phone.boot.return_value = {"passed": True}
+                backup = dict(image="d" * 64, gzip="e" * 64, size=record["size"])
+                first.cold_backup.return_value = (root / "cold", backup)
+                if failure in ("space", "missing"):
+                    first.cold_backup.side_effect = OSError(28, "insufficient") if failure == "space" else ValueError()
+                if failure == "stage":
+                    second.stage.side_effect = ValueError("digest mismatch")
+                factory = Mock(side_effect=[first, second])
+                args = dict(adb="no-device-transport", purpose="w04", apk_path="unused",
+                            trial_dir=root, out_dir=root, phone_factory=factory)
+                if failure:
+                    with self.assertRaises((RuntimeError, ValueError, OSError)):
+                        audit.run_trial("nixos", **args)
+                    second.boot.assert_not_called()
+                else:
+                    self.assertTrue(audit.run_trial("nixos", **args))
+                    second.stage.assert_called_once_with(root / "cold", backup)
+                    self.assertEqual(second.boot.call_args.args[3], 3)
+                    self.assertEqual(first.boot.call_args.args[2], second.boot.call_args.args[2])
+                first.cold_backup.assert_called_once_with(record["size"])
+                self.assertEqual([item.args[3] for item in first.boot.call_args_list], [1, 2])
+                first.release.assert_called_once()
+                if factory.call_count == 2:
+                    second.release.assert_called_once()
+
+    def test_cold_backup_rejects_low_space_before_copy(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(audit, "online_transport", return_value=("fixture", "4")):
+            phone = audit.LoggedPhone("no-device-transport", "w04", d)
+            phone.owned = True
+            phone.boot_seq = 2
+            with patch.object(phone, "idle"), patch.object(audit, "check_safety"), \
+                    patch.object(audit.shutil, "which", return_value="fixture"), \
+                    patch.object(audit.qa.nixos, "require_disk_headroom", side_effect=OSError(28, "insufficient")), \
+                    patch.object(audit.sp, "run") as run, self.assertRaises(OSError):
+                phone.cold_backup(2304 * 1024**2)
+            run.assert_not_called()
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    def test_missing_host_tool_or_space_prevents_any_phone_access(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(audit.qa, "validate", return_value=self.trial("nixos")):
+            factory = Mock()
+            for attempt, tool in enumerate((None, "fixture"), 1):
+                with patch.object(audit.shutil, "which", return_value=tool), \
+                        patch.object(audit.qa.nixos, "require_disk_headroom", side_effect=OSError(28, "no space")), \
+                        self.assertRaises(RuntimeError if tool is None else OSError):
+                    audit.run_trial("nixos", adb="no-device-transport", purpose="w04", apk_path="unused",
+                                    trial_dir=d, out_dir=d, attempt=attempt, phone_factory=factory)
+                factory.assert_not_called()
 
 
 if __name__ == "__main__":

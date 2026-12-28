@@ -49,6 +49,18 @@ python3 -B tools/distro/nixos/verify_generation.py inspect-cold "$COLD_GZ" \
   --raw-sha256 "$RAW_SHA256" --size 2415919104 --boot1-log "$BOOT1_LOG"
 ```
 
+Use the log from the first boot of the same run. The inspector checks the
+build line, trial nonce, both profile links, rollback, user and service receipt.
+It checks SQLite integrity and foreign keys, binds the exact builder to the
+second system through DerivationOutputs, and traverses Refs for both systems
+and the derivation, including cycles. The lock covers sorted dependency paths,
+NAR hashes and sizes from ValidPaths, and the on-disk store entry names, modes
+and file sizes. Registration timestamps and SQLite row IDs are excluded.
+The inspector also checks the bytes of the derivation, both init and activate
+scripts, the service unit and its Bash and coreutils binaries, including the
+intermediate symlinks. It does not reserialize every package into a NAR.
+Recheck these pins independently before accepting a different container build.
+
 ## Void musl
 
 Use the 20250202 ARM64 musl ROOTFS with its signed release files. Retain
@@ -142,10 +154,58 @@ releases only that trial's files. Keep normal instances stopped throughout.
 python3 -B tools/device-validation/run_uml_trial.py --purpose w04 --app-apk "$APK" --trial "$TRIAL"
 ```
 
+Both phone runners use the same `Phone.stage(directory, record)` implementation.
+It binds a single online transport and Android user 0, creates an exclusive
+private directory and sends at most 8 MiB per block. The receiver creates
+each input with mode 0600. The [ADB client implementation](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/client/commandline.cpp#1823)
+copies stdin to `exec-in` without reporting the remote program's exit code.
+The host therefore verifies file identity, length and SHA-256 before appending
+each block. It checks the complete compressed and raw files before boot.
+
+If the append reply is missing, the host checks the actual remote length
+and recomputes the digest of the matching local prefix. It can reconcile
+up to two ambiguous appends in the same session. A short or corrupt block,
+wrong prefix, changed user, changed transport or replaced path stops staging.
+The original cold image stays read-only. Do not reuse a directory by setting
+`leaf` or `owned` on a new object. On failure, keep the local receipt and
+inspect the named private directory after re-establishing exclusive custody.
+An unverified partial disk cannot boot or be automatically removed. Retry
+with a new private directory only after accounting for the interrupted copy.
+
+For the dedicated three-boot audits use an external, unlinked evidence
+directory and a current platform-tools client with transport IDs. The lab
+alias is fixed. Each invocation binds one live connection in memory and
+checks it again. Comparisons between invocations cover the alias, build,
+profile, file inventory, rotation, font scale and display timeout. A change
+blocks a successful handoff and retains both snapshots for manual review.
+The tool never restores older settings. Confirm physical custody separately. Use a new
+directory for a new baseline and a fresh positive attempt number for retries.
+The audit refuses to replace earlier evidence.
+
+```sh
+audit() {
+  python3 -B tools/device-validation/device_audit.py "$@" --purpose w04 \
+    --apk "$APK" --out-dir "$RESULTS" --adb "$ADB"
+}
+audit before --expected-instances "$COUNT"
+audit void --trial-dir "$VOID_RECOVERY"
+audit nixos --trial-dir "$NIXOS_TRIAL"
+audit after --expected-instances "$COUNT"
+```
+
+Void requires the signed loopback recovery fixture. Its logs must show the
+actual cutoff, resumed range, update and shutdown stages. The NixOS audit
+requires e2fsck and debugfs on the host, plus room for the compressed backup
+and a full inspection copy. After the second shutdown it exports a cold disk,
+checks the raw digest, filesystem, store and user evidence, and boots the
+third pass from a separately staged and verified volume. Both temporary
+device directories are tracked for release. This lab flow does not exercise
+the app wizard, Android document picker or workstation archive recovery.
+
 Run the host regression tests without a phone.
 
 ```sh
-for name in test_nixos_system test_uml_trial test_w0211_void; do
+for name in test_device_audit test_nixos_system test_uml_trial test_w0211_void; do
   python3 -B -m unittest discover -s tools/device-validation -p "$name.py" || exit 1
 done
 ```

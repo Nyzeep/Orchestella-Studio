@@ -281,6 +281,7 @@ class FlutterWorkspaceController(
     private val settingsManager: SettingsManager,
     private val themeStore: ThemeStore,
     private val nativeInstaller: ((String, String, (Result<CreateInstanceResultData>) -> Unit) -> Unit)? = null,
+    private val onDiagnostic: (String) -> Unit = {},
     private val onSnapshotUpdated: ((WorkspaceSnapshot) -> Unit)? = null,
 ) : OrchestellaHostApi {
 
@@ -413,12 +414,9 @@ class FlutterWorkspaceController(
         val outcome = try {
             if (restart) hostPort.requestRestartInstance(record.id) else hostPort.requestStartInstance(record.id)
         } catch (ex: Exception) {
-            HostActionOutcome(
-                accepted = false,
-                errorCode = if (restart) "RESTART_EXCEPTION" else "START_EXCEPTION",
-                message = ex.message ?: if (restart) "重启实例异常" else "启动实例异常",
-                retryable = true,
-            )
+            val issue = if (restart) WorkspaceFailure.RESTART_EXCEPTION else WorkspaceFailure.START_EXCEPTION
+            onDiagnostic(issue.logLine(ex))
+            issue.outcome()
         }
 
         return if (outcome.accepted || outcome.completed) {
@@ -462,12 +460,12 @@ class FlutterWorkspaceController(
         it.instanceId == id && (it.action == "stop" || it.action == "force_stop")
     }?.requestId
 
-    internal fun failStop(id: String, requestId: String?, message: String): CommandResult? =
+    internal fun failStop(id: String, requestId: String?, message: String, retryable: Boolean = true): CommandResult? =
         synchronized(snapshotLock) {
             if (requestId == null || stopRequestId(id) != requestId) return null
             pendingCommand = null
-            lastError = BridgeError("STOP_FAILED", message, true, id)
-            CommandResult(requestId, CommandStatus.FAILED, versionCounter.get(), "STOP_FAILED", message, true)
+            lastError = BridgeError("STOP_FAILED", message, retryable, id)
+            CommandResult(requestId, CommandStatus.FAILED, versionCounter.get(), "STOP_FAILED", message, retryable)
         }
 
     override fun stopInstance(request: CommandRequest): CommandResult {
@@ -489,8 +487,10 @@ class FlutterWorkspaceController(
         )
         val outcome = try {
             hostPort.requestStopInstance(record.id, request.force)
-        } catch (_: Exception) {
-            HostActionOutcome(false, errorCode = "STOP_FAILED", message = "停止实例失败", retryable = true)
+        } catch (ex: Exception) {
+            val mapped = FlutterHostErrorCopy.map(FlutterHostErrorCopy.Operation.STOP_INSTANCE, ex)
+            onDiagnostic(mapped.logLine())
+            HostActionOutcome(false, errorCode = mapped.code, message = mapped.userMessage, retryable = mapped.retryable)
         }
         return if (outcome.accepted || outcome.completed) {
             if (outcome.completed) pendingCommand = null

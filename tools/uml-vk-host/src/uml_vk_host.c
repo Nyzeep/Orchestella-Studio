@@ -1476,14 +1476,24 @@ static bool host_wait_stall_should_log_fence(HostDevice *hd, uint64_t timeout,
 
 /* The isolated legacy Zink profile emits SPIR-V 1.3 without the KHR
  * memory-model declaration and does not enable the corresponding features.
- * Restrict only the advertised extension on that path. Modern Zink, other
- * clients and application hosts keep the driver's original feature set. */
+ * In the same isolated profile one driver also produces 16x4 shadow blocks
+ * with extended dynamic state. Let Zink bake state into its pipelines there.
+ * Other profiles, clients and application hosts retain the original features. */
 static bool host_legacy_zink_excludes(const HostInstFns *ifn, VkPhysicalDevice pd, const char *name) {
-    if (!name || strcmp(name, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) != 0) return false;
+    if (!name) return false;
+    bool dynamic = strcmp(name, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0;
+    if (!dynamic && strcmp(name, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME) != 0) return false;
     const char *profile = host_isolated_env("ORCHESTELLA_VK_LEGACY_ZINK");
     if (!profile || strcmp(profile, "1") != 0 || !ifn->vkGetPhysicalDeviceProperties) return false;
     VkPhysicalDeviceProperties props = {0};
     ifn->vkGetPhysicalDeviceProperties(pd, &props);
+    if (dynamic) {
+        const char *allow = host_isolated_env("ORCHESTELLA_VK_LEGACY_ALLOW_DYNAMIC_STATE");
+        return !(allow && strcmp(allow, "1") == 0) &&
+               props.vendorID == 0x5143u && props.driverVersion == 0x80267062u &&
+               props.apiVersion == VK_MAKE_API_VERSION(0, 1, 1, 128) &&
+               strcmp(props.deviceName, "Adreno (TM) 730") == 0;
+    }
     return props.apiVersion >= VK_API_VERSION_1_1 && props.apiVersion < VK_API_VERSION_1_2;
 }
 
@@ -2998,6 +3008,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         rb_write(resp, &f2.features, sizeof(f2.features));
         rb_u32(resp, built);
         for (uint32_t i = 0u; i < built; ++i) {
+            if (types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT &&
+                host_legacy_zink_excludes(&s->ifn, pd, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
+                ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)nodes[i])->extendedDynamicState = VK_FALSE;
+            }
             ((VkBaseOutStructure *)nodes[i])->pNext = NULL;
             rb_u32(resp, (uint32_t)types[i]);
             rb_u32(resp, (uint32_t)sizes[i]);
@@ -3309,6 +3323,14 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 memcpy(mem, raw, sz);
                 ((VkBaseOutStructure *)mem)->sType = st;
                 ((VkBaseOutStructure *)mem)->pNext = NULL;
+                if (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT &&
+                    ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)mem)->extendedDynamicState &&
+                    host_legacy_zink_excludes(&s->ifn, pd, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
+                    free(mem);
+                    for (uint32_t j = 0; j < built; ++j) free(pnodes[j]);
+                    for (uint32_t j = 0; j < ecnt; ++j) free(ext_strs[j]);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 tail->pNext = (VkBaseOutStructure *)mem;
                 tail = (VkBaseOutStructure *)mem;
                 pnodes[built++] = mem;

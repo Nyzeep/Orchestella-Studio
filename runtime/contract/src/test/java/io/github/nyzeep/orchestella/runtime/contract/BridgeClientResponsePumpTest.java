@@ -41,6 +41,7 @@ public final class BridgeClientResponsePumpTest {
         serverRestartRequiresFreshAuthenticationBeforeResize();
         guestRequestCannotStealHostResponse();
         timeoutFreezesLateResponses();
+        powerWaitPreservesFailureCause();
         disconnectWakesWaitingCommand();
         mismatchedResponseIsRejected();
         unauthenticatedCommandWritesNothing();
@@ -64,7 +65,7 @@ public final class BridgeClientResponsePumpTest {
         failedReaderMustRetireBeforeTransportRecovery();
         featureRejectionRetainsTheAuthenticatedSingleReader();
         controlAuthenticatedPersistsThroughPerCommandReauthAndDropsOnFailure();
-        System.out.println("BRIDGE_RESPONSE_PUMP_OK tests=26");
+        System.out.println("BRIDGE_RESPONSE_PUMP_OK tests=27");
     }
 
     private static void initialReadyBacklogSettlesBeforeOrdinaryDeadlineApplies() throws Exception {
@@ -175,6 +176,39 @@ public final class BridgeClientResponsePumpTest {
             require(!pair.client.isReady(), "timed out channel still ready");
             expectIo(() -> pair.client.ping());
             join(guest, failed);
+        }
+    }
+
+    private static void powerWaitPreservesFailureCause() throws Exception {
+        for (boolean interrupt : new boolean[]{false, true}) {
+            try (Pair pair = new Pair()) {
+                pair.client.startResponsePump(line -> null, 1000L);
+                AtomicReference<Throwable> failed = new AtomicReference<>();
+                Thread caller = Thread.currentThread();
+                CountDownLatch release = new CountDownLatch(1);
+                Thread guest = guest(failed, () -> {
+                    pair.requests.readLine();
+                    pair.reply("ORCHESTELLA/READY 1\n");
+                    require("ORCHESTELLA/POWER shutdown".equals(readAuthenticatedCommand(pair)), "missing shutdown");
+                    if (interrupt) caller.interrupt();
+                    // Withhold the real command ACK but keep the channel open, so EOF cannot win.
+                    require(release.await(4, TimeUnit.SECONDS), "shutdown wait stuck");
+                });
+                pair.client.handshake(TOKEN);
+                try {
+                    pair.client.power(BridgeControl.PowerAction.SHUTDOWN);
+                    throw new AssertionError("unconfirmed shutdown accepted");
+                } catch (IOException error) {
+                    require(Thread.interrupted() == interrupt, "wrong caller interrupt flag");
+                    require(interrupt ? error.getCause() instanceof InterruptedException
+                                    : error.getCause() instanceof java.util.concurrent.TimeoutException,
+                            "shutdown lost its typed failure cause");
+                    require(!pair.client.isReady(), "failed channel still ready");
+                } finally {
+                    release.countDown();
+                    join(guest, failed);
+                }
+            }
         }
     }
 

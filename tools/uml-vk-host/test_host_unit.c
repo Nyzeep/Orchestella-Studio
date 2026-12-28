@@ -2669,6 +2669,95 @@ static void test_legacy_zink_negotiation(void) {
     printf("PASS test_legacy_zink_negotiation\n");
 }
 
+static VkPhysicalDeviceProperties qa_legacy_gpu;
+
+static VKAPI_ATTR void VKAPI_CALL qa_legacy_properties(VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) {
+    (void)pd;
+    *p = qa_legacy_gpu;
+}
+
+static VKAPI_ATTR void VKAPI_CALL qa_legacy_features(VkPhysicalDevice pd, VkPhysicalDeviceFeatures *features) {
+    (void)pd;
+    memset(features, 0, sizeof(*features));
+}
+
+static VKAPI_ATTR void VKAPI_CALL qa_legacy_features2(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *features) {
+    (void)pd;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *eds = features->pNext;
+    CHECK(eds && eds->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT);
+    eds->extendedDynamicState = VK_TRUE;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL qa_unexpected_create(VkPhysicalDevice pd,
+        const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *alloc, VkDevice *dev) {
+    (void)pd; (void)ci; (void)alloc; (void)dev;
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static void test_legacy_zink_dynamic_state(void) {
+    HostSession s = {0};
+    CHECK(uml_vk_ht_init(&s.ht, 32));
+    s.ifn.vkGetPhysicalDeviceProperties = qa_legacy_properties;
+    s.ifn.vkGetPhysicalDeviceFeatures = qa_legacy_features;
+    s.ifn.vkGetPhysicalDeviceFeatures2 = qa_legacy_features2;
+    s.ifn.vkCreateDevice = qa_unexpected_create;
+    const char *ext = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+    const char *rollback = "ORCHESTELLA_VK_LEGACY_ALLOW_DYNAMIC_STATE";
+    const char *profile = "ORCHESTELLA_VK_LEGACY_ZINK";
+    VkPhysicalDeviceProperties hit = {
+        .vendorID = 0x5143, .deviceName = "Adreno (TM) 730",
+        .driverVersion = 0x80267062u, .apiVersion = VK_MAKE_API_VERSION(0, 1, 1, 128),
+    };
+    uint64_t id = uml_vk_ht_insert(&s.ht, UML_VK_HT_PHYSICAL_DEVICE, 0, 1, NULL);
+    RemBuf req, resp;
+    rb_init(&req, 256); rb_init(&resp, 1024);
+    for (int i = 0; i < 9; ++i) {
+        qa_legacy_gpu = hit;
+        g_isolated_diagnostics = i != 1;
+        if (i == 2) qa_legacy_gpu.vendorID++;
+        if (i == 3) qa_legacy_gpu.driverVersion++;
+        if (i == 4) qa_legacy_gpu.deviceName[0] = 'X';
+        if (i == 5) qa_legacy_gpu.apiVersion = VK_API_VERSION_1_2;
+        setenv(profile, i == 6 ? "0" : "1", 1);
+        if (i == 7) setenv(rollback, "1", 1);
+        else if (i == 8) setenv(rollback, "10", 1);
+        else unsetenv(rollback);
+        bool filtered = i == 0 || i == 8;
+        CHECK(host_legacy_zink_excludes(&s.ifn, (VkPhysicalDevice)1, ext) == filtered);
+        CHECK(!host_legacy_zink_excludes(&s.ifn, (VkPhysicalDevice)1, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME));
+        req.len = resp.len = 0;
+        rb_u64(&req, id); rb_u32(&req, 1);
+        rb_u32(&req, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT);
+        uint32_t flags = 0;
+        CHECK(handle_rpc(&s, OP_GET_PHYS_DEV_FEATURES2, 0, req.data, req.len, &resp, &flags) == VK_SUCCESS);
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        VkPhysicalDeviceFeatures f;
+        rr_read(&rr, &f, sizeof(f));
+        CHECK(rr_u32(&rr) == 1);
+        CHECK(rr_u32(&rr) == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT);
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds = {0};
+        CHECK(rr_u32(&rr) == sizeof(eds));
+        rr_read(&rr, &eds, sizeof(eds));
+        CHECK(!rr.err && rr.pos == rr.len && eds.extendedDynamicState == !filtered);
+        if (!filtered) continue;
+        req.len = resp.len = 0;
+        rb_u64(&req, id); rb_u32(&req, 0); rb_u32(&req, 1); rb_str(&req, ext);
+        rb_u32(&req, 0); rb_u32(&req, 0);
+        CHECK(handle_rpc(&s, OP_CREATE_DEVICE, 0, req.data, req.len, &resp, &flags) == VK_ERROR_EXTENSION_NOT_PRESENT);
+        eds.extendedDynamicState = VK_TRUE;
+        req.len = resp.len = 0;
+        rb_u64(&req, id); rb_u32(&req, 0); rb_u32(&req, 0); rb_u32(&req, 0); rb_u32(&req, 1);
+        rb_u32(&req, eds.sType); rb_u32(&req, sizeof(eds)); rb_write(&req, &eds, sizeof(eds));
+        CHECK(handle_rpc(&s, OP_CREATE_DEVICE, 0, req.data, req.len, &resp, &flags) == VK_ERROR_FEATURE_NOT_PRESENT);
+    }
+    rb_free(&req); rb_free(&resp);
+    uml_vk_ht_destroy(&s.ht);
+    unsetenv(rollback); unsetenv(profile);
+    g_isolated_diagnostics = false;
+    printf("PASS test_legacy_zink_dynamic_state\n");
+}
+
 static void test_host_r16_diag_switches_and_unforwarded_exts(void) {
     /* 1. Unforwarded extensions excluded + CSV DISABLE_EXT exact match */
     CHECK(!is_supported_host_device_ext("VK_EXT_inline_uniform_block"));
@@ -2850,6 +2939,7 @@ int main(void) {
     test_host_b2_diagnostics_aggregate_barriers_and_switches();
     test_uniform_window();
     test_legacy_zink_negotiation();
+    test_legacy_zink_dynamic_state();
     test_host_r16_diag_switches_and_unforwarded_exts();
     atomic_store(&g_quarantine_seen, false);
     test_concurrent_icd_connections(false);

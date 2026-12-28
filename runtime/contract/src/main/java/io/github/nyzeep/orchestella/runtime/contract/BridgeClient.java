@@ -313,11 +313,13 @@ public final class BridgeClient {
             return result;
         } catch (java.util.concurrent.TimeoutException timeout) {
             IOException failure = new ControlFailure("timeout", stage);
+            failure.initCause(timeout);
             failTransport(failure);
             throw failure;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             IOException failure = new ControlFailure("interrupted", stage);
+            failure.initCause(interrupted);
             failTransport(failure);
             throw failure;
         } catch (java.util.concurrent.ExecutionException failure) {

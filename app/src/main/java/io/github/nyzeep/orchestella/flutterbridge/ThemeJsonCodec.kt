@@ -81,12 +81,12 @@ object ThemeJsonCodec {
         }
         val parsed = try {
             MiniJsonParser(rawJson).parseRoot()
-        } catch (ex: Exception) {
+        } catch (_: IllegalArgumentException) {
             return ThemeImportResult(
                 applied = false,
                 restoredKeyCount = 0L,
                 errorCode = "INVALID_JSON",
-                message = "主题 JSON 解析失败：${ex.message}",
+                message = "主题 JSON 格式无效，请检查文件内容后重试（错误码：INVALID_JSON）",
             )
         }
         val root = parsed as? Map<String, Any?>

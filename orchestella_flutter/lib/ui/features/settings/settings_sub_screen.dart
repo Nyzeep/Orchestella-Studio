@@ -6,6 +6,8 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../data/services/secondary_page_service.dart';
+import '../../../data/services/workspace_bridge_service.dart'
+    show workspaceFailureMessage;
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/glass/prism_controls.dart';
 import '../../core/glass/traveling_glass_tabs.dart';
@@ -128,7 +130,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _statusMessage = '读取系统设置失败：$e';
+        _statusMessage = workspaceFailureMessage('读取系统设置失败', e);
         _statusError = true;
       });
     }
@@ -269,7 +271,7 @@ class _SettingsSubScreenState extends State<SettingsSubScreen> {
           if (mounted) {
             setState(() {
               _settings = _confirmedSettings;
-              _statusMessage = '保存设置失败：$e';
+              _statusMessage = workspaceFailureMessage('保存设置失败', e);
               _statusError = true;
             });
           }

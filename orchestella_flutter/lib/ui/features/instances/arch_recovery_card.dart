@@ -212,7 +212,9 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       setState(() {
         _hasResponded = true;
         _snapshot = null;
-        _error = e.message ?? '只读检查失败，未对系统执行任何改动。';
+        _error = e.code == 'BUSY'
+            ? '该实例已有恢复检查或操作正在执行，请勿重复提交。'
+            : '只读检查失败，未对系统执行任何改动。';
       });
     } catch (_) {
       if (!mounted || rev != _revision) return;
@@ -409,7 +411,9 @@ class _ArchRecoveryCardState extends State<ArchRecoveryCard>
       if (!mounted || rev != _revision) return;
       setState(() {
         _snapshot = null;
-        _error = e.message ?? '恢复操作未确认，请先刷新只读检查。';
+        _error = e.code == 'BUSY'
+            ? '该实例已有恢复检查或操作正在执行，请勿重复提交。'
+            : '恢复操作未确认，请先刷新只读检查。';
       });
     } catch (_) {
       if (!mounted || rev != _revision) return;

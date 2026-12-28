@@ -24,10 +24,15 @@ import zipfile
 SOURCE = Path(__file__).resolve().parents[1] / "distro"
 sys.path.insert(0, str(SOURCE))
 import prepare_uml_trial as preparation
+from nixos import verify_generation as nixos
 
 QA = "io.github.nyzeep.orchestella.qa."
 KERNEL = "libuml_kernel_full.so"
 STUB = "libuml_stub_full.so"
+BLOCK_SIZE = 8 * 1024**2
+# mksh closes extra descriptors across exec. Duplicate the open file onto
+# stdin for stat so the child observes that exact file, even after a rename.
+FD_ID = "stat -Lc %d:%i /proc/self/fd/0"
 
 
 def digest(path):
@@ -42,7 +47,10 @@ def verify_full_payload(name, value):
 
 
 def validate(directory):
-    record = json.loads((directory / "trial.json").read_text(encoding="utf8"))
+    receipt = directory / "trial.json"
+    if receipt.is_symlink() or not receipt.is_file():
+        raise ValueError("Expected a regular trial receipt")
+    record = json.loads(receipt.read_text(encoding="utf8"))
     image = directory / "root.ext4.gz"
     spec = preparation.profiles().get(record.get("profile"))
     if (not spec or record.get("input") != spec["sha256"] or
@@ -61,16 +69,73 @@ def validate(directory):
     return spec, record
 
 
+def verify_audit_profile(action, spec, record):
+    """A generic smoke disk must never qualify for either three-boot experiment."""
+    fields = {"profile", "input", "size", "image", "gzip", "probe"}
+    if action not in ("void", "nixos") or record.get("profile") != action or spec.get("os") != action:
+        raise ValueError("Audit action disagrees with the prepared system")
+    expected = preparation.profiles()[action]
+    if action == "void":
+        fields.add("void_recovery")
+        if (expected["init"] != "runit" or
+                expected["url"] != "https://repo-default.voidlinux.org/live/20250202/"
+                                   "void-aarch64-musl-ROOTFS-20250202.tar.xz" or
+                expected["sha256"] != "8f66e05401a953d151b3e82d132437840e0b24a51edff27f13202c9010dfa27d" or
+                spec.get("recovery") is not True or record.get("void_recovery") != preparation.recovery_inputs()):
+            raise ValueError("Expected the pinned Void musl recovery fixture")
+        expected = dict(expected, recovery=True)
+        size = 768 * preparation.MiB
+    else:
+        fields.update(("nixos", "signer"))
+        lock = nixos.verify_root_lock()
+        if (expected["init"] != "systemd" or "recovery" in spec or
+                record.get("signer") != lock["signer_fingerprint"] or
+                record.get("nixos") != preparation.nixos_inputs()):
+            raise ValueError("Expected the signed NixOS system fixture")
+        size = 2304 * preparation.MiB
+    if (spec != expected or set(record) != fields or record["input"] != expected["sha256"]
+            or record["size"] != size):
+        raise ValueError("Trial profile, release lock or recovery mode mismatch")
+
+
+TRIAL_PREFIXES = ("OE_TRIAL_", "OE_NIXOS_", "OE_VOID_", "OE_XBPS_", "ORCHESTELLA/", "XBPS_SELF_UPDATE")
+VOID_CUT_ERRORS = [
+    "ERROR: [trans] failed to download `libcrypto3-3.5.10_1' package from `http://127.0.0.1:19223': I/O error",
+    "Transaction failed! see above for errors.",
+]
+
+
+def guest_events(output):
+    """Keep receipts inside the guest lifetime, before the outer host shuts down."""
+    guest, _, host = output.partition("OE_UML_EXIT ")
+    powers = list(re.finditer(r"\[[ \t]*\d+\.\d+\] reboot: Power down\r*$", guest, re.M))
+    if len(powers) != 1:
+        return []
+    # Android can flush buffered UML startup diagnostics after the power line.
+    # Neither these diagnostics nor the outer QEMU host may carry trial events.
+    trailer = guest[powers[0].end():] + "\n" + host
+    if (any(prefix in trailer for prefix in TRIAL_PREFIXES)
+            or re.search(r"RSA (?:signed|signature)|(?:updated|installed) successfully|building '"
+                         r"|Transaction failed!|ERROR:|- runit:|: (?:unpacking|configuring)", trailer)):
+        return []
+    return [line for line in guest[:powers[0].start()].splitlines() if line]
+
+
 def classify_void_interruption(output):
     """Separate pre-unpack download cuts from package transaction failures."""
     lines = output.splitlines()
+    unpacked = re.search(r":\s*(?:unpacking|configuring)\b", output, re.I) is not None
     if any(line.startswith("OE_VOID_ERROR") for line in lines):
-        return "error"
-    unpacked = re.search(r":\s*(?:unpacking|configuring)\s+\.\.\.", output) is not None
+        return "package_transaction_interrupted" if unpacked else "error"
+    failures = [line for line in lines if "Transaction failed!" in line or "ERROR:" in line]
+    if "Transaction failed!" in output and failures != VOID_CUT_ERRORS:
+        return "package_transaction_interrupted"
     if "XBPS_SELF_UPDATE=download_failed" in lines or "OE_XBPS_INTERRUPTED" in lines:
         return "package_transaction_interrupted" if unpacked else "download_interrupted"
-    if unpacked and ("ERROR:" in output or "Transaction failed!" in output):
+    if "Transaction failed!" in output or (unpacked and "ERROR:" in output):
         return "package_transaction_interrupted"
+    if "ERROR:" in output:
+        return "error"
     if "XBPS_SELF_UPDATE=approval_required" in lines and "OE_XBPS_CUT " not in output:
         return "approval_required"
     if any(line.startswith("OE_VOID_RECOVERY ") for line in lines):
@@ -79,15 +144,54 @@ def classify_void_interruption(output):
 
 
 def recovery_receipt(output, nonce, number):
-    lines = output.splitlines()
+    lines = guest_events(output)
     records = [line for line in lines if line.startswith("OE_VOID_RECOVERY ")]
-    if (number not in (1, 2, 3) or len(records) != 1 or "OE_VOID_ERROR" in output
-            or lines.count("ORCHESTELLA/READY 1") != 1 or lines.count("ORCHESTELLA/OK power") != 1
-            or lines.count("OE_XBPS_INTERRUPTED") != int(number == 1)
-            or lines.count("OE_XBPS_RETRIED offset=32768") != int(number == 2)):
+    identities = [line for line in lines if line.startswith("OE_TRIAL_GUEST ")]
+    if number not in (1, 2, 3) or len(records) != 1 or len(identities) != 1:
         return None
     kind = classify_void_interruption(output)
-    if number == 1 and kind != "download_interrupted":
+    if kind != ("download_interrupted", "completed_after_retry", "completed")[number - 1]:
+        return None
+    signed = [line for line in lines if re.fullmatch(r"[1-9]\d* http://127\.0\.0\.1:19223 \(RSA signed\)", line)]
+    if len(signed) != int(number != 3):
+        return None
+    # The guest dumps the server trace *after* XBPS returns. Bind the cut and
+    # restart to actual byte ranges for the same package, not just helper labels.
+    request = "OE_XBPS_GET libcrypto3-3.5.10_1.aarch64-musl.xbps "
+    # Download-only XBPS emits its own "Transaction failed!" for the intended
+    # range cut. Admit just that exact pair, in its original position in pass 1.
+    stages = {
+        1: ["XBPS_SELF_UPDATE=approval_required", *VOID_CUT_ERRORS,
+            "XBPS_SELF_UPDATE=download_failed", "OE_XBPS_LISTEN",
+            request + "offset=0 end=32768", "OE_XBPS_CUT bytes=32768", "OE_XBPS_INTERRUPTED"],
+        2: ["libcrypto3-3.5.10_1: verifying RSA signature...",
+            "libcrypto3-3.5.10_1: verifying RSA signature...",
+            "musl-1.2.6_2: updated successfully.", "libcrypto3-3.5.10_1: updated successfully.",
+            "libssl3-3.5.10_1: updated successfully.", "libxbps-0.60.7_1: updated successfully.",
+            "xbps-0.60.7_1: updated successfully.", "XBPS_SELF_UPDATE=xbps-0.60.7_1",
+            "tree-2.3.2_1: installed successfully.", "OE_XBPS_LISTEN", request + "offset=32768 end=2514068",
+            "OE_XBPS_RETRIED offset=32768"],
+        3: [],
+    }
+    ordered = [f"OE_VOID_BOOT pass={number} id=void arch=aarch64 pid1=runit online=0",
+               identities[0], *signed, *stages[number], records[0], "ORCHESTELLA/READY 1", "ORCHESTELLA/OK power",
+               "- runit: enter stage: /etc/runit/3", "- runit: leave stage: /etc/runit/3",
+               "- runit: power off..."]
+    events = []
+    seen_requests = set()
+    for line in lines:
+        if line.startswith("OE_XBPS_GET ") and not line.startswith(request):
+            extra = re.fullmatch(r"OE_XBPS_GET ([\w.+-]+) offset=0 end=[1-9]\d*", line)
+            if (not extra or extra[1] in seen_requests or not events or
+                    events[-1] not in ("OE_XBPS_LISTEN", request + "offset=32768 end=2514068")):
+                return None
+            seen_requests.add(extra[1])
+            continue
+        if (line.lstrip().startswith(TRIAL_PREFIXES) or line in ordered
+                or "ERROR:" in line or "Transaction failed!" in line or "RSA signed" in line
+                or line.endswith(("updated successfully.", "installed successfully."))):
+            events.append(line)
+    if events != ordered:
         return None
     expected = "0.59.2_3" if number == 1 else "0.60.7_1"
     match = re.fullmatch(
@@ -95,25 +199,34 @@ def recovery_receipt(output, nonce, number):
         rf"uid=1101 xbps=xbps-(?P<version>{re.escape(expected)})", records[0])
     if not match:
         return None
-    return dict(match.groupdict(), interruption_kind=kind)
+    return dict(match.groupdict(), interruption_kind=kind, runit_stage3=True,
+                cut_bytes=32768 if number == 1 else None, resumed_at=32768 if number == 2 else None)
 
 
 def system_receipt(output, nonce, number, backend="uml"):
-    if re.search(r"OE_NIXOS_USER_PROFILE|\b(?:profile_scope|generation_scope)=user\b", output):
+    if re.search(r"OE_VOID_|OE_NIXOS_USER_PROFILE|\b(?:profile_scope|generation_scope)=user\b", output):
         return None
-    lines = [line for line in output.splitlines() if line.startswith("OE_NIXOS_SYSTEM ")]
-    if len(lines) != 1 or number not in (1, 2, 3):
+    lines = [line for line in guest_events(output) if line.lstrip().startswith((*TRIAL_PREFIXES, "building '"))]
+    lock = nixos.load_root_lock()
+    build = [f"building '{lock['expected_derivation']}'..."] if number == 1 else []
+    if (number not in (1, 2, 3) or len(lines) != 3 + len(build)
+            or lines[0] != "OE_NIXOS_BOOT id=nixos version=26.11 arch=aarch64 pid1=systemd online=0"
+            or not lines[1].startswith("OE_TRIAL_GUEST ") or lines[2:-1] != build):
         return None
     match = re.fullmatch(
         rf"OE_NIXOS_SYSTEM nonce={re.escape(nonce)} backend={backend} pass={number} "
         r"boot=(?P<boot>[0-9a-f]{32}) running=(?P<running>[a-z0-9]{32}) "
         rf"selected=(?P<selected>[a-z0-9]{{32}}) uid=1101 daemon=active "
-        rf"service={int(number == 2)} persisted=1", lines[0])
-    if not match or (match["running"] == match["selected"]) != (number == 3):
+        rf"service={int(number == 2)} persisted=1", lines[-1])
+    base = lock["base_system_path"].split("/")[-1].split("-")[0]
+    second = lock["expected_gen2_hash"]
+    if (not match or match["running"] != (second if number == 2 else base)
+            or match["selected"] != (second if number == 1 else base)):
         return None
     data = match.groupdict()
     return dict(
         data,
+        service=int(number == 2),
         generation_scope="system",
         system_profile_path="/nix/var/nix/profiles/system",
         user_profile_used=False,
@@ -140,45 +253,46 @@ def guest_facts(output, spec):
         r"page_bytes=(?P<page_bytes>4096|16384|65536) total_kib=(?P<total_kib>[1-9]\d*) "
         r"available_kib=(?P<available_kib>\d+)", lines[0])
     if (not match or match["id"] != spec["os"] or match["init"] != spec["init"]
-            or (spec["os"] == "nixos" and match["version"] != "26.11")):
+            or (spec["os"] == "nixos" and match["version"] != "26.11")
+            or (spec["os"] == "void" and match["version"] != "rolling")):
         return None
     return match.groupdict()
 
 
 def complete(spec, rows, userspace):
-    if not all(row["passed"] for row in rows):
+    if not all(row.get("passed") is True for row in rows):
         return False
     if len(rows) != len(passes(spec, userspace)):
         return False
-    if not userspace and spec.get("recovery"):
-        return len({row["recovery"]["boot"] for row in rows if row.get("recovery")}) == 3
-    if userspace or spec["os"] != "nixos":
+    if userspace or not (spec.get("recovery") or spec["os"] == "nixos"):
         return True
-    if any(not row.get("system") for row in rows):
+    if any(row.get("boot") != number or row.get("returncode") != 0
+           for number, row in enumerate(rows, 1)):
         return False
-    first, second, last = (row["system"] for row in rows)
-    return (len({row["system"]["boot"] for row in rows}) == 3
-            and first["running"] == second["selected"] == last["running"] == last["selected"]
-            and first["selected"] == second["running"] != first["running"])
+    receipts = [row.get("recovery" if spec.get("recovery") else "system") or {} for row in rows]
+    if (any(not re.fullmatch(r"[0-9a-f]{32}", item.get("boot", "")) for item in receipts)
+            or len({item["boot"] for item in receipts}) != 3):
+        return False
+    if spec.get("recovery"):
+        return (spec["os"] == "void" and all(item.get("runit_stage3") is True for item in receipts)
+                and receipts[0].get("cut_bytes") == receipts[1].get("resumed_at") == 32768
+                and [item.get("interruption_kind") for item in receipts] ==
+                ["download_interrupted", "completed_after_retry", "completed"])
+    lock = nixos.load_root_lock()
+    base, second = lock["base_system_path"].split("/")[-1][:32], lock["expected_gen2_hash"]
+    return ([(item.get("running"), item.get("selected"), item.get("service")) for item in receipts] ==
+            [(base, second, 0), (second, base, 1), (base, base, 0)])
 
 
 def check_output(output, spec, nonce, number, userspace):
     if "Kernel panic" in output or "UM_INIT_ERROR" in output:
         return False
     if not userspace and (spec.get("recovery") or spec["os"] == "nixos"):
-        # The offline host prints its own power-down line after UML exits.
-        # Only count a guest shutdown after the final in-guest acknowledgement.
-        guest = output.partition("OE_UML_EXIT ")[0]
-        marker = "ORCHESTELLA/OK power" if spec.get("recovery") else "OE_NIXOS_SYSTEM "
-        _, found, tail = guest.rpartition(marker)
-        if not found or not re.search(r"\[\s*\d+\.\d+\] reboot: Power down\r?$", tail, re.M):
-            return False
         # Both trial launchers pin ncpus=1. Keep the observed values in
         # guest_facts for diagnostics even when they disqualify this run.
-        facts = guest_facts(guest, spec)
+        facts = guest_facts(output, spec)
         if not facts or facts["online"] != "0" or facts["affinity"] != "0":
             return False
-        output = guest
     if not userspace and spec.get("recovery"):
         return recovery_receipt(output, nonce, number) is not None
     if not userspace and spec["os"] == "nixos":
@@ -197,6 +311,9 @@ DIAGNOSTIC_TOKENS = (
     ("missing_kexec_sysctl", ("kexec_load_disabled",)),
     ("missing_yama_sysctl", ("yama.ptrace_scope", "yama/ptrace_scope")),
     ("missing_perf_sysctl", ("perf_event_paranoid",)),
+    ("missing_securityfs", ("mount: /sys/kernel/security: mount point does not exist",)),
+    ("tzdata_provides", ("invalid provides: py3:tzdata",)),
+    ("tempdir_disk_backed", ("is not on tmpfs",)),
     ("dinit_start_timeout", ("start-timeout",)),
     ("dinit_stop_timeout", ("stop-timeout",)),
     ("service_timed_out", ("timed out",)),
@@ -238,17 +355,195 @@ def extract_diagnostics(output):
             if any(needle.lower() in lowered for needle in needles)]
 
 
+def parse_transport(listing):
+    rows = [line.split() for line in listing.splitlines()
+            if line.strip() and not line.startswith(("*", "List of devices"))]
+    if len(rows) != 1 or len(rows[0]) < 3 or rows[0][1] != "device":
+        raise RuntimeError("Expected exactly one online device")
+    ids = [field.partition(":")[2] for field in rows[0] if re.fullmatch(r"transport_id:[1-9]\d*", field)]
+    if len(ids) != 1:
+        raise RuntimeError("Missing or ambiguous device transport")
+    return rows[0][0], ids[0]
+
+
+class _TrialDisk:
+    """One private staging directory on one live transport. Never adopt a previous run."""
+
+    def __init__(self, phone):
+        self.phone = phone
+        self.leaf = phone.leaf
+        if not re.fullmatch("cache/trial-[a-f0-9]{12}", self.leaf):
+            raise ValueError("Invalid trial directory")
+        phone.check_identity()
+        self.binding = (phone.adb, phone.target, phone.package)
+        self._check_session()
+        # A setgid Android cache gives new directories 2700 and its cache group.
+        # Capture the directory inode and the empty archive inode before sending bytes.
+        receipt = phone.private(
+            "set -eu; umask 077; test ! -L cache; test -d cache; "
+            f'test "$(stat -c %u cache)" = "$(id -u)"; mkdir {self.leaf}; cd {self.leaf}; '
+            'test "$(stat -c %u .)" = "$(id -u)"; '
+            'case "$(stat -c %a .)" in 700) test "$(stat -c %g .)" = "$(id -g)";; '
+            '2700) test -g ..; test "$(stat -c %g .)" = "$(stat -c %g ..)";; *) exit 1;; esac; '
+            'mkdir tmp .uml; set -C; test ! -L disk.gz; : > disk.gz; '
+            'stat -c %d:%i:%u:%g:%a .; stat -c %d:%i .. tmp .uml disk.gz')
+        lines = receipt.splitlines()
+        if (len(lines) != 5 or not re.fullmatch(r"\d+:\d+:\d+:\d+:2?700", lines[0])
+                or not all(re.fullmatch(r"\d+:\d+", item) for item in lines[1:])):
+            raise RuntimeError("Missing private directory ownership receipt")
+        self.directory, self.cache, self.tmp, self.uml, self.archive = lines
+        self.owner, self.mode = self.directory.split(":", 2)[2].rsplit(":", 1)
+        self.disk = None
+
+    def _check_session(self):
+        phone = self.phone
+        phone.check_identity()
+        if ((phone.adb, phone.target, phone.package) != self.binding or phone.leaf != self.leaf
+                or phone.call("shell", "am get-current-user") != "0"):
+            raise RuntimeError("Trial user, package, directory or transport changed")
+
+    def _command(self, command):
+        # Every receiver starts in the application directory. Recheck the binding
+        # inside the process that will actually touch the files.
+        return (
+            'set -eu; umask 077; test ! -L cache; '
+            f'test "$(stat -c %d:%i cache)" = {self.cache}; test ! -L {self.leaf}; cd {self.leaf}; '
+            f'test "$(stat -c %d:%i:%u:%g:%a .)" = {self.directory}; '
+            'test "$(id -u)" = "$(stat -c %u .)"; '
+            'subdir() { test ! -L "$1"; test -d "$1"; '
+            f'test "$(stat -c %d:%i:%u:%g:%a "$1")" = "$2:{self.owner}:{self.mode}"; }}; '
+            f'subdir tmp {self.tmp}; subdir .uml {self.uml}; '
+            'regular() { test ! -L "$1"; test -f "$1"; '
+            f'test "$(stat -c %u:%g:%a:%h "$1")" = {self.owner}:600:1; }}; '
+            f'regular disk.gz; test "$(stat -c %d:%i disk.gz)" = {self.archive}; '
+            + (f'regular disk; test "$(stat -c %d:%i disk)" = {self.disk}; ' if self.disk else "")
+            + command)
+
+    def _run(self, command, timeout=30):
+        return self.phone.private(self._command(command), timeout)
+
+    def _check_file(self, name, size, expected, timeout, guard=""):
+        reply = self._run(f'{guard}regular {name}; stat -c %s {name}; sha256sum {name}', timeout)
+        if reply.split() != [str(size), expected, name]:
+            raise RuntimeError("Trial file length or SHA-256 differs: " + name)
+
+    def _send_piece(self, data):
+        self._check_session()
+        # exec-in does not relay a remote exit code. Never open a previously
+        # checked filename with a second, truncating dd process. The receiver
+        # creates its file exclusively and writes to that same descriptor.
+        ticket = "receipt-" + secrets.token_hex(12)
+        absent = f"test ! -e piece; test ! -L piece; test ! -e {ticket}; test ! -L {ticket}"
+        self._run(absent)
+        receiver = self._command(f"{absent}; set -C; exec 3>piece; {FD_ID} <&3 > {ticket}; cat >&3")
+        phone = self.phone
+        try:
+            sp.run([phone.adb, *phone.target, "exec-in", "run-as", phone.package,
+                    "sh", "-c", receiver], input=data,
+                   stdout=sp.DEVNULL, stderr=sp.PIPE, check=True, timeout=120)
+        except (sp.CalledProcessError, sp.TimeoutExpired):
+            # A lost reply is not an acknowledgement. Only a full readback
+            # on the original transport can authorize the next operation.
+            pass
+        self._check_session()
+        inode = self._run(f"regular {ticket}; cat {ticket}")
+        if not re.fullmatch(r"\d+:\d+", inode):
+            raise RuntimeError("Missing block creation receipt")
+        guard = f'regular {ticket}; regular piece; test "$(stat -c %d:%i piece)" = {inode}; '
+        self._check_file("piece", len(data), hashlib.sha256(data).hexdigest(), 60, guard)
+        return ticket, inode, guard
+
+    def _confirmed_prefix(self, offset, prefix, data):
+        self._check_session()
+        reply = self._run("stat -c %s disk.gz; sha256sum disk.gz", 240).split()
+        if len(reply) != 3 or not reply[0].isdigit() or reply[2] != "disk.gz":
+            raise RuntimeError("Missing archive prefix receipt")
+        added = int(reply[0]) - offset
+        if not 0 <= added <= len(data):
+            raise RuntimeError("Archive length outside current block")
+        candidate = prefix.copy()
+        candidate.update(data[:added])
+        if candidate.hexdigest() != reply[1]:
+            raise RuntimeError("Archive prefix mismatch")
+        return added
+
+    def transfer(self, source, record):
+        length = os.fstat(source.fileno()).st_size
+        offset = recoveries = 0
+        prefix = hashlib.sha256()
+        while offset < length:
+            data = source.read(min(BLOCK_SIZE, length - offset))
+            if not data:
+                raise ValueError("Short local archive")
+            ticket, inode, guard = self._send_piece(data)
+            try:
+                acknowledgement = self._run(
+                    f'{guard}test "$(stat -c %s disk.gz)" = {offset}; '
+                    f'exec 4<piece; test "$({FD_ID} <&4)" = {inode}; '
+                    f'exec 3>>disk.gz; test "$({FD_ID} <&3)" = {self.archive}; '
+                    'cat <&4 >&3; stat -c %s disk.gz', 60)
+            except (sp.CalledProcessError, sp.TimeoutExpired):
+                acknowledgement = None
+            if acknowledgement == str(offset + len(data)):
+                added = len(data)
+            else:
+                # Never repeat a blind append. The previous command may have
+                # committed all, part, or none of the bytes before losing its reply.
+                if recoveries >= 2:
+                    raise RuntimeError("Block acknowledgement retry limit exceeded")
+                recoveries += 1
+                added = self._confirmed_prefix(offset, prefix, data)
+                source.seek(offset + added)
+            prefix.update(data[:added])
+            offset += added
+            self._run(f"{guard}rm piece {ticket}")
+        if source.read(1) or prefix.hexdigest() != record["gzip"]:
+            raise ValueError("Local archive changed during transfer")
+        self._check_session()
+        self._check_file("disk.gz", length, record["gzip"], 240)
+        inode = self._run("test ! -e disk; test ! -L disk; set -C; exec 3>disk; "
+                          f"{FD_ID} <&3; gzip -dc disk.gz >&3", 480)
+        if not re.fullmatch(r"\d+:\d+", inode):
+            raise RuntimeError("Missing new disk identity")
+        self.disk = inode
+        self._check_file("disk", record["size"], record["image"], 480)
+        self._check_session()
+        self._run("true")
+
+    def release(self):
+        name = self.leaf.split("/")[1]
+        self._check_session()
+        self._run('test -z "$(ls -A tmp)"; test -z "$(ls -A .uml)"; '
+                  'test "$(ls -A | sort)" = "$(printf \'.uml\\ndisk\\ndisk.gz\\ntmp\')"; '
+                  'rmdir .uml tmp; rm disk.gz disk; cd ..; '
+                  f'test "$(stat -c %d:%i .)" = {self.cache}; test ! -L {name}; '
+                  f'test "$(stat -c %d:%i:%u:%g:%a {name})" = {self.directory}; '
+                  f'rmdir {name}; test ! -e {name}')
+
+
 class Phone:
     def __init__(self, adb, purpose):
         if purpose not in ("w04", "w0211"):
             raise ValueError("Unsupported QA purpose")
         self.adb = adb
+        self.target = ("-d",)
+        self._identity = None
+        self._trial_disk = None
         self.package = QA + purpose
         self.leaf = "cache/trial-" + secrets.token_hex(6)
         self.owned = False
 
+    def check_identity(self):
+        listing = sp.check_output([self.adb, "devices", "-l"], stderr=sp.PIPE, timeout=30)
+        identity = parse_transport(listing.decode("utf8", "replace"))
+        if self._identity is None:
+            self._identity = identity
+            self.target = ("-t", identity[1])
+        if identity != self._identity or self.target != ("-t", identity[1]):
+            raise RuntimeError("Device or transport changed during trial")
+
     def call(self, *args, timeout=30):
-        raw = sp.run([self.adb, "-d", *args], stdout=sp.PIPE, stderr=sp.STDOUT,
+        raw = sp.run([self.adb, *self.target, *args], stdout=sp.PIPE, stderr=sp.STDOUT,
                      timeout=timeout, check=True)
         return raw.stdout.decode("utf8", "replace").strip()
 
@@ -265,6 +560,7 @@ class Phone:
             raise RuntimeError("Stop every instance before a trial")
 
     def preflight(self, apk):
+        self.check_identity()
         if (self.call("shell", "getprop ro.kernel.qemu") == "1" or
                 self.call("shell", "getconf PAGE_SIZE") != "4096" or
                 self.call("shell", "getprop ro.product.cpu.abi") != "arm64-v8a"):
@@ -286,24 +582,36 @@ class Phone:
         return base
 
     def stage(self, directory, record):
-        name = self.leaf + "/disk.gz"
-        self.private("umask 077; mkdir " + self.leaf)
+        if self.owned:
+            raise RuntimeError("Current trial is still in use")
+        packed = Path(directory) / "root.ext4.gz"
+        if (packed.resolve() != Path(os.path.abspath(packed)) or not packed.is_file()
+                or not re.fullmatch("[0-9a-f]{64}", record.get("gzip", ""))
+                or not re.fullmatch("[0-9a-f]{64}", record.get("image", ""))
+                or type(record.get("size")) is not int or not 0 < record["size"] <= 3 * 1024**3):
+            raise ValueError("Invalid trial archive or receipt")
+        identity = packed.lstat()
+        with packed.open("rb") as source:
+            if not os.path.samestat(identity, os.fstat(source.fileno())):
+                raise ValueError("Trial source replaced before opening")
+            try:
+                disk = _TrialDisk(self)
+                disk.transfer(source, record)
+            except Exception as error:
+                if re.fullmatch("cache/trial-[a-f0-9]{12}", self.leaf):
+                    error.add_note(f"Check {self.leaf} manually before cleanup. No automatic reuse.")
+                raise
+        self._trial_disk = disk
         self.owned = True
-        self.private("umask 077; mkdir " + self.leaf + "/tmp")
-        with (directory / "root.ext4.gz").open("rb") as source:
-            sp.run([self.adb, "-d", "exec-in", "run-as", self.package,
-                    "dd", "of=" + name, "bs=65536"], stdin=source, stdout=sp.DEVNULL,
-                   stderr=sp.PIPE, check=True, timeout=1800)
-        if self.private(f"sha256sum {name}", 240).split()[0] != record["gzip"]:
-            raise RuntimeError("Incomplete compressed image")
-        disk = self.leaf + "/disk"
-        self.private(f"umask 077; gzip -dc {name} > {disk}", 480)
-        if self.private(f"stat -c %s {disk}") != str(record["size"]):
-            raise RuntimeError("Unexpected disk length")
-        if self.private(f"sha256sum {disk}", 480).split()[0] != record["image"]:
-            raise RuntimeError("Device disk differs")
+
+    def _require_staged(self):
+        if not self.owned or self._trial_disk is None or not self._trial_disk.disk:
+            raise RuntimeError("No verified trial disk")
+        self._trial_disk._check_session()
+        return self._trial_disk._command("")
 
     def boot(self, base, spec, nonce, number, userspace):
+        entry = self._require_staged()
         self.idle()
         init = "/oe-trial" if userspace else "/sbin/init"
         system = spec["os"] == "nixos" and not userspace
@@ -313,7 +621,7 @@ class Phone:
         target = "systemd.unit=oe-trial.service" if spec["init"] == "systemd" and not userspace else ""
         # Keep the standalone probe deterministic. ADB is noninteractive and
         # init writes the receipt through /dev/console, which must reach fd 1.
-        command = (f"cd {self.leaf} && export TMPDIR=$PWD/tmp HOME=$PWD && "
+        command = (f"{entry}export TMPDIR=$PWD/tmp HOME=$PWD && "
                    f"exec timeout -k 8 {limit} {base}{KERNEL} mem=1536M ncpus=1 rw console=tty0 loglevel=4 "
                    f"con=null ssl=null con0=fd:0,fd:1 seccomp=on panic=1 stub_exe={base}{STUB} "
                    f"ubd0=$PWD/disk umroot=/dev/ubda umrootfstype=ext4 uminit={init} "
@@ -346,14 +654,11 @@ class Phone:
     def release(self):
         if not self.owned:
             return
+        self._require_staged()
         self.idle()
-        # Never remove an instance or parent directory, only the two files
-        # and empty folders of this run.
-        self.private(f"test ! -L {self.leaf} && cd {self.leaf} || exit 1; "
-                     "rm -f disk.gz disk || exit 1; "
-                     "for d in tmp .uml; do if test -d \"$d\"; then rmdir \"$d\" || exit 1; fi; done")
-        self.private(f"rmdir {self.leaf} && test ! -e {self.leaf}")
+        self._trial_disk.release()
         self.owned = False
+        self._trial_disk = None
 
 
 def main():

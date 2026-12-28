@@ -15,6 +15,22 @@
   "base_system_path": "/nix/store/zvfha8f575qhvhrbiq7gdaqxc55cpv5x-nixos-system-nixos-lxc-26.11.3468.a70507a5bf7d",
   "expected_gen2_hash": "ymidxaap8h9wak1k8l00zx9rf87lls3x",
   "expected_gen2_name": "nixos-system-oe-26.11",
+  "expected_derivation": "/nix/store/vyi1l9pa25f54r51dk7d58mp2hcff3fj-nixos-system-oe-26.11.drv",
+  "closure_sha256": "b0322ab4bcad0bf090df80fe2e525f9de23401f08c60876459afd3c5bb9ba906",
+  "store_entries_sha256": "4b821ac1977df307d7d141448c0acd0227241491d9c5dd0a71d05e7d3c29aef3",
+  "derivation_sha256": "0d704159f8503c26837a8896950eb37571019bdebb9276c0ec50f795d3e87797",
+  "service_sha256": "06dc4b048f04a8ccb5a1970623841acf9a13c4cd7480567ea88ee3f3cc109d0c",
+  "system_path": "/nix/store/saldw750qa0i90mmr37sqsdjbg5zdsax-system-path",
+  "bash_path": "/nix/store/wxr1n8i5v5sk40jmmqryf9p7vn4aw3r3-bash-interactive-5.3p20",
+  "coreutils_path": "/nix/store/16xwp42jhpsvnd12qf443ah5b9iw5n3z-coreutils-full-9.12",
+  "executable_sha256": {
+    "base_init": "e58dea69955ba64fb8a6d7e38f6fbaec2016dbea8fad161b111b4bab9be1559b",
+    "base_activate": "968426b60a05132ecfe1af1c4ccfb8342ba7fc0c4e7e18eb9e6cde346ab7e1af",
+    "second_init": "cbccc673535139774612fac1ba50f119af2c3858977575fb6298a98a30576e75",
+    "second_activate": "e20edc4b071d6ad9b1b4d7f0c5272fd06b32da4ab1f33c9557721cf078c417f3",
+    "bash": "7cacc88c5a745e0eaf96afced2650de4e8b3c20d9ec165272c6269e65b1c8a1b",
+    "coreutils": "6769eba42f85aa3f882eec6782f459e348e4c0ea32ea1a0cc9944f79cf7eec88"
+  },
   "system_profile_path": "/nix/var/nix/profiles/system",
   "user_profile_paths_excluded": [
     "~/.nix-profile",

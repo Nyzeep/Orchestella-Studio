@@ -3,9 +3,9 @@
 """Read-only device baseline audit and isolated UML trial runner.
 
 Uses only an already installed isolated QA host (qa.w04 or qa.w0211) and random
-private cache/trial-<hex> directories. Never touches files/, shared_prefs/,
-user instances, installs, uninstalls, UI, or settings. Always redacts the device
-serial number (records only SHA-256[:12]).
+private cache/trial-<hex> directories. Never writes to files/, shared_prefs/,
+no_backup/, user instances, UI, or settings. Identifies the one lab
+phone by a fixed alias. The transport and serial stay in process memory.
 """
 import argparse
 import hashlib
@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import secrets
 import shlex
+import shutil
+import stat
 import subprocess as sp
 import sys
 import time
@@ -27,11 +29,48 @@ import run_uml_trial as qa
 MIN_MEM_AVAILABLE_KIB = 2300 * 1024
 MIN_DATA_FREE_KIB = 7 * 1024 * 1024
 MAX_BATTERY_TEMP_TENTH_C = 400
+DEVICE_ALIAS = "qa-arm64-01"
+REPO = HERE.parents[1]
 
 
 def require(cond, msg):
     if not cond:
         raise RuntimeError(msg)
+
+
+def external_directory(directory):
+    """Check every existing component before creating even the first directory."""
+    raw = Path(directory)
+    path = Path(os.path.abspath(raw))
+    require(path != Path(path.anchor) and not path.is_relative_to(REPO),
+            "Choose a dedicated evidence directory outside the checkout")
+    require(raw.resolve() == path, "Redirected evidence path")
+    for part in (*reversed(path.parents), path):
+        require(part.name.casefold() != ".git", "Repository metadata is not an evidence directory")
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        require(stat.S_ISDIR(info.st_mode) and
+                not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                "Linked or non-directory evidence path")
+        require(not os.path.lexists(part / ".git"), "Evidence inside a Git checkout")
+    return path
+
+
+def write_new(path, data):
+    path = Path(path)
+    parent = external_directory(path.parent)
+    # Never follow an existing file link, hard link or overwrite a prior receipt.
+    with (parent / path.name).open("xb") as stream:
+        stream.write(data if isinstance(data, bytes) else
+                     (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf8"))
+
+
+def check_cold_host(out, size):
+    require(all(shutil.which(tool) for tool in ("debugfs", "e2fsck")),
+            "NixOS cold restore requires debugfs and e2fsck on the host")
+    qa.nixos.require_disk_headroom(out, 2 * size + 64 * 1024**2, "cold backup and inspection")
 
 
 def _ignore_pipe_noise(text):
@@ -76,12 +115,8 @@ def adb_cmd(adb, *args, timeout=30):
     return sp.check_output([adb, *args], stderr=sp.STDOUT, timeout=timeout).decode("utf8", "replace").strip()
 
 
-def adb_sh(adb, script, timeout=30):
-    return adb_cmd(adb, "-d", "shell", script, timeout=timeout)
-
-
-def run_as(adb, package, script, timeout=60):
-    return adb_cmd(adb, "-d", "shell", shlex.join(["run-as", package, "sh", "-c", script]), timeout=timeout)
+def online_transport(adb):
+    return qa.parse_transport(adb_cmd(adb, "devices", "-l"))
 
 
 def check_safety(sh_fn):
@@ -102,21 +137,22 @@ def check_safety(sh_fn):
     }
 
 
-def snapshot(adb_fn, sh_fn, run_as_fn, *, package, apk_path, expected_instances=None):
-    devs = [
-        line.split()
-        for line in adb_fn("devices").splitlines()
-        if line.strip() and not line.startswith("*") and not line.startswith("List of devices")
-    ]
-    require(len(devs) == 1 and len(devs[0]) >= 2 and devs[0][1] == "device", f"Expected 1 online device, got {len(devs)}")
-    serial_hash = hashlib.sha256(devs[0][0].encode("utf8")).hexdigest()[:12]
+def complete_settings(settings):
+    lines = settings.splitlines() if isinstance(settings, str) else []
+    return len(lines) == 5 and all(line.strip() for line in lines)
 
+
+def snapshot(phone, *, apk_path, expected_instances=None):
+    package = phone.package
+    sh_fn = phone.shell
+    run_as_fn = phone.private
+    phone.check_identity()
     pkgs = [line for line in sh_fn("pm list packages -u | grep orchestella || true").splitlines() if line.strip()]
     require(pkgs == [f"package:{package}"], f"Unexpected orchestella packages: {pkgs}")
     instr = [line for line in sh_fn("pm list instrumentation | grep orchestella || true").splitlines() if line.strip()]
     require(not instr, f"Unexpected instrumentation: {instr}")
-    forwards = adb_fn("-d", "forward", "--list")
-    reverses = adb_fn("-d", "reverse", "--list")
+    forwards = phone.call("forward", "--list")
+    reverses = phone.call("reverse", "--list")
     require(not forwards and not reverses, "Unexpected forwards/reverses")
     active_uml = sh_fn("pidof libuml_kernel_full.so libuml_kernel.so libuml_stub_full.so || true")
     require(not active_uml, f"Active UML process: {active_uml}")
@@ -138,25 +174,28 @@ def snapshot(adb_fn, sh_fn, run_as_fn, *, package, apk_path, expected_instances=
 
     safety = check_safety(sh_fn)
     settings = sh_fn(
-        "wm user-rotation; settings get system user_rotation; "
-        "settings get system accelerometer_rotation; settings get system font_scale; "
+        "wm user-rotation && settings get system user_rotation && "
+        "settings get system accelerometer_rotation && settings get system font_scale && "
         "settings get system screen_off_timeout"
     )
+    require(complete_settings(settings), "Incomplete settings snapshot, manual review required")
     focus = sh_fn("dumpsys window | grep mCurrentFocus || true")
     power_out = _ignore_pipe_noise(sh_fn("dumpsys power 2>/dev/null || true"))
     wake_match = re.search(r"mWakefulness=\S+", power_out)
     dozing = wake_match.group(0) if wake_match else ""
 
-    # Hash user-owned directories (files/ and shared_prefs/) read-only.
+    # Retain no_backup alongside user volumes and preferences.
     files_raw = run_as_fn(
-        "find files shared_prefs -type f 2>/dev/null | sort | while IFS= read -r f; do sha256sum \"$f\"; done",
-        timeout=90,
+        "find files shared_prefs no_backup -type f -exec sha256sum {} +",
+        timeout=600,
     )
     file_map = {}
     for line in files_raw.splitlines():
         parts = line.split(None, 1)
-        if len(parts) == 2:
-            file_map[parts[1].strip()] = parts[0].strip()
+        require(len(parts) == 2 and re.fullmatch("[a-f0-9]{64}", parts[0]) and
+                parts[1].startswith(("files/", "shared_prefs/", "no_backup/")) and parts[1] not in file_map,
+                "Invalid or duplicate file in device inventory")
+        file_map[parts[1]] = parts[0]
 
     inst_states = {}
     for key in sorted(file_map):
@@ -174,9 +213,10 @@ def snapshot(adb_fn, sh_fn, run_as_fn, *, package, apk_path, expected_instances=
     require(not leftover_trials, f"Leftover trial cache dirs: {leftover_trials}")
 
     files_digest = hashlib.sha256(json.dumps(file_map, sort_keys=True).encode("utf8")).hexdigest()
+    phone.check_identity()
     return {
         "at": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
-        "serial_sha256_12": serial_hash,
+        "device_alias": DEVICE_ALIAS,
         "sdk": int(sdk),
         "abi": abi,
         "host_page_bytes": int(page),
@@ -201,81 +241,151 @@ def snapshot(adb_fn, sh_fn, run_as_fn, *, package, apk_path, expected_instances=
 
 def compare_snapshots(before, snap):
     keys = (
-        "serial_sha256_12", "sdk", "abi", "host_page_bytes", "current_user",
+        "device_alias", "sdk", "abi", "host_page_bytes", "current_user",
         "package", "apk_sha256", "packages", "active_uml", "forwards", "reverses",
-        "leftover_trials", "instance_states", "file_count", "files_sha256_digest", "files",
+        "leftover_trials", "instance_states", "file_count", "files_sha256_digest", "files", "settings",
     )
-    return [key for key in keys if snap.get(key) != before.get(key)]
+    changes = [key for key in keys if key not in before or key not in snap or snap[key] != before[key]]
+    if "settings" not in changes and not complete_settings(snap["settings"]):
+        changes.append("settings")
+    return changes
 
 
 class LoggedPhone(qa.Phone):
-    def __init__(self, adb, purpose, out_dir):
+    def __init__(self, adb, purpose, out_dir=None):
         super().__init__(adb, purpose)
-        self.out_dir = Path(out_dir)
+        self.out_dir = external_directory(out_dir) if out_dir is not None else None
+        self._identity = online_transport(adb)
+        self.target = ("-t", self._identity[1])
         self.boot_seq = 0
 
+    def check_identity(self):
+        require(online_transport(self.adb) == self._identity, "Device or transport changed during audit")
+
+    def call(self, *args, timeout=30):
+        output = super().call(*args, timeout=timeout)
+        require(self._identity[0] not in output, "Device identifier in command output")
+        return output
+
+    def shell(self, script):
+        return self.call("shell", script)
+
     def idle(self):
+        self.check_identity()
         super().idle()
-        require(not adb_sh(self.adb, "pidof libuml_kernel_full.so libuml_kernel.so libuml_stub_full.so || true"),
+        require(not self.shell("pidof libuml_kernel_full.so libuml_kernel.so libuml_stub_full.so || true"),
                 "Active UML process")
-        require("ServiceRecord{" not in adb_sh(self.adb, f"dumpsys activity services {shlex.quote(self.package)}"),
+        require("ServiceRecord{" not in self.shell(f"dumpsys activity services {shlex.quote(self.package)}"),
                 "Active service")
 
     def private(self, script, timeout=30):
         if "um.standalone=1" not in script:
             return super().private(script, timeout)
         self.boot_seq += 1
-        safety = check_safety(lambda cmd, t=30: adb_sh(self.adb, cmd, timeout=t))
+        require(self.out_dir is not None, "Missing trial output directory")
+        safety = check_safety(self.shell)
         proc = sp.run(
-            [self.adb, "-d", "shell", shlex.join(["run-as", self.package, "sh", "-c", script])],
+            [self.adb, *self.target, "shell", shlex.join(["run-as", self.package, "sh", "-c", script])],
             stdout=sp.PIPE, stderr=sp.STDOUT, timeout=timeout, check=False,
         )
-        (self.out_dir / f"boot-{self.boot_seq}.log").write_bytes(proc.stdout)
-        (self.out_dir / f"boot-{self.boot_seq}-safety.json").write_text(
-            json.dumps(safety, indent=2) + "\n", encoding="utf8"
-        )
+        self.check_identity()
+        require(self._identity[0].encode() not in proc.stdout, "Device identifier in trial output")
+        write_new(self.out_dir / f"boot-{self.boot_seq}.log", proc.stdout)
+        write_new(self.out_dir / f"boot-{self.boot_seq}-safety.json", safety)
         if proc.returncode:
             raise sp.CalledProcessError(proc.returncode, "UML", output=proc.stdout)
         return proc.stdout.decode("utf8", "replace")
 
+    def stage(self, directory, record):
+        self.idle()
+        check_safety(self.shell)
+        super().stage(directory, record)
+
+    def cold_backup(self, size):
+        """Only the stopped, disposable NixOS fixture is eligible for this transfer."""
+        require(self.owned and self.boot_seq == 2, "Cold backup requires two completed boots")
+        self.idle()
+        check_safety(self.shell)
+        out = external_directory(self.out_dir / "cold")
+        check_cold_host(out, size)
+        source = self.leaf + "/disk"
+        require(self.private(f"test ! -L {source} && stat -c %s {source}") == str(size),
+                "Unexpected source disk size")
+        raw = self.private(f"sha256sum {source}", timeout=480).split()[0]
+        require(re.fullmatch("[0-9a-f]{64}", raw), "Invalid source digest")
+        out.mkdir()
+        packed = external_directory(out) / "root.ext4.gz"
+        with packed.open("xb") as target:
+            sp.run([self.adb, *self.target, "exec-out", "run-as", self.package, "gzip", "-c", source],
+                   stdout=target, stderr=sp.PIPE, check=True, timeout=1800)
+        self.idle()
+        receipt = dict(image=raw, gzip=qa.digest(packed), size=size)
+        closure = qa.nixos.inspect_cold_image(
+            packed, raw, size, boot1_log=(self.out_dir / "boot-1.log").read_text("utf8", errors="replace"),
+            temp_dir=out)
+        write_new(out / "verified.json", dict(receipt, **closure))
+        return out, receipt
+
 
 def run_trial(name, *, adb, purpose, apk_path, trial_dir, out_dir, attempt=1, phone_factory=LoggedPhone):
+    require(name in ("void", "nixos") and type(attempt) is int and attempt >= 1,
+            "Invalid audit action or attempt")
+    out_dir = external_directory(out_dir)
     trial_dir = Path(trial_dir)
     spec, record = qa.validate(trial_dir)
-    run_out = Path(out_dir) / f"phone-{name}-{attempt}"
+    qa.verify_audit_profile(name, spec, record)
+    run_out = out_dir / f"phone-{name}-{attempt}"
     run_out.mkdir(parents=True, exist_ok=False)
+    if name == "nixos":
+        check_cold_host(run_out, record["size"])
     phone = phone_factory(adb, purpose, run_out)
     base = phone.preflight(Path(apk_path))
     nonce = secrets.token_hex(16)
     rows = []
-    (run_out / "location.json").write_text(
-        json.dumps({"leaf": phone.leaf, "trial": trial_dir.name, "raw_sha256": record["image"]}, indent=2) + "\n",
-        encoding="utf8",
-    )
+    restored = None
+    backup = None
+    write_new(run_out / "location.json",
+              {"leaf": phone.leaf, "trial": name, "raw_sha256": record["image"]})
     t0 = time.monotonic()
     try:
         phone.stage(trial_dir, record)
         for number in qa.passes(spec, False):
-            row = phone.boot(base, spec, nonce, number, False)
+            if name == "nixos" and number == 3:
+                directory, backup = phone.cold_backup(record["size"])
+                restored = phone_factory(adb, purpose, run_out)
+                phone.check_identity()
+                require(phone.target == restored.target and phone.leaf != restored.leaf,
+                        "Restore needs a separate disk on the original transport")
+                require(restored.preflight(Path(apk_path)) == base, "Host changed before restore")
+                restored.boot_seq = 2
+                write_new(run_out / "restore.json", {"leaf": restored.leaf, **backup})
+                restored.stage(directory, backup)
+            row = (restored or phone).boot(base, spec, nonce, number, False)
             rows.append(row)
-            (run_out / f"boot-{number}.json").write_text(json.dumps(row, indent=2) + "\n", encoding="utf8")
+            write_new(run_out / f"boot-{number}.json", row)
             print(json.dumps({"trial": name, **row}), flush=True)
             if not row["passed"]:
                 break
     finally:
-        phone.release()
+        try:
+            if restored is not None:
+                restored.release()
+        finally:
+            phone.release()
     result = {
+        "device_alias": DEVICE_ALIAS,
         "trial": name,
         "host_page_bytes": 4096,
         "image": record["image"],
         "boots": rows,
-        "passed": qa.complete(spec, rows, False),
-        "released": not phone.owned,
+        "backup": backup,
+        "passed": qa.complete(spec, rows, False) and (name != "nixos" or restored is not None),
+        "released": not phone.owned and (restored is None or not restored.owned),
         "total_seconds": round(time.monotonic() - t0, 3),
         "at": time.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
     }
-    (run_out / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf8")
-    return result["passed"]
+    write_new(run_out / "result.json", result)
+    return result["passed"] and result["released"]
 
 
 def main():
@@ -290,25 +400,24 @@ def main():
     parser.add_argument("--attempt", type=int, default=1)
     args = parser.parse_args()
 
-    package = qa.QA + args.purpose
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+    args.out_dir = external_directory(args.out_dir)
     if args.action in ("before", "after"):
-        snap = snapshot(
-            lambda *a, timeout=30: adb_cmd(args.adb, *a, timeout=timeout),
-            lambda cmd, timeout=30: adb_sh(args.adb, cmd, timeout=timeout),
-            lambda cmd, timeout=60: run_as(args.adb, package, cmd, timeout=timeout),
-            package=package,
-            apk_path=args.apk,
-            expected_instances=args.expected_instances,
-        )
-        (args.out_dir / f"{args.action}.json").write_text(
-            json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf8"
-        )
+        require(args.trial_dir is None, "Do not supply a trial for a snapshot")
+        target = args.out_dir / f"{args.action}.json"
+        require(not os.path.lexists(target), "Audit output already exists")
         if args.action == "after":
-            before = json.loads((args.out_dir / "before.json").read_text(encoding="utf8"))
+            prior = args.out_dir / "before.json"
+            require(not prior.is_symlink() and prior.is_file(), "Missing prior snapshot")
+            before = json.loads(prior.read_text(encoding="utf8"))
+            require(before.get("device_alias") == DEVICE_ALIAS, "Wrong or missing device alias")
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        snap = snapshot(LoggedPhone(args.adb, args.purpose), apk_path=args.apk,
+                        expected_instances=args.expected_instances)
+        write_new(target, snap)
+        if args.action == "after":
             diffs = compare_snapshots(before, snap)
-            require(not diffs, f"Baseline drift detected: {diffs}")
-            print("AFTER_MATCHES_BEFORE=True", "SETTINGS_EQUAL=", snap["settings"] == before["settings"])
+            require(not diffs, f"Baseline drift detected: {diffs}. Manual review required, no changes reverted.")
+            print("AFTER_MATCHES_BEFORE=True")
         print(json.dumps({k: v for k, v in snap.items() if k != "files"}, indent=2, ensure_ascii=False))
     else:
         require(args.trial_dir is not None, "--trial-dir is required for void/nixos actions")

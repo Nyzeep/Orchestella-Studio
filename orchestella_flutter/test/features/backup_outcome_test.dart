@@ -473,4 +473,61 @@ void main() {
     expect(find.textContaining('content://'), findsNothing);
     expect(find.textContaining('SAF URI'), findsNothing);
   });
+
+  testWidgets(
+    'untrusted mixed-language names cannot turn errors into cancellation',
+    (t) async {
+      final bridge = await _show(t, 'distros');
+      for (final entry in {
+        'unsafe archive entry name: ../中 archive import cancelled.zip':
+            'ARCHIVE_ENTRY_UNSAFE',
+        '错 IOException: provider stopped while copying private notes.zip':
+            'IMPORT_HOST_ERROR',
+        '不明错误，archive import cancelled': 'IMPORT_HOST_ERROR',
+        '导入失败：/opt/private notes.zip': 'IMPORT_HOST_ERROR',
+        '读取失败：秘密文件.zip': 'IMPORT_HOST_ERROR',
+        '无法读取备份，文件已损坏（错误码：ARCHIVE_CORRUPT_ZIP）': 'ARCHIVE_CORRUPT_ZIP',
+      }.entries) {
+        await tap(t, 'distros_import_archive_btn');
+        bridge.pushCommandEvent(
+          result(
+            bridge.importId,
+            CommandStatus.failed,
+            entry.key,
+            'IMPORT_FAILED',
+          ),
+        );
+        await t.pumpAndSettle();
+        expect(find.byType(OpticalErrorBanner), findsOneWidget);
+        expect(find.textContaining(entry.value), findsOneWidget);
+        for (final token in ['已取消', 'cancelled', 'private', '.zip', '秘密文件']) {
+          expect(find.textContaining(token), findsNothing);
+        }
+      }
+    },
+  );
+
+  test('backup fallback follows receipt status and keeps supported host terminology', () {
+    String render(String input, {bool cancelled = false, bool failed = true}) =>
+        sanitizeBackupBannerMessage(
+          input,
+          isImport: true,
+          cancelled: cancelled,
+          failed: failed,
+        );
+    expect(render('archive import cancelled'), contains('IMPORT_HOST_ERROR'));
+    expect(
+      render('private file', cancelled: true, failed: false),
+      contains('已取消'),
+    );
+    expect(render('Exception: private.zip', failed: false), '备份导入完成');
+    for (final text in [
+      '没有匹配的 QEMU 镜像，请保留原 UML 策略（错误码：ARCHIVE_MIGRATION_NO_QEMU）',
+      '所选文件不是有效的 ZIP 备份归档，请重新选择（错误码：ARCHIVE_NOT_ZIP）',
+      '请先核对 SHA-256（错误码：ARCHIVE_POLICY_VOLUME_FORMAT_CONFLICT）',
+      '尚未确认备份结果，请先核对，勿重复操作。',
+    ]) {
+      expect(render(text), text);
+    }
+  });
 }

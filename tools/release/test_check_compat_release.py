@@ -2,6 +2,8 @@
 
 import io
 import unittest
+from unittest.mock import patch
+from xml.etree import ElementTree as et
 import zipfile
 
 import check_compat_release as gate
@@ -35,11 +37,32 @@ class CompatReleaseTest(unittest.TestCase):
                 with self.subTest(folder=folder, binary=binary), self.assertRaisesRegex(ValueError, "INTERNAL_LINUX_BINARY"):
                     self.check({f"{folder}/liborchestella_{binary}.so": b"payload"})
 
+    def test_isolated_session_payloads_cannot_ship(self):
+        for name in ("libproot.so", "libloader.so", "libsession.so", "libroots.so", "libsample.so",
+                     "libalpinepty.so", "liblitealpine.so", "pair.bin", "alpine.bin", "proot.spdx.json"):
+            for folder in ("lib/arm64-v8a/", "lib/x86_64/", "assets\\nested\\"):
+                with self.subTest(name=name, folder=folder), self.assertRaisesRegex(ValueError, "INTERNAL_LINUX_BINARY"):
+                    self.check({folder + name: b"qa"})
+
     def test_secondary_dex_cannot_ship_disabled_pages_or_probes(self):
         for name in ("compat/CompatConsoleActivity", "compat/CompatVulkanActivity", "compat/CompatSession",
-                     "CompatTerminalPane", "bench/TerminalBenchActivity", "GatewaySlotProbeProvider", "W04ExampleProbe"):
+                     "CompatTerminalPane", "bench/TerminalBenchActivity", "GatewaySlotProbeProvider", "W04ExampleProbe",
+                     "qa/litesession/AlpineActivity"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "INTERNAL_CLASS"):
                 self.check({"classes2.dex": _build_dex([f"Lio/github/nyzeep/orchestella/{name};"])})
+
+    def test_private_session_aliases_and_companion_classes_cannot_ship(self):
+        for suffix in ("litesession", "litepair", "litealpine", "litefiles"):
+            name = ".qa." + suffix + ".AlpineActivity"
+            for tag, field in (("activity", "name"), ("activity-alias", "targetActivity")):
+                doc = et.Element("manifest", {"package": gate.BASE})
+                app = et.SubElement(doc, "application")
+                et.SubElement(app, tag, {f"{{{gate.ANDROID_NS}}}{field}": name})
+                with patch.object(gate, "parse_axml_manifest", return_value=(doc, True)), \
+                        self.subTest(tag=tag, suffix=suffix), self.assertRaisesRegex(ValueError, "INTERNAL_COMPONENT"):
+                    self.check()
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "INTERNAL_CLASS"):
+                self.check({"classes2.dex": _build_dex(["L" + (gate.BASE + name).replace(".", "/") + ";"])})
 
     def test_instrumentation_and_unreadable_dex_fail_closed(self):
         with self.assertRaisesRegex(ValueError, "INVALID_RELEASE_MANIFEST"):

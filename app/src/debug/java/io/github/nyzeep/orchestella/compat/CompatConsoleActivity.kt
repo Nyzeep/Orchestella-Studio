@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.compat
 import android.app.Application
 import android.content.ContentResolver
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -27,6 +28,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.withResumed
 import io.github.nyzeep.orchestella.CompatTerminalPane
+import io.github.nyzeep.orchestella.BuildConfig
 import io.github.nyzeep.orchestella.PhoneDocuments
 import io.github.nyzeep.orchestella.ProjectTarget
 import io.github.nyzeep.orchestella.ProjectWorkspace
@@ -48,10 +50,26 @@ import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
+private const val ALPINE_PACKAGE = "io.github.nyzeep.orchestella.qa.litealpine"
+
+private fun alpineAvailable(app: Application): Boolean {
+    if (!BuildConfig.IS_ISOLATED_QA_BUILD || app.packageName != "io.github.nyzeep.orchestella.qa.litefiles") return false
+    return app.checkSelfPermission("$ALPINE_PACKAGE.OPEN") == PackageManager.PERMISSION_GRANTED &&
+        app.packageManager.checkSignatures(app.packageName, ALPINE_PACKAGE) == PackageManager.SIGNATURE_MATCH
+}
+
 /** Private activity. Document results are accepted only for an outstanding user action. */
 class CompatConsoleActivity : ComponentActivity() {
     private val console by viewModels<CompatConsoleModel>()
     private val projects = ProjectWorkspace(this)
+    private val alpine = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        console.buffer.notice(when (it.resultCode) {
+            RESULT_OK -> "Alpine 已停止，子进程已清退。"
+            RESULT_FIRST_USER -> "未能进入 Alpine，子进程已清退。"
+            else -> "未能确认 Alpine 会话状态。请先检查独立测试应用。"
+        })
+        console.redraw()
+    }
 
     internal fun showFiles(directProjects: Boolean = false) {
         if (!console.ready || console.editing || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
@@ -102,6 +120,23 @@ class CompatConsoleActivity : ComponentActivity() {
 
     internal fun handleTerminalInput(event: CompatLineEditor.Event) {
         val command = (event as? CompatLineEditor.Submit)?.command?.trim()
+        if (command == "alpine" && alpineAvailable(application)) {
+            if (!console.ready || console.editing) return
+            console.buffer.notice("正在启动 Alpine 3.24.3 · 独立测试环境，不共享文件或授权。")
+            console.redraw()
+            try {
+                alpine.launch(Intent().setClassName(
+                    ALPINE_PACKAGE, "io.github.nyzeep.orchestella.qa.litesession.AlpineActivity",
+                ))
+            } catch (_: android.content.ActivityNotFoundException) {
+                console.buffer.notice("未找到 Alpine 测试组件。")
+                console.redraw()
+            } catch (_: SecurityException) {
+                console.buffer.notice("无法验证 Alpine 测试组件。")
+                console.redraw()
+            }
+            return
+        }
         if (command == "wlview" || command == "wlclient") {
             WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
             console.openWayland(if (command == "wlclient") WaylandMode.LINUX_CLIENT else WaylandMode.HOST_SAMPLE)
@@ -345,7 +380,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
         val uri = result?.data
         if (uri == null) {
             file?.close()
-            buffer.notice(if (exporting) "已取消导出" else "已取消导入")
+            buffer.notice(if (exporting) "已取消导出，工作区结果已保留。" else "已取消导入")
             fileStep = null
             return
         }
@@ -503,7 +538,10 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                     if (command == null) owner.start() else owner.executeForConsole(command) { snapshot = it }
                 }
                 if (saved) drafts.remove(path)
-                if (command == null && !save) buffer.connected() else {
+                if (command == null && !save) {
+                    buffer.connected()
+                    if (alpineAvailable(getApplication())) buffer.notice("alpine 打开隔离测试终端 · 仅运行可信命令")
+                } else {
                     buffer.finish(if (command?.trim() == "help" && result.exitCode == 0) {
                         result.copy(output = result.output +
                             "\nfiles 从手机导入或导出 /home 文件（最多 64 KiB）" +
@@ -517,6 +555,7 @@ internal class CompatConsoleModel(application: Application) : AndroidViewModel(a
                             "\napps --check [--json] 检查动态库、PT_INTERP、RPATH、执行与运行限制" +
                             "\napps --manifest 查看随包清单 · apps --sample 查看示例流程" +
                             "\nwlclient 独立 Linux Wayland 窗口 · wlview 宿主示例 · vkview Vulkan 视图" +
+                            (if (alpineAvailable(getApplication())) "\nalpine 打开独立 Alpine 3.24.3 测试终端" else "") +
                             "\nclear 清屏 · exit 关闭会话")
                     } else result)
                     lastCommand = result

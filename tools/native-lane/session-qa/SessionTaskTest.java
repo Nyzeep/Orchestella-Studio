@@ -5,9 +5,54 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.concurrent.RejectedExecutionException;
 
-/** Deterministic lifecycle interleavings. No Android runtime or real process. */
+/** Deterministic lifecycle interleavings and local child process receipts. */
 public final class SessionTaskTest {
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
+        var terminal = new TerminalText();
+        for (String chunk : new String[]{"abc\r", "\nqa# \033[6", "n\rqa# \033", "[Jstty size\r\n",
+                "\033]0;hidden", "\033", "\\32 96\r\n"}) {
+            terminal.append(chunk.toCharArray(), chunk.length());
+        }
+        assert terminal.text.toString().equals("abc\nqa# stty size\n32 96\n");
+        if (new java.io.File("/bin/sh").isFile()) {
+            var cache = java.nio.file.Files.createTempDirectory("probe-test").toFile();
+            var pair = new java.io.File(cache, "pair");
+            assert pair.mkdir();
+            var outer = new java.io.File(cache, ".probe-running");
+            java.util.function.Supplier<String> forbidden = () -> {
+                throw new AssertionError("libsession must not start before all markers are checked");
+            };
+            for (String root : new String[]{"alpine", "debian"}) {
+                var marker = new java.io.File(pair, "." + root + "-running");
+                assert marker.createNewFile() && RootSession.pending(cache);
+                assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+                assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+                assert outer.delete();
+                assert marker.delete() && !RootSession.pending(cache);
+            }
+            assert ProbeGate.run(cache, true, () -> {
+                assert outer.isFile();
+                assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+                return "control\npair=ok";
+            }).endsWith("pair=ok");
+            assert !outer.exists();
+            assert ProbeGate.run(cache, true, () -> "debian timeout=1 reaped=unknown").contains("timeout");
+            assert outer.isFile();
+            assert ProbeGate.run(cache, true, forbidden).equals("previous supervision incomplete");
+            assert outer.delete();
+            assert pair.delete();
+            var oversized = ProbeResult.run(new ProcessBuilder("/bin/sh", "-c",
+                    "head -c 1048576 /dev/zero >&2"), cache, 3, 32768);
+            assert oversized.text.equals("report=oversized\n") && !oversized.diagnosable();
+            var timeout = ProbeResult.run(new ProcessBuilder("/bin/sh", "-c", "exec sleep 10"), cache, 1, 128);
+            assert timeout.text.contains("timeout=1") && !timeout.diagnosable();
+            for (String suffix : new String[]{"", " timeout=1", " reaped=blocked", " reaped=unknown"}) {
+                var failed = ProbeResult.run(new ProcessBuilder("/bin/sh", "-c",
+                        "echo 'shell exit=255 signal=0 reaped=ok" + suffix + "'; exit 5"), cache, 2, 128);
+                assert failed.diagnosable() == suffix.isEmpty();
+            }
+            assert cache.delete();
+        }
         var task = new SessionTask();
         var worker = new ArrayDeque<Runnable>();
         var ui = new ArrayDeque<Runnable>();

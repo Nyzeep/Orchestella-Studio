@@ -13,12 +13,10 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.IOException;
 import java.io.File;
-import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.Executor;
-import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /** No terminal input, launch extras, host paths, network or inherited environment. */
@@ -53,11 +51,12 @@ public final class SessionActivity extends Activity {
         setContentView(scroll);
         Context app = getApplicationContext();
         button.setOnClickListener(view -> task.start(
-                command -> new Thread(command, "session-qa").start(), app.getMainExecutor(), () -> {
+                command -> new Thread(command, "session-qa").start(), app.getMainExecutor(),
+                () -> ProbeGate.run(app.getNoBackupFilesDir(), roots, () -> {
                     String control = probe(app);
                     return roots && control.endsWith("proot=ok reaped=ok\nexit=0")
                             ? control + "\n" + RootSession.run(app) : control;
-                }));
+                })));
     }
 
     @Override protected void onStart() {
@@ -77,44 +76,32 @@ public final class SessionActivity extends Activity {
             return "identity=blocked";
         var binary = new File(app.nativeLibraryDir, "libsession.so");
         if (!binary.canExecute() || binary.canWrite()) return "installation=blocked";
-        var builder = new ProcessBuilder(binary.getPath()).directory(context.getNoBackupFilesDir());
-        builder.environment().clear();
-        builder.redirectErrorStream(true);
-        Process child = null;
         try {
-            child = builder.start();
-            child.getOutputStream().close();
-            if (!child.waitFor(18, TimeUnit.SECONDS)) {
-                child.destroyForcibly();
-                return child.waitFor(2, TimeUnit.SECONDS) ? "supervisor=timeout" : "supervisor=timeout reaped=blocked";
-            }
-            try (var stream = child.getInputStream()) {
-                byte[] bytes = new byte[2048];
-                int n = 0;
-                while (n < bytes.length) {
-                    int count = stream.read(bytes, n, bytes.length - n);
-                    if (count < 0) break;
-                    n += count;
-                }
-                if (n == bytes.length) return "report=oversized";
-                return "target=36 page=" + Os.sysconf(OsConstants._SC_PAGESIZE) + "\n"
-                    + new String(bytes, 0, n, StandardCharsets.US_ASCII) + "exit=" + child.exitValue();
-            }
+            var result = ProbeResult.run(new ProcessBuilder(binary.getPath()).directory(context.getNoBackupFilesDir()),
+                    context.getCacheDir(), 18, 2048);
+            return "target=36 page=" + Os.sysconf(OsConstants._SC_PAGESIZE) + "\n"
+                    + result.text + "exit=" + result.code;
         } catch (Exception e) {
             return "supervisor=blocked " + e.getClass().getSimpleName();
-        } finally {
-            if (child != null) {
-                if (child.isAlive()) {
-                    child.destroyForcibly();
-                    try {
-                        child.waitFor(2, TimeUnit.SECONDS);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
-                }
-                try { child.getInputStream().close(); } catch (IOException ignored) { }
-                try { child.getErrorStream().close(); } catch (IOException ignored) { }
-            }
+        }
+    }
+}
+
+/** The durable claim spans libsession AND both roots. Recheck old per-root
+ * markers after the atomic claim, before even the first fork. */
+final class ProbeGate {
+    static String run(File data, boolean roots, Supplier<String> sequence) {
+        var running = new File(data, ".probe-running");
+        try {
+            if (!running.createNewFile() || RootSession.pending(data))
+                return "previous supervision incomplete";
+            String result = sequence.get();
+            String success = roots ? "\npair=ok" : "proot=ok reaped=ok\nexit=0";
+            if (result.endsWith(success) && (RootSession.pending(data) || !running.delete()))
+                return "receipt=blocked";
+            return result;
+        } catch (IOException | SecurityException e) {
+            return "supervision=blocked";
         }
     }
 }

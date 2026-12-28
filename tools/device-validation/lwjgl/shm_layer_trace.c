@@ -228,6 +228,13 @@ static void on_buffer_release(void *data, void *wl_buf) {
 static void release_state(void) {
     if (g_state.display && g_state.queue && g_dispatch_pending) {
         (void)g_dispatch_pending(g_state.display, g_state.queue);
+        /* The compositor may retain the last buffer until unmap. Ask for a
+         * real release while the target is alive. Proxy cleanup is not proof. */
+        if (g_state.using_hidden && g_state.target && g_state.pending) {
+            g_marshal(g_state.target, 1, NULL, 1, 0, NULL, 0, 0);
+            g_marshal(g_state.target, 6, NULL, 1, 0);
+            (void)g_roundtrip(g_state.display, g_state.queue);
+        }
     }
     while (g_state.pending) {
         PendingEvent *ev = g_state.pending;
@@ -476,7 +483,10 @@ static EGLBoolean trace_swap(EGLDisplay d, EGLSurface s, const EGLint *damage, E
         uint32_t sid = g_proxy_id(g_state.target);
         uint32_t bid = g_proxy_id(buf);
         PendingEvent *rel_ev = calloc(1, sizeof(*rel_ev));
-        if (rel_ev) {
+        if (!rel_ev) {
+            destroy_pending_proxy(buf, false);
+            return EGL_FALSE;
+        } else {
             *rel_ev = (PendingEvent){gen, sid, bid, commit_ms, NULL, false, NULL, NULL};
             static void (*buf_listeners[])(void) = {(void (*)(void))on_buffer_release};
             if (g_listen(buf, buf_listeners, rel_ev) == 0) {
@@ -517,9 +527,17 @@ static EGLBoolean trace_swap(EGLDisplay d, EGLSurface s, const EGLint *damage, E
                  "\"format\":0,\"width\":%d,\"height\":%d,\"stride\":%d,\"offset\":0,\"bytes\":%d,"
                  "\"timestampMs\":%lld,\"flushOk\":%s}",
                  gen, sid, bid, w, h, w * 4, bytes, (long long)commit_ms,
-                 (fr >= 0 || errno == EAGAIN) ? "true" : "false");
+                 fr >= 0 ? "true" : "false");
         emit_json(msg);
-        return (fr >= 0 || errno == EAGAIN) ? EGL_TRUE : EGL_FALSE;
+        /* Optional capture window for an independent compositor observer.
+         * Holding only the green generation cannot turn a missing frame into a pass. */
+        if (fr >= 0 && gen == 1 && getenv("OE_TRACE_HOLD_FIRST") &&
+            strcmp(getenv("OE_TRACE_HOLD_FIRST"), "1") == 0) {
+            fprintf(stderr, "OE_WINDOW_FIRST_COMMITTED\n");
+            fflush(stderr);
+            sleep(3);
+        }
+        return fr >= 0 ? EGL_TRUE : EGL_FALSE;
     }
 
     /* Observe mode: leave real Mesa Wayland EGL surface untouched and measure swap wait. */

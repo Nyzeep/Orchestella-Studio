@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run the independent Java 21 window check in an existing ARM64 Wayland guest."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -11,7 +12,9 @@ import platform
 import re
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import zipfile
 
 
@@ -57,7 +60,7 @@ def parse(log):
 
 
 def parse_layers(log):
-    """Extract per-frame and window lifecycle JSONL trace records from probe stdout."""
+    """Extract frame and lifecycle records from either stream."""
     records = []
     for line in log.splitlines():
         if line.startswith("OE_FRAME_LAYER "):
@@ -70,38 +73,68 @@ def parse_layers(log):
 
 
 def infer_hang_point(layers):
-    """Identify whether a timed-out probe stalled inside render, gl_finish, swap, or poll."""
-    last_start = None
-    last_done = None
+    pending = {}
     for rec in layers:
-        phase = rec.get("phase")
-        gen = rec.get("gen")
-        if phase in ("render_start", "swap_start"):
-            last_start = (gen, phase)
-        elif phase in ("render_done", "swap_done", "gl_finish", "poll_done"):
-            last_done = (gen, phase)
-    if last_start and (last_done is None or last_done[0] < last_start[0] or (
-        last_start[1] == "swap_start" and last_done[1] in ("render_done", "gl_finish")
-    )):
-        return f"gen{last_start[0]}_{last_start[1].replace('_start', '')}"
+        phase, gen = rec.get("phase"), rec.get("gen")
+        if rec.get("layer") == "swap_wait":
+            if phase == "enter":
+                pending[gen, "native"] = "swap"
+            elif phase == "exit":
+                pending.pop((gen, "native"), None)
+        elif phase in ("render_start", "swap_start"):
+            pending[gen, "java"] = phase.removesuffix("_start")
+        elif phase in ("render_done", "swap_done") and pending.get((gen, "java")) == phase.removesuffix("_done"):
+            pending.pop((gen, "java"))
+    for (gen, source), activity in pending.items():
+        if source == "native":
+            return f"gen{gen}_{activity}"
+    if pending:
+        (gen, _), activity = list(pending.items())[-1]
+        return f"gen{gen}_{activity}"
     return "unknown"
 
 
+def transport_problem(layers):
+    # Isolated (-I) guests deploy the checker next to this script, outside sys.path.
+    import runpy
+    checker = Path(__file__).resolve().parent / "lwjgl" / "check_output.py"
+    return runpy.run_path(str(checker))["check_transport"](layers)
+
+
 def validate_layers(layers):
-    backbuffers = [r for r in layers if r.get("layer") == "backbuffer"]
-    gens = [r.get("gen") for r in backbuffers]
-    if gens != [1, 2]:
+    problem = transport_problem(layers)
+    if not problem:
+        return None
+    point = problem["breakPoint"]
+    if point == "generation_invalid":
         return "layer-generations"
-    for rec in backbuffers:
-        if rec.get("allBlack") or rec.get("mismatches") != 0:
-            return "layer-backbuffer"
-        if rec.get("format") != "RGBA8" or rec.get("offset") != 0:
-            return "layer-format"
-        if rec.get("stride") != rec.get("width", 0) * 4:
-            return "layer-stride"
-        if rec.get("bytes") != rec.get("stride", 0) * rec.get("height", 0):
-            return "layer-size"
-    return None
+    if point == "backbuffer":
+        return {"invalid stride": "layer-stride", "invalid format": "layer-format",
+                "invalid bytes": "layer-size"}.get(problem["reason"], "layer-backbuffer")
+    return "layer-" + point
+
+
+@contextmanager
+def trace_stderr(records):
+    # Keep OE_WINDOW_INPUT_READY live for the seat driver while collecting native
+    # records on both normal exit and timeout. Never copy unrelated stderr to JSON.
+    read_fd, write_fd = os.pipe()
+
+    def drain():
+        with os.fdopen(read_fd, encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.startswith(("OE_FRAME_LAYER ", "OE_WINDOW_LAYER ")):
+                    records.append(line)
+                else:
+                    print(line, end="", file=sys.stderr, flush=True)
+
+    thread = threading.Thread(target=drain)
+    thread.start()
+    try:
+        yield write_fd
+    finally:
+        os.close(write_fd)
+        thread.join()
 
 
 def failure(fields, rc, requested, require_input, require_focus_recovery=False, layers=None, require_layers=False):
@@ -129,7 +162,7 @@ def failure(fields, rc, requested, require_input, require_focus_recovery=False, 
     if (require_input or require_focus_recovery) and fields.get("input") != "complete":
         return "input"
     if require_focus_recovery and (fields.get("focusRecovery") != "complete"
-                                   or fields.get("cursorRestored") == "false"
+                                   or fields.get("cursorRestored") != "true"
                                    or not re.fullmatch(r"[1-9][0-9]*", fields.get("focusLoss", ""))
                                    or fields.get("focusRegain") != fields["focusLoss"]):
         return "focus-recovery"
@@ -212,26 +245,28 @@ def run(args, report):
             cmd.append("--input")
         if args.trace_layers:
             cmd.append("--trace-layers")
+        native = []
+        timed_out = False
         try:
-            result = subprocess.run(cmd, env=env, cwd=tmp, stdin=subprocess.DEVNULL,
-                                    stdout=subprocess.PIPE, timeout=120, text=True, errors="replace")
+            with trace_stderr(native) as err_fd:
+                result = subprocess.run(cmd, env=env, cwd=tmp, stdin=subprocess.DEVNULL, stderr=err_fd,
+                                        stdout=subprocess.PIPE, timeout=120, text=True, errors="replace")
+            out_text = result.stdout
         except subprocess.TimeoutExpired as error:
+            timed_out = True
             out_text = error.stdout if isinstance(error.stdout, str) else (error.stdout or b"").decode(errors="replace")
-            report["window"] = parse(out_text)
-            layers = report["layers"] = parse_layers(out_text)
-            report["timeoutKilled"] = True
-            report["hangPoint"] = infer_hang_point(layers)
-            if args.layer_log is not None:
-                args.layer_log.write_text(
-                    "".join(json.dumps(item, sort_keys=True) + "\n" for item in layers), encoding="utf-8"
-                )
-            return "timeout"
-    fields = report["window"] = parse(result.stdout)
-    layers = report["layers"] = parse_layers(result.stdout)
+    fields = report["window"] = parse(out_text)
+    layers = report["layers"] = parse_layers(out_text) + parse_layers("".join(native))
+    if args.trace_layers:
+        report["transport"] = transport_problem(layers) or {"status": "passed"}
     if args.layer_log is not None:
         args.layer_log.write_text(
             "".join(json.dumps(item, sort_keys=True) + "\n" for item in layers), encoding="utf-8"
         )
+    if timed_out:
+        report["timeoutKilled"] = True
+        report["hangPoint"] = infer_hang_point(layers)
+        return "timeout"
     report["returncode"] = result.returncode
     report["actual"] = renderer(fields.get("renderer", ""))
     if fields.get("mapped") == "true":
@@ -254,7 +289,7 @@ def main():
     parser.add_argument("--require-focus-recovery", action="store_true",
                         help="require a fresh input sequence after losing focus during capture (implies --input)")
     parser.add_argument("--trace-layers", action="store_true",
-                        help="require per-frame generation and backbuffer layer trace records")
+                        help="require both backbuffers, native swaps, SHM commits, callbacks and releases")
     parser.add_argument("--layer-log", type=Path, default=None,
                         help="optional path to write parsed JSONL layer records")
     args = parser.parse_args()
