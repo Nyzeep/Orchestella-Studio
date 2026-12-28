@@ -174,6 +174,74 @@ def screen(data, host, rgb):
                 peak=max(abs(a-b) for a, b in zip(raw, expected)) if raw != expected else 0)
 
 
+def check_exit(console, activity):
+    # Strip only the shell prompt and kernel timestamp. Require one ordered
+    # sequence, including the specific literal command echoed by the console.
+    expected = ["WINDOW_GONE", "EDITOR_EXIT=0", "GUEST_PROCESSES_CLEAR",
+                "GUEST_STAGE_RC=0", "reboot: Power down"]
+    markers = []
+    for line in console.splitlines():
+        line = re.sub(r"^(?:#\s+)*(?:\[\s*\d+(?:\.\d+)?\]\s*)?", "", line.strip())
+        if line == "echo GUEST_STAGE_RC=$?":
+            continue
+        if re.search(r"WINDOW_GONE|EDITOR_EXIT|GUEST_PROCESSES_CLEAR|GUEST_STAGE_RC|reboot:", line, re.I):
+            markers.append(line)
+    require(markers == expected, "incomplete or conflicting exit")
+    acks = [line.strip() for line in activity.splitlines()
+            if re.search(r"exit_ack|receiver_failed|endpoint_cleanup_failed", line, re.I)]
+    require(len(acks) == 1 and re.fullmatch(r"I/NotesWindowQA\(\s*[1-9]\d*\): exit_ack", acks[0]),
+            "missing or conflicting Android exit")
+
+
+def check_documents(trace, note, android, second_burst=False):
+    """Reconstruct the test keystrokes independently of frame numbers and the UI.
+
+    Android starts with an empty note in the first run and a restored 'n' in
+    the second. Only the second presses F5 twice. WindowLinkTest exercises a
+    separate desktop script including a cursor move and a deletion.
+    """
+    if android:
+        seed, keys = ("n", "otes") if second_burst else ("", "n")
+        saved = seed + keys
+        require(note == saved.encode(), "unexpected Android note")
+        plan = [("focus", seed)]
+        plan += [("type", seed + keys[:i+1]) for i in range(len(keys))]
+        plan += [("save", saved), ("type", saved + "b"), ("open", saved), ("zoom", saved)]
+        text = saved
+        for _ in range(2 if second_burst else 1):
+            for index in range(48):
+                text += chr(ord("a") + index % 26)
+                plan.append(("type", text))
+        plan += [("open", saved), ("focus", saved), ("focus", saved)]
+        rotation_start = len(plan)
+        plan += [("zoom", saved), ("zoom", saved), ("open", saved)]
+    else:
+        require(note == b"Linux notes", "unexpected desktop note")
+        saved = "Linux"
+        plan = [("focus", ""), ("type", saved), ("save", saved),
+                ("type", saved + "!"), ("open", saved), ("zoom", saved)]
+        plan += [("type", saved + "x"*n) for n in range(1, 49)]
+        text = saved + "x"*48
+        plan += [("focus", text), ("zoom", text), ("right", text), ("left", text),
+                 ("type", text[:-1]+"ax"), ("back", text), ("open", saved),
+                 ("focus", saved), ("open", saved), ("type", "Linux notes"),
+                 ("save", "Linux notes"), ("open", "Linux notes")]
+    step, zoom = 0, False
+    for frame in trace:
+        item = frame["input"]
+        if android and item["op"] == "refresh" and rotation_start <= step < len(plan):
+            op, text = "refresh", saved  # configuration refreshes vary between devices
+        else:
+            require(step < len(plan), "extra editor operation")
+            op, text = plan[step]
+            step += 1
+        if op == "zoom":
+            zoom = not zoom
+        require(item["op"] == op and item["zoom"] is zoom and item["chars"] == len(text)
+                and item["document"] == sha(text.encode()), "wrong document state at generation " + str(item["gen"]))
+    require(step == len(plan), "incomplete edit sequence")
+
+
 def captures(folder, trace):
     evidence = json.loads((folder / "screens.json").read_bytes())
     expected = dict(ACTIONS)
@@ -202,10 +270,8 @@ def captures(folder, trace):
     require(bg["launcher"] is True and integer(bg["after"]) == tags["reloaded"]["gen"]
             and len({tags[k]["session"] for k in ("reloaded", "foreground", "reconnect")}) == 3,
             "not a resumed and reconnected session")
-    console = (folder / "console.txt").read_text(encoding="utf8")
-    require(all(t in console for t in ("WINDOW_GONE", "EDITOR_EXIT=0", "GUEST_PROCESSES_CLEAR",
-                                       "GUEST_STAGE_RC=0", "reboot: Power down"))
-            and "exit_ack" in (folder / "activity.log").read_text(encoding="utf8"), "incomplete exit")
+    check_exit((folder / "console.txt").read_text(encoding="utf8"),
+               (folder / "activity.log").read_text(encoding="utf8"))
     return selected
 
 
@@ -233,8 +299,13 @@ def statistics_for(run, android):
 
 
 def verify(folder, android):
+    decoder = folder / "decoder.log"
+    if not android and decoder.exists():
+        require(decoder.read_bytes() == b"ready\nexit_ack\n", "invalid decoder lifecycle")
     trace = frames(json.loads(line) for line in (folder / "guest.jsonl").read_bytes().splitlines())
     selected = captures(folder, trace) if android else {}
+    check_documents(trace, (folder / "oe-qa-notes.txt").read_bytes(), android,
+                    any(item["label"] == "burst2" for item in selected.values()))
     screens = {}
     for gen, rgb in enumerate(receive(folder, trace, android), 1):
         if gen not in selected:
@@ -273,6 +344,9 @@ def verify(folder, android):
     if android:
         result.update(pssKiB=resources("host", "pss"), androidFds=resources("host", "fds"),
                       screenMatches=all(s["iccMismatch"] == 0 for s in screens.values()))
+    else:
+        # Older offline traces retain the guest quit event but no host stdout.
+        result["decoderAckRecorded"] = decoder.exists()
     return result
 
 

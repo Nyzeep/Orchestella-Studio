@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import hashlib
 import hmac
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import Mock
 import zlib
 
-from wayland_window import verify
+from wayland_window import offline, verify
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "wayland_window"))
@@ -34,6 +38,106 @@ def sample():
 
 
 class NotesTest(unittest.TestCase):
+    def test_exit_markers_must_be_exact_unique_and_ordered(self):
+        log = ("echo GUEST_STAGE_RC=$?\nWINDOW_GONE\nEDITOR_EXIT=0\nGUEST_PROCESSES_CLEAR\n"
+               "# GUEST_STAGE_RC=0\n# # [   65.290000] reboot: Power down\n")
+        ack = "I/NotesWindowQA( 1234): exit_ack\n"
+        verify.check_exit(log, ack)
+        for field in ("EDITOR_EXIT", "GUEST_STAGE_RC"):
+            for invalid in ("01", "00", "0 extra", "1", ""):
+                with self.subTest(field=field, invalid=invalid), self.assertRaises(ValueError):
+                    verify.check_exit(log.replace(field + "=0", field + "=" + invalid), ack)
+            for duplicate in ("0", "1"):
+                with self.assertRaises(ValueError):
+                    verify.check_exit(log + field + "=" + duplicate, ack)
+        for bad in (log.replace("WINDOW_GONE", "NO_WINDOW_GONE"), log.replace("EDITOR_EXIT=0", ""),
+                    log.replace("WINDOW_GONE\nEDITOR_EXIT=0", "EDITOR_EXIT=0\nWINDOW_GONE")):
+            with self.assertRaises(ValueError):
+                verify.check_exit(bad, ack)
+        for bad in ("", ack+ack, ack+"receiver_failed", ack.strip()+"_late", "unrelated exit_ack"):
+            with self.assertRaises(ValueError):
+                verify.check_exit(log, bad)
+
+    def test_burst_needs_the_expected_note_at_every_generation(self):
+        states = [("focus", ""), ("type", "n"), ("save", "n"), ("type", "nb"), ("open", "n"), ("zoom", "n")]
+        letters = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv"
+        states.extend(("type", "n" + letters[:n]) for n in range(1, 49))
+        states.extend((op, "n") for op in ("open", "focus", "focus", "refresh", "zoom", "zoom", "open"))
+        trace = []
+        zoom = False
+        for n, (op, text) in enumerate(states, 1):
+            if op == "zoom":
+                zoom = not zoom
+            trace.append({"input": dict(op=op, gen=n, chars=len(text), document=verify.sha(text.encode()), zoom=zoom)})
+        verify.check_documents(trace, b"n", True)
+        for i in range(len(trace)):
+            for key, value in (("chars", 99), ("document", verify.sha(b"unrelated"))):
+                changed = trace.copy()
+                changed[i] = {"input": dict(trace[i]["input"], **{key: value})}
+                with self.subTest(index=i, key=key), self.assertRaisesRegex(ValueError, "wrong document"):
+                    verify.check_documents(changed, b"n", True)
+        stale = trace.copy()
+        for i in range(6, 54):
+            stale[i] = {"input": dict(trace[i]["input"], chars=1, document=verify.sha(b"n"))}
+        with self.assertRaisesRegex(ValueError, "generation 7"):
+            verify.check_documents(stale, b"n", True)
+
+    def test_partial_readiness_line_times_out(self):
+        host = Mock()
+        host.poll.return_value = None
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "decoder.log")
+            for data in (b"", b"rea", b"ready"):
+                path.write_bytes(data)
+                with self.assertRaises(TimeoutError):
+                    offline.wait_ready(host, path, timeout=.01)
+            path.write_bytes(b"ready\n")
+            offline.wait_ready(host, path)
+            host.poll.return_value = 1
+            with self.assertRaises(RuntimeError):
+                offline.wait_ready(host, path)
+
+    def test_terminate_timeout_escalates_and_reaps_each_child(self):
+        first, second = Mock(), Mock()
+        first.poll.return_value = second.poll.return_value = None
+        first.wait.side_effect = [subprocess.TimeoutExpired("decoder", 1), -9]
+        offline.reap(first, second, timeout=1)
+        first.kill.assert_called_once()
+        self.assertEqual(first.wait.call_count, 2)
+        second.terminate.assert_called_once()
+        second.wait.assert_called_once_with(timeout=1)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
+    def test_stalled_decoder_and_sibling_are_both_reaped(self):
+        program = ("import signal,sys,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                   "sys.stdout.write('rea'); sys.stdout.flush(); time.sleep(15)")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "reply")
+            companion = None
+            with path.open("xb") as output:
+                decoder = subprocess.Popen([sys.executable, "-IB", "-c", program], stdout=output)
+                try:
+                    companion = subprocess.Popen([sys.executable, "-IB", "-c", "import time; time.sleep(15)"])
+                    deadline = time.monotonic() + 5
+                    while not path.stat().st_size and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertEqual(path.read_bytes(), b"rea")
+                    with self.assertRaises(TimeoutError):
+                        offline.wait_ready(decoder, path, timeout=.1)
+                finally:
+                    offline.reap(decoder, companion, timeout=.5)
+            self.assertEqual((decoder.returncode, companion.returncode), (-9, -15))
+
+    def test_unreaped_child_fails_after_attempting_other_cleanup(self):
+        first, second = Mock(), Mock()
+        first.poll.return_value = second.poll.return_value = None
+        first.wait.side_effect = subprocess.TimeoutExpired("decoder", 1)
+        with self.assertRaisesRegex(RuntimeError, "cleanup incomplete"):
+            offline.reap(first, second, timeout=1)
+        first.kill.assert_called_once()
+        second.terminate.assert_called_once()
+        second.wait.assert_called_once_with(timeout=1)
+
     def test_utf8_atomic_save_and_reopen(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp, "notes")
