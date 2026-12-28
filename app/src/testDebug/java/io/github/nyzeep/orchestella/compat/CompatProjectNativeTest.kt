@@ -56,11 +56,11 @@ class CompatProjectNativeTest {
                 assertEquals(0, read().data.size)
                 assertArrayEquals(small, read().data)
                 assertEquals("${target.basePath}/Demo", command("pwd"))
-                assertEquals("", command("mkdir /home/é"))
-                assertEquals("", command("mkdir /home/e\u0301"))
+                assertEquals("", command("mkdir ${target.basePath}/é"))
+                assertEquals("", command("mkdir ${target.basePath}/e\u0301"))
                 for (name in listOf("é", "e\u0301")) {
                     org.junit.Assert.assertThrows(java.io.IOException::class.java) { target.snapshot(name) }
-                    assertEquals("/home/Demo", command("pwd"))
+                    assertEquals("${target.basePath}/Demo", command("pwd"))
                 }
                 output.close()
                 assertTrue(child.waitFor(5, TimeUnit.SECONDS))

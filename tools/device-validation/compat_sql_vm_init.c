@@ -603,7 +603,7 @@ static int root_list(FILE *in, FILE *out, const char *first, const char *second)
 static int deep_project(FILE *in, FILE *out) {
     // Longest valid root plus six 255-byte components. Exercise cd, the
     // normal editor protocol (OCF1) and a second read in the same session.
-    char component[256], path[2048] = "/home/", cwd_buf[2048], command[2060];
+    char component[256], path[2048] = GUEST_HOME "/", cwd_buf[2048], command[2060];
     memset(component, 'x', 255);
     component[255] = 0;
     strcat(path, component);
@@ -630,7 +630,7 @@ static int deep_project(FILE *in, FILE *out) {
             !read_ocs1_header(out, &rc, cwd_buf, sizeof cwd_buf, &n) || rc ||
             n != (unsigned)i || (i && fgetc(out) != 'b')) return 0;
     }
-    if (!send_cmd_expect(in, out, "cd /home/Demo", 0, "/home/Demo", "")) return 0;
+    if (!send_cmd_expect(in, out, "cd " GUEST_HOME "/Demo", 0, GUEST_HOME "/Demo", "")) return 0;
     puts("PROJECT_PATH_OK bytes=1797 cd=1 edit=1");
     return 1;
 }
@@ -722,10 +722,10 @@ static int check_large_project_exchange(void) {
     puts("PROJECT_UTF8_OK bytes=6 rejected=6");
     if (!deep_project(in, out)) LFAIL("deep");
     uint32_t cancel[] = {0, 0};
-    if (!send_cmd_expect(in, out, "mkdir /home/é", 0, "/home/Demo", "") ||
-        !send_cmd_expect(in, out, "mkdir /home/e\u0301", 0, "/home/Demo", "") ||
+    if (!send_cmd_expect(in, out, "mkdir " GUEST_HOME "/é", 0, GUEST_HOME "/Demo", "") ||
+        !send_cmd_expect(in, out, "mkdir " GUEST_HOME "/e\u0301", 0, GUEST_HOME "/Demo", "") ||
         !root_list(in, out, "é", "e\u0301") || !fwrite(cancel, sizeof cancel, 1, in) || fflush(in) ||
-        !send_cmd_expect(in, out, "pwd", 0, "/home/Demo", "/home/Demo")) LFAIL("alias");
+        !send_cmd_expect(in, out, "pwd", 0, GUEST_HOME "/Demo", GUEST_HOME "/Demo")) LFAIL("alias");
     puts("PROJECT_ALIAS_LIST_OK cancelled=1 next=1");
 
     // OCX1 small write/read alongside ordinary pwd.
