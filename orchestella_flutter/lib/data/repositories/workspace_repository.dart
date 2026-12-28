@@ -7,6 +7,8 @@ import 'backup_transfers.dart';
 /// Feedback state for the primary command contour arc.
 enum CommandFeedbackPhase { idle, pending, success, failure }
 
+typedef _CommandKey = ({String id, bool power});
+
 @immutable
 class CommandFeedback {
   const CommandFeedback({
@@ -17,6 +19,8 @@ class CommandFeedback {
     this.errorCode,
     this.requestId,
     this.minimumVersion,
+    this.dispatchedAt = 0,
+    this.completed = false,
   });
 
   const CommandFeedback.idle()
@@ -26,6 +30,8 @@ class CommandFeedback {
       message = null,
       requestId = null,
       minimumVersion = null,
+      dispatchedAt = 0,
+      completed = false,
       errorCode = null;
 
   final CommandFeedbackPhase phase;
@@ -36,9 +42,12 @@ class CommandFeedback {
   final String? requestId;
   // Null until the host acknowledges this particular command.
   final int? minimumVersion;
+  final int dispatchedAt;
+  final bool completed;
 
   bool get isStop => action == 'stop' || action == 'force_stop';
   bool get isLaunch => action == 'start' || action == 'restart';
+  bool get isPower => isLaunch || isStop;
 
   CommandFeedback settle(
     CommandFeedbackPhase phase,
@@ -90,18 +99,24 @@ class WorkspaceRepository extends ChangeNotifier {
 
   // Register before calling the host. A failure may arrive before the method
   // reply, while another instance is selected, or in the same frame as a peer.
-  final _commands = <String, CommandFeedback>{};
+  // Navigating to a terminal or editing a guest cannot acknowledge its power
+  // request. Both lanes keep their own latest request for the same instance.
+  final _commands = <_CommandKey, CommandFeedback>{};
+  final _dismissedPower = <String>{};
   int _feedbackRevision = 0;
   int get feedbackRevision => _feedbackRevision;
-  CommandFeedback? feedbackFor(String instanceId) => _commands[instanceId];
+  CommandFeedback? powerFor(String id) => _commands[(id: id, power: true)];
+  CommandFeedback? feedbackFor(String id) =>
+      powerFor(id) ?? _commands[(id: id, power: false)];
+  bool powerDismissed(String id) => _dismissedPower.contains(id);
 
-  void _replace(String id, CommandFeedback? next) {
-    final previous = _commands[id];
+  void _replace(_CommandKey key, CommandFeedback? next) {
+    final previous = _commands[key];
     if (identical(previous, next)) return;
     if (next == null) {
-      _commands.remove(id);
+      _commands.remove(key);
     } else {
-      _commands[id] = next;
+      _commands[key] = next;
     }
     if (identical(_commandFeedback, previous)) {
       _commandFeedback = next ?? const CommandFeedback.idle();
@@ -467,8 +482,11 @@ class WorkspaceRepository extends ChangeNotifier {
         confirmPhrase: confirmPhrase,
       ),
     );
-    // The confirmation surface owns this result, not a pending power action.
+    // A list omission can be transient. Only a verified deletion retires both.
     if (res.status == CommandStatus.completed) {
+      _replace((id: instanceId, power: true), null);
+      _replace((id: instanceId, power: false), null);
+      _dismissedPower.remove(instanceId);
       await refresh();
     }
     return res;
@@ -683,10 +701,23 @@ class WorkspaceRepository extends ChangeNotifier {
 
   void dismissCommand(CommandFeedback feedback) {
     final id = feedback.instanceId;
-    if (id != null && identical(_commands[id], feedback)) {
-      _replace(id, null);
+    if (id == null) return;
+    final key = (id: id, power: feedback.isPower);
+    if (identical(_commands[key], feedback)) {
+      if (key.power) _dismissedPower.add(id);
+      _replace(key, null);
       notifyListeners();
     }
+  }
+
+  void expireSuccesses() {
+    final revision = _feedbackRevision;
+    for (final key in _commands.keys.toList()) {
+      if (_commands[key]?.phase == CommandFeedbackPhase.success) {
+        _replace(key, null);
+      }
+    }
+    if (revision != _feedbackRevision) notifyListeners();
   }
 
   Future<CommandResult> _dispatchCommand({
@@ -713,11 +744,19 @@ class WorkspaceRepository extends ChangeNotifier {
     _commandFeedback = CommandFeedback(
       phase: CommandFeedbackPhase.pending,
       requestId: reqId,
+      dispatchedAt: currentVersion,
       instanceId: instanceId,
       action: action,
       message: _pendingCopy(action),
     );
-    _replace(instanceId, _commandFeedback);
+    final key = (id: instanceId, power: _commandFeedback.isPower);
+    if (key.power) {
+      _dismissedPower.remove(instanceId);
+      _replace((id: instanceId, power: false), null);
+    } else if (powerFor(instanceId)?.phase == CommandFeedbackPhase.success) {
+      _replace((id: instanceId, power: true), null);
+    }
+    _replace(key, _commandFeedback);
     notifyListeners();
 
     try {
@@ -739,7 +778,7 @@ class WorkspaceRepository extends ChangeNotifier {
               message: '无法确认这次操作的结果，请刷新后核对。',
               retryable: false,
             );
-      _applyReply(instanceId, currentVersion, result);
+      _applyReply(key, result);
       if (result.status == CommandStatus.accepted ||
           result.status == CommandStatus.completed) {
         // Pull fresh authoritative snapshot; never fabricate state locally.
@@ -760,7 +799,7 @@ class WorkspaceRepository extends ChangeNotifier {
         message: workspaceFailureMessage('指令执行异常', e),
         retryable: true,
       );
-      _applyReply(instanceId, currentVersion, failure);
+      _applyReply(key, failure);
       return failure;
     } finally {
       _inFlightActionKeys.remove(actionKey);
@@ -784,22 +823,25 @@ class WorkspaceRepository extends ChangeNotifier {
         existing != null &&
         incoming.version < existing.version) {
       _commands.clear();
+      _dismissedPower.clear();
       _commandFeedback = const CommandFeedback.idle();
       _feedbackRevision++;
     }
-    for (final id in _commands.keys.toList()) {
-      _reconcile(id, incoming);
+    for (final key in _commands.keys.toList()) {
+      _reconcile(key, incoming);
     }
     notifyListeners();
   }
 
-  void _reconcile(String id, WorkspaceSnapshot snapshot) {
-    final feedback = _commands[id]!;
+  void _reconcile(_CommandKey key, WorkspaceSnapshot snapshot) {
+    final id = key.id;
+    final feedback = _commands[key]!;
     final target = snapshot.instances
         .where((item) => item.id == id)
         .firstOrNull;
     if (target == null) {
-      _replace(id, null);
+      // The bridge can temporarily omit unreadable metadata.
+      if (feedback.phase == CommandFeedbackPhase.success) _replace(key, null);
       return;
     }
     final status = target.status;
@@ -808,14 +850,14 @@ class WorkspaceRepository extends ChangeNotifier {
         status == InstanceStatus.stopped || status == InstanceStatus.suspended;
     if (feedback.phase == CommandFeedbackPhase.success) {
       if ((feedback.isLaunch && !running) || (feedback.isStop && !stopped)) {
-        _replace(id, null);
+        _replace(key, null);
       }
       return;
     }
     if (feedback.phase == CommandFeedbackPhase.failure) {
       // A later confirmed shutdown supersedes a stop timeout. Polling the
       // still-running guest must never erase the failure or a start error.
-      if (feedback.isStop && stopped) _replace(id, null);
+      if (feedback.isStop && stopped) _replace(key, null);
       return;
     }
     final minimum = feedback.minimumVersion;
@@ -824,9 +866,9 @@ class WorkspaceRepository extends ChangeNotifier {
     if (snapshot.pendingCommand?.instanceId == id) return;
 
     void success(String message) =>
-        _replace(id, feedback.settle(CommandFeedbackPhase.success, message));
+        _replace(key, feedback.settle(CommandFeedbackPhase.success, message));
     void fail(String code, String message) => _replace(
-      id,
+      key,
       feedback.settle(CommandFeedbackPhase.failure, message, code),
     );
 
@@ -846,6 +888,9 @@ class WorkspaceRepository extends ChangeNotifier {
         error.code == (restart ? 'RESTART_FAILED' : 'START_FAILED')) {
       fail(error.code, error.message);
     } else if (running) {
+      // A failed restart can leave the previous session RUNNING. Its
+      // replacement is only confirmed by the matching completion event.
+      if (restart && !feedback.completed) return;
       success(restart ? '实例已重新启动' : '实例已启动运行');
     } else if (status == InstanceStatus.error ||
         status == InstanceStatus.unavailable ||
@@ -864,32 +909,38 @@ class WorkspaceRepository extends ChangeNotifier {
     }
   }
 
-  void _applyReply(String id, int initialVersion, CommandResult result) {
-    final current = _commands[id];
+  void _applyReply(_CommandKey key, CommandResult result) {
+    final current = _commands[key];
     if (current == null ||
         current.requestId != result.requestId ||
-        current.phase != CommandFeedbackPhase.pending) {
+        current.phase != CommandFeedbackPhase.pending ||
+        current.completed) {
       return;
     }
     switch (result.status) {
-      case CommandStatus.completed when !current.isLaunch && !current.isStop:
+      case CommandStatus.completed when current.action == 'open_terminal':
+        // Navigation itself is the success signal. Its reply may arrive after
+        // the activity has been paused and even after the guest has exited.
+        _replace(key, null);
+      case CommandStatus.completed when !key.power:
         _replace(
-          id,
+          key,
           current.settle(CommandFeedbackPhase.success, result.message),
         );
       case CommandStatus.completed:
       case CommandStatus.accepted:
         // The snapshot can beat the method reply. Check the newest accepted
         // snapshot now, even if the subsequent refresh fails or arrives late.
-        final floor =
-            initialVersion + (result.status == CommandStatus.accepted ? 1 : 0);
+        final floor = current.minimumVersion ?? (current.dispatchedAt + 1);
         _replace(
-          id,
+          key,
           CommandFeedback(
             phase: CommandFeedbackPhase.pending,
             requestId: current.requestId,
-            instanceId: id,
+            instanceId: key.id,
             action: current.action,
+            dispatchedAt: current.dispatchedAt,
+            completed: result.status == CommandStatus.completed,
             minimumVersion: result.resultingVersion > floor
                 ? result.resultingVersion
                 : floor,
@@ -898,14 +949,14 @@ class WorkspaceRepository extends ChangeNotifier {
                 : current.message,
           ),
         );
-        if (_snapshot != null) _reconcile(id, _snapshot!);
+        if (_snapshot != null) _reconcile(key, _snapshot!);
       case CommandStatus.deduplicated:
-        _replace(id, null);
+        _replace(key, null);
       case CommandStatus.staleVersion:
       case CommandStatus.rejected:
       case CommandStatus.failed:
         _replace(
-          id,
+          key,
           current.settle(
             CommandFeedbackPhase.failure,
             result.message ?? '指令未完成',
@@ -918,18 +969,28 @@ class WorkspaceRepository extends ChangeNotifier {
 
   void _handleCommandEvent(CommandResult result) {
     if (backups.handle(result)) return;
-    if (result.status != CommandStatus.failed ||
-        result.errorCode != 'STOP_FAILED') {
-      return;
-    }
     final command = _commands.values
-        .where((item) => item.requestId == result.requestId && item.isStop)
+        .where((item) => item.requestId == result.requestId && item.isPower)
         .firstOrNull;
     if (command == null || command.phase != CommandFeedbackPhase.pending) {
       return;
     }
+    final expected = command.isStop
+        ? 'STOP_FAILED'
+        : command.action == 'restart'
+        ? 'RESTART_FAILED'
+        : 'START_FAILED';
+    final failure =
+        result.status == CommandStatus.failed && result.errorCode == expected;
+    final completion =
+        result.status == CommandStatus.completed &&
+        command.isLaunch &&
+        result.errorCode == null;
+    if (!failure && !completion) return;
     final snapshot = _snapshot;
-    if (snapshot != null && snapshot.version >= result.resultingVersion) {
+    if (command.isStop &&
+        snapshot != null &&
+        snapshot.version >= result.resultingVersion) {
       final status = snapshot.instances
           .where((item) => item.id == command.instanceId)
           .firstOrNull
@@ -939,7 +1000,7 @@ class WorkspaceRepository extends ChangeNotifier {
         return;
       }
     }
-    _applyReply(command.instanceId!, 0, result);
+    _applyReply((id: command.instanceId!, power: true), result);
   }
 
   String _pendingCopy(String action) => switch (action) {
@@ -954,6 +1015,7 @@ class WorkspaceRepository extends ChangeNotifier {
   @override
   void dispose() {
     _commands.clear();
+    _dismissedPower.clear();
     backups.dispose();
     if (_attached) {
       _bridge.detachCallbacks();

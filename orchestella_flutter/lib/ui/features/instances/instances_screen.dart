@@ -57,18 +57,22 @@ class _InstancesScreenState extends State<InstancesScreen> {
     await widget.viewModel.stopInstanceById(id);
   }
 
-  Widget? _stopNotice(InstanceSummary item) {
+  Widget? _powerNotice(InstanceSummary item) {
     final id = item.id;
-    final feedback = widget.viewModel.feedbackFor(id);
-    if (feedback == null || !feedback.isStop) return null;
+    final feedback = widget.viewModel.powerFor(id);
+    if (feedback == null) return null;
     if (feedback.phase == CommandFeedbackPhase.failure) {
       return OpticalErrorBanner(
-        key: ValueKey('instance_stop_error_$id'),
-        message: feedback.message ?? '停止实例失败，请刷新后核对。',
+        key: ValueKey(
+          'instance_${feedback.isStop ? 'stop' : 'launch'}_error_$id',
+        ),
+        message: feedback.message ?? '操作失败，请刷新后核对。',
         onDismiss: () => widget.viewModel.dismissCommand(feedback),
       );
     }
-    if (feedback.phase != CommandFeedbackPhase.pending || !item.canStop) {
+    if (!feedback.isStop ||
+        feedback.phase != CommandFeedbackPhase.pending ||
+        !item.canStop) {
       return null;
     }
     return OpticalInfoBanner(
@@ -589,21 +593,14 @@ class _InstancesScreenState extends State<InstancesScreen> {
             if (item.status == InstanceStatus.running && item.canOpenTerminal) {
               await vm.openTerminalById(item.id);
             } else if (item.canLaunch) {
-              final res = await vm.startInstanceById(item.id);
-              if (mounted) {
-                setState(() {
-                  _bannerIsError =
-                      res.status == CommandStatus.failed ||
-                      res.status == CommandStatus.rejected;
-                  _bannerMessage = _bannerIsError ? res.message : null;
-                });
-              }
+              setState(() => _bannerMessage = null);
+              await vm.startInstanceById(item.id);
             } else {
               vm.openInstanceDetail(item.id);
             }
           },
           onStop: item.canStop ? () => _stop(item.id) : null,
-          stopNotice: _stopNotice(item),
+          powerNotice: _powerNotice(item),
           onOpenDetail: () => vm.openInstanceDetail(item.id),
           onOpenMenu: () => _openActionMenu(item),
         );
@@ -685,7 +682,7 @@ class _InstanceListCard extends StatelessWidget {
     required this.reduceMotion,
     required this.onPrimaryAction,
     required this.onStop,
-    required this.stopNotice,
+    required this.powerNotice,
     required this.onOpenDetail,
     required this.onOpenMenu,
   });
@@ -697,7 +694,7 @@ class _InstanceListCard extends StatelessWidget {
   final bool reduceMotion;
   final VoidCallback onPrimaryAction;
   final VoidCallback? onStop;
-  final Widget? stopNotice;
+  final Widget? powerNotice;
   final VoidCallback onOpenDetail;
   final VoidCallback onOpenMenu;
 
@@ -847,7 +844,7 @@ class _InstanceListCard extends StatelessWidget {
               ),
             ],
           ),
-          ?stopNotice,
+          ?powerNotice,
           SessionCommands(
             primary: prism.FilledButton.icon(
               key: ValueKey('instance_primary_${instance.id}'),

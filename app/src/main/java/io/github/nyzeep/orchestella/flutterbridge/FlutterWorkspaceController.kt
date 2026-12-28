@@ -322,17 +322,28 @@ class FlutterWorkspaceController(
     // its terminal socket is published. Only its own result may release it.
     internal fun startRequestId(id: String): String? = inFlightStarts[id]?.requestId
 
-    internal fun finishStart(id: String, requestId: String?, failure: String?) {
+    internal fun finishStart(id: String, requestId: String?, failure: String?): CommandResult? =
         synchronized(snapshotLock) {
-            val launch = inFlightStarts[id] ?: return
-            if (launch.requestId != requestId || !inFlightStarts.remove(id, launch)) return
+            val launch = inFlightStarts[id] ?: return null
+            if (launch.requestId != requestId || !inFlightStarts.remove(id, launch)) return null
             if (pendingCommand == launch) pendingCommand = null
-            if (failure != null) {
-                val code = if (launch.action == "restart") "RESTART_FAILED" else "START_FAILED"
-                lastError = BridgeError(code, failure, true, id)
+            val code = when {
+                failure == null -> null
+                launch.action == "restart" -> "RESTART_FAILED"
+                else -> "START_FAILED"
             }
+            if (failure != null && code != null) lastError = BridgeError(code, failure, true, id)
+            // A different guest can replace lastError before the next refresh.
+            // Even a successful handoff needs a snapshot taken after this lock.
+            CommandResult(
+                requestId = launch.requestId,
+                status = if (failure == null) CommandStatus.COMPLETED else CommandStatus.FAILED,
+                resultingVersion = versionCounter.get() + 1,
+                errorCode = code,
+                message = failure,
+                retryable = failure != null,
+            )
         }
-    }
 
     fun reconcilePendingOnHostResume() {
         synchronized(snapshotLock) {
@@ -1323,12 +1334,16 @@ class FlutterWorkspaceController(
             )
         }
 
-        // Retire even stops that are no longer the most recent snapshot hint.
+        // An unreadable metadata file can disappear for a sample. Only a
+        // confirmed deletion or a terminal state can retire a pending stop.
+        val missing = mutableMapOf<String, Boolean>()
+        fun deleted(id: String) = missing.getOrPut(id) { hostPort.confirmedMissing(id) }
         if (inFlightStops.isNotEmpty()) {
             val states = summaries.associate { it.id to it.status }
             inFlightStops.entries.removeAll { (id, stop) ->
                 val settled = when (states[id]) {
-                    null, InstanceStatus.STOPPED, InstanceStatus.SUSPENDED, InstanceStatus.ERROR -> true
+                    null -> deleted(id)
+                    InstanceStatus.STOPPED, InstanceStatus.SUSPENDED, InstanceStatus.ERROR -> true
                     else -> false
                 }
                 if (settled && pendingCommand == stop) pendingCommand = null
@@ -1336,9 +1351,12 @@ class FlutterWorkspaceController(
             }
         }
         val error = lastError
-        if (error?.code == "STOP_FAILED" && summaries.none {
-                it.id == error.instanceId && it.status != InstanceStatus.STOPPED && it.status != InstanceStatus.SUSPENDED
-            }) lastError = null
+        val errorId = error?.instanceId
+        if (error?.code == "STOP_FAILED" && errorId != null) {
+            val status = summaries.firstOrNull { it.id == errorId }?.status
+            if (status == InstanceStatus.STOPPED || status == InstanceStatus.SUSPENDED ||
+                (status == null && deleted(errorId))) lastError = null
+        }
 
         // Clear pending command only when the target reaches a terminal state
         // for that action (never wipe an accepted async start while FileStore is
@@ -1348,7 +1366,7 @@ class FlutterWorkspaceController(
             val pendingTarget = summaries.firstOrNull { it.id == currentPending.instanceId }
             val shouldClear = when {
                 currentPending.action == "restart" -> false // finishStart owns the whole handoff.
-                pendingTarget == null -> true
+                pendingTarget == null -> deleted(currentPending.instanceId)
                 currentPending.action == "start" ->
                     pendingTarget.status == InstanceStatus.RUNNING ||
                         pendingTarget.status == InstanceStatus.ERROR ||

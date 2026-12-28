@@ -897,8 +897,10 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 ErrorCopy.detailMessage(app, failure)
             }
             mainHandler.post {
-                if (isFinishing || isDestroyed) return@post
-                controller.finishStart(instanceId, request, failure)
+                if (isFinishing || isDestroyed || bridgeController !== controller) return@post
+                controller.finishStart(instanceId, request, failure)?.let { result ->
+                    flutterApi?.onCommandEvent(result) { }
+                }
                 scheduleBackgroundRefresh()
             }
         }

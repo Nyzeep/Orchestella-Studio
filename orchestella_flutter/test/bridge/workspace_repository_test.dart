@@ -20,10 +20,27 @@ class _FailingHost extends OrchestellaHostApi {
 }
 
 class _PowerBridge extends FakeWorkspaceBridgeService {
-  _PowerBridge() : super(initialSnapshot: buildSampleSnapshot(version: 10));
+  _PowerBridge({InstanceStatus status = InstanceStatus.running})
+    : super(
+        initialSnapshot: buildSampleSnapshot(
+          version: 10,
+          primaryStatus: status,
+        ),
+      );
 
   final reply = Completer<CommandResult>();
+  Completer<WorkspaceSnapshot>? delayed;
   late CommandRequest request;
+
+  @override
+  Future<WorkspaceSnapshot> refreshWorkspace() =>
+      delayed?.future ?? super.refreshWorkspace();
+
+  @override
+  Future<CommandResult> startInstance(CommandRequest request) {
+    this.request = request;
+    return reply.future;
+  }
 
   @override
   Future<CommandResult> stopInstance(CommandRequest request) {
@@ -64,6 +81,78 @@ class _RouteFeedbackBridge extends FakeWorkspaceBridgeService {
 void main() {
   group('WorkspaceRepository Pigeon bridge contract', () {
     const id = 'inst-ubuntu';
+
+    for (final start in [true, false]) {
+      test(
+        'same-version completion waits for fresh state, start = $start',
+        () async {
+          final bridge = _PowerBridge(
+            status: start ? InstanceStatus.stopped : InstanceStatus.running,
+          );
+          final repo = WorkspaceRepository(bridge: bridge);
+          addTearDown(repo.dispose);
+          await repo.initialize();
+          final held = bridge.delayed = Completer<WorkspaceSnapshot>();
+          final operation = start
+              ? repo.startInstance(id)
+              : repo.stopInstance(id);
+          bridge.reply.complete(
+            bridge.receipt(CommandStatus.completed)..resultingVersion = 10,
+          );
+          await Future<void>.delayed(Duration.zero);
+          expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.pending);
+          held.complete(
+            buildSampleSnapshot(
+              version: 11,
+              primaryStatus: start
+                  ? InstanceStatus.running
+                  : InstanceStatus.stopped,
+            ),
+          );
+          await operation;
+          expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.success);
+        },
+      );
+    }
+
+    test('a completed restart needs its own event and a snapshot at the event floor', () async {
+      final bridge = FakeWorkspaceBridgeService(
+        initialSnapshot: buildSampleSnapshot(version: 8),
+      );
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      final result = await repo.restartInstance(id);
+      CommandResult completion(String request, int version) => CommandResult(
+        requestId: request,
+        resultingVersion: version,
+        status: CommandStatus.completed,
+        retryable: false,
+      );
+      bridge.pushCommandEvent(completion('stale', 9));
+      bridge.pushHostSnapshot(buildSampleSnapshot(version: 9));
+      expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.pending);
+      bridge.pushCommandEvent(completion(result.requestId, 11));
+      bridge.pushHostSnapshot(buildSampleSnapshot(version: 10));
+      expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.pending);
+      bridge.pushHostSnapshot(buildSampleSnapshot(version: 11));
+      expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.success);
+    });
+
+    test('opening a terminal cannot replace an accepted stop or swallow a later failure', () async {
+      final bridge = _PowerBridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      final stop = repo.stopInstance(id);
+      bridge.reply.complete(bridge.receipt(CommandStatus.accepted));
+      await stop;
+      await repo.openTerminal(id);
+      bridge.pushCommandEvent(bridge.receipt(CommandStatus.failed));
+      expect(repo.feedbackFor(id)?.message, 'STOP_IO');
+      await repo.openTerminal(id);
+      expect(repo.feedbackFor(id)?.message, 'STOP_IO');
+    });
 
     test(
       'a transient read failure preserves a real error, a reset retires it',
@@ -441,10 +530,18 @@ void main() {
       expect(res.status, CommandStatus.accepted);
       expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
 
-      // Once host boots the restarted instance to RUNNING, ContourSweepArc
-      // must settle to success instead of looping forever.
+      // RUNNING can be the old boot. Require the matching completion too.
       bridge.pushHostSnapshot(
         buildSampleSnapshot(version: 2, primaryStatus: InstanceStatus.running),
+      );
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.pending);
+      bridge.pushCommandEvent(
+        CommandResult(
+          requestId: res.requestId,
+          status: CommandStatus.completed,
+          resultingVersion: 2,
+          retryable: false,
+        ),
       );
       expect(repo.commandFeedback.phase, CommandFeedbackPhase.success);
 

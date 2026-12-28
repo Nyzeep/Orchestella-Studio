@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/semantics.dart' show OrdinalSortKey;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -83,7 +85,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
   late final AppLifecycleListener _lifecycle;
 
   Future<void> _refreshOnResume() async {
-    if (!mounted || widget.viewModel.hasOpenSubpage) return;
+    if (!mounted) return;
+    widget.viewModel.expireSuccesses();
+    unawaited(widget.viewModel.refresh());
+    if (widget.viewModel.hasOpenSubpage) return;
     try {
       await widget.viewModel.getAppSettings();
     } on Exception {
@@ -135,7 +140,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     widget.viewModel.addListener(_syncGlassTier);
     _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
     FocusManager.instance.addListener(_onPrimaryFocusChanged);
-    _lifecycle = AppLifecycleListener(onResume: _refreshOnResume);
+    _lifecycle = AppLifecycleListener(
+      onPause: () => widget.viewModel.expireSuccesses(),
+      onResume: _refreshOnResume,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _openTerminalPage();
     });
@@ -856,26 +864,14 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     final snap = vm.snapshot;
     final layout = vm.dashboardLayout;
     final primaryVisible = layout.isVisible('Primary');
-    final error = snap?.lastError;
-    final instance = vm.activeInstance;
-    // A snapshot carries only the host's most recent error, without a request
-    // ID. Never replay another guest's failure or duplicate the live receipt.
-    final showHostError =
-        error != null &&
-        (error.instanceId == null ||
-            (error.instanceId == instance?.id &&
-                !(error.code == 'STOP_FAILED' &&
-                    (instance?.status == InstanceStatus.stopped ||
-                        instance?.status == InstanceStatus.suspended)) &&
-                (!primaryVisible ||
-                    vm.feedbackFor(error.instanceId!) == null)));
+    final error = vm.dashboardError(primaryVisible: primaryVisible);
     final errorBanner = vm.bridgeDisconnected && vm.connectionError != null
         ? _ErrorBanner(
             key: const ValueKey('bridge_disconnected_banner'),
             message: vm.connectionError!,
             onRetry: vm.refresh,
           )
-        : showHostError
+        : error != null
         ? _ErrorBanner(
             key: const ValueKey('host_error_banner'),
             message: error.message,

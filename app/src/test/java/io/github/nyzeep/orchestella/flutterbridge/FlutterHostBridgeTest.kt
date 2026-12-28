@@ -829,6 +829,68 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun incompleteListDoesNotDiscardTwoStopsOrAReportedFailure() {
+        val port = FakeHostPort().apply {
+            asyncStop = true
+            records[1] = records[1].copy(status = InstanceStatus.RUNNING, liveSessionAlive = true)
+        }
+        val saved = port.records.toList()
+        var deleted = false
+        val controller = FlutterWorkspaceController(
+            object : WorkspaceHostPort by port {
+                override fun confirmedMissing(instanceId: String) = deleted
+            },
+            SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val ids = saved.take(2).map { it.id }
+        fun stop(id: String) {
+            val result = controller.stopInstance(CommandRequest("wait-$id", id, controller.refreshWorkspace().version, false))
+            assertEquals(CommandStatus.ACCEPTED, result.status)
+        }
+        ids.forEach(::stop)
+        port.records.clear()
+        assertEquals("wait-${ids.last()}", controller.refreshWorkspace().pendingCommand?.requestId)
+        port.records.addAll(saved)
+        controller.refreshWorkspace()
+        for (id in ids) {
+            assertEquals("wait-$id", controller.failStop(id, "wait-$id", "STOP_IO")?.requestId)
+        }
+        port.records.clear()
+        assertEquals("STOP_IO", controller.refreshWorkspace().lastError?.message)
+        port.records.addAll(saved)
+        controller.stopInstance(CommandRequest("final", ids.first(), controller.refreshWorkspace().version, true))
+        port.records.removeAt(0)
+        deleted = true
+        controller.refreshWorkspace()
+        assertNull(controller.failStop(ids.first(), "final", "已删除"))
+    }
+
+    @Test
+    fun restartFailureHasItsOwnReceiptWhenPeerStopClearsTheSharedError() {
+        val port = FakeHostPort().apply {
+            asyncStop = true
+            records[1] = records[1].copy(status = InstanceStatus.RUNNING, liveSessionAlive = true)
+        }
+        val controller = FlutterWorkspaceController(
+            object : WorkspaceHostPort by port {
+                override fun requestRestartInstance(instanceId: String) = HostActionOutcome(accepted = true)
+            },
+            SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val id = port.records.first().id
+        val request = CommandRequest("restart-a", id, controller.refreshWorkspace().version, false)
+        assertEquals(CommandStatus.ACCEPTED, controller.restartInstance(request).status)
+        val receipt = checkNotNull(controller.finishStart(id, request.requestId, "旧会话仍在运行"))
+        controller.stopInstance(CommandRequest("stop-b", port.records[1].id, controller.getWorkspaceSnapshot().version, false))
+        val snap = controller.refreshWorkspace()
+        assertNull(snap.lastError)
+        assertEquals(InstanceStatus.RUNNING, snap.instances.first().status)
+        assertEquals("restart-a", receipt.requestId)
+        assertEquals("RESTART_FAILED", receipt.errorCode)
+        assertEquals(CommandStatus.FAILED, receipt.status)
+    }
+
+    @Test
     fun concurrentStopsRetainBothReceiptsAndRetireOldAttempts() {
         val port = FakeHostPort().apply {
             asyncStop = true
@@ -933,8 +995,11 @@ class FlutterHostBridgeTest {
             CommandRequest("start", id, controller.getWorkspaceSnapshot().version, false),
         ).status)
         port.records[0] = old
-        controller.finishStart(id, "first", null)
+        val confirmation = checkNotNull(controller.finishStart(id, "first", null))
         val completed = controller.refreshWorkspace()
+        assertEquals(CommandStatus.COMPLETED, confirmation.status)
+        assertEquals(completed.version, confirmation.resultingVersion)
+        assertNull(controller.finishStart(id, "first", "late failure"))
         assertEquals(InstanceStatus.RUNNING, completed.instances.first().status)
         assertNull(completed.pendingCommand)
         assertEquals(listOf(id), restarts)

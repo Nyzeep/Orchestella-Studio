@@ -148,14 +148,48 @@ class WorkstationViewModel extends ChangeNotifier {
   String? get connectionError => _repository.connectionError;
   CommandFeedback get commandFeedback {
     final latest = _repository.commandFeedback;
-    if (latest.instanceId == null && latest.action != null) return latest;
     final id = activeInstance?.id;
+    final power = id == null ? null : powerFor(id);
+    if (power != null && power.phase == CommandFeedbackPhase.failure) {
+      return power;
+    }
+    if (latest.instanceId == null && latest.action != null) return latest;
     return id == null ? latest : feedbackFor(id) ?? latest;
   }
 
   CommandFeedback? feedbackFor(String id) => _repository.feedbackFor(id);
+  CommandFeedback? powerFor(String id) => _repository.powerFor(id);
+  void expireSuccesses() => _repository.expireSuccesses();
   void dismissCommand(CommandFeedback command) =>
       _repository.dismissCommand(command);
+
+  BridgeError? dashboardError({required bool primaryVisible}) {
+    final error = snapshot?.lastError;
+    final id = error?.instanceId;
+    if (error == null || id == null) return error;
+    final instance = activeInstance;
+    if (instance == null || instance.id != id) return null;
+    if (error.code == 'STOP_FAILED' &&
+        (instance.status == InstanceStatus.stopped ||
+            instance.status == InstanceStatus.suspended)) {
+      return null;
+    }
+    if (const {
+      'START_FAILED',
+      'RESTART_FAILED',
+      'STOP_FAILED',
+    }.contains(error.code)) {
+      if (_repository.powerDismissed(id)) return null;
+      final power = powerFor(id);
+      if (power != null &&
+          (primaryVisible || power.phase != CommandFeedbackPhase.failure)) {
+        return null;
+      }
+    }
+    return primaryVisible && feedbackFor(id)?.message == error.message
+        ? null
+        : error;
+  }
 
   OpticalThemeData _theme = OpticalThemeData.darkDefault();
   final history = ResourceHistory();
