@@ -856,16 +856,29 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     final snap = vm.snapshot;
     final layout = vm.dashboardLayout;
     final primaryVisible = layout.isVisible('Primary');
+    final error = snap?.lastError;
+    final instance = vm.activeInstance;
+    // A snapshot carries only the host's most recent error, without a request
+    // ID. Never replay another guest's failure or duplicate the live receipt.
+    final showHostError =
+        error != null &&
+        (error.instanceId == null ||
+            (error.instanceId == instance?.id &&
+                !(error.code == 'STOP_FAILED' &&
+                    (instance?.status == InstanceStatus.stopped ||
+                        instance?.status == InstanceStatus.suspended)) &&
+                (!primaryVisible ||
+                    vm.feedbackFor(error.instanceId!) == null)));
     final errorBanner = vm.bridgeDisconnected && vm.connectionError != null
         ? _ErrorBanner(
             key: const ValueKey('bridge_disconnected_banner'),
             message: vm.connectionError!,
             onRetry: vm.refresh,
           )
-        : snap?.lastError != null
+        : showHostError
         ? _ErrorBanner(
             key: const ValueKey('host_error_banner'),
-            message: snap!.lastError!.message,
+            message: error.message,
             onRetry: vm.refresh,
           )
         : null;

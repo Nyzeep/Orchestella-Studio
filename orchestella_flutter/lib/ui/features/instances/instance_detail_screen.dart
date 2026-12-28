@@ -70,7 +70,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
   bool _loading = true;
   String? _statusMessage;
   bool _statusIsError = false;
-  String? _statusLifecycleAction;
+  String? _statusRequestId;
   Object _backupOwner = Object();
   int _loadEpoch = 0;
   (InstanceSummary?, PendingCommandInfo?)? _observedLifecycle;
@@ -147,7 +147,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     _hostInfo = null;
     _portRules = const [];
     _statusMessage = null;
-    _statusLifecycleAction = null;
+    _statusRequestId = null;
     _savingHardware = false;
     _loading = true;
     unawaited(_loadAll());
@@ -207,7 +207,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       setState(() {
         _loading = false;
         if (!background || _detail == null) {
-          _statusLifecycleAction = null;
+          _statusRequestId = null;
           _statusMessage = workspaceFailureMessage('读取实例详情失败', e);
           _statusIsError = true;
         }
@@ -237,51 +237,42 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     });
   }
 
-  void _setFeedback(
-    String message, {
-    bool isError = false,
-    String? lifecycleAction,
-  }) {
+  void _setFeedback(String message, {bool isError = false, String? requestId}) {
     if (!mounted) return;
     setState(() {
       _statusMessage = message;
       _statusIsError = isError;
-      _statusLifecycleAction = lifecycleAction;
+      _statusRequestId = requestId;
     });
   }
 
   void _reconcileLifecycleFeedback() {
-    final action = _statusLifecycleAction;
-    if (action == null) return;
-    final feedback = widget.viewModel.commandFeedback;
-    if (feedback.instanceId != widget.instanceId || feedback.action != action) {
+    final id = _statusRequestId;
+    if (id == null) return;
+    final feedback = widget.viewModel.feedbackFor(widget.instanceId);
+    if (feedback == null || feedback.requestId != id) {
+      setState(() {
+        _statusMessage = null;
+        _statusRequestId = null;
+      });
       return;
     }
-    if (feedback.phase == CommandFeedbackPhase.success ||
-        feedback.phase == CommandFeedbackPhase.failure) {
-      _setFeedback(
-        feedback.message ?? _statusMessage!,
-        isError: feedback.phase == CommandFeedbackPhase.failure,
-      );
+    final failed = feedback.phase == CommandFeedbackPhase.failure;
+    if (feedback.message != null &&
+        (_statusMessage != feedback.message || _statusIsError != failed)) {
+      _setFeedback(feedback.message!, isError: failed, requestId: id);
     }
   }
 
-  void _setLifecycleResult(
-    CommandResult result,
-    String action,
-    String fallback,
-  ) {
-    final failed =
-        result.status == CommandStatus.failed ||
-        result.status == CommandStatus.rejected ||
-        result.status == CommandStatus.staleVersion;
+  void _setLifecycleResult(CommandResult result, String fallback) {
+    final feedback = widget.viewModel.feedbackFor(widget.instanceId);
+    if (feedback == null || feedback.requestId != result.requestId) return;
+    final failed = feedback.phase == CommandFeedbackPhase.failure;
     _setFeedback(
-      result.message ?? (failed ? '操作失败，请重试' : fallback),
+      feedback.message ?? (failed ? '操作失败，请重试' : fallback),
       isError: failed,
-      lifecycleAction: result.status == CommandStatus.accepted ? action : null,
+      requestId: result.requestId,
     );
-    // A fresh host snapshot can settle the action before the method call returns.
-    _reconcileLifecycleFeedback();
   }
 
   Future<void> _saveHardware() async {
@@ -477,10 +468,19 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                       OpticalErrorBanner(
                         key: const ValueKey('detail_error_banner'),
                         message: _statusMessage!,
-                        onDismiss: () => setState(() {
-                          _statusMessage = null;
-                          _statusLifecycleAction = null;
-                        }),
+                        onDismiss: () {
+                          final feedback = widget.viewModel.feedbackFor(
+                            widget.instanceId,
+                          );
+                          if (feedback != null &&
+                              feedback.requestId == _statusRequestId) {
+                            widget.viewModel.dismissCommand(feedback);
+                          }
+                          setState(() {
+                            _statusMessage = null;
+                            _statusRequestId = null;
+                          });
+                        },
                       )
                     else
                       OpticalInfoBanner(
@@ -591,15 +591,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   ? await vm.openTerminalById(summary.id)
                   : await vm.startInstanceById(summary.id);
               if (!_isViewing(vm, summary.id)) return;
-              _setLifecycleResult(
-                res,
-                reset
-                    ? 'reset'
-                    : isRunning
-                    ? 'open_terminal'
-                    : 'start',
-                reset ? '已复位，可以重新启动' : '请求已提交',
-              );
+              _setLifecycleResult(res, reset ? '已复位，可以重新启动' : '请求已提交');
               if (!isRunning) await _loadAll();
             },
       icon: OrchestellaIcon(
@@ -710,7 +702,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                       onPressed: () async {
                         final res = await vm.restartInstanceById(summary.id);
                         if (!_isViewing(vm, summary.id)) return;
-                        _setLifecycleResult(res, 'restart', '重启请求已提交');
+                        _setLifecycleResult(res, '重启请求已提交');
                       },
                       style: TextButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 4),
@@ -731,7 +723,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                       onPressed: () async {
                         final res = await vm.stopInstanceById(summary.id);
                         if (!_isViewing(vm, summary.id)) return;
-                        _setLifecycleResult(res, 'stop', '停止请求已提交');
+                        _setLifecycleResult(res, '停止请求已提交');
                         await _loadAll();
                       },
                       style: TextButton.styleFrom(

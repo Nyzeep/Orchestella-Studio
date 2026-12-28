@@ -146,9 +146,16 @@ class WorkstationViewModel extends ChangeNotifier {
   bool get loading => _repository.loading;
   bool get bridgeDisconnected => _repository.bridgeDisconnected;
   String? get connectionError => _repository.connectionError;
-  CommandFeedback get commandFeedback => _repository.commandFeedback;
-  String? takeStopFailure(String requestId) =>
-      _repository.takeStopFailure(requestId);
+  CommandFeedback get commandFeedback {
+    final latest = _repository.commandFeedback;
+    if (latest.instanceId == null && latest.action != null) return latest;
+    final id = activeInstance?.id;
+    return id == null ? latest : feedbackFor(id) ?? latest;
+  }
+
+  CommandFeedback? feedbackFor(String id) => _repository.feedbackFor(id);
+  void dismissCommand(CommandFeedback command) =>
+      _repository.dismissCommand(command);
 
   OpticalThemeData _theme = OpticalThemeData.darkDefault();
   final history = ResourceHistory();
@@ -807,7 +814,7 @@ class WorkstationViewModel extends ChangeNotifier {
 
   WorkspaceSnapshot? _previous;
   AppSettingsData? _lastAppSettings;
-  (bool, bool, String?, CommandFeedback)? _lastStatus;
+  (bool, bool, String?, CommandFeedback, int)? _lastStatus;
 
   void _onRepositoryChanged() {
     final previous = _previous;
@@ -819,6 +826,7 @@ class WorkstationViewModel extends ChangeNotifier {
       bridgeDisconnected,
       connectionError,
       commandFeedback,
+      _repository.feedbackRevision,
     );
     final statusChanged = _lastStatus != status;
     final themeChanged = previous?.theme != next?.theme;

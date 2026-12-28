@@ -4,6 +4,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
+import '../../../data/repositories/workspace_repository.dart'
+    show CommandFeedbackPhase;
 import '../../core/icons/orchestella_icon_assets.g.dart';
 import '../../core/icons/orchestella_icons.dart';
 import '../../core/motion/optical_breathing_rim.dart';
@@ -50,79 +52,28 @@ class _InstancesScreenState extends State<InstancesScreen> {
   String? _bannerMessage;
   final _backupOwner = Object();
   bool _bannerIsError = false;
-  final _stopReceipts = <String, CommandResult>{};
-  final _stopErrors = <String, String>{};
-
-  @override
-  void didUpdateWidget(InstancesScreen oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (!identical(widget.viewModel, oldWidget.viewModel)) {
-      _stopReceipts.clear();
-      _stopErrors.clear();
-      return;
-    }
-    _reconcileStops();
-  }
-
-  void _reconcileStops() {
-    if (_stopReceipts.isEmpty && _stopErrors.isEmpty) return;
-    final vm = widget.viewModel;
-    final guests = vm.snapshot?.instances ?? const <InstanceSummary>[];
-    bool finished(String id) => !guests.any(
-      (item) =>
-          item.id == id &&
-          item.status != InstanceStatus.stopped &&
-          item.status != InstanceStatus.suspended,
-    );
-    _stopErrors.removeWhere((id, _) => finished(id));
-    _stopReceipts.removeWhere((id, receipt) {
-      final message = vm.takeStopFailure(receipt.requestId);
-      if (finished(id)) return true;
-      if (message == null) return false;
-      _stopErrors[id] = message;
-      return true;
-    });
-  }
-
   Future<void> _stop(String id) async {
-    final vm = widget.viewModel;
-    final reply = await vm.stopInstanceById(id);
-    if (!mounted ||
-        !identical(vm, widget.viewModel) ||
-        reply.status == CommandStatus.deduplicated) {
-      return;
-    }
-    setState(() {
-      _stopErrors.remove(id);
-      _stopReceipts.remove(id);
-      _bannerMessage = null;
-      if (reply.status == CommandStatus.accepted) {
-        _stopReceipts[id] = reply;
-        _reconcileStops();
-      } else if (reply.status == CommandStatus.completed) {
-        _bannerIsError = false;
-        _bannerMessage = reply.message ?? '实例已停止';
-      } else {
-        _stopErrors[id] = reply.message ?? '停止实例失败，请刷新后核对。';
-      }
-    });
+    setState(() => _bannerMessage = null);
+    await widget.viewModel.stopInstanceById(id);
   }
 
   Widget? _stopNotice(InstanceSummary item) {
     final id = item.id;
-    final error = _stopErrors[id];
-    if (error != null) {
+    final feedback = widget.viewModel.feedbackFor(id);
+    if (feedback == null || !feedback.isStop) return null;
+    if (feedback.phase == CommandFeedbackPhase.failure) {
       return OpticalErrorBanner(
         key: ValueKey('instance_stop_error_$id'),
-        message: error,
-        onDismiss: () => setState(() => _stopErrors.remove(id)),
+        message: feedback.message ?? '停止实例失败，请刷新后核对。',
+        onDismiss: () => widget.viewModel.dismissCommand(feedback),
       );
     }
-    final receipt = _stopReceipts[id];
-    if (receipt == null || !item.canStop) return null;
+    if (feedback.phase != CommandFeedbackPhase.pending || !item.canStop) {
+      return null;
+    }
     return OpticalInfoBanner(
       key: ValueKey('instance_stop_pending_$id'),
-      message: receipt.message ?? '正在等待实例停止结果',
+      message: feedback.message ?? '正在等待实例停止结果',
     );
   }
 
@@ -261,16 +212,29 @@ class _InstancesScreenState extends State<InstancesScreen> {
   Widget _search(BuildContext context) {
     final theme = OpticalTheme.of(context);
     final selected = _catalog.hasOptions;
-    return CallbackShortcuts(
-      bindings: {
-        const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_searchController.text.isNotEmpty) {
+    return Focus(
+      canRequestFocus: false,
+      onKeyEvent: (_, event) {
+        if (!_searchFocus.hasPrimaryFocus ||
+            !const SingleActivator(LogicalKeyboardKey.escape)
+                .accepts(event, HardwareKeyboard.instance)) {
+          return KeyEventResult.ignored;
+        }
+        // Leave an in-progress conversion to the platform IME. A single
+        // physical press must not clear the query and then drop focus.
+        final value = _searchController.value;
+        if (value.isComposingRangeValid && !value.composing.isCollapsed) {
+          return KeyEventResult.skipRemainingHandlers;
+        }
+        if (event is KeyDownEvent) {
+          if (value.text.isNotEmpty) {
             _searchController.clear();
             _change(() => _catalog.query = '');
           } else {
             _searchFocus.unfocus();
           }
-        },
+        }
+        return KeyEventResult.handled;
       },
       child: CatalogSearch(
         fieldKey: const ValueKey('instances_search_field'),

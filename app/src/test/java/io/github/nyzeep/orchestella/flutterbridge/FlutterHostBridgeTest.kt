@@ -829,6 +829,51 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun concurrentStopsRetainBothReceiptsAndRetireOldAttempts() {
+        val port = FakeHostPort().apply {
+            asyncStop = true
+            records[1] = records[1].copy(status = InstanceStatus.RUNNING, liveSessionAlive = true)
+        }
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val first = port.records[0].id
+        val second = port.records[1].id
+        fun stop(id: String, request: String) {
+            val command = CommandRequest(request, id, controller.getWorkspaceSnapshot().version, false)
+            assertEquals(CommandStatus.ACCEPTED, controller.stopInstance(command).status)
+        }
+        stop(first, "a")
+        stop(second, "b")
+        assertNull(controller.failStop(second, "a", "错配"))
+        assertEquals("a", controller.failStop(first, "a", "STOP_IO")?.requestId)
+        assertEquals("b", controller.refreshWorkspace().pendingCommand?.requestId)
+        assertEquals("b", controller.failStop(second, "b", "STOP_TIMEOUT")?.requestId)
+        assertNull(controller.failStop(first, "a", "重复"))
+        stop(first, "old")
+        stop(first, "new")
+        assertNull(controller.failStop(first, "old", "过期"))
+        stop(second, "peer")
+        port.records[0] = port.records[0].copy(status = InstanceStatus.STOPPED, liveSessionAlive = false)
+        assertEquals("peer", controller.refreshWorkspace().pendingCommand?.requestId)
+        assertNull(controller.failStop(first, "new", "停机后迟到"))
+        assertEquals("peer", controller.failStop(second, "peer", "STOP_IO")?.requestId)
+    }
+
+    @Test
+    fun missingInstanceDoesNotReflectUntrustedIdentifiersIntoMessages() {
+        val controller = FlutterWorkspaceController(
+            FakeHostPort(), SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val id = "content://example/private.zip"
+        val request = CommandRequest("gone", id, controller.getWorkspaceSnapshot().version, false)
+        val missing = controller.stopInstance(request)
+        assertEquals("INSTANCE_NOT_FOUND", missing.errorCode)
+        assertFalse(missing.message.orEmpty().contains(id))
+        assertFalse(controller.selectActiveInstance(id).message.orEmpty().contains(id))
+    }
+
+    @Test
     fun stopFailureUnlocksTerminalAndOnlyClearsItsOwnRequest() {
         val port = FakeHostPort().apply { asyncStop = true }
         val controller = FlutterWorkspaceController(

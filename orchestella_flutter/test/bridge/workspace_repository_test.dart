@@ -19,6 +19,28 @@ class _FailingHost extends OrchestellaHostApi {
   }
 }
 
+class _PowerBridge extends FakeWorkspaceBridgeService {
+  _PowerBridge() : super(initialSnapshot: buildSampleSnapshot(version: 10));
+
+  final reply = Completer<CommandResult>();
+  late CommandRequest request;
+
+  @override
+  Future<CommandResult> stopInstance(CommandRequest request) {
+    this.request = request;
+    return reply.future;
+  }
+
+  CommandResult receipt(CommandStatus status) => CommandResult(
+    requestId: request.requestId,
+    status: status,
+    resultingVersion: 11,
+    retryable: true,
+    errorCode: status == CommandStatus.failed ? 'STOP_FAILED' : null,
+    message: status == CommandStatus.failed ? 'STOP_IO' : '已提交',
+  );
+}
+
 class _RouteFeedbackBridge extends FakeWorkspaceBridgeService {
   _RouteFeedbackBridge()
     : super(
@@ -41,7 +63,98 @@ class _RouteFeedbackBridge extends FakeWorkspaceBridgeService {
 
 void main() {
   group('WorkspaceRepository Pigeon bridge contract', () {
-    test('unclaimed stop failures are bounded and consumed once', () async {
+    const id = 'inst-ubuntu';
+
+    test(
+      'a transient read failure preserves a real error, a reset retires it',
+      () async {
+        final bridge = _PowerBridge();
+        final repo = WorkspaceRepository(bridge: bridge);
+        addTearDown(repo.dispose);
+        await repo.initialize();
+        final stop = repo.stopInstance(id);
+        bridge.reply.complete(bridge.receipt(CommandStatus.accepted));
+        await stop;
+        bridge.pushCommandEvent(bridge.receipt(CommandStatus.failed));
+        final failure = repo.feedbackFor(id);
+        expect(failure?.message, 'STOP_IO');
+        bridge.failNextSnapshot = true;
+        await repo.refresh();
+        expect(repo.bridgeDisconnected, isTrue);
+        await repo.refresh();
+        expect(repo.bridgeDisconnected, isFalse);
+        expect(repo.feedbackFor(id), same(failure));
+        bridge.failNextSnapshot = true;
+        await repo.refresh();
+        bridge.pushHostSnapshot(buildSampleSnapshot(version: 1));
+        expect(repo.snapshot!.version, 10);
+        await repo.refresh();
+        expect(repo.snapshot!.version, 1);
+        bridge.pushCommandEvent(bridge.receipt(CommandStatus.failed));
+        expect(repo.feedbackFor(id), isNull);
+      },
+    );
+
+    for (final early in [true, false]) {
+      test(
+        'confirmed shutdown beats STOP_FAILED, early snapshot = $early',
+        () async {
+          final bridge = _PowerBridge();
+          final repo = WorkspaceRepository(bridge: bridge);
+          addTearDown(repo.dispose);
+          await repo.initialize();
+          final stop = repo.stopInstance(id);
+          void shutdown() => bridge.pushHostSnapshot(
+            buildSampleSnapshot(
+              version: 12,
+              primaryStatus: InstanceStatus.stopped,
+            ),
+          );
+          if (early) {
+            shutdown();
+            bridge.failNextSnapshot = true;
+            bridge.pushCommandEvent(bridge.receipt(CommandStatus.failed));
+          }
+          bridge.reply.complete(bridge.receipt(CommandStatus.accepted));
+          await stop;
+          if (!early) shutdown();
+          final success = repo.feedbackFor(id);
+          expect(success?.phase, CommandFeedbackPhase.success);
+          bridge.pushCommandEvent(bridge.receipt(CommandStatus.failed));
+          expect(repo.feedbackFor(id), same(success));
+          bridge.pushHostSnapshot(buildSampleSnapshot(version: 13));
+          expect(repo.feedbackFor(id), isNull);
+          bridge.pushCommandEvent(bridge.receipt(CommandStatus.failed));
+          expect(repo.feedbackFor(id), isNull);
+        },
+      );
+    }
+
+    test('wrong request IDs and replies below the acceptance version cannot settle', () async {
+      final bridge = _PowerBridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      final stop = repo.stopInstance(id);
+      bridge.reply.complete(
+        bridge.receipt(CommandStatus.accepted)..resultingVersion = 14,
+      );
+      await stop;
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 13, primaryStatus: InstanceStatus.stopped),
+      );
+      expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.pending);
+      bridge.pushHostSnapshot(
+        buildSampleSnapshot(version: 14, primaryStatus: InstanceStatus.stopped),
+      );
+      expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.success);
+      bridge.startCompleter = Completer<CommandResult>()
+        ..complete(bridge.receipt(CommandStatus.completed));
+      expect((await repo.startInstance(id)).errorCode, 'RECEIPT_MISMATCH');
+      expect(repo.feedbackFor(id)?.phase, CommandFeedbackPhase.failure);
+    });
+
+    test('unclaimed stop failures are discarded without publishing', () async {
       final bridge = FakeWorkspaceBridgeService();
       final repo = WorkspaceRepository(bridge: bridge);
       await repo.initialize();
@@ -57,12 +170,10 @@ void main() {
           ),
         );
       }
-      expect(repo.takeStopFailure('stop-0'), isNull);
-      expect(repo.takeStopFailure('stop-1'), '停止未确认 1');
-      expect(repo.takeStopFailure('stop-1'), isNull);
-      expect(repo.takeStopFailure('stop-64'), '停止未确认 64');
+      expect(repo.commandFeedback.phase, CommandFeedbackPhase.idle);
+      expect(repo.feedbackRevision, 0);
       repo.dispose();
-      expect(repo.takeStopFailure('stop-2'), isNull);
+      expect(repo.feedbackFor('inst-ubuntu'), isNull);
     });
 
     test('transport exceptions never masquerade as archive receipts', () async {
@@ -173,7 +284,7 @@ void main() {
 
         completer.complete(
           CommandResult(
-            requestId: 'req-1',
+            requestId: 'req-1-start-inst-ubuntu',
             status: CommandStatus.accepted,
             resultingVersion: 2,
             retryable: false,

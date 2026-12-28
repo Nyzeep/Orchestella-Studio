@@ -15,6 +15,8 @@ class CommandFeedback {
     this.action,
     this.message,
     this.errorCode,
+    this.requestId,
+    this.minimumVersion,
   });
 
   const CommandFeedback.idle()
@@ -22,6 +24,8 @@ class CommandFeedback {
       instanceId = null,
       action = null,
       message = null,
+      requestId = null,
+      minimumVersion = null,
       errorCode = null;
 
   final CommandFeedbackPhase phase;
@@ -29,6 +33,25 @@ class CommandFeedback {
   final String? action;
   final String? message;
   final String? errorCode;
+  final String? requestId;
+  // Null until the host acknowledges this particular command.
+  final int? minimumVersion;
+
+  bool get isStop => action == 'stop' || action == 'force_stop';
+  bool get isLaunch => action == 'start' || action == 'restart';
+
+  CommandFeedback settle(
+    CommandFeedbackPhase phase,
+    String? message, [
+    String? code,
+  ]) => CommandFeedback(
+    phase: phase,
+    instanceId: instanceId,
+    action: action,
+    requestId: requestId,
+    message: message,
+    errorCode: code,
+  );
 }
 
 /// Single Dart-side projection of Android-authoritative workspace state.
@@ -65,14 +88,28 @@ class WorkspaceRepository extends ChangeNotifier {
   CommandFeedback _commandFeedback = const CommandFeedback.idle();
   CommandFeedback get commandFeedback => _commandFeedback;
 
-  // Native failures can precede the method reply or share a Flutter frame.
-  // Consume by request, and bound unclaimed events from other entry points.
-  static const _stopFailureLimit = 64;
-  final _stopFailures = <String, String>{};
-  String? takeStopFailure(String requestId) => _stopFailures.remove(requestId);
+  // Register before calling the host. A failure may arrive before the method
+  // reply, while another instance is selected, or in the same frame as a peer.
+  final _commands = <String, CommandFeedback>{};
+  int _feedbackRevision = 0;
+  int get feedbackRevision => _feedbackRevision;
+  CommandFeedback? feedbackFor(String instanceId) => _commands[instanceId];
+
+  void _replace(String id, CommandFeedback? next) {
+    final previous = _commands[id];
+    if (identical(previous, next)) return;
+    if (next == null) {
+      _commands.remove(id);
+    } else {
+      _commands[id] = next;
+    }
+    if (identical(_commandFeedback, previous)) {
+      _commandFeedback = next ?? const CommandFeedback.idle();
+    }
+    _feedbackRevision++;
+  }
 
   int _requestSequence = 0;
-  int? _restartSnapshotVersion;
   final Set<String> _inFlightActionKeys = <String>{};
   bool _attached = false;
 
@@ -430,7 +467,7 @@ class WorkspaceRepository extends ChangeNotifier {
         confirmPhrase: confirmPhrase,
       ),
     );
-    _handleCommandEvent(res, instanceId: instanceId, action: 'delete');
+    // The confirmation surface owns this result, not a pending power action.
     if (res.status == CommandStatus.completed) {
       await refresh();
     }
@@ -455,7 +492,7 @@ class WorkspaceRepository extends ChangeNotifier {
         gpuAccelerationEnabled: gpuAccelerationEnabled,
       ),
     );
-    _handleCommandEvent(res, instanceId: instanceId, action: 'update_hw');
+    // Hardware edits have a separate banner in the editor.
     if (res.status == CommandStatus.completed) {
       await refresh();
     }
@@ -644,9 +681,10 @@ class WorkspaceRepository extends ChangeNotifier {
     bool enabled,
   ) => _bridge.setInstanceCrashWatchdog(instanceId, enabled);
 
-  void clearCommandFeedback() {
-    if (_commandFeedback.phase != CommandFeedbackPhase.idle) {
-      _commandFeedback = const CommandFeedback.idle();
+  void dismissCommand(CommandFeedback feedback) {
+    final id = feedback.instanceId;
+    if (id != null && identical(_commands[id], feedback)) {
+      _replace(id, null);
       notifyListeners();
     }
   }
@@ -672,17 +710,18 @@ class WorkspaceRepository extends ChangeNotifier {
 
     _inFlightActionKeys.add(actionKey);
     final reqId = 'req-${++_requestSequence}-$action-$instanceId';
-    if (action == 'restart') _restartSnapshotVersion = null;
     _commandFeedback = CommandFeedback(
       phase: CommandFeedbackPhase.pending,
+      requestId: reqId,
       instanceId: instanceId,
       action: action,
       message: _pendingCopy(action),
     );
+    _replace(instanceId, _commandFeedback);
     notifyListeners();
 
     try {
-      final result = await invoke(
+      final reply = await invoke(
         CommandRequest(
           requestId: reqId,
           instanceId: instanceId,
@@ -690,14 +729,17 @@ class WorkspaceRepository extends ChangeNotifier {
           force: force,
         ),
       );
-      if (action == 'restart') {
-        // The guest can still be running on its old boot until shutdown.
-        // Ignore callbacks from before the host accepted this restart.
-        _restartSnapshotVersion = result.resultingVersion > currentVersion
-            ? result.resultingVersion
-            : currentVersion + 1;
-      }
-      _handleCommandEvent(result, instanceId: instanceId, action: action);
+      final result = reply.requestId == reqId
+          ? reply
+          : CommandResult(
+              requestId: reqId,
+              status: CommandStatus.failed,
+              resultingVersion: currentVersion,
+              errorCode: 'RECEIPT_MISMATCH',
+              message: '无法确认这次操作的结果，请刷新后核对。',
+              retryable: false,
+            );
+      _applyReply(instanceId, currentVersion, result);
       if (result.status == CommandStatus.accepted ||
           result.status == CommandStatus.completed) {
         // Pull fresh authoritative snapshot; never fabricate state locally.
@@ -718,7 +760,7 @@ class WorkspaceRepository extends ChangeNotifier {
         message: workspaceFailureMessage('指令执行异常', e),
         retryable: true,
       );
-      _handleCommandEvent(failure, instanceId: instanceId, action: action);
+      _applyReply(instanceId, currentVersion, failure);
       return failure;
     } finally {
       _inFlightActionKeys.remove(actionKey);
@@ -738,168 +780,166 @@ class WorkspaceRepository extends ChangeNotifier {
     _snapshot = incoming;
     _bridgeDisconnected = false;
     _connectionError = null;
-    _reconcileCommandFeedbackFromSnapshot(incoming);
+    if (allowVersionReset &&
+        existing != null &&
+        incoming.version < existing.version) {
+      _commands.clear();
+      _commandFeedback = const CommandFeedback.idle();
+      _feedbackRevision++;
+    }
+    for (final id in _commands.keys.toList()) {
+      _reconcile(id, incoming);
+    }
     notifyListeners();
   }
 
-  void _reconcileCommandFeedbackFromSnapshot(WorkspaceSnapshot incoming) {
-    if (_commandFeedback.phase != CommandFeedbackPhase.pending) return;
-    final targetId = _commandFeedback.instanceId;
-    if (targetId == null) return;
-    InstanceSummary? target;
-    for (final item in incoming.instances) {
-      if (item.id == targetId) {
-        target = item;
-        break;
-      }
+  void _reconcile(String id, WorkspaceSnapshot snapshot) {
+    final feedback = _commands[id]!;
+    final target = snapshot.instances
+        .where((item) => item.id == id)
+        .firstOrNull;
+    if (target == null) {
+      _replace(id, null);
+      return;
     }
-    if (target == null) return;
+    final status = target.status;
+    final running = status == InstanceStatus.running;
+    final stopped =
+        status == InstanceStatus.stopped || status == InstanceStatus.suspended;
+    if (feedback.phase == CommandFeedbackPhase.success) {
+      if ((feedback.isLaunch && !running) || (feedback.isStop && !stopped)) {
+        _replace(id, null);
+      }
+      return;
+    }
+    if (feedback.phase == CommandFeedbackPhase.failure) {
+      // A later confirmed shutdown supersedes a stop timeout. Polling the
+      // still-running guest must never erase the failure or a start error.
+      if (feedback.isStop && stopped) _replace(id, null);
+      return;
+    }
+    final minimum = feedback.minimumVersion;
+    if (minimum == null || snapshot.version < minimum) return;
+    if (!feedback.isLaunch && !feedback.isStop) return;
+    if (snapshot.pendingCommand?.instanceId == id) return;
 
-    final action = _commandFeedback.action;
-    if (action == 'start') {
-      if (target.status == InstanceStatus.running) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.success,
-          instanceId: targetId,
-          action: action,
-          message: '实例已启动运行',
-        );
-      } else if (target.status == InstanceStatus.error ||
-          target.status == InstanceStatus.disconnected ||
-          target.status == InstanceStatus.unavailable) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.failure,
-          instanceId: targetId,
-          action: action,
-          message: target.statusDetail ?? '实例未能进入运行态',
-          errorCode: 'START_NOT_RUNNING',
-        );
-      } else if (target.status == InstanceStatus.stopped &&
-          incoming.pendingCommand == null &&
-          incoming.lastError != null &&
-          incoming.lastError!.instanceId == targetId) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.failure,
-          instanceId: targetId,
-          action: action,
-          message: incoming.lastError!.message,
-          errorCode: incoming.lastError!.code,
-        );
+    void success(String message) =>
+        _replace(id, feedback.settle(CommandFeedbackPhase.success, message));
+    void fail(String code, String message) => _replace(
+      id,
+      feedback.settle(CommandFeedbackPhase.failure, message, code),
+    );
+
+    if (feedback.isStop) {
+      if (stopped) {
+        success('实例已停止');
+      } else if (status == InstanceStatus.error) {
+        fail('STOP_ERROR', target.statusDetail ?? '停止实例异常');
       }
-    } else if (action == 'stop' || action == 'force_stop') {
-      if (target.status == InstanceStatus.stopped ||
-          target.status == InstanceStatus.suspended) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.success,
-          instanceId: targetId,
-          action: action,
-          message: '实例已停止',
-        );
-      } else if (target.status == InstanceStatus.error) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.failure,
-          instanceId: targetId,
-          action: action,
-          message: target.statusDetail ?? '停止实例异常',
-          errorCode: 'STOP_ERROR',
-        );
-      }
-    } else if (action == 'restart') {
-      final minimum = _restartSnapshotVersion;
-      if (minimum == null ||
-          incoming.version < minimum ||
-          incoming.pendingCommand?.instanceId == targetId) {
-        return;
-      }
-      final error = incoming.lastError;
-      if (error != null &&
-          error.instanceId == targetId &&
-          error.code == 'RESTART_FAILED') {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.failure,
-          instanceId: targetId,
-          action: action,
-          message: error.message,
-          errorCode: error.code,
-        );
-      } else if (target.status == InstanceStatus.running) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.success,
-          instanceId: targetId,
-          action: action,
-          message: '实例已重新启动',
-        );
-      } else if (target.status == InstanceStatus.stopped ||
-          target.status == InstanceStatus.disconnected ||
-          target.status == InstanceStatus.suspended) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.failure,
-          instanceId: targetId,
-          action: action,
-          message: target.statusDetail ?? '重启后实例未能进入运行态，请检查日志后重试。',
-          errorCode: 'RESTART_NOT_RUNNING',
-        );
-      } else if (target.status == InstanceStatus.error ||
-          target.status == InstanceStatus.unavailable) {
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.failure,
-          instanceId: targetId,
-          action: action,
-          message: target.statusDetail ?? '实例重启异常',
-          errorCode: 'RESTART_ERROR',
-        );
-      }
+      return;
+    }
+
+    final restart = feedback.action == 'restart';
+    final error = snapshot.lastError;
+    if (error != null &&
+        error.instanceId == id &&
+        error.code == (restart ? 'RESTART_FAILED' : 'START_FAILED')) {
+      fail(error.code, error.message);
+    } else if (running) {
+      success(restart ? '实例已重新启动' : '实例已启动运行');
+    } else if (status == InstanceStatus.error ||
+        status == InstanceStatus.unavailable ||
+        status == InstanceStatus.disconnected ||
+        stopped) {
+      final code = restart
+          ? (stopped || status == InstanceStatus.disconnected
+                ? 'RESTART_NOT_RUNNING'
+                : 'RESTART_ERROR')
+          : 'START_NOT_RUNNING';
+      fail(
+        code,
+        target.statusDetail ??
+            (restart ? '重启后实例未能进入运行态，请检查日志后重试。' : '实例未能进入运行态'),
+      );
     }
   }
 
-  void _handleCommandEvent(
-    CommandResult result, {
-    String? instanceId,
-    String? action,
-  }) {
-    if (action == null && backups.handle(result)) return;
-    if (action == null &&
-        result.status == CommandStatus.failed &&
-        result.errorCode == 'STOP_FAILED') {
-      _stopFailures.putIfAbsent(
-        result.requestId,
-        () => result.message ?? '停止实例失败，请刷新后核对。',
-      );
-      if (_stopFailures.length > _stopFailureLimit) {
-        _stopFailures.remove(_stopFailures.keys.first);
-      }
+  void _applyReply(String id, int initialVersion, CommandResult result) {
+    final current = _commands[id];
+    if (current == null ||
+        current.requestId != result.requestId ||
+        current.phase != CommandFeedbackPhase.pending) {
+      return;
     }
     switch (result.status) {
+      case CommandStatus.completed when !current.isLaunch && !current.isStop:
+        _replace(
+          id,
+          current.settle(CommandFeedbackPhase.success, result.message),
+        );
       case CommandStatus.completed:
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.success,
-          instanceId: instanceId ?? _commandFeedback.instanceId,
-          action: action ?? _commandFeedback.action,
-          message: result.message,
-        );
       case CommandStatus.accepted:
-        // Command accepted by host (e.g. async launch): keep pending until
-        // host pushes real terminal/running or error snapshot.
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.pending,
-          instanceId: instanceId ?? _commandFeedback.instanceId,
-          action: action ?? _commandFeedback.action,
-          message: result.message ?? _pendingCopy(action ?? ''),
+        // The snapshot can beat the method reply. Check the newest accepted
+        // snapshot now, even if the subsequent refresh fails or arrives late.
+        final floor =
+            initialVersion + (result.status == CommandStatus.accepted ? 1 : 0);
+        _replace(
+          id,
+          CommandFeedback(
+            phase: CommandFeedbackPhase.pending,
+            requestId: current.requestId,
+            instanceId: id,
+            action: current.action,
+            minimumVersion: result.resultingVersion > floor
+                ? result.resultingVersion
+                : floor,
+            message: result.status == CommandStatus.accepted
+                ? result.message ?? current.message
+                : current.message,
+          ),
         );
+        if (_snapshot != null) _reconcile(id, _snapshot!);
       case CommandStatus.deduplicated:
-        break;
+        _replace(id, null);
       case CommandStatus.staleVersion:
       case CommandStatus.rejected:
       case CommandStatus.failed:
-        _commandFeedback = CommandFeedback(
-          phase: CommandFeedbackPhase.failure,
-          instanceId: instanceId ?? _commandFeedback.instanceId,
-          action: action ?? _commandFeedback.action,
-          message: result.message ?? '指令未完成',
-          errorCode: result.errorCode,
+        _replace(
+          id,
+          current.settle(
+            CommandFeedbackPhase.failure,
+            result.message ?? '指令未完成',
+            result.errorCode,
+          ),
         );
     }
     notifyListeners();
+  }
+
+  void _handleCommandEvent(CommandResult result) {
+    if (backups.handle(result)) return;
+    if (result.status != CommandStatus.failed ||
+        result.errorCode != 'STOP_FAILED') {
+      return;
+    }
+    final command = _commands.values
+        .where((item) => item.requestId == result.requestId && item.isStop)
+        .firstOrNull;
+    if (command == null || command.phase != CommandFeedbackPhase.pending) {
+      return;
+    }
+    final snapshot = _snapshot;
+    if (snapshot != null && snapshot.version >= result.resultingVersion) {
+      final status = snapshot.instances
+          .where((item) => item.id == command.instanceId)
+          .firstOrNull
+          ?.status;
+      if (status == InstanceStatus.stopped ||
+          status == InstanceStatus.suspended) {
+        return;
+      }
+    }
+    _applyReply(command.instanceId!, 0, result);
   }
 
   String _pendingCopy(String action) => switch (action) {
@@ -913,7 +953,7 @@ class WorkspaceRepository extends ChangeNotifier {
 
   @override
   void dispose() {
-    _stopFailures.clear();
+    _commands.clear();
     backups.dispose();
     if (_attached) {
       _bridge.detachCallbacks();
