@@ -49,6 +49,7 @@ public final class InstanceStorageContractTest {
         rejectsImportWhenInstanceIdAlreadyExists(testDirectory);
         rejectsDuplicateKnownArchiveEntries(testDirectory);
         rejectsUnsafeArchiveEntryNames(testDirectory);
+        distinguishesNonZipStreamsFromMissingMetadata(testDirectory);
         rejectsOversizedMetadataAndChecksumEntries(testDirectory);
         rejectsTruncatedArchiveWithoutLeavingFiles(testDirectory);
         rollsBackNewRootVolumeWhenStoreSaveFails(testDirectory);
@@ -905,6 +906,52 @@ public final class InstanceStorageContractTest {
         assertEquals(2, restored.list().size(), "both releases coexist");
     }
 
+    private static void distinguishesNonZipStreamsFromMissingMetadata(Path testDirectory) throws Exception {
+        // A SAF provider may return a non-seekable stream regardless of the display name.
+        Path misleading = testDirectory.resolve("document.zip");
+        Files.write(misleading, new byte[48]);
+        try (var channel = Files.newByteChannel(misleading)) {
+            IOException failure = assertThrows(IOException.class,
+                    () -> InstanceStorageManager.inspectArchiveMetadata(channel), "non-ZIP channel");
+            assertTrue(failure.getMessage().contains("not a valid ZIP"), "channel rejects non-ZIP");
+        }
+        try (var input = Files.newInputStream(misleading)) {
+            IOException failure = assertThrows(IOException.class,
+                    () -> InstanceStorageManager.inspectArchiveMetadata(input), "non-ZIP stream");
+            assertTrue(failure.getMessage().contains("not a valid ZIP"), "stream rejects non-ZIP");
+        }
+        IOException shortHeader = assertThrows(IOException.class,
+                () -> InstanceStorageManager.inspectArchiveMetadata(new ByteArrayInputStream(new byte[]{'P', 'K'})),
+                "truncated signature");
+        assertTrue(shortHeader.getMessage().contains("truncated"), "incomplete ZIP header stays distinct");
+        IOException denied = new IOException("provider read failed");
+        java.io.InputStream unreadable = new java.io.InputStream() {
+            @Override public int read() throws IOException { throw denied; }
+        };
+        assertTrue(assertThrows(IOException.class, () -> InstanceStorageManager.inspectArchiveMetadata(unreadable),
+                "provider failure") == denied, "preserve the original transport failure");
+        for (boolean empty : new boolean[]{true, false}) {
+            Path archive = testDirectory.resolve(empty ? "empty" : "without-metadata");
+            try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(archive))) {
+                zip.setComment("valid archive");
+                if (!empty) {
+                    zip.putNextEntry(new ZipEntry("notes.txt"));
+                    zip.write(1);
+                    zip.closeEntry();
+                }
+            }
+            try (var input = Files.newInputStream(archive); var channel = Files.newByteChannel(archive)) {
+                String expected = "Archive is missing " + StorageContract.METADATA_FILE_NAME;
+                assertEquals(expected, assertThrows(IOException.class,
+                        () -> InstanceStorageManager.inspectArchiveMetadata(input), "missing from stream").getMessage(),
+                        "a valid ZIP without metadata stays distinct");
+                assertEquals(expected, assertThrows(IOException.class,
+                        () -> InstanceStorageManager.inspectArchiveMetadata(channel), "missing from channel").getMessage(),
+                        "seekable and streaming inspection agree");
+            }
+        }
+    }
+
     private static void inspectsSparseMigrationCancelAndDuplicateCandidates(Path testDirectory) throws Exception {
         Path caseDir = testDirectory.resolve("sparse-migration-test");
         Files.createDirectories(caseDir);
@@ -947,6 +994,16 @@ public final class InstanceStorageContractTest {
             assertEquals(umlFull.id(), inspected.instanceId(), "seek inspected id");
             assertEquals("full-smp-arm64", inspected.kernelProfile(), "seek inspected profile");
             assertEquals(exported.sha256RootVolume(), inspected.sha256RootVolume(), "seek inspected sha256");
+        }
+        try (var input = new java.io.FilterInputStream(Files.newInputStream(zipPath)) {
+            @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+                return super.read(bytes, offset, Math.min(length, 1));
+            }
+        }) {
+            assertFalse(input.markSupported(), "stream must not depend on mark/reset");
+            var streamed = InstanceStorageManager.inspectArchiveMetadata(input);
+            assertEquals(umlFull.id(), streamed.instanceId(), "fragmented stream inspected id");
+            assertEquals(exported.sha256RootVolume(), streamed.sha256RootVolume(), "stream inspected sha256");
         }
 
         // 3. Cancellation during import fails cleanly and leaves no temp/target volume.
