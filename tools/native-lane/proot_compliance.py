@@ -402,6 +402,34 @@ def verify_patches(sums, patches):
     return sorted(PROOT_PATCHES)
 
 
+def runtime_mapping(recipes, log):
+    """Separate recipe candidates, dynamic package metadata and actual link lines."""
+    candidates = {}
+    for key, component, pinned in (("musl", "musl", "1.2.5-r21"), ("gcc", "libgcc", "15.2.0-r2")):
+        text = recipes[SOURCE_RECIPES[key] + "/APKBUILD"].decode("utf-8")
+        versions = re.findall(r"^pkgver=([0-9.]+)$", text, re.M)
+        revisions = re.findall(r"^pkgrel=([0-9]+)$", text, re.M)
+        if len(versions) != 1 or len(revisions) != 1 or versions[0] + "-r" + revisions[0] != pinned:
+            raise ValueError("unexpected runtime recipe")
+        candidates[component] = {"recipe": pinned, "installed_revision": None, "linked_members": None}
+
+    links = [line.split() for line in log.splitlines() if line.startswith("cc ")]
+    static = [line for line in links if line[1:3] == ["-o", "proot"] and "-static" in line]
+    loaders = [line for line in links if line[1:3] == ["-o", "loader/loader"]]
+    if (len(static) != 1 or "-ltalloc" not in static[0] or "loader/loader-wrapped.o" not in static[0]
+            or "-nostdlib" in static[0] or not loaders or
+            any(not {"-static", "-nostdlib"}.issubset(line) for line in loaders)):
+        raise ValueError("ambiguous static link command")
+    packages = log.split(">>> proot*: Tracing dependencies...")
+    if (len(packages) != 2 or "Create proot-static-5.4.0-r2.apk" not in packages[0]
+            or "so:libc.musl-aarch64.so.1" not in packages[1]
+            or "Create proot-5.4.0-r2.apk" not in packages[1]):
+        raise ValueError("missing dynamic/static package boundary")
+    return {"candidates": candidates, "static_link": "proot.static -static -ltalloc",
+            "loader_link": "-static -nostdlib", "musl_soname_applies_to": "proot (dynamic)",
+            "build_root_verified": False, "release_gate": "RELEASE_BLOCKED"}
+
+
 def verify_archive(apk_path, folder, manifest, lock=DEFAULT_LOCK):
     """Validate locally held materials only. A positive QA result cannot open release."""
     result = verify_apk(apk_path, manifest, lock)
@@ -462,6 +490,7 @@ def verify_archive(apk_path, folder, manifest, lock=DEFAULT_LOCK):
         if not all(token in log for token in ("Installing talloc-static (2.4.3-r0)",
                                                "Installing uthash-dev (2.3.0-r0)", "-static -ltalloc")):
             raise ValueError("incomplete build log")
+        result["runtime_mapping"] = runtime_mapping(recipes, log)
         result["archives_sha256"] = {key: item["sha256"] for key, item in items.items()}
     except (OSError, EOFError, KeyError, tarfile.TarError, ValueError, subprocess.SubprocessError) as exc:
         result["ok"] = False
