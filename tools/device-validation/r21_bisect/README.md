@@ -57,3 +57,22 @@ Android 端改用 NDK 的 AArch64 API 30 编译器，链接平台 Vulkan 库。�
 正式检查固定使用仓外 llvmpipe 参考，先核原始 PNG 摘要，再核解码后的 RGB 客户区摘要。只要参考不符就拒绝，包括把同一张错误图作为两端的情况。单纯查看两份任意样本的差距时另加 `--compare-only`，此模式只提供差异指标，没有验收结论。
 
 只有在 `--isolated-diagnostics` 和 `ORCHESTELLA_VK_LEGACY_ZINK=1` 同时启用时，宿主才对实测的 Adreno 730 Vulkan 1.1.128 驱动版本隐藏 `VK_EXT_extended_dynamic_state` 及相关特性，让 Zink 创建静态管线。设 `ORCHESTELLA_VK_LEGACY_ALLOW_DYNAMIC_STATE=1` 可恢复原协商行为。此开关独立于 SPIR-V 零值规范化。对照时保持二进制、七笔绘制、颜色存取边界及其他开关相同。
+
+## R21 精度与指针分离
+
+两端均在独立目录生成以下十个输出。阴影沿用同一份四笔输入、实际顶点与转写片元。指针使用同批纹理片元和同一顶点，保留捕获的角点，按 24×24、原点 (637,399)、不透明度 1 重建矩阵。该矩阵是受控试验参数。外部指针来自 Debian Adwaita 48.1 的 default Xcursor，提取 24 px 预乘 BGRA，2304 字节。输入摘要由工具核验，不分发指针或原始模块。
+
+```sh
+./shadow_replay vertex.spv shadow.spv draws.bin 15 "$OUT/static"
+for mode in source8 source32 packed10; do
+    ./shadow_replay vertex.spv shadow.spv draws.bin 15 "$OUT/$mode" static "$mode"
+done
+for mode in linear nearest linear8 nearest8 linear10 nearest10; do
+    ./shadow_replay vertex.spv cursor.spv draws.bin 1 "$OUT/$mode" static "$mode" pointer.bgra
+done
+python3 -B ../r21_precision.py --software "$REF" --actual "$VERIFY" --cpu "$CPU" --device "$GPU" --cursor pointer.bgra
+```
+
+`source8` 和 `source32` 关闭预乘混合，以 BGRA8 和 RGBA32F 读取黑色阴影的源 alpha。8 位混合用 38 级背景，10 位附件以 0.15 清屏。指针的 `linear` 和 `nearest` 只改变采样器，后缀 8 表示读取未混合纹素，后缀 10 表示改用 A2R10G10B10 和 0.25 背景。两路 10 位读回均取 RGB 高 8 位，不允许对结果择优取整。
+
+工具逐点对照四条带、指针、初始与恢复帧，把量化模型预测值、独立硬件试验和完整 Niri 的验收分开。对照模型按 10 位目的色归一化，在浮点预乘混合后向下取高位。模型吻合不证明历史软件运行时的所有 EGL 状态。任何模拟或局部回放都不能拼回概览图替代原始证据。最终退出码只取决于原始两张概览图的严格判据。
