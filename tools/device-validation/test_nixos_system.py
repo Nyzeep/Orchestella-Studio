@@ -88,7 +88,7 @@ class NixOSSystemTest(unittest.TestCase):
     def test_three_distinct_boot_ids_duration_and_generation_chain(self):
         phone = runner.Phone("no-device-transport", "w0211")
         rows = []
-        with patch.object(phone, "idle"), patch.object(phone, "private") as call:
+        with patch.object(phone, "_require_staged"), patch.object(phone, "idle"), patch.object(phone, "private") as call:
             for n in (1, 2, 3):
                 call.return_value = self.receipt(n)
                 rows.append(phone.boot("/qa/", self.spec, self.nonce, n, False))

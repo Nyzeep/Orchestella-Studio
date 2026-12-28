@@ -154,6 +154,24 @@ releases only that trial's files. Keep normal instances stopped throughout.
 python3 -B tools/device-validation/run_uml_trial.py --purpose w04 --app-apk "$APK" --trial "$TRIAL"
 ```
 
+Both phone runners use the same `Phone.stage(directory, record)` implementation.
+It binds a single online transport and Android user 0, creates an exclusive
+private directory and sends at most 8 MiB per block. The receiver creates
+each input with mode 0600. The [ADB client implementation](https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/client/commandline.cpp#1823)
+copies stdin to `exec-in` without reporting the remote program's exit code.
+The host therefore verifies file identity, length and SHA-256 before appending
+each block. It checks the complete compressed and raw files before boot.
+
+If the append reply is missing, the host checks the actual remote length
+and recomputes the digest of the matching local prefix. It can reconcile
+up to two ambiguous appends in the same session. A short or corrupt block,
+wrong prefix, changed user, changed transport or replaced path stops staging.
+The original cold image stays read-only. Do not reuse a directory by setting
+`leaf` or `owned` on a new object. On failure, keep the local receipt and
+inspect the named private directory after re-establishing exclusive custody.
+An unverified partial disk cannot boot or be automatically removed. Retry
+with a new private directory only after accounting for the interrupted copy.
+
 For the dedicated three-boot audits use an external, unlinked evidence
 directory and a current platform-tools client with transport IDs. The lab
 alias is fixed. Each invocation binds one live connection in memory and

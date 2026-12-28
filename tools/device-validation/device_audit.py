@@ -116,13 +116,7 @@ def adb_cmd(adb, *args, timeout=30):
 
 
 def online_transport(adb):
-    devices = [line.split() for line in adb_cmd(adb, "devices", "-l").splitlines()
-               if line.strip() and not line.startswith(("*", "List of devices"))]
-    require(len(devices) == 1 and len(devices[0]) >= 3 and devices[0][1] == "device",
-            "Expected exactly one online device")
-    ids = [field.split(":")[1] for field in devices[0] if re.fullmatch(r"transport_id:[1-9]\d*", field)]
-    require(len(ids) == 1, "Missing or ambiguous device transport")
-    return devices[0][0], ids[0]
+    return qa.parse_transport(adb_cmd(adb, "devices", "-l"))
 
 
 def check_safety(sh_fn):
