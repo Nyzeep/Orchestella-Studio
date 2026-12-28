@@ -10,7 +10,9 @@ int main(void) {
     if (!child) {
         close(ready[0]);
         if (setsid() < 0 || write(ready[1], "!", 1) != 1) _exit(2);
-        sleep(10); // bounded fallback even without /proc/.../children
+        // The short variant completes inside the supervisor deadline even on
+        // kernels without /proc/.../children. The long variant tests uncertainty.
+        sleep(access(".short-tracer", F_OK) == 0 ? 1 : 10);
         _exit(0);
     }
     close(ready[1]);

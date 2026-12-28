@@ -141,6 +141,10 @@ static int finish(pid_t child, int dead, int status) {
         if (got == child) {
             dead = 1;
             status = extra;
+            // A crash can race the stop request. Only the requested signals
+            // count as an intentional shutdown. Keep the lock on any other loss.
+            if (WIFSIGNALED(status) && WTERMSIG(status) != SIGQUIT &&
+                !(forced && WTERMSIG(status) == SIGKILL)) lost = 1;
         } else if (got < 0 && errno == ECHILD && dead) {
             if (lost) return 13; // abnormal tracer loss, reaped but do not reopen
             if (forced) return 11;

@@ -6,13 +6,14 @@ import android.content.res.AssetManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
-import java.io.BufferedInputStream;
-import java.io.DataInputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 /** Only the second QA identity carries this APK-verified, offline pair. No user input. */
@@ -21,7 +22,8 @@ final class RootSession {
 
     static boolean pending(File data) {
         File pair = new File(data, "pair");
-        return new File(pair, ".alpine-running").exists() || new File(pair, ".debian-running").exists();
+        return Files.isSymbolicLink(pair.toPath()) || exists(new File(pair, ".alpine-running")) ||
+                exists(new File(pair, ".debian-running"));
     }
 
     static String run(Context context) {
@@ -31,12 +33,11 @@ final class RootSession {
         try {
             // Only the call that unpacks the pinned fixture may install. Missing
             // guest data on a later visit must fail verification, never trigger a repair.
-            boolean fresh = !ready.isFile();
+            boolean fresh = !exists(pair);
             if (fresh) {
-                if (!pair.mkdir()) return "fixture=incomplete";
-                unpack(context.getAssets(), pair, "pair.bin");
+                unpack(context, pair);
                 if (!ready.createNewFile()) return "fixture=blocked";
-            }
+            } else if (!ready(pair)) return "fixture=incomplete";
             // A failed or interrupted run cannot silently restart a package transaction.
             var report = new StringBuilder();
             boolean allowed = true;
@@ -64,56 +65,75 @@ final class RootSession {
         }
     }
 
-    private static String readName(DataInputStream input, int length) throws IOException {
-        if (length < 1 || length >= 4096) throw new IOException();
-        byte[] name = new byte[length];
-        input.readFully(name);
-        return new String(name, StandardCharsets.UTF_8);
+    static boolean exists(File file) {
+        return Files.exists(file.toPath(), LinkOption.NOFOLLOW_LINKS);
     }
 
-    static void unpack(AssetManager assets, File pair, String asset) throws IOException, ErrnoException {
-        byte[] buffer = new byte[65536];
-        long remaining = 512L << 20;
-        boolean links = false;
-        try (var in = new DataInputStream(new BufferedInputStream(
-                assets.open(asset, AssetManager.ACCESS_STREAMING), buffer.length))) {
-            for (int i = 0; i < 50000; i++) {
-                int kind = in.readUnsignedByte();
-                if (kind == 0 && in.read() == -1) return;
-                int length = in.readUnsignedShort();
-                int size = in.readInt();
-                String name = readName(in, length);
-                File file = new File(pair, name);
-                if (size < 0 || (remaining -= size) < 0 || name.startsWith("/") ||
-                    !file.getCanonicalPath().startsWith(pair.getCanonicalPath() + "/")) throw new IOException();
-                if (kind == 4) {
-                    // Links are written after all regular entries. No following a guest link as a parent.
-                    links = true;
-                    Os.symlink(readName(in, size), file.getPath());
-                } else if (links) {
-                    throw new IOException();
-                } else if (kind == 1) {
-                    if (size != 0 || !file.mkdir()) throw new IOException();
-                } else if (kind == 2 || kind == 3) {
-                    if (!file.createNewFile()) throw new IOException();
-                    try (var out = new FileOutputStream(file)) {
-                        while (size > 0) {
-                            int count = Math.min(size, buffer.length);
-                            in.readFully(buffer, 0, count);
-                            out.write(buffer, 0, count);
-                            size -= count;
-                        }
-                    }
-                    // Preserve only the owner's execute bit from the trusted distribution archive.
-                    Os.chmod(file.getPath(), kind == 2 ? 0700 : 0600);
-                } else throw new IOException();
-            }
+    static boolean ready(File dir) {
+        return Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+               Files.isRegularFile(new File(dir, ".ready").toPath(), LinkOption.NOFOLLOW_LINKS);
+    }
+
+    static void stop(Process process) throws IOException {
+        if (!process.isAlive()) return;
+        process.destroyForcibly();
+        try {
+            if (!process.waitFor(2, TimeUnit.SECONDS)) throw new IOException("reaped=unknown");
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
         }
-        throw new IOException();
+    }
+
+    // The installed library is the only writer. It pins each parent, checks
+    // its writes and publishes a sibling with RENAME_NOREPLACE only after the
+    // final confirmation byte. An old root or unfinished transaction blocks it.
+    static void unpack(Context context, File dir) throws IOException {
+        boolean single = dir.getName().equals("terminal");
+        File base = context.getNoBackupFilesDir();
+        if (!dir.getParentFile().equals(base) || exists(dir) ||
+            !Files.isDirectory(base.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+            (!single && !dir.getName().equals("pair"))) throw new IOException();
+        var binary = new File(context.getApplicationInfo().nativeLibraryDir, "libroots.so");
+        if (!binary.canExecute() || binary.canWrite()) throw new IOException();
+        var builder = new ProcessBuilder(binary.getPath(), "unpack", dir.getName()).directory(base);
+        builder.environment().clear();
+        Process process = builder.start();
+        var feed = new FutureTask<Void>(() -> {
+            String pin = single ? "dc1a6391fb5daa50bfa936e8a1ffb55240bd69a5134f1e1fd5e47c25d56b3d30"
+                                : "5a52532500389cfa5ddd666754d23a99e108b3c6b64946438bc7cc482e192497";
+            var sha = MessageDigest.getInstance("SHA-256");
+            try (var out = process.getOutputStream();
+                 var input = new DigestInputStream(context.getAssets().open(
+                         single ? "alpine.bin" : "pair.bin", AssetManager.ACCESS_STREAMING), sha)) {
+                byte[] buffer = new byte[65536];
+                int count;
+                while ((count = input.read(buffer)) > 0) out.write(buffer, 0, count);
+                if (count != -1 || !new java.math.BigInteger(pin, 16).equals(
+                        new java.math.BigInteger(1, sha.digest()))) throw new IOException();
+                out.write('!');
+            }
+            return null;
+        });
+        new Thread(feed, "fixture-feed").start();
+        try {
+            if (!process.waitFor(180, TimeUnit.SECONDS) || process.exitValue() != 0) throw new IOException();
+            feed.get(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException(e);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            throw new IOException(e);
+        } finally {
+            feed.cancel(true);
+            stop(process);
+        }
     }
 
     static boolean check(Context context, File pair, String id, boolean fresh, StringBuilder report)
             throws IOException {
+        if (!Files.isDirectory(pair.toPath(), LinkOption.NOFOLLOW_LINKS) ||
+            !Files.isDirectory(new File(pair, id).toPath(), LinkOption.NOFOLLOW_LINKS)) throw new IOException();
         var binary = new File(context.getApplicationInfo().nativeLibraryDir, "libroots.so");
         if (!binary.canExecute() || binary.canWrite()) throw new IOException();
         var probe = ProbeResult.run(new ProcessBuilder(binary.getPath(), id, fresh ? "install" : "verify")
@@ -131,8 +151,7 @@ final class RootSession {
     }
 }
 
-/** Only for fixed, short-lived probes. A private regular file avoids both pipe
- * backpressure and waiting for EOF from a surviving grandchild. */
+/** Drain concurrently with a bounded receipt. No replaceable cache file. */
 final class ProbeResult {
     final int code;
     final String text;
@@ -151,34 +170,42 @@ final class ProbeResult {
     }
 
     static ProbeResult run(ProcessBuilder builder, File cache, int seconds, int limit) throws IOException {
-        File output = File.createTempFile("probe-", ".log", cache);
-        try {
-            builder.environment().clear();
-            Process process = builder.redirectErrorStream(true).redirectOutput(output).start();
-            try (var stdout = process.getInputStream(); var stderr = process.getErrorStream()) {
-                process.getOutputStream().close();
-                if (!process.waitFor(seconds, TimeUnit.SECONDS)) {
-                    return new ProbeResult(-1, "timeout=1 reaped=unknown\n");
+        if (!Files.isDirectory(cache.toPath(), LinkOption.NOFOLLOW_LINKS)) throw new IOException();
+        builder.environment().clear();
+        Process process = builder.redirectErrorStream(true).start();
+        var drain = new FutureTask<String>(() -> {
+            try (var input = process.getInputStream()) {
+                byte[] buffer = new byte[8192], receipt = new byte[limit];
+                int used = 0;
+                boolean overflow = false;
+                for (int n; (n = input.read(buffer)) >= 0;) {
+                    if (n == 0) throw new IOException();
+                    if (overflow || n > limit - used) {
+                        overflow = true;
+                        continue;
+                    }
+                    System.arraycopy(buffer, 0, receipt, used, n);
+                    used += n;
                 }
-                try (var input = new DataInputStream(new FileInputStream(output))) {
-                    long size = output.length();
-                    if (size > limit) return new ProbeResult(-1, "report=oversized\n");
-                    byte[] bytes = new byte[(int)size];
-                    input.readFully(bytes);
-                    if (input.read() != -1) return new ProbeResult(-1, "report=changed\n");
-                    return new ProbeResult(process.exitValue(), new String(bytes, StandardCharsets.US_ASCII));
-                }
-            } finally {
-                if (process.isAlive()) {
-                    process.destroyForcibly();
-                    if (!process.waitFor(2, TimeUnit.SECONDS)) throw new IOException();
-                }
+                return overflow ? "report=oversized\n" : new String(receipt, 0, used, StandardCharsets.US_ASCII);
             }
+        });
+        var reader = new Thread(drain, "probe-report");
+        reader.setDaemon(true);
+        reader.start();
+        try {
+            process.getOutputStream().close();
+            if (!process.waitFor(seconds, TimeUnit.SECONDS)) return new ProbeResult(-1, "timeout=1 reaped=unknown\n");
+            return new ProbeResult(process.exitValue(), drain.get(2, TimeUnit.SECONDS));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(e);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            throw new IOException(e);
         } finally {
-            if (!output.delete()) throw new IOException();
+            drain.cancel(true);
+            RootSession.stop(process);
+            process.getInputStream().close();
         }
     }
 }

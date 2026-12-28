@@ -135,10 +135,10 @@ final class AlpineTerminal {
         File work = new File(app.getNoBackupFilesDir(), "terminal");
         File ready = new File(work, ".ready");
         File running = new File(work, ".running");
-        boolean fresh = !work.exists();
-        if (fresh ? !work.mkdir() : !ready.isFile()) throw new IOException();
+        boolean fresh = !RootSession.exists(work);
+        if (fresh) RootSession.unpack(app, work);
+        else if (!RootSession.ready(work)) throw new IOException();
         if (!running.createNewFile()) throw new IOException();
-        if (fresh) RootSession.unpack(app.getAssets(), work, "alpine.bin");
         if (!RootSession.check(app, work, "alpine", fresh, new StringBuilder())) throw new IOException();
         if (fresh && !ready.createNewFile()) throw new IOException();
 
