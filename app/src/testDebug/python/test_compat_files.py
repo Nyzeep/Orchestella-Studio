@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 
 
@@ -178,6 +179,8 @@ class CompatProjectsTest(CompatSessionCase):
                          {**before, b"result.txt": b"HELLO\n", b"src/edited.lua": source, b"src/answer": b"42\n"})
         self.assertEqual(replies[-1][1], guest_root + b"/src")
         self.assertEqual(self.session(project(b"Demo")), [replies[12]])  # persistent after reconnect
+        # Legacy OCP1 remains sufficient when all other roots are ASCII.
+        self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(0, b""), (0, b"\x00")])
 
     def test_exact_limits_include_directories_and_binary_bytes(self):
         data = bytes(range(256)) * (EACH // 256)
@@ -194,7 +197,50 @@ class CompatProjectsTest(CompatSessionCase):
         self.assertEqual(entries[(b"d" * 255 + b"/") * 5 + b"B" * 255], data)
         (self.home / root.decode() / "extra").write_bytes(b"x")
         self.assertEqual(self.session(project(root)), [(5, b"")])
-        self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(0, b""), (0, b"\x00")])
+        # An unrelated non-ASCII sibling requires the same negotiation as
+        # CompatProjectTarget.Request.exchange. No direct request may bypass it.
+        self.assertEqual(self.session(project(b"empty", []), project(b"empty")), [(2, b""), (2, b"")])
+        self.assertFalse((self.home / "empty").exists())
+        with subprocess.Popen([self.shell], cwd=self.base, env={}, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            def receive():
+                magic, code, cwd_size, size = struct.unpack(">4I", child.stdout.read(16))
+                self.assertEqual(magic, 0x4f435331)
+                self.assertEqual(cwd_size, len(GUEST_HOME) - 1)
+                self.assertEqual(child.stdout.read(cwd_size), GUEST_HOME[:-1])
+                self.assertLessEqual(size, 65536)
+                body = child.stdout.read(size)
+                self.assertEqual(len(body), size)
+                return code, body
+
+            def checked(records, siblings):
+                child.stdin.write(struct.pack(">3I", 0x4f435031, 0, 0))
+                child.stdin.flush()
+                code, listing = receive()
+                self.assertEqual(code, 0)
+                self.assertTrue(listing.endswith(b"\0"))
+                names = listing[:-1].split(b"\0")
+                self.assertCountEqual(names, siblings)
+                aliases = [unicodedata.normalize("NFC", name.decode()).lower().upper() for name in names]
+                self.assertEqual(aliases.count("EMPTY"), int(records is None))
+                # Root length and body length follow the approval, without a second magic.
+                child.stdin.write(project(b"empty", records)[4:])
+                child.stdin.flush()
+                return receive()
+
+            try:
+                self.assertEqual(receive()[0], 0)
+                self.assertEqual(checked([], [root]), (0, b""))
+                self.assertEqual(checked(None, [root, b"empty"]), (0, b"\x00"))
+                child.stdin.write(command(b"pwd"))
+                child.stdin.close()
+                self.assertEqual(receive(), (0, GUEST_HOME[:-1]))
+                self.assertEqual(child.wait(timeout=5), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        self.assertTrue((self.home / "empty").is_dir())
+        self.assertEqual((self.home / root.decode() / "extra").read_bytes(), b"x")
 
     def test_large_binary_is_usable_by_linux_after_reconnect_and_ordinary_io_stays_bounded(self):
         data = bytes(range(256)) * 8192 + b"\0OCP1\xff\n"
