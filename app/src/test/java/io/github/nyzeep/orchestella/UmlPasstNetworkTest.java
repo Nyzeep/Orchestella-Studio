@@ -1058,11 +1058,32 @@ public final class UmlPasstNetworkTest {
         }
     }
 
+    @Test(timeout = 6000)
+    public void closingFakeRelayRetiresAuthenticatedClientsAndRejectsLateListeners() throws Exception {
+        int port = freePort();
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            relay.acceptForPort(port);
+            try (Socket client = new Socket("127.0.0.1", port)) {
+                client.setSoTimeout(1000);
+                var in = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+                client.getOutputStream().write(("H1 " + "a".repeat(64) + "\n").getBytes(StandardCharsets.US_ASCII));
+                assertTrue(in.readLine().startsWith("G1 "));
+                relay.close();
+                // The authenticated worker used to wait up to three more seconds for F1.
+                assertEquals(-1, in.read());
+                assertThrows(IOException.class, () -> new Socket("127.0.0.1", port).close());
+                assertThrows(IOException.class, () -> relay.acceptForPort(freePort()));
+            }
+        }
+    }
+
     /** Test-only local TCP server mimicking passt -t + forward-connection.sh on a single relay port. */
     private static final class FakeRelayServer implements AutoCloseable {
         private final String token;
         private final boolean acceptLoop;
         private final List<ServerSocket> sockets = new ArrayList<>();
+        private final List<Socket> clients = new ArrayList<>();
+        private final List<Thread> workers = new ArrayList<>();
         private volatile boolean stallF1;
         private volatile boolean closed;
 
@@ -1071,13 +1092,17 @@ public final class UmlPasstNetworkTest {
             this.acceptLoop = acceptLoop;
         }
 
-        void acceptForPort(int relayPort) throws IOException {
+        synchronized void acceptForPort(int relayPort) throws IOException {
+            if (closed) throw new IOException("fake relay already closed");
             ServerSocket server = new ServerSocket();
-            server.setReuseAddress(true);
-            server.bind(new InetSocketAddress("127.0.0.1", relayPort));
-            synchronized (sockets) {
-                sockets.add(server);
+            try {
+                server.setReuseAddress(true);
+                server.bind(new InetSocketAddress("127.0.0.1", relayPort));
+            } catch (IOException failure) {
+                server.close();
+                throw failure;
             }
+            sockets.add(server);
             Thread t = new Thread(() -> {
                 while (!closed && !server.isClosed() && acceptLoop) {
                     try {
@@ -1089,10 +1114,18 @@ public final class UmlPasstNetworkTest {
                 }
             }, "fake-relay-" + relayPort);
             t.setDaemon(true);
+            workers.add(t);
             t.start();
         }
 
-        private void handleClient(Socket client) {
+        private synchronized void handleClient(Socket client) throws IOException {
+            // A blocked accept can complete during close. Register it before teardown
+            // or discard it here, never answer a fresh health probe after shutdown.
+            if (closed) {
+                client.close();
+                return;
+            }
+            clients.add(client);
             Thread handler = new Thread(() -> {
                 try (Socket s = client) {
                     s.setSoTimeout(3_000);
@@ -1152,18 +1185,39 @@ public final class UmlPasstNetworkTest {
                         out.flush();
                     }
                 } catch (IOException ignored) {
+                } finally {
+                    synchronized (FakeRelayServer.this) {
+                        clients.remove(client);
+                    }
                 }
-            });
+            }, "fake-relay-client");
             handler.setDaemon(true);
+            workers.add(handler);
             handler.start();
         }
 
         @Override public void close() {
-            closed = true;
-            synchronized (sockets) {
+            List<Thread> stopping;
+            synchronized (this) {
+                closed = true;
                 for (ServerSocket s : sockets) {
                     try { s.close(); } catch (IOException ignored) {}
                 }
+                for (Socket client : clients) {
+                    try { client.close(); } catch (IOException ignored) {}
+                }
+                stopping = List.copyOf(workers);
+            }
+            // Joining under the monitor would block the handlers' finally clauses.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            for (Thread worker : stopping) {
+                try {
+                    TimeUnit.NANOSECONDS.timedJoin(worker, deadline - System.nanoTime());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted while closing fake relay", interrupted);
+                }
+                assertFalse("fake relay still running: " + worker.getName(), worker.isAlive());
             }
         }
     }
