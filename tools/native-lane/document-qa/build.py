@@ -50,7 +50,7 @@ def build(out, classes, stdlib, r8):
             return TOOLS / (name + (".exe" if os.name == "nt" else ""))
 
         client = app == "Client"
-        sources = ["Check.java"] if client else ["Store.java", "Issue.java"]
+        sources = ["Check.java"] if client else ["Store.java", "Issue.java", "Ready.java"]
         run("javac", "-J-Xmx128m", "--release", "11", "-encoding", "UTF-8", "-proc:none",
             "-cp", os.pathsep.join(map(str, (ANDROID, classes, stdlib))), "-d", "classes",
             *(HERE / s for s in sources))

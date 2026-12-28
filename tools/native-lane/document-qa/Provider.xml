@@ -4,8 +4,11 @@
     <permission android:name="io.github.nyzeep.orchestella.qa.streamstore.ISSUE"
         android:protectionLevel="signature" />
     <queries><package android:name="io.github.nyzeep.orchestella.qa.streamcheck" /></queries>
-    <application android:allowBackup="false" android:label="流式提供方 QA" android:debuggable="true">
-        <activity android:name=".Issue" android:exported="true"
+    <instrumentation android:name=".Ready"
+        android:targetPackage="io.github.nyzeep.orchestella.qa.streamstore" />
+    <application android:allowBackup="false" android:label="流式提供方 QA" android:debuggable="true" android:testOnly="true">
+        <provider android:name=".Issue" android:exported="true"
+            android:authorities="io.github.nyzeep.orchestella.qa.streamstore.issue"
             android:permission="io.github.nyzeep.orchestella.qa.streamstore.ISSUE" />
         <provider android:name=".Store" android:exported="true"
             android:authorities="io.github.nyzeep.orchestella.qa.streamstore.documents"

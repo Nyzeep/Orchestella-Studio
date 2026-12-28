@@ -2,6 +2,8 @@
 package io.github.nyzeep.orchestella.qa.streamcheck;
 
 import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -10,7 +12,6 @@ import android.os.Debug;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.DocumentsContract;
-import android.widget.*;
 import io.github.nyzeep.orchestella.compat.CompatExport;
 import java.io.*;
 import java.nio.ByteBuffer;
@@ -20,124 +21,93 @@ import java.util.UUID;
 import kotlin.Unit;
 import org.json.JSONObject;
 
-/** Manual QA only. No incoming paths, URI arguments, start commands or external storage. */
-public final class Check extends Activity {
+/** Shell-driven self-instrumentation. No exported Activity, path or URI arguments. */
+public final class Check extends Instrumentation {
     private static final String STORE = "io.github.nyzeep.orchestella.qa.streamstore";
     private static final int ACCESS = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
     private static final String[] ENTRY = {"cancel", "revoke", "space", "disconnect", "retry", "small"};
     private static final long MIB = 1L << 20;
     private static final String FILE = "中文结果.html";
-    private String[] queue;
-    private int index;
-    private String batch;
+    private final String batch = UUID.randomUUID().toString();
+    private String selected;
     private volatile boolean stop;
-    private Button small, large;
-    private TextView status;
+    private Context app;
 
-    @Override public void onCreate(Bundle state) {
-        super.onCreate(state);
-        var box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(40, 180, 40, 60);
-        status = new TextView(this);
-        status.setText("独立合成文档 · 不访问用户目录\n先执行故障与 128 MiB 核验。");
-        box.addView(status);
-        small = new Button(this);
-        small.setText("故障与 128 MiB");
-        small.setOnClickListener(v -> begin(ENTRY));
-        large = new Button(this);
-        large.setText("1 GiB");
-        large.setEnabled(qualified());
-        large.setOnClickListener(v -> { if (qualified()) begin(new String[]{"large"}); });
-        var cancel = new Button(this);
-        cancel.setText("停止");
-        cancel.setOnClickListener(v -> stop = true);
-        box.addView(small); box.addView(large); box.addView(cancel);
-        setContentView(box);
+    @Override public void onCreate(Bundle args) {
+        super.onCreate(args);
+        selected = args == null ? null : args.getString("tier");
+        start();
     }
 
-    private boolean qualified() {
-        return getPreferences(MODE_PRIVATE).getBoolean("small", false);
-    }
-
-    private void begin(String[] trials) {
-        if (queue != null) return;
-        if (trials == ENTRY && !getPreferences(MODE_PRIVATE).edit().remove("small").commit()) return;
-        queue = trials;
-        index = 0;
-        batch = UUID.randomUUID().toString();
-        small.setEnabled(false);
-        large.setEnabled(false);
-        stop = false;
-        next();
-    }
-
-    private void next() {
-        if (stop || isDestroyed()) { end("已停止"); return; }
-        if (index == queue.length) {
-            if (queue == ENTRY && !getPreferences(MODE_PRIVATE).edit().putBoolean("small", true).commit()) {
-                end("无法保存准入状态"); return;
-            }
-            end("通过 · " + batch); return;
-        }
-        status.setText("选择合成文档 · " + queue[index]);
-        startActivityForResult(new Intent().setClassName(STORE, STORE + ".Issue")
-                .putExtra("mode", queue[index]), 10);
-    }
-
-    private void end(String text) {
-        queue = null;
-        status.setText(text);
-        small.setEnabled(true);
-        large.setEnabled(qualified());
-    }
-
-    @Override protected void onDestroy() { stop = true; super.onDestroy(); }
-
-    @Override protected void onActivityResult(int request, int result, Intent data) {
-        super.onActivityResult(request, result, data);
-        if (queue == null || request != 10 || result != RESULT_OK || data == null ||
-                data.getStringExtra("selection") == null) { end("选择失效"); return; }
-        var uri = Uri.parse(data.getStringExtra("selection"));
-        String mode = queue[index];
-        if (!"content".equals(uri.getScheme()) || !(STORE + ".documents").equals(uri.getAuthority()) ||
-            !DocumentsContract.getDocumentId(uri).matches(mode + "-[0-9a-f-]{36}")) { end("文档标识不符"); return; }
-        new Thread(() -> {
-            boolean ok = false;
-            var report = new JSONObject();
-            try {
-                report.put("batch", batch).put("mode", mode);
-                ok = trial(uri, mode, report);
-            } catch (Exception e) {
-                try { report.put("error", e.getClass().getSimpleName()); } catch (Exception ignored) {}
-            } finally {
-                if (granted(uri)) {
-                    try { call(uri, "qa-revoke"); } catch (Exception e) { ok = false; }
+    @Override public void onStart() {
+        Bundle result = new Bundle();
+        result.putString("batch", batch);
+        boolean ok = false;
+        try {
+            app = getTargetContext();
+            if (!"io.github.nyzeep.orchestella.qa.streamcheck".equals(app.getPackageName()) ||
+                app.getApplicationInfo().uid != Process.myUid() ||
+                !app.getPackageName().equals(getContext().getPackageName())) throw new SecurityException();
+            var gate = app.getSharedPreferences("admission", Context.MODE_PRIVATE);
+            if ("small".equals(selected)) {
+                if (!gate.edit().clear().commit()) throw new IOException();
+                for (String mode : ENTRY) {
+                    result.putString("last", mode);
+                    if (!runCase(mode)) return;
                 }
-                ok &= !granted(uri) && !stop;
+                ok = gate.edit().putString("small", batch).commit();
+            } else if ("large".equals(selected) && gate.contains("small")) {
+                result.putString("small", gate.getString("small", ""));
+                result.putString("last", "large");
+                ok = runCase("large");
             }
-            try {
-                report.put("ok", ok).put("released", !granted(uri));
-                var dir = getFilesDir().toPath();
-                var stage = Files.createTempFile(dir, "pending-", ".tmp");
-                Files.write(stage, report.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                        StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-                Files.move(stage, dir.resolve(batch + "-" + mode + ".json"), StandardCopyOption.ATOMIC_MOVE);
-            } catch (Exception e) { ok = false; }
-            final boolean complete = ok;
-            runOnUiThread(() -> {
-                if (!complete) end("未通过 · " + mode + " · " + batch);
-                else { index++; next(); }
-            });
-        }, "stream-check").start();
+        } catch (Exception e) {
+            result.putString("error", e.getClass().getSimpleName());
+        } finally {
+            result.putString("verdict", ok ? "verified" : "incomplete");
+            finish(ok ? Activity.RESULT_OK : Activity.RESULT_CANCELED, result);
+        }
+    }
+
+    @Override public void onDestroy() { stop = true; super.onDestroy(); }
+
+    private boolean runCase(String mode) throws Exception {
+        Bundle grant = app.getContentResolver().call(Uri.parse("content://" + STORE + ".issue"), "issue", mode, null);
+        Uri uri = Uri.parse(grant.getString("selection"));
+        if (!"content".equals(uri.getScheme()) || !(STORE + ".documents").equals(uri.getAuthority()) ||
+            !DocumentsContract.getDocumentId(uri).matches(mode + "-[0-9a-f-]{36}")) throw new SecurityException();
+        var report = new JSONObject();
+        report.put("batch", batch).put("mode", mode);
+        boolean ok = false;
+        try {
+            ok = trial(uri, mode, report);
+        } catch (Exception e) {
+            report.put("error", e.getClass().getSimpleName());
+        } finally {
+            if (granted(uri)) {
+                try { call(uri, "qa-revoke"); } catch (Exception e) { ok = false; }
+            }
+            ok &= !granted(uri) && !stop;
+        }
+        report.put("ok", ok).put("released", !granted(uri));
+        var dir = app.getFilesDir().toPath();
+        var stage = Files.createTempFile(dir, "pending-", ".tmp");
+        Files.write(stage, report.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
+        Files.move(stage, dir.resolve(batch + "-" + mode + ".json"), StandardCopyOption.ATOMIC_MOVE);
+        var status = new Bundle();
+        status.putString("mode", mode);
+        status.putBoolean("verified", ok);
+        sendStatus(1, status);
+        return ok;
     }
 
     private Bundle call(Uri uri, String method) {
-        return getContentResolver().call(uri, method, DocumentsContract.getDocumentId(uri), null);
+        return app.getContentResolver().call(uri, method, DocumentsContract.getDocumentId(uri), null);
     }
 
     private boolean granted(Uri uri) {
-        return checkUriPermission(uri, Process.myPid(), Process.myUid(), ACCESS) == PackageManager.PERMISSION_GRANTED;
+        return app.checkUriPermission(uri, Process.myPid(), Process.myUid(), ACCESS) == PackageManager.PERMISSION_GRANTED;
     }
 
     private static String hex(byte[] bytes) {
@@ -148,7 +118,7 @@ public final class Check extends Activity {
 
     private boolean trial(Uri uri, String mode, JSONObject report) throws Exception {
         long size = (mode.equals("large") ? 1024L : mode.equals("small") ? 128L : 4L) * MIB;
-        long free = getFilesDir().getUsableSpace();
+        long free = app.getFilesDir().getUsableSpace();
         report.put("size", size).put("availableBefore", free);
         if (!granted(uri) || free < size + 2L * 1024 * MIB) return false;
         var input = new Pattern(size);
@@ -172,13 +142,16 @@ public final class Check extends Activity {
                 boolean revoke = writing && bytes == MIB && mode.equals("revoke");
                 store[0] = call(uri, revoke ? "qa-revoke" : "qa-status");
                 peak[1] = Math.max(peak[1], store[0].getLong("providerPeakKiB"));
-                runOnUiThread(() -> status.setText(mode + (writing ? " · 写入 " : " · 回读 ") +
-                        (bytes / MIB) + "/" + (size / MIB) + " MiB"));
+                if (bytes == 0 || bytes == size || bytes % (64 * MIB) == 0) {
+                    var checkpoint = new Bundle();
+                    checkpoint.putString("progress", mode + (writing ? " write " : " read ") + bytes + "/" + size);
+                    sendStatus(2, checkpoint);
+                }
                 if (writing && bytes == MIB && mode.equals("cancel")) cancelled[0] = true;
             }
             return Unit.INSTANCE;
         })) {
-            var receipt = export.save(this, uri, ACCESS, () -> !cancelled[0] && !stop);
+            var receipt = export.save(app, uri, ACCESS, () -> !cancelled[0] && !stop);
             title = receipt.getTitle();
             report.put("receipt", title).put("renamed", receipt.getText().contains("中文结果 (1).html"));
         }
@@ -189,7 +162,7 @@ public final class Check extends Activity {
         report.put("writeBytes", pos[0]).put("readBytes", pos[1]).put("length", actual)
             .put("writeNs", elapsed[0]).put("readNs", elapsed[1]).put("writeSamples", samples[0])
             .put("readSamples", samples[1]).put("clientPeakKiB", peak[0]).put("providerPeakKiB", peak[1])
-            .put("availableAfter", getFilesDir().getUsableSpace()).put("injected", fault)
+            .put("availableAfter", app.getFilesDir().getUsableSpace()).put("injected", fault)
             .put("originalIntact", stats.getBoolean("intact"));
         if (!stats.getBoolean("intact") || stop) return false;
         switch (mode) {
@@ -204,7 +177,7 @@ public final class Check extends Activity {
         }
         var check = MessageDigest.getInstance("SHA-256");
         long count = 0, reopen = SystemClock.elapsedRealtimeNanos();
-        try (InputStream stream = getContentResolver().openInputStream(uri)) {
+        try (InputStream stream = app.getContentResolver().openInputStream(uri)) {
             byte[] buf = new byte[65536];
             for (int n; (n = stream.read(buf)) != -1;) {
                 if (n == 0 || stop || (count += n) > size) return false;
