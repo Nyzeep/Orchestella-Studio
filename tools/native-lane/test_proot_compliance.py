@@ -97,6 +97,65 @@ class ProotComplianceTest(unittest.TestCase):
     def test_status_exits_nonzero_while_blocked(self) -> None:
         self.assertEqual(pc.main(["status"]), 2)
 
+    def assert_invalid_inventory(self, manifest):
+        # Run before reading any file. A missing cache must not hide a schema failure.
+        apk = Path(os.environ.get("PROOT_QA_APK", HERE / "cache/proot-static.apk"))
+        for result in (pc.verify_apk(apk, manifest), pc.verify_archive(apk, HERE, manifest)):
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["release_gate"], "RELEASE_BLOCKED")
+            self.assertEqual(result["errors"], ["invalid QA inventory"])
+        with self.assertRaisesRegex(ValueError, "invalid QA inventory"):
+            pc.emit_sbom(manifest)
+        with self.assertRaisesRegex(ValueError, "invalid QA inventory"):
+            pc.qa_notice(HERE, manifest)
+
+    def test_each_binary_and_component_must_appear_exactly_once(self):
+        for field in ("extracted_binaries", "components"):
+            entries = self.manifest[field]
+            for invalid in ([], None, [{}], entries + [{}]):
+                with self.subTest(field=field, invalid=invalid):
+                    self.assert_invalid_inventory({**self.manifest, field: invalid})
+            incomplete = self.manifest.copy()
+            del incomplete[field]
+            self.assert_invalid_inventory(incomplete)
+            for index, entry in enumerate(entries):
+                rest = entries[:index] + entries[index + 1:]
+                for invalid in (rest, entries + [entry], rest + [rest[0]]):
+                    with self.subTest(field=field, index=index, length=len(invalid)):
+                        self.assert_invalid_inventory({**self.manifest, field: invalid})
+
+    def test_component_identity_and_embedded_loader_cannot_be_reassigned(self):
+        for field, index, key, value in (
+            ("extracted_binaries", 0, "apk_lib_name", "libother.so"),
+            ("extracted_binaries", 0, "source_member", "usr/bin/other"),
+            ("extracted_binaries", 1, "slice_offset", 0),
+            ("components", 1, "source", "proot"),
+            ("components", 0, "name", "libgcc"),
+            ("components", 3, "version", "unverified"),
+            ("components", 4, "license", "MIT"),
+        ):
+            changed = pc.load_manifest()
+            changed[field][index][key] = value
+            with self.subTest(field=field, key=key):
+                self.assert_invalid_inventory(changed)
+        for field in ("extracted_binaries", "components"):
+            self.manifest[field].reverse()
+        sbom = pc.emit_sbom(self.manifest)
+        ids = {p["SPDXID"] for p in sbom["packages"]}
+        self.assertEqual(len(ids), 5)
+        self.assertTrue(all(r["spdxElementId"] in ids | {"SPDXRef-DOCUMENT"} and
+                            r["relatedSpdxElement"] in ids for r in sbom["relationships"]))
+
+    def test_incomplete_manifest_cli_does_not_publish_a_partial_sbom(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "invalid.json"
+            path.write_text(json.dumps({**self.manifest, "components": []}), encoding="utf-8")
+            with patch("sys.stdout", new_callable=io.StringIO) as out, \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(pc.main(["--manifest", str(path), "sbom"]), 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("RELEASE_BLOCKED", err.getvalue())
+
     def test_missing_or_swapped_recipe_is_rejected_before_checking_any_archive(self):
         for item in self.manifest["archives"]:
             if "recipe" not in item:

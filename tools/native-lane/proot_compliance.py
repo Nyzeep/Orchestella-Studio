@@ -51,6 +51,48 @@ PROOT_PATCHES = {
     "clone3.patch", "fix-basename.patch", "gcc15.patch", "loongarch64.patch",
     "riscv64.patch", "tests-musl-compat.patch",
 }
+# The two artifacts come from the same member, but only the loader is a slice.
+QA_BINARIES = {"libproot.so": (None, 402600), "libloader.so": (0x41960, 131896)}
+# Source keys also define the SPDX IDs. The two unknown runtime versions must
+# stay unasserted until there is evidence for the actual build environment.
+QA_COMPONENTS = {
+    "proot": ("proot", "5.4.0-r2", "GPL-2.0-or-later"),
+    "talloc": ("talloc-static", "2.4.3-r0", "LGPL-3.0-or-later"),
+    "uthash": ("uthash-dev", "2.3.0-r0", "BSD-2-Clause"),
+    "musl": ("musl", None, "MIT"),
+    "gcc": ("libgcc", None, "GPL-3.0-or-later WITH GCC-exception-3.1"),
+}
+
+
+class InvalidInventory(ValueError):
+    def __init__(self):
+        super().__init__("invalid QA inventory")
+
+
+def validate_inventory(manifest: dict[str, Any]) -> None:
+    """Reject omissions, duplicates and role swaps before any dictionary conversion."""
+    if not isinstance(manifest, dict) or manifest.get("release_gate") != "RELEASE_BLOCKED":
+        raise InvalidInventory()
+    for field, key, expected in (
+        ("extracted_binaries", "apk_lib_name", QA_BINARIES),
+        ("components", "source", QA_COMPONENTS),
+    ):
+        rows = manifest.get(field)
+        if not isinstance(rows, list) or len(rows) != len(expected):
+            raise InvalidInventory()
+        if any(not isinstance(row, dict) or not isinstance(row.get(key), str) for row in rows):
+            raise InvalidInventory()
+        if {row[key] for row in rows} != set(expected):
+            raise InvalidInventory()
+    for row in manifest["extracted_binaries"]:
+        offset, size = QA_BINARIES[row["apk_lib_name"]]
+        if (row.get("source_member") != "usr/bin/proot.static" or row.get("bytes") != size or
+                row.get("slice_offset") != offset or ("slice_offset" in row) != (offset is not None)):
+            raise InvalidInventory()
+    for row in manifest["components"]:
+        if ("version" not in row or not row.get("evidence") or
+                (row.get("name"), row["version"], row.get("license")) != QA_COMPONENTS[row["source"]]):
+            raise InvalidInventory()
 
 
 def sha256_hex(data: bytes) -> str:
@@ -235,8 +277,11 @@ def verify_binary_security(label: str, info: dict[str, Any], expected: dict[str,
 
 def verify_apk(apk_path: Path, manifest: dict[str, Any], lock_path: Path | None = DEFAULT_LOCK) -> dict[str, Any]:
     try:
+        validate_inventory(manifest)
         return _verify_apk(apk_path, manifest, lock_path)
-    except (OSError, EOFError, ValueError, tarfile.TarError, zlib.error, struct.error):
+    except InvalidInventory as exc:
+        return {"ok": False, "errors": [str(exc)], "release_gate": "RELEASE_BLOCKED"}
+    except (OSError, EOFError, ValueError, KeyError, TypeError, tarfile.TarError, zlib.error, struct.error):
         return {"ok": False, "errors": ["invalid or unreadable APK"], "release_gate": "RELEASE_BLOCKED"}
 
 
@@ -247,7 +292,7 @@ def _verify_apk(apk_path: Path, manifest: dict[str, Any], lock_path: Path | None
 
     if lock_path:
         lock_pin = json.loads(lock_path.read_text(encoding="utf-8"))["artifacts"]["proot-static"]
-        if lock_pin["sha256"] != pkg["sha256"] or lock_pin["bytes"] != pkg["bytes"] or lock_pin["url"] != pkg["url"]:
+        if any(lock_pin[key] != pkg[key] for key in ("sha256", "bytes", "url", "member")):
             errors.append("manifest disagrees with tools.lock.json")
 
     actual_apk_sha = sha256_hex(raw)
@@ -425,6 +470,7 @@ def verify_archive(apk_path, folder, manifest, lock=DEFAULT_LOCK):
 
 
 def emit_sbom(manifest):
+    validate_inventory(manifest)
     pkg = manifest["pinned_package"]
     items = archive_items(manifest)
     packages = []
@@ -466,6 +512,7 @@ def emit_sbom(manifest):
 
 def qa_notice(folder, manifest):
     """For a previously verified source directory. Preserve original license texts."""
+    validate_inventory(manifest)
     items = archive_items(manifest)
     sections = [(HERE / "PROOT-COMPLIANCE.md").read_bytes()]
     for key, name in (("proot", "proot-5.4.0/COPYING"), ("talloc", "talloc-2.4.3/LICENSE"),
@@ -510,7 +557,12 @@ def main(argv: list[str] | None = None) -> int:
         print(emit_plan(manifest, args.out_dir), end="")
         return 0
     if args.cmd in {"sbom", "sbom-template"}:
-        print(json.dumps(emit_sbom(manifest), ensure_ascii=False, indent=2))
+        try:
+            sbom = emit_sbom(manifest)
+        except (ValueError, KeyError, TypeError):
+            print("RELEASE_BLOCKED: invalid QA inventory", file=sys.stderr)
+            return 1
+        print(json.dumps(sbom, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "status":
         print(
