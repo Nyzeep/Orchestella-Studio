@@ -2603,7 +2603,7 @@ exec python3 -S /usr/local/lib/orchestella/profilectl.py "$@"
 ORCHESTELLA_FEATURE_7D4649FE89F6BFA7
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.next" "$1/usr/local/lib/orchestella/profilectl" || return 1
-    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_5FA64969BC18DFA0' || return 1
+    cat > "$1/usr/local/lib/orchestella/profilectl.py.next" <<'ORCHESTELLA_FEATURE_8C9FBFDC836DEA3D' || return 1
 #!/usr/bin/env python3
 """Orchestella guest feature CLI, v1. Fixed commands; no host content transport."""
 from contextlib import contextmanager
@@ -4399,27 +4399,67 @@ class Controller:
                 return True
         return False
 
+    @contextmanager
+    def _code_http_window(self, deadline):
+        # Only the dedicated UML START worker uses this timer. Socket timeouts alone
+        # restart on each read and cannot bound a response arriving in small pieces.
+        if deadline is None:
+            yield
+            return
+        if signal.getitimer(signal.ITIMER_REAL) != (0, 0):
+            raise Failure("command-failed")
+
+        def tick(*_):
+            self.check_cancel()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Failure("command-timeout")
+            signal.setitimer(signal.ITIMER_REAL, min(0.25, remaining))
+
+        previous = signal.signal(signal.SIGALRM, tick)
+        try:
+            tick()
+            yield
+            self.check_cancel()
+            if time.monotonic() >= deadline:
+                raise Failure("command-timeout")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
     def http(self, method, path, port, headers=None, body=None, address="127.0.0.1", deadline=None):
         import http.client
 
         if not path.startswith("/") or "?" in path or "#" in path:
             raise Failure("unsafe-health-endpoint")
+        timeout = 1
+        # Only _verify_uml_code_start supplies a deadline. Cold workbench loading,
+        # login and the authenticated response have different costs on ARM64.
         if deadline is not None:
             self.check_cancel()
-        timeout = 1 if deadline is None else min(1, deadline - time.monotonic())
-        if timeout <= 0:
-            raise Failure("command-timeout")
+            if path == "/healthz":
+                budget = 5
+            elif method == "POST":
+                budget = 15
+            else:
+                budget = 30 if "Cookie" in (headers or {}) else 12
+            now = time.monotonic()
+            deadline = min(deadline, now + budget)
+            timeout = deadline - now
+            if timeout <= 0:
+                raise Failure("command-timeout")
         connection = http.client.HTTPConnection(address, port, timeout=timeout)
         try:
-            connection.request(method, path, body=body, headers=headers or {})
-            response = connection.getresponse()
-            length = response.length
-            data = response.read(MAX_OUTPUT + 1)
-            if len(data) > MAX_OUTPUT:
-                raise Failure("health-response-too-large")
-            if self.profile == "code-server" and length is not None and len(data) != length:
-                raise Failure("code-server-unhealthy")
-            return response.status, dict(response.getheaders()), data
+            with self._code_http_window(deadline):
+                connection.request(method, path, body=body, headers=headers or {})
+                response = connection.getresponse()
+                length = response.length
+                data = response.read(MAX_OUTPUT + 1)
+                if len(data) > MAX_OUTPUT:
+                    raise Failure("health-response-too-large")
+                if self.profile == "code-server" and length is not None and len(data) != length:
+                    raise Failure("code-server-unhealthy")
+                return response.status, dict(response.getheaders()), data
         except http.client.HTTPException:
             if self.profile != "code-server":
                 raise
@@ -4552,6 +4592,7 @@ class Controller:
     def _verify_uml_code_start(self, deadline, config_digest):
         reason = "code-server-unhealthy"
         invocation = None
+        authenticated = False
         while time.monotonic() < deadline:
             self.check_cancel()
             try:
@@ -4559,18 +4600,26 @@ class Controller:
                 if not current or (invocation and current != invocation):
                     raise Failure("service-not-active")
                 invocation = current
-                self.check_cancel()
-                self.code_health(deadline, config_digest)
-                if self.code_invocation(deadline) != invocation:
-                    raise Failure("service-not-active")
-                if time.monotonic() >= deadline:
-                    raise Failure("command-timeout")
-                return invocation
+                if not self.listener_present("127.0.0.1", self.code_port()):
+                    raise Failure("service-not-active" if authenticated else "code-server-unhealthy")
+                if authenticated:
+                    if time.monotonic() >= deadline:
+                        raise Failure("command-timeout")
+                    return invocation
             except (Failure, OSError, ValueError) as error:
                 reason = error.reason if isinstance(error, Failure) else "code-server-unhealthy"
                 if reason not in ("command-timeout", "code-server-unhealthy"):
                     raise
-                time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+                time.sleep(max(0, min(0.25, deadline - time.monotonic())))
+                continue
+            # Retry only passive checks. Never replay the password after an ambiguous response.
+            self.check_cancel()
+            try:
+                self.code_health(deadline, config_digest)
+            except (OSError, ValueError):
+                raise Failure("code-server-unhealthy") from None
+            authenticated = True
+            reason = "command-timeout"
         raise Failure(reason)
 
     def _code_status(self, state, ready_probe):
@@ -5827,7 +5876,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-ORCHESTELLA_FEATURE_5FA64969BC18DFA0
+ORCHESTELLA_FEATURE_8C9FBFDC836DEA3D
     chmod 0755 "$1/usr/local/lib/orchestella/profilectl.py.next" || return 1
     mv "$1/usr/local/lib/orchestella/profilectl.py.next" "$1/usr/local/lib/orchestella/profilectl.py" || return 1
     cat > "$1/usr/local/lib/orchestella/inputs.json.next" <<'ORCHESTELLA_FEATURE_C7DF81AD8B846E69' || return 1

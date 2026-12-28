@@ -384,6 +384,8 @@ class ProfileContracts(unittest.TestCase):
         ctl = controller.__new__(controller)
         ctl.job = None
         ctl._uml_code_bus = mock.Mock(return_value=True)
+        ctl.testing = False
+        ctl.listener_present = mock.Mock(return_value=True)
         ctl.code_health = mock.Mock()
         ctl.code_invocation = mock.Mock(side_effect=[failure("command-timeout"), "a" * 32, "a" * 32])
         deadline = time.monotonic() + 3
@@ -416,6 +418,57 @@ class ProfileContracts(unittest.TestCase):
         ctl.code_health = mock.Mock(side_effect=[failure("code-server-auth-failed"), None])
         self.assertEqual("a" * 32, ctl._verify_code_start(time.monotonic() + 3))
         self.assertEqual(2, ctl.code_health.call_count)
+
+    def test_code_uml_only_one_login_after_listener_even_if_authentication_times_out(self):
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        controller = module["Controller"]
+        ctl = controller.__new__(controller)
+        ctl.job, ctl.testing = None, False
+        ctl.code_invocation = mock.Mock(return_value="a" * 32)
+        ctl.listener_present = mock.Mock(side_effect=[False, True])
+        ctl.code_health = mock.Mock(side_effect=module["Failure"]("command-timeout"))
+        deadline = time.monotonic() + 2
+        with self.assertRaisesRegex(module["Failure"], "command-timeout"):
+            ctl._verify_uml_code_start(deadline, "same")
+        self.assertEqual(2, ctl.listener_present.call_count)
+        ctl.code_health.assert_called_once_with(deadline, "same")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux guest worker timer")
+    def test_code_uml_http_stage_limits_wall_time_and_cancellation(self):
+        import signal
+        import http.client
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        controller = module["Controller"]
+        ctl = controller.__new__(controller)
+        ctl.job, ctl.testing, ctl.profile = None, False, "code-server"
+        original = signal.getsignal(signal.SIGALRM)
+        with mock.patch.object(http.client, "HTTPConnection") as http:
+            response = http.return_value.getresponse.return_value
+            response.status, response.length, response.getheaders.return_value = 200, 2, []
+            response.read.return_value = b"ok"
+            for method, path, headers, budget in [
+                    ("GET", "/", {}, 12), ("GET", "/healthz", {}, 5), ("POST", "/login", {}, 15),
+                    ("GET", "/", {"Cookie": "synthetic"}, 30)]:
+                self.assertEqual(200, ctl.http(method, path, 8080, headers, deadline=time.monotonic()+120)[0])
+                self.assertTrue(budget-1 < http.call_args.kwargs["timeout"] <= budget)
+            ctl.http("POST", "/login", 8080)
+            self.assertEqual(1, http.call_args.kwargs["timeout"])
+            response.read.side_effect = lambda _: time.sleep(2) or b"ok"
+            start = time.monotonic()
+            with self.assertRaisesRegex(module["Failure"], "command-timeout"):
+                ctl.http("GET", "/", 8080, deadline=start+0.10)
+            self.assertLess(time.monotonic()-start, 1.5)
+            start = time.monotonic()
+            def cancel():
+                if time.monotonic()-start >= 0.08:
+                    raise module["Cancelled"]()
+            ctl.check_cancel = cancel
+            with self.assertRaises(module["Cancelled"]):
+                ctl.http("POST", "/login", 8080, deadline=start+60)
+            self.assertLess(time.monotonic()-start, 1.5)
+            self.assertEqual(7, http.return_value.close.call_count)
+        self.assertEqual(original, signal.getsignal(signal.SIGALRM))
+        self.assertEqual((0, 0), signal.getitimer(signal.ITIMER_REAL))
 
     def test_code_uml_unavailable_read_allows_stop_but_never_open(self):
         module = runpy.run_path(str(FEATURES / "profilectl.py"))
@@ -492,6 +545,7 @@ class ProfileContracts(unittest.TestCase):
         (installed / ".orchestella-input.json").write_text(json.dumps(dict(sha256=pin["sha256"])))
         ctl.run = mock.Mock(return_value=(0, ""))
         ctl._uml_code_bus = mock.Mock(return_value=True)
+        ctl.listener_present = mock.Mock(return_value=True)
         ctl.code_invocation = mock.Mock(return_value="a" * 32)
         ctl.port_open = mock.Mock(return_value=True)
         ctl.save(state="starting", installed=True, generation="a" * 32)
