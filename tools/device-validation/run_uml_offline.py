@@ -40,6 +40,8 @@ def prepare_host(tmp, full, image):
 
 
 def boot(tmp, image, dest, spec, nonce, number):
+    if number not in trial.passes(spec, False):
+        raise ValueError("Pass not enabled for this trial")
     nixos = spec["os"] == "nixos"
     cmd = ["qemu-system-aarch64", "-machine", "virt", "-cpu", "cortex-a72", "-m", "2560",
            "-smp", "1", "-kernel", image, "-initrd", "boot.cpio", "-nic", "none",
@@ -63,6 +65,7 @@ def boot(tmp, image, dest, spec, nonce, number):
                 host_page_bytes=int(page[0]) if len(page) == 1 else None, requested_cpus=1,
                 guest=trial.guest_facts(output, spec),
                 passed=passed, diagnostics=trial.extract_diagnostics(output),
+                fault=trial.write_fault_receipt(output, nonce) if spec.get("write_fault") else None,
                 system=trial.system_receipt(output, nonce, number) if nixos else None,
                 recovery=trial.recovery_receipt(output, nonce, number) if spec.get("recovery") else None)
 
@@ -115,8 +118,10 @@ def cold_copy(disk, dest):
     return dict(image=raw, gzip=trial.digest(snapshot))
 
 
-def run(directory, full, image, dest, restore=False):
-    spec, record = trial.validate(directory)
+def run(directory, full, image, dest, restore=False, *, write_fault=False):
+    if write_fault and restore:
+        raise ValueError("A damaged trial disk must not be restored")
+    spec, record = trial.validate(directory, write_fault=write_fault)
     if record["profile"] not in ("nixos", "void"):
         raise ValueError("Only the offline NixOS and Void profiles are supported")
     dest.mkdir(parents=True, exist_ok=False)
@@ -151,5 +156,7 @@ if __name__ == "__main__":
     for arg in ("trial", "full", "image", "dest"):
         parser.add_argument(arg, type=Path)
     parser.add_argument("--restore", action="store_true", help="Last boot from a verified cold copy")
+    parser.add_argument("--void-write-fault", action="store_true", help="Run the disposable write fault only")
     args = parser.parse_args()
-    raise SystemExit(0 if run(args.trial, args.full, args.image, args.dest, args.restore) else 1)
+    raise SystemExit(0 if run(args.trial, args.full, args.image, args.dest, args.restore,
+                              write_fault=args.void_write_fault) else 1)

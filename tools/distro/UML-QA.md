@@ -99,6 +99,39 @@ package database or a mirror which lacks support for byte ranges.
 treat any output containing unpacking or configuring lines as a safe
 pre-unpack `download_interrupted` pass.
 
+### Disposable write interruption
+
+For the separate **destructive negative control**, pass `--void-write-fault`
+when preparing a **new** Void disposable trial with the same signed inputs.
+Use this flag again with `run_uml_offline.py` or, only in an authorized device
+window, `run_uml_trial.py`. Keep the clean recovery fixture intact. Never
+select a normal instance, a user backup, `--restore` or `--userspace` here.
+
+```sh
+python3 -B tools/distro/prepare_uml_trial.py void "$VOID_ROOTFS" "$OUT/write-fault" \
+  --void-agent "$OUT/agent/void-runit-agent" --void-repo "$XBPS_CACHE" --void-write-fault
+python3 -B tools/device-validation/run_uml_offline.py "$OUT/write-fault" "$FULL" "$IMAGE" \
+  "$RESULTS" --void-write-fault
+```
+
+The guest requires a separate pass 4 and a fresh disk. The same shutdown
+request is supplied with a missing agent, with a missing token file, and
+finally with a valid agent and token. Only the last case may acknowledge
+power and reach runit stage 3. Before the fixture approves the update it
+compares the package database, installer, libc and libcrypto digests. The
+download-only phase must also leave those files unchanged. The local
+repository then stops. A [file size limit](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
+on the installer child interrupts the signed update while unpacking
+libcrypto. The service requires exit 153, a new libc, the exact 4 MiB
+libcrypto prefix and the original package database and installer.
+
+A passing negative control means the disk must be discarded. Neither
+a clean filesystem check nor an unchanged package database qualifies
+this volume for a retry. Recover by staging a fresh copy of the verified
+pre-update trial, then run the normal three-boot recovery check above.
+This exercises isolation and cold recovery, without claiming in-place
+repair of a damaged XBPS transaction or an Android power loss.
+
 Observed full-profile boot warnings on Void musl (4 KiB host, 16 KiB guest):
 
 | Warning | Kernel / Package Origin | Functional Impact |
