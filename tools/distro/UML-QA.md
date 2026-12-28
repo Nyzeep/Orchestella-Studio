@@ -8,6 +8,52 @@ cross compiler on Linux. Build under a new directory on a Linux filesystem
 with support for Unix owners, modes and symlinks. Run preparation as root in
 an isolated build environment to preserve the original ownership.
 
+## Preflight
+
+The [registry](uml-trials-v1.json) supplies five direct sources. The Fedora,
+AlmaLinux, Rocky and openSUSE trials inherit their final artifact pins from
+the existing derivation locks. [Review the declared layouts](uml_rootfs_lint.py)
+alongside any pin change. All checks are read-only. Only `--urls-only` makes
+network requests. None of these checks opens an Android transport.
+
+```sh
+python3 -B tools/distro/preflight_uml.py --lint
+python3 -B tools/distro/preflight_uml.py --profile void --archive "$VOID_ROOTFS"
+python3 -B tools/distro/preflight_uml.py --profile void --directory "$UNPACKED_ROOT"
+python3 -B -m unittest discover -s tools/distro -p test_preflight_uml.py
+# Explicit, network-dependent diagnostics only
+python3 -B tools/distro/preflight_uml.py --urls-only --profile void
+python3 -B tools/distro/preflight_uml.py --urls-only
+```
+
+* `--lint` is the offline default. It rejects duplicate JSON fields, inconsistent
+  platform, variant, init, signer metadata and source pins. Preparation uses
+  the same gate before selecting the input.
+* `--urls-only` checks the registry URL, Ubuntu's dated pin and the recorded
+  upstream inputs of Rocky and openSUSE. Each uses its own expected size.
+  Fedora's filename and AlmaLinux's OCI reference have no pinned archive
+  URL. An explicit request for either exits 1. The all-source report lists
+  them as `no_pinned_url`. A failed probe exits 1 after reporting the rest.
+  The [manual workflow](../../.github/workflows/uml-source-preflight.yml)
+  is independent of offline CI and uses the same fixed choices.
+* The probe requests HEAD with identity encoding. An omitted length or
+  unsupported HEAD allows a one-byte range request. Each request has a
+  ten-second socket timeout. At most three redirects to reviewed HTTPS
+  hosts and two transient retries are allowed per URL. A missing snapshot,
+  unexpected mirror, changed size or longer Retry-After requires operator
+  review. Preserve signed archives. Never update locks from response headers.
+* `--archive` requires the complete byte count and SHA-256 before streaming
+  tar entries or reading selected squashfs paths. `--directory` checks the
+  required files in a quiescent POSIX build root. Neither runs a guest
+  executable, follows guest symlinks into the host or repairs modes. The
+  NixOS path checks the exact store link and content of init, activate and
+  Bash without creating /etc. The trial builder checks both stages before
+  adding its own files. These targeted checks do not certify every archive
+  entry, replace the signature checks below or demonstrate a successful boot.
+
+Design references include the [LinuxOnAndroid URL check](https://github.com/devwithzachary/LinuxOnAndroid/blob/main/scripts/test_distro_installations.sh)
+and the [Droidspaces offline metadata lint](https://github.com/Droidspaces/Droidspaces-rootfs-builder/blob/main/scripts/generate_rootfs_json.py).
+
 ## NixOS 26.11
 
 Use the Linux Containers ARM64 image, signed catalog and detached signature

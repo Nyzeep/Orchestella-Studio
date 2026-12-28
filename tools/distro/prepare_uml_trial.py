@@ -14,8 +14,10 @@ import re
 import subprocess as sp
 import tempfile
 
+from uml_registry import profiles
+from uml_rootfs_lint import inspect_directory, inspect_squashfs, inspect_tar
+
 HERE = Path(__file__).resolve().parent
-LOCK = HERE / "uml-trials-v1.json"
 MiB = 1024 * 1024
 NIXOS_FILES = {"init.sh": "oe-nixos-init", "guest.sh": "oe-nixos/guest.sh",
                "system.nix": "oe-nixos/system.nix", "oe-trial.service": "oe-nixos/oe-trial.service"}
@@ -26,32 +28,17 @@ def sha(file):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def profiles():
-    data = json.loads(LOCK.read_text("utf8"))
-    if (data["format"], data["arch"], data["engine"]) != (1, "aarch64", "full-smp-arm64"):
-        raise ValueError("Incompatible UML trial registry")
-    result = data["profiles"]
-    # Reuse the signed-source derivation locks for existing QA distributions.
-    # A derived tarball and its upstream archive have different digests.
-    for key, name in (
-        ("fedora", "fedora-45"), ("almalinux", "almalinux-9.9"),
-        ("rocky", "rocky-9.9"), ("opensuse", "opensuse-leap-16.1"),
-    ):
-        lock = HERE / (name + "-uml-arm64-rootfs.lock.json")
-        base = json.loads(lock.read_text("utf8"))
-        if key in result or base["architecture"] != "aarch64" or base["distro_id"] != key:
-            raise ValueError("Mismatched inherited trial profile")
-        root = base["artifact"]
-        result[key] = dict(os="opensuse-leap" if key == "opensuse" else key,
-                           init="systemd", sha256=root["sha256"], size=root["size_bytes"],
-                           display=name, lock=lock.name)
-    return result
-
-
 def check_source(file, spec):
     if (file.is_symlink() or not file.is_file() or file.stat().st_size != spec["size"]
             or sha(file) != spec["sha256"]):
         raise ValueError("The input is not the pinned root filesystem")
+
+
+def check_archive(source, name, spec):
+    check_source(source, spec)
+    if name == "nixos":
+        return inspect_squashfs(source)
+    return inspect_tar(source, name)
 
 
 def nixos_inputs():
@@ -193,10 +180,10 @@ TimeoutStartSec=90
 def build(name, source, dest, *, index=None, signature=None, keyring=None,
           void_repo=None, void_agent=None, void_write_fault=False):
     spec = profiles()[name]
-    check_source(source, spec)
+    if (void_repo or void_agent or void_write_fault) and (name != "void" or not (void_repo and void_agent)):
+        raise ValueError("Void recovery requires both --void-repo and --void-agent")
+    check_archive(source, name, spec)
     if void_repo or void_agent or void_write_fault:
-        if name != "void" or not (void_repo and void_agent):
-            raise ValueError("Void recovery requires both --void-repo and --void-agent")
         from verify_uml_qa_seeds import verify_void
         verify_void(source.parent)
     if name == "nixos":
@@ -211,6 +198,7 @@ def build(name, source, dest, *, index=None, signature=None, keyring=None,
             root.mkdir()
             tar = ["tar", "--numeric-owner", "-xJpf"] if name == "void" else ["bsdtar", "--numeric-owner", "-xpf"]
             sp.run([*tar, source, "-C", root], check=True)
+        inspect_directory(root, name)
         for folder in ("dev/pts", "proc", "sys/fs/cgroup", "run", "root"):
             inside(root, folder).mkdir(parents=True, exist_ok=True)
         search, release = commands(root, name)
