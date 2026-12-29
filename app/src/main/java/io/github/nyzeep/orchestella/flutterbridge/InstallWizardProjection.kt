@@ -108,7 +108,7 @@ internal fun WizardUiState.installationSnapshot(
         "firstBootHint" to when (install) {
             VersionedInstall.RESOLUTE -> "新盘首次装配实测约 6–7 分钟，复用镜像也需要装配。启动后可在工作站实例卡查看进度，请勿重复启动。"
             VersionedInstall.FEDORA_45 -> "新盘首次装配实测约 2 分钟，启动后可在工作站实例卡查看进度。未启用 SELinux，普通用户不授予 sudo。"
-            VersionedInstall.VOID_MUSL -> "仅限隔离 QA。新盘默认以普通用户登录。需导入专用关机代理，未导入或校验未通过前无法创建实例；XBPS 自更新需另行确认。"
+            VersionedInstall.VOID_MUSL -> "仅限隔离 QA。新盘默认以普通用户登录。未导入专用关机代理或校验失败时无法创建实例。XBPS 自更新需另行确认。若软件源连接或索引验签失败，无法确认是否有更新，请检查网络和系统时间后重试。"
             null -> null
         },
         "terminalUser" to if (install == null) null else if (userConsole) startup.username else "root",

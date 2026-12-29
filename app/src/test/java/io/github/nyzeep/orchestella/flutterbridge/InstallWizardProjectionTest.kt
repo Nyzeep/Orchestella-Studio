@@ -136,6 +136,8 @@ class InstallWizardProjectionTest {
         assertEquals(false, snapshot["sudo"])
         assertTrue(snapshot["sudoLabel"].toString().contains("默认关闭"))
         assertTrue(snapshot["firstBootHint"].toString().contains("无法创建实例"))
+        assertTrue(snapshot["firstBootHint"].toString().contains("无法确认是否有更新"))
+        assertTrue(snapshot["firstBootHint"].toString().contains("XBPS 自更新需另行确认"))
         assertEquals("USER_MODE_KERNEL", snapshot["strategy"])
         assertEquals(listOf("USER_MODE_KERNEL"), snapshot["strategies"])
         assertEquals("Void XBPS (musl)", snapshot["manager"])
