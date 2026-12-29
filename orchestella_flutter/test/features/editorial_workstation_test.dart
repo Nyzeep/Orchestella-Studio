@@ -284,4 +284,64 @@ void main() {
       await capture(t, boundary, 'uncapped-rtl');
     },
   );
+
+  testWidgets(
+    'telemetry labels stay centered on a single line at 800x360 2.0x landscape',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(800, 360);
+      const insets = FakeViewPadding(left: 30, top: 30);
+      t.view.padding = insets;
+      t.view.viewPadding = insets;
+      t.platformDispatcher.textScaleFactorTestValue = 2.0;
+      addTearDown(t.view.resetDevicePixelRatio);
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetPadding);
+      addTearDown(t.view.resetViewPadding);
+      addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+
+      final sample = buildSampleSnapshot(
+        themeId: 'everforest',
+        reduceMotion: true,
+      );
+      final bridge = FakeWorkspaceBridgeService(initialSnapshot: sample);
+      await t.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await t.pumpAndSettle();
+
+      final cpu = t.getRect(key('telemetry_cpu_slot'));
+      final ram = t.getRect(key('telemetry_ram_slot'));
+      final disk = t.getRect(key('telemetry_storage_slot'));
+      expect(cpu.top, ram.top);
+      expect(ram.top, disk.top);
+      expect(cpu.right, lessThan(ram.left));
+      expect(ram.right, lessThan(disk.left));
+
+      for (final (slot, label) in const [
+        ('telemetry_cpu_slot', 'CPU 分配'),
+        ('telemetry_ram_slot', '内存已用'),
+        ('telemetry_storage_slot', '存储已用'),
+      ]) {
+        final finder = find.descendant(
+          of: key(slot),
+          matching: find.text(label),
+        );
+        expect(finder, findsOneWidget);
+        expect(t.widget<Text>(finder).textAlign, TextAlign.center);
+        final rp = t.renderObject<RenderParagraph>(finder);
+        final painter = TextPainter(
+          text: rp.text,
+          textDirection: rp.textDirection,
+          textScaler: rp.textScaler,
+          textAlign: rp.textAlign,
+        )..layout(maxWidth: rp.size.width);
+        expect(
+          painter.computeLineMetrics().length,
+          1,
+          reason: '$label wrapped at 800x360 cutout=30 2.0x (w=${rp.size.width})',
+        );
+        painter.dispose();
+      }
+      expect(t.takeException(), isNull);
+    },
+  );
 }

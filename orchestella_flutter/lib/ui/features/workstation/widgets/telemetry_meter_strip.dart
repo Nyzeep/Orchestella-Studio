@@ -282,7 +282,10 @@ class _Gauge extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
           child: LayoutBuilder(
             builder: (context, box) {
-              if (box.maxWidth > 186) {
+              // Keep the 1.0x threshold (186dp) while expanding with textScale
+              // so CJK labels never orphan-wrap next to the scaled dial.
+              final horizontalMinWidth = diameter + 40 + 80 * scale;
+              if (box.maxWidth > horizontalMinWidth) {
                 return Row(
                   spacing: 12,
                   children: [

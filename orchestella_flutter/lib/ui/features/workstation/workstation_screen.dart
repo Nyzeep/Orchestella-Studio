@@ -1358,99 +1358,109 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
           tierOverride: OpticalGlassTier.solid,
           borderRadius: BorderRadius.circular(theme.cardCornerRadius),
           padding: const EdgeInsets.all(16),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    if (item != null) ...[
-                      DistroEmblemBadge(
-                        distroId: item.distroId,
-                        boxSize: 38,
-                        iconSize: 30,
-                        emphasized: true,
-                      ),
-                      const SizedBox(width: 12),
-                    ],
-                    Expanded(
-                      child: Text(
-                        item?.name ?? '实例详情',
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(
-                              color: theme.text,
-                              fontWeight: FontWeight.w700,
-                            ),
-                      ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (item != null) ...[
+                    DistroEmblemBadge(
+                      distroId: item.distroId,
+                      boxSize: 38,
+                      iconSize: 30,
+                      emphasized: true,
                     ),
-                    SizedBox(
-                      width: 48,
-                      height: 48,
-                      child: IconButton(
-                        key: const ValueKey('detail_sheet_close_btn'),
-                        tooltip: '关闭详情弹层',
-                        onPressed: onClose,
-                        icon: Icon(Icons.close_rounded, color: theme.text),
-                      ),
-                    ),
+                    const SizedBox(width: 12),
                   ],
+                  Expanded(
+                    child: Text(
+                      item?.name ?? '实例详情',
+                      style: Theme.of(context).textTheme.titleMedium
+                          ?.copyWith(
+                            color: theme.text,
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      key: const ValueKey('detail_sheet_close_btn'),
+                      tooltip: '关闭详情弹层',
+                      onPressed: onClose,
+                      icon: Icon(Icons.close_rounded, color: theme.text),
+                    ),
+                  ),
+                ],
+              ),
+              if (item != null) ...[
+                Flexible(
+                  child: SingleChildScrollView(
+                    primary: false,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const SizedBox(height: 6),
+                        Text(
+                          '${item.hostname}  ·  ${item.engineLabel}',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: theme.textDim),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '${item.cpuCores} vCPU · 内存 ${capacityText(item.ramMb << 20)} · 磁盘 ${item.diskGb} GiB',
+                          key: const ValueKey('detail_sheet_specs'),
+                          style: detailStyle,
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          !connected
+                              ? '等待主机连接'
+                              : !desktopEntryAllowed
+                              ? '桌面入口未开放'
+                              : item.canOpenDesktop
+                              ? '桌面可用'
+                              : '桌面暂不可用',
+                          style: detailStyle,
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '状态 · ${instanceStatusLabel(item.status)}'
+                          '${item.statusDetail != null ? ' — ${item.statusDetail}' : ''}',
+                          style: detailStyle,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                if (item != null) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    '${item.hostname}  ·  ${item.engineLabel}',
-                    style: Theme.of(context).textTheme.bodySmall
-                        ?.copyWith(color: theme.textDim),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '${item.cpuCores} vCPU · 内存 ${capacityText(item.ramMb << 20)} · 磁盘 ${item.diskGb} GiB',
-                    key: const ValueKey('detail_sheet_specs'),
-                    style: detailStyle,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    !connected
-                        ? '等待主机连接'
-                        : !desktopEntryAllowed
-                        ? '桌面入口未开放'
-                        : item.canOpenDesktop
-                        ? '桌面可用'
-                        : '桌面暂不可用',
-                    style: detailStyle,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '状态 · ${instanceStatusLabel(item.status)}'
-                    '${item.statusDetail != null ? ' — ${item.statusDetail}' : ''}',
-                    style: detailStyle,
-                  ),
-                  const SizedBox(height: 14),
+                if (onOpenFullDetail != null) ...[
+                  const SizedBox(height: 10),
                   Wrap(
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      if (onOpenFullDetail != null)
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 48),
-                          child: FilledButton(
-                            key: const ValueKey(
-                              'detail_sheet_open_flutter_btn',
-                            ),
-                            onPressed: onOpenFullDetail,
-                            style: FilledButton.styleFrom(
-                              backgroundColor: theme.primary,
-                              foregroundColor: theme.onPrimary,
-                            ),
-                            child: const Text('管理实例'),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: FilledButton(
+                          key: const ValueKey(
+                            'detail_sheet_open_flutter_btn',
                           ),
+                          onPressed: onOpenFullDetail,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: theme.primary,
+                            foregroundColor: theme.onPrimary,
+                          ),
+                          child: const Text('管理实例'),
                         ),
+                      ),
                     ],
                   ),
                 ],
               ],
-            ),
+            ],
           ),
         ),
       ),
