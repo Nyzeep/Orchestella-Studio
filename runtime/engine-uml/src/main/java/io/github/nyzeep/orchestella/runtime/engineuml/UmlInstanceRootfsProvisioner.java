@@ -55,6 +55,7 @@ public final class UmlInstanceRootfsProvisioner {
     public static final String REASON_EXISTING_VOLUME_REQUIRES_EXPLICIT_MIGRATION =
             "uml-provision-existing-volume-requires-explicit-migration";
     public static final String REASON_STALE_GENERATION = "uml-provision-stale-generation";
+    public static final String REASON_COMPONENT_IDENTITY = "uml-component-identity-mismatch";
     public static final String REASON_GUEST_FAILED = "uml-provision-guest-failed";
     public static final String REASON_GUEST_TIMEOUT = "uml-provision-guest-timeout";
     public static final String REASON_GUEST_STOP_UNCONFIRMED =
@@ -635,7 +636,7 @@ public final class UmlInstanceRootfsProvisioner {
                 || !reservation.instanceId().equals(components.instanceId()) || reservation.isReleased()
                 || (writeCopy ? Files.isSameFile(disk, reservation.normalizedPath())
                         : !disk.equals(reservation.normalizedPath()))
-                || !disk.toString().matches("[^,:\\s]+")) {
+                || !disk.isAbsolute() || !disk.getRoot().relativize(disk).toString().matches("[^,:\\s]+")) {
             throw new IOException("invalid maintenance disk");
         }
         GuestGenerationCheck check = () -> validateCurrentGeneration(
@@ -660,11 +661,25 @@ public final class UmlInstanceRootfsProvisioner {
                     .extraArgs(List.of("console=tty0", (writeCopy ? "ubd0d=" : "ubd0rd=") + disk))
                     .build();
             check.run();
-            String console = runStagedGuest(helper, check,
-                    new GuestTiming(90_000L, 1_000L, UmlRuntimeSupervisor.DEFAULT_FORCE_WAIT_MS,
-                            UmlRuntimeSupervisor.DEFAULT_CHANNELS_CLOSE_TIMEOUT_MS),
-                    ignored -> {}, output -> output.contains(tag + "DONE"));
+            String console;
+            try {
+                console = runStagedGuest(helper, check,
+                        new GuestTiming(90_000L, 1_000L, UmlRuntimeSupervisor.DEFAULT_FORCE_WAIT_MS,
+                                UmlRuntimeSupervisor.DEFAULT_CHANNELS_CLOSE_TIMEOUT_MS),
+                        ignored -> {}, output -> output.contains(tag + "DONE")
+                                || output.contains(tag + "IDENTITY_MISMATCH"));
+            } catch (ProvisionException supervised) {
+                throw supervised;
+            } catch (IOException | RuntimeException unsupervised) {
+                // The native reaper can still receive a late child after an interrupted spawn.
+                // Without confirmed exit retain the stage, disk, memory and instance leases.
+                throw new ProvisionException(REASON_GUEST_STOP_UNCONFIRMED,
+                        "component process exit unconfirmed", unsupervised);
+            }
             check.run();
+            if (console.contains(tag + "IDENTITY_MISMATCH")) {
+                throw new ProvisionException(REASON_COMPONENT_IDENTITY, "unverified instance or source");
+            }
             return components.read(console, tag);
         } catch (ProvisionException failure) {
             retain = REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason());

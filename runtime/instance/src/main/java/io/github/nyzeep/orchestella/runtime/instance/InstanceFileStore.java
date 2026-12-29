@@ -107,6 +107,16 @@ class InstanceFileStore implements InstanceLifecycle.Store {
         }
     }
 
+    public UmlComponentStorage reserveComponentStorage(String id, String approved) throws IOException {
+        synchronized (stateMonitor) {
+            var instance = load(id);
+            if (!id.equals(instance.id()) || instance.state() != InstanceLifecycle.State.STOPPED) {
+                throw new IOException("component storage requires stopped instance");
+            }
+            return UmlComponentStorage.acquire(directory, instance, approved);
+        }
+    }
+
     private void deleteLocked(String id) throws IOException {
         InstanceLifecycle.requireInstanceId(id);
         Path target = metadataPath(id);
@@ -114,6 +124,7 @@ class InstanceFileStore implements InstanceLifecycle.Store {
             throw new NoSuchFileException("instance metadata not found: " + id);
         }
         InstanceLifecycle.Instance instance = read(target);
+        if (!id.equals(instance.id())) throw new IOException("instance identity mismatch");
         InstanceLifecycle.State state = instance.state();
         if (state == InstanceLifecycle.State.RUNNING
                 || state == InstanceLifecycle.State.PROVISIONING
@@ -126,6 +137,7 @@ class InstanceFileStore implements InstanceLifecycle.Store {
             throw new IllegalStateException("Cannot delete instance in state " + state);
         }
 
+        UmlComponentStorage.purge(directory, instance);
         if (instance.rootVolume() != null) {
             Files.deleteIfExists(instance.rootVolume());
             Path volumeParent = instance.rootVolume().getParent();

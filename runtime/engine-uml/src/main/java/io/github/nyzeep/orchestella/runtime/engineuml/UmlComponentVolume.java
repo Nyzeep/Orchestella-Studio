@@ -39,15 +39,15 @@ public final class UmlComponentVolume {
     public static Inspection maintain(
             UmlInstanceRootfsProvisioner provisioner, UmlLaunchSpec boot, Components components,
             UmlRootReservationRegistry.Reservation reservation, GenerationGuard guard, Object stateMonitor,
-            String approvedVolumeSha256) throws IOException {
+            String approvedVolumeSha256, Path transactionDir) throws IOException {
         return execute(reservation.normalizedPath(), components.bundle().bundleSha256(), approvedVolumeSha256,
-                new StorageContract.DefaultStorageSpaceChecker(), stateMonitor,
+                transactionDir, new StorageContract.DefaultStorageSpaceChecker(), stateMonitor,
                 () -> !reservation.isReleased() && guard.isCurrent(reservation.instanceId(), reservation.generation()),
                 (disk, write) -> provisioner.runComponentGuest(
                         boot, disk, write, components, reservation, guard));
     }
 
-    static Inspection execute(Path root, String target, String approved,
+    static Inspection execute(Path root, String target, String approved, Path transactionDir,
                               StorageContract.StorageSpaceChecker space, Object stateMonitor,
                               BooleanSupplier current, Guest guest) throws IOException {
         requireCurrent(current);
@@ -63,17 +63,17 @@ public final class UmlComponentVolume {
         BasicFileAttributes initial = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         Fingerprint source = scan(root, null);
         if (!approved.equals(source.sha256())) throw new IOException("approved volume changed");
-        StorageContract.StoragePreflight.checkCreationSpace(
-                space, root.getParent(), Math.addExact(source.copyBytes(), HEADROOM));
-        Path copy = Files.createTempFile(root.getParent(), ".components-", ".part");
+        Path backup = transactionDir.resolve("disk.previous");
+        boolean reuse = Files.exists(backup, LinkOption.NOFOLLOW_LINKS);
+        if (reuse && (!Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)
+                || Files.isSameFile(backup, root) || !source.equals(scan(backup, null)))) {
+            throw new IOException("invalid recovery point");
+        }
+        long required = Math.addExact(Math.multiplyExact(source.copyBytes(), reuse ? 1L : 2L), HEADROOM);
+        StorageContract.StoragePreflight.checkCreationSpace(space, root.getParent(), required);
+        Path copy = verifiedCopy(root, source, transactionDir.resolve("candidate.part"));
         boolean retain = false;
         try {
-            if (copy.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-                Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString("rw-------"));
-            }
-            if (!source.equals(scan(root, copy)) || !source.equals(scan(copy, null))) {
-                throw new IOException("component copy mismatch");
-            }
             requireCurrent(current);
             Inventory verified = guest.run(copy, true);
             if (!verified.changedFiles().isEmpty() || !target.equals(verified.currentSha256())
@@ -83,7 +83,24 @@ public final class UmlComponentVolume {
             try (RandomAccessFile file = new RandomAccessFile(copy.toFile(), "rw")) {
                 file.getFD().sync();
             }
-            if (!source.equals(scan(root, null))) throw new IOException("original volume changed");
+            requireCurrent(current);
+            if (!reuse) {
+                // The rollback image must already be independent if the host dies between the
+                // two renames. A hard link to the running path would follow future guest writes.
+                Path recovery = verifiedCopy(root, source, transactionDir.resolve("recovery.part"));
+                try {
+                    requireCurrent(current);
+                    if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS)) {
+                        throw new IOException("recovery point changed");
+                    }
+                    Files.move(recovery, backup, StandardCopyOption.ATOMIC_MOVE);
+                } finally {
+                    Files.deleteIfExists(recovery);
+                }
+            }
+            if (!source.equals(scan(root, null)) || !source.equals(scan(backup, null))) {
+                throw new IOException("original or recovery point changed");
+            }
             synchronized (stateMonitor) {
                 requireCurrent(current);
                 BasicFileAttributes latest = Files.readAttributes(
@@ -95,21 +112,11 @@ public final class UmlComponentVolume {
                 }
                 // Until the single atomic rename the canonical path still names the original.
                 // No copy/delete fallback. Never automatically restore over a later user write.
-                Path backup = root.resolveSibling(root.getFileName() + ".components-" + approved + ".previous");
-                boolean create = !Files.exists(backup, LinkOption.NOFOLLOW_LINKS);
-                if (create) {
-                    Files.createLink(backup, root);
-                } else if (Files.isSymbolicLink(backup) || !Files.isSameFile(backup, root)) {
-                    throw new IOException("recovery point already exists");
+                if (!Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS) || Files.isSameFile(backup, root)) {
+                    throw new IOException("missing independent recovery point");
                 }
-                try {
-                    requireCurrent(current);
-                    Files.move(copy, root, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-                    retain = true;
-                } catch (IOException | RuntimeException failure) {
-                    if (create && Files.isSameFile(backup, root)) Files.delete(backup);
-                    throw failure;
-                }
+                Files.move(copy, root, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                retain = true;
             }
             return new Inspection(verified, source.sha256());
         } catch (ProvisionException failure) {
@@ -117,6 +124,22 @@ public final class UmlComponentVolume {
             throw failure;
         } finally {
             if (!retain) Files.deleteIfExists(copy);
+        }
+    }
+
+    private static Path verifiedCopy(Path root, Fingerprint source, Path copy) throws IOException {
+        Files.createFile(copy);
+        try {
+            if (copy.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+                Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString("rw-------"));
+            }
+            if (!source.equals(scan(root, copy)) || !source.equals(scan(copy, null))) {
+                throw new IOException("component copy mismatch");
+            }
+            return copy;
+        } catch (IOException | RuntimeException failure) {
+            Files.deleteIfExists(copy);
+            throw failure;
         }
     }
 
