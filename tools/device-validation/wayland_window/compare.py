@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import statistics
 import zlib
 
 if __package__:
@@ -13,7 +14,7 @@ else:
     import verify as v
 
 
-def bind(folder, android, reference=None):
+def bind(folder, android, reference=None, keep=()):
     trace = v.frames((json.loads(line) for line in (folder/"guest.jsonl").read_bytes().splitlines()), paired=True)
     receipts = (folder/("submitted.txt" if android else "received.txt")).read_text().splitlines()
     times = (folder/"timings.txt").read_text().splitlines()
@@ -21,7 +22,8 @@ def bind(folder, android, reference=None):
               (reference is None or len(reference) == len(trace)), "incomplete receipt set")
     audit = {f"frame-{f['input']['gen']}.z" for f in trace if f["mode"] == "audit"}
     v.require({p.name for p in folder.glob("frame-*.z")} == audit, "wrong persisted set")
-    base, epoch, last, seen = None, 0, 0, set()
+    base, epoch, last, seen, previous = None, 0, 0, set(), 0
+    audited_pixels = set()
     pending = {11: set(range(140)), 12: set(range(140))}
     for index, (frame, line, sample) in enumerate(zip(trace, receipts, times), 1):
         i, c, s = frame["input"], frame["commit"], frame["sent"]
@@ -32,10 +34,11 @@ def bind(folder, android, reference=None):
             i["session"], str(i["seq"]), str(index), i["op"], str(s["top"]), str(s["rows"])]
             and fields[7] == s["wire"] and s["wire"] not in seen, "wrong frame binding")
         seen.add(s["wire"])
-        v.require(v.integer(i["start"]) <= i["ns"] <= v.integer(s["rendered"]) <= c["ns"]
+        v.require(previous <= v.integer(i["start"]) <= i["ns"] <= v.integer(s["rendered"]) <= c["ns"]
                   and src["ns"] <= v.integer(s["ready"]) <= s["ns"]
                   and v.integer(i["cursor"], 0) <= i["chars"] and v.integer(s["first"], 0) <= i["chars"]
                   and 1 <= v.integer(c["damaged"]) <= v.integer(c["copied"]) <= 140, "guest measurements")
+        previous = s["ns"]
         sent, received = map(int, fields[8:10])
         marks = list(map(int, sample.split()))
         v.require(len(marks) == (4 if android else 2) and marks[0] == index
@@ -73,11 +76,15 @@ def bind(folder, android, reference=None):
             pending[c["buffer"]].clear()
             v.require(frame["callback"]["ns"] <= v.integer(src["captureStart"])
                       <= v.integer(src["captured"]) <= src["ns"], "readback clock")
-            data = (folder/f"frame-{index}.z").read_bytes()
+            path = folder/f"frame-{index}.z"
+            v.require(path.stat().st_size == s["size"], "audit payload size")
+            data = path.read_bytes()
             v.require(len(data) == s["size"] and v.sha(data) == s["wire"], "damaged audit file")
             base = v.decode(base, s["top"], s["rows"], data)
-            v.require(v.sha(base) == fields[6] == src["rgb"], "audit pixels")
-            frame["rgb"] = base
+            v.require(v.sha(base) == fields[6] == src["rgb"] and fields[6] not in audited_pixels, "audit pixels")
+            audited_pixels.add(fields[6])
+            if index in keep:
+                frame["rgb"] = base
     return trace
 
 
@@ -126,7 +133,7 @@ def resource(trace, key):
     values = [(f["host"] if key != "guest" else f.get("source", f.get("readback")))["fds" if key == "guest" else key]
               for f in trace]
     return dict(first=values[0], minimum=min(values), maximum=max(values), last=values[-1],
-                last12Median=sorted(values[-12:])[len(values[-12:])//2])
+                last12Median=statistics.median(values[-12:]))
 
 
 def summary(trace, runs, android=False):
@@ -196,39 +203,76 @@ def android_plan(trace):
     return runs
 
 
-def android(folder):
-    trace = bind(folder, True)
+def replay_frames(folder, trace):
+    """First verify the offline renderer against every actual compositor capture."""
+    samples = json.loads((folder/"cairo.json").read_bytes())["frames"]
+    v.require(len(samples) == len(trace), "incomplete replay")
+    for sample, frame in zip(samples, trace):
+        i = frame["input"]
+        v.require(v.integer(sample["gen"]) == i["gen"] and sample["doc"] == i["document"]
+                  and v.integer(sample["cursor"], 0) == i["cursor"]
+                  and v.integer(sample["first"], 0) == frame["sent"]["first"]
+                  and re.fullmatch("[a-f0-9]{64}", sample["rgb"]), "wrong offline input")
+        if "readback" in frame:
+            v.require(sample["rgb"] == frame["readback"]["rgb"], "different audit renderer")
+    return samples
+
+
+def android(folder, replay=None):
+    manifest = json.loads((folder/"screens.json").read_bytes())
+    v.require(len(manifest) == 16, "screenshot count")
+    keep = {int(item["row"].split()[2]) for item in manifest}
+    trace = bind(folder, True, keep=keep)
     runs = android_plan(trace)
     note = (folder/"oe-qa-notes.txt").read_bytes()
     v.require(note == "n中文".encode(), "saved note")
     activity = (folder/"activity.log").read_text(encoding="utf8")
     v.check_exit((folder/"console.txt").read_text(encoding="utf8"), activity)
-    v.require(activity.count("synthetic_composition=true") == 1 and "synthetic_composition=false" not in activity,
-              "composition")
+    # The bounded Android log buffer can roll over during rotation. Use the
+    # snapshot taken immediately after the synthetic input, bound to its save.
+    composition = (folder/"composition.log").read_text(encoding="utf8")
+    v.require(composition.count("synthetic_composition=true") == 1
+              and "synthetic_composition=false" not in composition + activity
+              and "submitted " + trace[204]["host"]["row"] in composition, "composition")
     bg = json.loads((folder/"background.json").read_bytes())
     v.require(bg["launcher"] is True and bg["after"] == 215 and trace[215]["input"]["op"] == "focus", "background")
+    samples = replay_frames(replay, trace) if replay is not None else None
     screens = {}
-    for item in json.loads((folder/"screens.json").read_bytes()):
+    last = 0
+    for item in manifest:
         name, gen = item["label"], int(item["row"].split()[2])
-        v.require(re.fullmatch("[a-z0-9]+", name) and name not in screens and 1 <= gen <= len(trace),
+        v.require(re.fullmatch("[a-z0-9]+", name) and name not in screens and last < gen <= len(trace),
                   "invalid screenshot")
+        last = gen
         f = trace[gen-1]
         h = f["host"]
         image = (folder/(name+".png")).read_bytes()
         v.require(item["row"] == h["row"] and item["rotation"] == h["rotation"]
                   and v.sha(image) == item["sha256"], "screenshot binding")
         screens[name] = dict(gen=gen, mode=f["mode"], op=f["input"]["op"], rotation=h["rotation"])
-        if "rgb" in f:
-            screens[name].update(v.screen(image, h, f["rgb"]))
+        rgb = f.get("rgb")
+        if samples is not None:
+            path = replay/(name+".rgbz")
+            v.require(path.stat().st_size <= v.PITCH*v.HEIGHT+4096, "unbounded replay")
+            rgb = v.decode(None, 0, v.HEIGHT, path.read_bytes())
+            v.require(v.sha(rgb) == samples[gen-1]["rgb"], "wrong replay image")
+        screens[name].update(v.screen(image, h, rgb))
     expected = dict(initial=1, saved=3, reopened=5, audit1=54, audit2=103, direct=105,
                     direct1=153, direct2=202, chinese=205, recovered=207, wheel=214,
                     foreground=216, reconnect=217)
-    v.require(all(screens[k]["gen"] == n for k, n in expected.items()), "missing checkpoint")
+    v.require(set(screens) == set(expected) | {"angle90", "angle270", "final"}
+              and len({s["sampled"] for s in screens.values()}) == len(screens)
+              and all(screens[k]["gen"] == n and screens[k]["rotation"] == 0 for k, n in expected.items()),
+              "missing checkpoint")
+    v.require(217 < screens["angle90"]["gen"] < screens["angle270"]["gen"] < screens["final"]["gen"]
+              == len(trace), "order of rotation checkpoints")
     for name, angle in (("angle90", 90), ("angle270", 270), ("final", 0)):
         v.require(screens[name]["rotation"] == angle and screens[name]["op"] == ("open" if not angle else "zoom"),
                   "wrong rotation")
+    def matches(mode):
+        return all(item["iccMismatch"] == 0 for item in screens.values() if item["mode"] == mode)
     return dict(platform="Android", submitted=True, physicalLatencyMeasured=False, screens=screens,
-                auditICC=all(item.get("iccMismatch", 0) == 0 for item in screens.values()),
+                auditICC=matches("audit"), sampledDirectICC=matches("direct") if samples is not None else None,
                 directCompositorReadback=False, pssKiB=resource(trace, "pss"), fds=resource(trace, "fds"),
                 **summary(trace, runs, True))
 
@@ -238,11 +282,14 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--desktop", type=Path, nargs=3, metavar=("AUDIT", "DIRECT", "CHECK"))
     group.add_argument("--android", type=Path)
+    parser.add_argument("--replay", type=Path, help="independent Cairo reconstruction for Android screenshots")
     args = parser.parse_args()
+    if args.replay and not args.android:
+        parser.error("--replay requires --android")
     try:
-        report = desktop(*args.desktop) if args.desktop else android(args.android)
+        report = desktop(*args.desktop) if args.desktop else android(args.android, args.replay)
     except (KeyError, TypeError, ValueError, OSError, IndexError, zlib.error) as exc:
         print(json.dumps(dict(incomplete=True, reason=str(exc))))
         raise SystemExit(2)
     print(json.dumps(report, indent=2))
-    raise SystemExit(0 if report.get("auditICC", True) else 1)
+    raise SystemExit(int(not report.get("auditICC", True) or report.get("sampledDirectICC") is False))

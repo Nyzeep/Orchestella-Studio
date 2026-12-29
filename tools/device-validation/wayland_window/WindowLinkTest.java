@@ -78,18 +78,23 @@ public final class WindowLinkTest {
 
     public static void main(String[] args) throws Exception {
         checkDecode();
+        checkCommands();
         if (args.length == 0) return;
+        if (!Arrays.asList("live", "direct", "check").contains(args[0])) throw new IllegalArgumentException();
         boolean direct = !"live".equals(args[0]);
         byte[] reference = "check".equals(args[0]) ? new byte[WindowLink.STRIDE * WindowLink.HEIGHT] : null;
         StringBuilder receipts = new StringBuilder(), decoded = new StringBuilder();
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
+        boolean created = false;
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
             server.setSoTimeout(30000);
             Files.write(Paths.get("endpoint"), (server.getLocalPort() + "\n").getBytes(StandardCharsets.US_ASCII),
                     StandardOpenOption.CREATE_NEW);
+            created = true;
             Files.write(Paths.get("endpoint"), key, StandardOpenOption.APPEND);
-            System.out.println("ready");
+            System.out.print("ready\n");
+            System.out.flush();
             int floor = 0;
             for (int phase = 0; phase < 3; phase++) {
                 try (Socket client = server.accept()) {
@@ -108,24 +113,47 @@ public final class WindowLinkTest {
                                     StandardOpenOption.CREATE_NEW);
                             Files.write(Paths.get("timings.txt"), decoded.toString().getBytes(StandardCharsets.US_ASCII),
                                     StandardOpenOption.CREATE_NEW);
-                            System.out.println("exit_ack");
+                            System.out.print("exit_ack\n");
+                            System.out.flush();
                             return;
                         }
                         if (f.gen != ++floor) throw new AssertionError("sequence");
-                        if (!direct) Files.write(Paths.get("frame-" + f.gen + ".z"), f.compressed, StandardOpenOption.CREATE_NEW);
-                        String image = direct ? (reference != null ? reassemble(reference, f.compressed) : "-") : f.hash;
-                        String wire = direct ? f.hash : WindowLink.hex(WindowLink.digest(f.compressed));
-                        String row = link.id + " " + f.seq + " " + f.gen + " " + command.split(" ")[0]
-                                + " " + f.top + " " + f.rows + " " + image + " "
-                                + wire + " " + sent + " " + f.received + "\n";
-                        receipts.append(row);
+                        if (!direct) Files.write(Paths.get("frame-" + f.gen + ".z"), f.payload, StandardOpenOption.CREATE_NEW);
+                        String image = reference != null ? reassemble(reference, f.payload) : "-";
+                        receipts.append(f.receipt(link.id, command, sent, image)).append("\n");
                         decoded.append(f.gen).append(" ").append(f.decoded).append("\n");
                     }
                 }
             }
             throw new AssertionError("missing quit");
         } finally {
-            Files.deleteIfExists(Paths.get("endpoint"));
+            if (created) Files.deleteIfExists(Paths.get("endpoint"));
         }
+    }
+
+    private static void checkCommands() throws InterruptedException {
+        WindowLink.Commands commands = new WindowLink.Commands();
+        for (String transition : new String[]{"mode", "reconnect", "quit"}) {
+            if (!commands.offer("burst") || !"burst".equals(commands.take())
+                    || !commands.offer("type 中文") || !commands.offer("save")
+                    || !commands.offer(transition) || commands.offer("type late"))
+                throw new AssertionError("transition admission");
+            commands.confirmed();
+            if (!"type 中文".equals(commands.take())) throw new AssertionError("lost edit");
+            commands.confirmed();
+            if (!"save".equals(commands.take())) throw new AssertionError("lost save");
+            commands.confirmed();
+            if (!transition.equals(commands.take()) || commands.cancel()) throw new AssertionError("transition");
+            commands.begin();
+        }
+        commands.offer("save");
+        commands.take();
+        if (!commands.cancel() || !"cancel".equals(commands.take())) throw new AssertionError("missing uncertainty");
+        commands.begin();
+        for (int i = 0; i < 64; i++) if (!commands.offer("left")) throw new AssertionError("capacity");
+        if (commands.offer("mode") || !commands.cancel()) throw new AssertionError("queue overflow");
+        commands.begin();
+        if (!commands.offer("right") || !"right".equals(commands.take())) throw new AssertionError("replay");
+        commands.confirmed();
     }
 }

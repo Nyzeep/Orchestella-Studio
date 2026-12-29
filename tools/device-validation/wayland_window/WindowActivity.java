@@ -43,7 +43,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.security.SecureRandom;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -51,7 +50,7 @@ import java.util.concurrent.TimeUnit;
 public final class WindowActivity extends Activity {
     private static final int W = WindowLink.WIDTH, H = WindowLink.HEIGHT;
     private static final String TAG = "NotesWindowQA";
-    private final ArrayBlockingQueue<String> commands = new ArrayBlockingQueue<>(64);
+    private final WindowLink.Commands commands = new WindowLink.Commands();
     private final Object state = new Object();
     private volatile int epoch;
     private volatile boolean active, closed, ready, direct;
@@ -64,7 +63,7 @@ public final class WindowActivity extends Activity {
     private Screen screen;
     private TextView status;
     private Thread worker;
-    private boolean requestedExit;
+    private volatile boolean uncertainInput;
     private final Bitmap[] slots = new Bitmap[2];
     private final byte[] rgba = new byte[W * H * 4];
     private final ByteBuffer upload = ByteBuffer.wrap(rgba);
@@ -299,18 +298,27 @@ public final class WindowActivity extends Activity {
     }
 
     private boolean enqueue(String command) {
-        if (!active || !ready || requestedExit || closed || command.getBytes(StandardCharsets.UTF_8).length > 1024)
-            return false;
         if (command.startsWith("type ") && !safeText(command.substring(5))) return false;
-        if ("mode".equals(command) || "reconnect".equals(command)) {
-            if ("mode".equals(command)) direct = !direct;
-            reset(true);
-            return true;
+        boolean ok;
+        synchronized (state) {
+            if (!active || !ready || closed || command.getBytes(StandardCharsets.UTF_8).length > 1024)
+                return false;
+            ok = commands.offer(command);
         }
-        boolean ok = commands.offer(command);
-        if (ok && "quit".equals(command)) requestedExit = true;
-        if (!ok) status.setText("输入过快，请稍候重试");
+        if (!ok) status.setText("正在处理之前的操作，请稍候重试");
         return ok;
+    }
+
+    private void reconnect(int ticket, boolean changeMode) throws InterruptedException, IOException {
+        CountDownLatch resetDone = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            if (ticket == epoch && active && !closed) {
+                if (changeMode) direct = !direct;
+                reset(true);
+            }
+            resetDone.countDown();
+        });
+        if (!resetDone.await(4, TimeUnit.SECONDS)) throw new IOException("reconnect timeout");
     }
 
     private void reset(boolean focused) {
@@ -318,13 +326,11 @@ public final class WindowActivity extends Activity {
             active = focused;
             ready = false;
             epoch++;
-            commands.clear();
-            commands.offer("cancel");
+            uncertainInput |= commands.cancel();
             try { if (peer != null) peer.close(); } catch (IOException ignored) {}
             state.notifyAll();
         }
         screen.bitmap = null;
-        requestedExit = false;
         screen.tiled = false;
         preview.setText("");
         if (focused) getSystemService(InputMethodManager.class).restartInput(screen);
@@ -368,7 +374,7 @@ public final class WindowActivity extends Activity {
                         if (!active || closed) continue;
                         peer = client;
                         ticket = epoch;
-                        commands.clear();
+                        commands.begin();
                     }
                     WindowLink link = new WindowLink(client, key, floor);
                     String command = direct ? "focus direct" : "focus";
@@ -387,10 +393,15 @@ public final class WindowActivity extends Activity {
                         present(ticket, link.id, command, sent, frame, burst == 0);
                         synchronized (state) {
                             if (ticket != epoch || !active || closed) break;
+                            if (burst == 0 && !command.startsWith("focus")) commands.confirmed();
                             ready = true;
                         }
                         if (burst == 0) command = commands.take();
                         if ("cancel".equals(command)) break;
+                        if (WindowLink.Commands.reconnect(command)) {
+                            reconnect(ticket, "mode".equals(command));
+                            break;
+                        }
                         if ("burst".equals(command)) burst = 48;
                         if (burst > 0) {
                             command = "type " + (char)('a' + ((48 - burst) % 26));
@@ -403,12 +414,11 @@ public final class WindowActivity extends Activity {
                     synchronized (state) {
                         if (ticket != epoch || closed) continue;
                         ready = false;
-                        commands.clear();
+                        uncertainInput |= commands.cancel();
                         failed = ++epoch;
                     }
                     runOnUiThread(() -> {
                         if (failed == epoch && active && !closed) {
-                            requestedExit = false;
                             preview.setText("");
                             getSystemService(InputMethodManager.class).restartInput(screen);
                             if (!ready) {
@@ -466,11 +476,11 @@ public final class WindowActivity extends Activity {
         if (f.direct) {
             for (int k = 0; k < f.rows; k++) {
                 int off = k * WindowLink.TILE_BYTES;
-                int tile = f.compressed[off] & 255;
+                int tile = f.payload[off] & 255;
                 int index = tileSlot[tile];
                 if (tileSlots[tile][index] == null)
                     tileSlots[tile][index] = bitmap(WindowLink.TW, WindowLink.TH);
-                convert(f.compressed, off + 1, WindowLink.TW * WindowLink.TH);
+                convert(f.payload, off + 1, WindowLink.TW * WindowLink.TH);
                 upload.rewind();
                 updates[k] = tileSlots[tile][index];
                 updates[k].copyPixelsFromBuffer(upload);
@@ -496,7 +506,7 @@ public final class WindowActivity extends Activity {
             }
             screen.tiled = f.direct;
             if (f.direct) {
-                for (int k = 0; k < f.rows; k++) visible[f.compressed[k * WindowLink.TILE_BYTES] & 255] = updates[k];
+                for (int k = 0; k < f.rows; k++) visible[f.payload[k * WindowLink.TILE_BYTES] & 255] = updates[k];
             } else screen.bitmap = updates[0];
             screen.getLocationOnScreen(pos);
             pos[0] += (screen.getWidth() - W) / 2;
@@ -514,23 +524,24 @@ public final class WindowActivity extends Activity {
         if (!f.direct) {
             long start = System.nanoTime();
             try (FileOutputStream file = openFileOutput("frame-" + f.gen + ".z", MODE_PRIVATE)) {
-                file.write(f.compressed);
+                file.write(f.payload);
             }
             persisted = System.nanoTime() - start;
         }
         String[] fds = new File("/proc/self/fd").list();
-        String op = command.split(" ")[0];
-        String record = session + " " + f.seq + " " + f.gen + " " + op + " "
-                + f.top + " " + f.rows + " " + (f.direct ? "-" : f.hash) + " "
-                + (f.direct ? f.hash : WindowLink.hex(WindowLink.digest(f.compressed)))
-                + " " + sent + " " + f.received + " " + stamp[0] + " " + pos[0] + " " + pos[1] + " "
+        String record = f.receipt(session, command, sent, "-")
+                + " " + stamp[0] + " " + pos[0] + " " + pos[1] + " "
                 + pos[2] + " " + (fds == null ? -1 : fds.length) + " " + Debug.getPss() + " " + ticket;
         records.append(record).append("\n");
         timings.append(f.gen).append(" ").append(f.decoded).append(" ").append(uploaded)
                 .append(" ").append(persisted).append("\n");
         if (notify) Log.i(TAG, "submitted " + record);
         runOnUiThread(() -> {
-            if (ticket == epoch && active) status.setText("Linux 笔记   ·   " + (f.direct ? "低开销" : "审计") + "   ·   " + f.gen);
+            if (ticket == epoch && active) {
+                if ("open".equals(command)) uncertainInput = false;
+                status.setText("Linux 笔记   ·   " + (f.direct ? "低开销" : "审计") + "   ·   " + f.gen
+                        + (uncertainInput ? "   ·   连接中断前有操作未确认，请核对" : ""));
+            }
         });
     }
 

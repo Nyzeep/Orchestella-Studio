@@ -1,11 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import struct
+from pathlib import Path
+import tempfile
 import unittest
 
 import r21_scene as scene
 
 
 class FullSceneTest(unittest.TestCase):
+    def test_a_link_cannot_be_an_independent_capture(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            other = base/"other"
+            other.mkdir()
+            original = base/"a-overview.png"
+            original.touch()
+            with self.assertRaisesRegex(ValueError, "separate"):
+                scene.evaluate(base, base, base)
+            (other/"b-overview.png").hardlink_to(original)
+            with self.assertRaisesRegex(ValueError, "separate"):
+                scene.evaluate(base, other, base)
+
     def test_full_gray_including_maximum(self):
         self.assertEqual(scene.convert(b"\x40\x40\x40\xff", 8, 1), b"\x40")
         for depth, fmt in ((16, "e"), (32, "f")):

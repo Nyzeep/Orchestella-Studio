@@ -2,18 +2,21 @@
 import hashlib
 import hmac
 from pathlib import Path
+import shutil
+import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from wayland_window import compare, verify
+from wayland_window import compare, offline, verify
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here/"wayland_window"))
 try:
-    from editor import Document, Session, request, response, events
+    from editor import Document, Session, request, response, events, handshake
     from surface import FULL, regions
 finally:
     sys.path.pop(0)
@@ -40,6 +43,54 @@ def command(seq, text, secret=b"k"*32):
 
 
 class WindowPairTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "desktop JDK")
+    def test_java_receiver_rejects_bad_first_frame_and_skipped_generation(self):
+        # A local authenticated fixture. No physical device or compositor is involved.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            subprocess.run(["javac", "--release", "8", "-encoding", "UTF-8", "-d", tmp,
+                            offline.SOURCE/"WindowLink.java", offline.SOURCE/"WindowLinkTest.java"],
+                           check=True, cwd=tmp, timeout=45)
+            tile = bytes(80*32*3)
+            full = b"".join(bytes([i])+tile for i in FULL)
+            for case, reason in (("damage", "invalid reply tag"), ("partial", "invalid tile count"),
+                                 ("repeat", "invalid tile order"), ("truncate", "EOFException"),
+                                 ("sequence", "wrong request"), ("skip", "wrong generation"),
+                                 ("overflow", "invalid tiles")):
+                with self.subTest(case=case), (path/"out").open("wb") as stdout, (path/"err").open("wb") as stderr:
+                    host = subprocess.Popen(["java", "-cp", tmp, offline.TEST, "direct"],
+                                            cwd=tmp, stdout=stdout, stderr=stderr)
+                    try:
+                        offline.wait_ready(host, path/"out")
+                        port, key = (path/"endpoint").read_bytes().split(b"\n", 1)
+                        with socket.create_connection(("127.0.0.1", int(port)), timeout=6) as peer:
+                            _, secret = handshake(peer, key, derive=True)
+                            self.assertEqual(request(peer, secret, 1), "focus direct")
+                            if case == "skip":
+                                response(peer, secret, 1, 1, 0, 140, full)
+                                self.assertEqual(request(peer, secret, 2), "type Linux")
+                                peer.sendall(struct.pack("!5I", 2, 3, 0, 1, 7681))
+                            elif case == "sequence":
+                                peer.sendall(struct.pack("!5I", 2, 1, 0, 140, len(full)))
+                            elif case == "overflow":
+                                peer.sendall(struct.pack("!5I", 1, 1, 0, 0x7fffffff, 1))
+                            elif case == "truncate":
+                                peer.sendall(struct.pack("!5I", 1, 1, 0, 140, len(full)) + b"X")
+                            elif case == "partial":
+                                response(peer, secret, 1, 1, 0, 1, b"\0"+tile)
+                            elif case == "repeat":
+                                response(peer, secret, 1, 1, 0, 140, full[:-7681]+b"\0"+tile)
+                            else:
+                                payload = struct.pack("!5I", 1, 1, 0, 140, len(full))+full
+                                tag = hmac.digest(secret, b"R"+payload, "sha256")
+                                peer.sendall(payload[:-1]+b"X"+tag)
+                        self.assertNotEqual(host.wait(timeout=8), 0)
+                        self.assertIn(reason, (path/"err").read_bytes().decode(errors="replace"))
+                        self.assertFalse((path/"endpoint").exists())
+                        self.assertFalse(list(path.glob("frame-*")))
+                    finally:
+                        offline.reap(host)
+
     def test_bound_control_and_corruption(self):
         msg = command(2, "type 中文")
         self.assertEqual(request(Peer(msg), b"k"*32, 2), "type 中文")
@@ -110,6 +161,19 @@ class WindowPairTest(unittest.TestCase):
         self.assertEqual(list(regions(FULL)), [(0, 0, 800, 448)])
         self.assertEqual(list(regions([8, 9, 10, 139])),
                          [(640, 0, 160, 32), (0, 32, 80, 32), (720, 416, 80, 32)])
+
+    def test_full_line_then_hard_break_does_not_create_a_phantom_row(self):
+        for zoom, width in ((False, 57), (True, 38)):
+            for prefix in ("x"*width, "中"+"b"*(width-2)):
+                doc = Document(Path("does-not-exist-qa"))
+                doc.zoom = zoom
+                doc.edit("type " + prefix + "\nb")
+                self.assertEqual(doc.layout()[3], [prefix, "b"])
+                doc.edit("up")
+                doc.edit("end")
+                self.assertEqual(doc.cursor, len(prefix))
+                doc.edit("down")
+                self.assertEqual(doc.cursor, len(doc.text))
 
     def test_source_cannot_substitute_for_readback(self):
         from test_gfx_wayland_notes import sample

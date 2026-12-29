@@ -54,7 +54,7 @@ def frames(events, paired=False):
         elif quit_seen:
             raise ValueError("event after quit")
         elif kind == "connected":
-            mode = row.get("mode", "audit")
+            mode = row["mode"] if paired else row.get("mode", "audit")
             require(mode == "audit" or (paired and mode == "direct"), "invalid receiver mode")
             require(not session and re.fullmatch("[0-9a-f]{16}", row["session"]) and row["session"] not in sessions,
                     "duplicate or nested session")
@@ -179,12 +179,15 @@ def screen(data, host, rgb):
         description = ImageCms.getProfileDescription(native).strip()
         require(description in ("Display P3 Gamut with sRGB Transfer", "Display P3", "sRGB IEC61966-2.1", "sRGB"),
                 "unknown profile")
+        if rgb is None:
+            return dict(profile=description, icc=sha(profile), pixels=WIDTH*HEIGHT, sampled=sha(raw),
+                        iccMismatch=None)
         expected = ImageCms.profileToProfile(Image.frombytes("RGB", (WIDTH, HEIGHT), rgb),
                                              ImageCms.createProfile("sRGB"), native, renderingIntent=1,
                                              outputMode="RGB").tobytes()
     def differences(b):
         return 0 if b == raw else sum(raw[j:j+3] != b[j:j+3] for j in range(0, len(b), 3))
-    return dict(profile=description, icc=sha(profile), source=sha(rgb), pixels=WIDTH*HEIGHT,
+    return dict(profile=description, icc=sha(profile), source=sha(rgb), sampled=sha(raw), pixels=WIDTH*HEIGHT,
                 rawMismatch=differences(rgb), iccMismatch=differences(expected),
                 peak=max(abs(a-b) for a, b in zip(raw, expected)) if raw != expected else 0)
 

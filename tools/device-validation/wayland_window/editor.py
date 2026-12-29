@@ -62,7 +62,8 @@ class Document:
             if ch != "\n":
                 lines[-1] += ch
                 column += n
-            if ch == "\n" or column == cols:
+            # An explicit newline immediately after a full row is one break.
+            if ch == "\n" or (column == cols and self.text[i+1:i+2] != "\n"):
                 lines.append("")
                 starts.append(i + 1)
                 column = 0

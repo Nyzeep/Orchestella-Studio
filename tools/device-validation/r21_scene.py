@@ -48,6 +48,10 @@ def counts(image, target):
 
 
 def evaluate(software, actual, directory):
+    ref_path, = software.glob("*-overview.png")
+    actual_path, = actual.glob("*-overview.png")
+    if software.samefile(actual) or ref_path.samefile(actual_path):
+        raise ValueError("separate software and hardware captures required")
     ref, _ = capture(software, "overview", oracle.REFERENCE_PNG_SHA256)
     original, digest = capture(actual, "overview")
     reference = ref[::3]

@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 import javax.crypto.Mac;
@@ -29,6 +30,44 @@ final class WindowLink {
     private int last;
     private byte[] base;
     private byte[] next;
+
+    /** Manual transitions wait for earlier edits. Focus loss never replays input. */
+    static final class Commands {
+        private final ArrayBlockingQueue<String> queue = new ArrayBlockingQueue<>(64);
+        private boolean transition;
+        private int pending;
+
+        static boolean reconnect(String command) {
+            return "reconnect".equals(command) || "mode".equals(command);
+        }
+
+        synchronized boolean offer(String command) {
+            if (transition || !queue.offer(command)) return false;
+            transition = reconnect(command) || "quit".equals(command);
+            if (!transition) pending++;
+            return true;
+        }
+
+        String take() throws InterruptedException { return queue.take(); }
+
+        synchronized void confirmed() {
+            if (pending == 0) throw new IllegalStateException("unexpected confirmation");
+            pending--;
+        }
+
+        synchronized boolean cancel() {
+            boolean uncertain = pending > 0;
+            pending = 0;
+            transition = false;
+            queue.clear();
+            queue.offer("cancel");
+            return uncertain;
+        }
+
+        synchronized void begin() {
+            queue.remove("cancel");
+        }
+    }
 
     static String hex(byte[] data) {
         StringBuilder result = new StringBuilder();
@@ -77,23 +116,31 @@ final class WindowLink {
 
     static final class Frame {
         final int gen, seq, top, rows;
-        final byte[] rgb, compressed;
-        final String hash;
+        final byte[] rgb, payload;
+        final String imageHash, wireTag;
         final long received, decoded;
         final boolean direct;
 
-        Frame(int gen, int seq, int top, int rows, byte[] rgb, byte[] compressed,
-              String hash, long received) {
+        private Frame(int gen, int seq, int top, int rows, byte[] rgb, byte[] payload,
+                      String imageHash, String wireTag, long received) {
             this.gen = gen;
             this.seq = seq;
             this.top = top;
             this.rows = rows;
             this.rgb = rgb;
-            this.compressed = compressed;
-            this.hash = hash;
+            this.payload = payload;
+            this.imageHash = imageHash;
+            this.wireTag = wireTag;
             this.received = received;
-            this.direct = rgb == null;
+            this.direct = wireTag != null;
             this.decoded = System.nanoTime();
+        }
+
+        String receipt(String session, String command, long sent, String reconstruction) {
+            String wire = direct ? wireTag : hex(digest(payload));
+            String image = direct ? reconstruction : imageHash;
+            return session + " " + seq + " " + gen + " " + command.split(" ")[0] + " "
+                    + top + " " + rows + " " + image + " " + wire + " " + sent + " " + received;
         }
     }
 
@@ -175,13 +222,13 @@ final class WindowLink {
         if (direct) {
             validateTiles(rows, encoded, seq == 1);
             last = gen;
-            return new Frame(gen, seq, 0, rows, null, encoded, hex(tag), received);
+            return new Frame(gen, seq, 0, rows, null, encoded, null, hex(tag), received);
         }
         if (next == null) next = new byte[HEIGHT * STRIDE];
         byte[] rgb = decode(base, top, rows, encoded, hash, next);
         next = base == null ? new byte[HEIGHT * STRIDE] : base;
         base = rgb;
         last = gen;
-        return new Frame(gen, seq, top, rows, rgb, encoded, hex(hash), received);
+        return new Frame(gen, seq, top, rows, rgb, encoded, hex(hash), null, received);
     }
 }
