@@ -431,7 +431,7 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
      * @return {@code true} iff a new validated frame was emitted.
      */
     public boolean pollLatestFrame() {
-        return pollLatestFrameInternal(mapping, -1);
+        return pollLatestFrameInternal(mapping, -1, false);
     }
 
     /**
@@ -676,16 +676,14 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                         int type = notifyBuf[0] & 0xFF;
                         int slotIndex = notifyBuf[1] & 0xFF;
                         if (type == NOTIFY_FRAME) {
-                            pollLatestFrameInternal(sessionMapping, slotIndex);
+                            pollLatestFrameInternal(sessionMapping, slotIndex, false);
                         }
                     }
                 } catch (SocketTimeoutException idle) {
                     // display.shm is locally mmap()'d: checking latestFrameSeq on read timeout
                     // prevents permanent display freezes if a TCP wakeup stalls in busybox nc/passt.
                     // Partial notify bytes stay buffered in notifyBuf[0..offset).
-                    if (pollLatestFrameInternal(sessionMapping, -1)) {
-                        statTimeoutRecoveryFrames.incrementAndGet();
-                    }
+                    pollLatestFrameInternal(sessionMapping, -1, true);
                 }
             }
         } catch (IOException ended) {
@@ -754,18 +752,20 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
         }
     }
 
-    private boolean pollLatestFrameInternal(MappedRegion current, int hintSlotIndex) {
+    private boolean pollLatestFrameInternal(
+            MappedRegion current, int hintSlotIndex, boolean fromTimeoutRecovery) {
         if (current == null || current != mapping || closing || !current.tryAcquire()) {
             return false;
         }
         try {
-            return readMappedFrame(current, hintSlotIndex);
+            return readMappedFrame(current, hintSlotIndex, fromTimeoutRecovery);
         } finally {
             current.release();
         }
     }
 
-    private boolean readMappedFrame(MappedRegion current, int hintSlotIndex) {
+    private boolean readMappedFrame(
+            MappedRegion current, int hintSlotIndex, boolean fromTimeoutRecovery) {
         synchronized (pollLock) {
             if (current != mapping || closing) {
                 return false;
@@ -886,6 +886,9 @@ public final class UmlShmDisplayChannel implements DisplayChannel {
                         statFullFrames++;
                     } else {
                         statDirtyFrames++;
+                    }
+                    if (fromTimeoutRecovery) {
+                        statTimeoutRecoveryFrames.incrementAndGet();
                     }
                     if (statFirstFrameNanos == 0L) {
                         statFirstFrameNanos = nowNs;

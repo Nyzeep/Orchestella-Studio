@@ -25,6 +25,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Test;
 
 public final class UmlShmDisplayChannelTest {
@@ -1076,12 +1077,18 @@ public final class UmlShmDisplayChannelTest {
         };
 
         BlockingQueue<Long> seqs = new LinkedBlockingQueue<>();
+        AtomicLong recoveryCountAtFrame1 = new AtomicLong(-1L);
         try (UmlShmDisplayChannel channel = new UmlShmDisplayChannel(
                 () -> new RfbDisplayChannel.Streams(flakyIn, clientToHost.output(), clientToHost::close),
                 () -> region,
                 TOKEN,
                 GEN_1)) {
-            channel.registerFrameListener(frame -> seqs.offer(frame.frameId()));
+            channel.registerFrameListener(frame -> {
+                if (frame.frameId() == 1L) {
+                    recoveryCountAtFrame1.compareAndSet(-1L, channel.timeoutRecoveryFrames());
+                }
+                seqs.offer(frame.frameId());
+            });
             assertTrue(channel.connect());
             assertTrue(partialReadDone.await(2, TimeUnit.SECONDS));
             assertTrue(timeoutTriggered.await(2, TimeUnit.SECONDS));
@@ -1089,6 +1096,7 @@ public final class UmlShmDisplayChannelTest {
             publishFrame(backing, 0, 2L, 1L, 1000L, 4, 2, 16, 0, 0, 4, 2, true, pixels1);
             Long seq1 = seqs.poll(2, TimeUnit.SECONDS);
             assertEquals(Long.valueOf(1L), seq1);
+            assertTrue(recoveryCountAtFrame1.get() >= 1L);
             assertTrue(channel.timeoutRecoveryFrames() >= 1L);
 
             // Now publish frame 2 and release the remaining 11 bytes of the partial notify frame.
