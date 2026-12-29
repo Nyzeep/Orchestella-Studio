@@ -28,6 +28,38 @@ public final class EndpointPolicyTest {
     // gate's own self-test uses. Semantics are unchanged: the URLs below are identical.
     private static final String GUEST_HOME = "/" + "home/" + "guest";
 
+    @Test
+    public void emptyLoginReturnIsScopedToOneExactEditorTarget() {
+        String folder = "/mnt/oe-projects/web-lab-abc123";
+        String login = BASE + "/login?folder=" + folder + "&to=";
+        String empty = BASE + "/login?ew=true&to=";
+        acceptedBy(login, HTTP.requireAllowedEditorLogin(login, folder));
+        acceptedBy(empty, HTTP.requireAllowedEditorLogin(empty, null));
+        for (String redirect : List.of(login, empty)) {
+            // The unbound entry points, including the legacy editor, still reject both.
+            rejectedByEveryEntryPoint(redirect);
+        }
+        assertThrows(IllegalArgumentException.class, () -> HTTP.requireAllowedEditorLogin(login, null));
+        assertThrows(IllegalArgumentException.class, () -> HTTP.requireAllowedEditorLogin(empty, folder));
+        for (String wrong : List.of(
+                login.replace("8080", "8081"), login.replace("127.0.0.1", "localhost"),
+                login.replace("/login?", "/login/?"), login.replace("/login?", "/logout?"),
+                login.replace("/login?", "/?"), login.replace("/login?", "/%6Cogin?"),
+                login.replace(folder, folder + "2"), login.replace(folder, "/mnt/%252Fother"),
+                login + "/", login + "https://example.invalid", login + "%2F", login + "#x",
+                login + "&to=", login + "&folder=" + folder, login.replace("&to=", "&ew=true&to="),
+                BASE + "/login?to=&folder=" + folder, BASE + "/login?to=", BASE + "/login?folder=&to=")) {
+            assertThrows(wrong, IllegalArgumentException.class, () -> HTTP.requireAllowedEditorLogin(wrong, folder));
+        }
+        for (String wrong : List.of("ew=1", "ew=", "ew=true&ew=true", "ew=true&folder=/other")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> HTTP.requireAllowedEditorLogin(BASE + "/login?" + wrong + "&to=", null));
+        }
+        String oversized = "/" + "x".repeat(1024);
+        assertThrows(IllegalArgumentException.class,
+                () -> HTTP.requireAllowedEditorLogin(BASE + "/login?folder=" + oversized + "&to=", oversized));
+    }
+
     private static void rejectedByEveryEntryPoint(String address) {
         assertThrows(address, IllegalArgumentException.class, () -> HTTP.requireAllowed(address));
         assertThrows(address, IllegalArgumentException.class, () -> HTTP.requireAllowedResource(address));

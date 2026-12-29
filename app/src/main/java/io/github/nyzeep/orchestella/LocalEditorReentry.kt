@@ -36,15 +36,31 @@ internal class EditorDestination(val project: ProjectIdentity?) {
     }
 
     private val expected = project?.let { "folder=" + it.path } ?: "ew=true"
+    private val encoded = project?.let { "folder=" + URLEncoder.encode(it.path, "UTF-8") } ?: "ew=true"
 
     fun address(endpoint: EndpointPolicy, path: String): String {
-        val query = project?.let { "folder=" + URLEncoder.encode(it.path, "UTF-8") } ?: "ew=true"
-        val uri = endpoint.requireAllowedEditorNavigation(endpoint.origin().resolve("$path?$query").toString())
+        val uri = endpoint.requireAllowedEditorNavigation(endpoint.origin().resolve("$path?$encoded").toString())
         require(matches(uri))
         return uri.toASCIIString()
     }
 
+    fun allows(endpoint: EndpointPolicy, address: String, resource: Boolean): Boolean = try {
+        val uri = when {
+            address.endsWith("&to=") -> endpoint.requireAllowedEditorLogin(address, project?.path)
+            resource -> endpoint.requireAllowedEditorResource(address)
+            else -> endpoint.requireAllowedEditorNavigation(address)
+        }
+        matches(uri, resource)
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
     fun matches(uri: URI, resource: Boolean = false): Boolean {
+        if (uri.rawQuery?.endsWith("&to=") == true) {
+            // The server emits literal path separators. A WebView may retain the encoded form.
+            return uri.rawPath == "/login" && uri.query == "$expected&to=" &&
+                (uri.rawQuery == "$encoded&to=" || uri.rawQuery == encoded.replace("%2F", "/") + "&to=")
+        }
         if (uri.path !in setOf("/", "/login", "/login/", "/logout", "/logout/")) return resource
         val query = uri.query ?: return false
         return query == expected || query == "to=/&$expected" || query == "$expected&to=/"

@@ -53,6 +53,26 @@ public final class EndpointPolicy {
         return uri;
     }
 
+    /** code-server 4.141.0 appends an empty return field to a root URL with a selector.
+     * Only a caller with the already verified workspace may accept this login redirect.
+     * A null folder denotes the explicit empty workbench, never a wildcard.
+     */
+    public URI requireAllowedEditorLogin(String address, String expectedFolder) {
+        URI uri = validate(address, true);
+        String raw = uri.getRawQuery();
+        if (!"/login".equals(uri.getRawPath()) || raw == null || !raw.endsWith("&to=")) {
+            throw new IllegalArgumentException("Unexpected editor login redirect");
+        }
+        Map<String, String> selector = parseEditorQuery(raw);
+        if (!"".equals(selector.remove("to")) || selector.size() != 1 ||
+                !(expectedFolder == null ? "true".equals(selector.get("ew"))
+                        : expectedFolder.equals(selector.get("folder")))) {
+            throw new IllegalArgumentException("Login does not match the selected workspace");
+        }
+        validateEditorNavigationQuery("/", selector);
+        return uri;
+    }
+
     /** Route-specific bundled webview/SW compatibility, never an arbitrary same-origin query allowlist. */
     public URI requireAllowedEditorResource(String address) {
         URI uri = validate(address, true);

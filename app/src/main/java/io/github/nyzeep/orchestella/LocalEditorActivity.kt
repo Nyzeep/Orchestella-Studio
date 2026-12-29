@@ -651,8 +651,11 @@ class LocalEditorActivity : AppCompatActivity() {
             if (closed || owner !== this || !cookiesReady) return false
             if (ownedSession is UmlInstanceLauncher.Session && forward?.isActive != true) return false
             val expected = policy ?: return false
-            val uri = if (resource) expected.requireAllowedEditorResource(address) else expected.requireAllowedEditorNavigation(address)
-            if (ownedSession is UmlInstanceLauncher.Session) destination?.matches(uri, resource) == true else true
+            if (ownedSession is UmlInstanceLauncher.Session) {
+                return destination?.allows(expected, address, resource) == true
+            }
+            if (resource) expected.requireAllowedEditorResource(address) else expected.requireAllowedEditorNavigation(address)
+            true
         } catch (_: Exception) { false }
     }
 

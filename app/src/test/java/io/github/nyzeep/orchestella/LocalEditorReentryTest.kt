@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
 import io.github.nyzeep.orchestella.runtime.contract.services.EndpointPolicy
+import java.net.URI
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -9,6 +10,44 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class LocalEditorReentryTest {
+    @Test fun codeServerLoginKeepsOnlyTheSelectedTargetWithItsEmptyReturnField() {
+        val origin = EndpointPolicy.loopback("http", 39415)
+        for (name in listOf("web-lab-abc123", "中文工程-abcdef", "星".repeat(85), null)) {
+            val project = name?.let {
+                ProjectIdentity("a", "volume", it, "digest", "template",
+                    "public/index.html", "b".repeat(64), ProjectRoots.PRIVATE)
+            }
+            val target = EditorDestination(project)
+            val start = URI(target.address(origin, "/"))
+            val query = start.rawQuery.replace("%2F", "/")
+            // The bundled 4.141.0 service replies to /?folder=… and /?ew=true with this relative URL.
+            val login = start.resolve("./login?$query&to=")
+            assertTrue(target.matches(login))
+            assertTrue(target.matches(login, true))
+            assertFalse(target.matches(start.resolve("./login")))
+            val logout = URI(target.address(origin, "/logout"))
+            // The redirect, main-frame interception and completion callback share the bound gate.
+            for (resource in listOf(false, true, false)) {
+                for (url in listOf(start, login, start.resolve("./login?${start.rawQuery}&to="),
+                    logout, logout.resolve("./login?$query"), start.resolve("./?$query"))) {
+                    assertTrue(target.allows(origin, url.toString(), resource))
+                }
+                for (url in listOf("./login", "./login?to=", "./login?to=&$query",
+                    "./login?$query&to=&to=", "./login?$query&ew=true&to=", "./login?$query&to=%252F",
+                    "./login?$query&to=//", "./login?$query&to=other", "./login?$query&to=#x",
+                    "./login?$query&to=&folder=/elsewhere", "./login?folder=&to=", "./login?ew=1&to=",
+                    "./logout?$query&to=", "./login/?$query&to=", "./?$query&to=",
+                    "http://127.0.0.1:39416/login?$query&to=")) {
+                    assertFalse(target.allows(origin, start.resolve(url).toString(), resource))
+                }
+                val other = EditorDestination(ProjectIdentity("b", "second", "other", "digest",
+                    "readWrite", "public/index.html", "c".repeat(64), ProjectRoots.PRIVATE))
+                assertFalse(other.allows(origin, login.toString(), resource))
+                assertFalse(target.allows(origin, start.resolve("./login?folder=/mnt/oe-projects/other&to=").toString(), resource))
+            }
+        }
+    }
+
     @Test fun sameInstanceWithADifferentProjectAlwaysRetiresThePageFirst() {
         val tokens = listOf(null, "a".repeat(64), "b".repeat(64))
         for (old in tokens) for (next in tokens) {
