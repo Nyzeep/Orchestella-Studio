@@ -14,6 +14,7 @@ import io.github.nyzeep.orchestella.DesktopEntryPolicy
 import io.github.nyzeep.orchestella.DesktopGraphicsEvidence
 import io.github.nyzeep.orchestella.DesktopLaunchIntent
 import io.github.nyzeep.orchestella.ExecutionSessionRegistry
+import io.github.nyzeep.orchestella.EditorChecks
 import io.github.nyzeep.orchestella.GuestFeatureSessionPolicy
 import io.github.nyzeep.orchestella.InstanceLaunchGuard
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool.StopIntent
@@ -34,6 +35,7 @@ internal class GuestDesktopChannel(
     private val activity: OrchestellaFlutterActivity,
     messenger: BinaryMessenger,
     private val store: InstanceLifecycle.Store,
+    private val editorChecks: EditorChecks,
     private val toolchain: (String) -> String?,
 ) {
     private val channel = MethodChannel(messenger, "orchestella/guest_desktop/v1")
@@ -227,6 +229,7 @@ internal class GuestDesktopChannel(
                 // Re-check ownership after waiting for any in-flight bridge RPC.
                 synchronized(client) {
                     if (!sameBoot()) return failure(changed)
+                    if (profile == "code-server") editorChecks.observe(id, boot, null)
                     try {
                         editor?.before(client, operation.name)
                     } catch (_: IOException) {
@@ -248,6 +251,7 @@ internal class GuestDesktopChannel(
             }
             val payload = requireNotNull(result.payload())
             val status = GuestDesktopPolicy.verify(profile, payload)
+            if (profile == "code-server" && sameBoot()) editorChecks.observe(id, boot, payload)
             val json = JSONObject(payload)
             val phase = json.optString("phase", json.optString("stage", "none"))
                 .takeIf { it.matches(Regex("[a-z0-9-]{1,64}")) } ?: "none"
