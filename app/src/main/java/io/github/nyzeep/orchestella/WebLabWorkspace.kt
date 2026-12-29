@@ -32,8 +32,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class WebLabDraft(
     private val instance: String, private val boot: String, private val tab: Any,
     val identity: ProjectIdentity, original: ByteArray, val text: String,
+    @Volatile var revision: String? = null,
 ) {
     val original = original.copyOf()
+    fun checkReplacement(files: ProjectFiles, entry: String, next: ByteArray) {
+        if (entry != identity.previewEntry || !original.contentEquals(files[entry]))
+            throw ProjectProblem("网页已变化，请先核对新版本。")
+        ProjectRules.check(files + (entry to next))
+    }
     fun recover(id: String, generation: String, owner: Any) =
         takeIf { instance == id && boot == generation && tab === owner }
 }
@@ -183,7 +189,9 @@ internal class WebLabWorkspace(
         }
         display(OeDialogSpec("找到网页草稿", "${page.name}/${saved.entry}\n$detail",
             positive = OeDialogAction("查看已保存文件") { project(target, page) },
-            neutral = if (unchanged) OeDialogAction("继续编辑草稿") { edit(target, page, saved.text) } else null,
+            neutral = if (unchanged) OeDialogAction("继续编辑草稿") {
+                edit(target, page, saved.text, saved.revision)
+            } else null,
             negative = OeDialogAction("返回终端"), modal = true))
     }
 
@@ -207,9 +215,10 @@ internal class WebLabWorkspace(
         val saved = draft?.recover(target.bindingKey, target.bound.generation, target.bound) ?: return false
         display(OeDialogSpec("保留了本次草稿", "$detail\n\n${saved.identity.name} 的草稿仍可继续编辑或复制，原件变化时不会自动覆盖。",
             positive = OeDialogAction("继续编辑") {
-                if (supports(target) && draft === saved) edit(target, SavedPage(saved.identity, saved.original), saved.text)
+                if (supports(target) && draft === saved)
+                    edit(target, SavedPage(saved.identity, saved.original), saved.text, saved.revision)
             },
-            neutral = OeDialogAction("重读原项目") {
+            neutral = OeDialogAction("放弃本次内存草稿并重读", destructive = true) {
                 if (supports(target) && draft === saved) {
                     draft = null
                     open(target, saved.identity.token)
@@ -219,21 +228,24 @@ internal class WebLabWorkspace(
         return true
     }
 
-    private fun edit(target: TerminalProjectTarget, page: SavedPage, initial: String = page.content.decodeToString()) {
+    private fun edit(target: TerminalProjectTarget, page: SavedPage, initial: String = page.content.decodeToString(),
+                     revision: String? = null) {
         if (!supports(target)) return
         display(OeDialogSpec("编辑网页", "${page.name}/${page.entry} · UTF-8 · 最多 256 KiB",
             input = OeDialogInput(initial = initial, monospace = true, multiline = true),
             positive = OeDialogAction("保存") { text ->
                 if (!supports(target)) return@OeDialogAction
-                val pending = WebLabDraft(target.bindingKey, target.bound.generation, target.bound, page.identity, page.content, text)
+                val pending = WebLabDraft(target.bindingKey, target.bound.generation, target.bound,
+                    page.identity, page.content, text, revision)
                 draft = pending
                 val next = text.toByteArray()
                 work(target, "核对原网页并保存") {
                     transaction(target) {
-                        val saved = store.saveDraft(page.identity, page.entry, page.content, text)
+                        val saved = store.saveDraft(page.identity, page.entry, page.content, text, pending.revision)
+                        pending.revision = saved.revision
                         WebLabGuest.checkPage(next)
                         val original = store.verify(target, page.identity.token)
-                        if (!page.content.contentEquals(original.files[page.entry])) throw ProjectProblem("网页已变化，请先核对新版本。")
+                        pending.checkReplacement(original.files, page.entry, next)
                         val child = target.openGuestPort()
                         try { wire(child, target).save(page.source(target), page.content, next) } finally { child.close() }
                         if (!next.contentEquals(store.verify(target, page.identity.token).files[page.entry])) {
