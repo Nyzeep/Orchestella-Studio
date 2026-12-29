@@ -1957,7 +1957,8 @@ class Controller:
                 budget = 30 if "Cookie" in (headers or {}) else 12
             now = time.monotonic()
             deadline = min(deadline, now + budget)
-            timeout = deadline - now
+            # Subtracting now from the rounded stage deadline can exceed the budget by one ULP.
+            timeout = min(budget, deadline - now)
             if timeout <= 0:
                 raise Failure("command-timeout")
         connection = http.client.HTTPConnection(address, port, timeout=timeout)

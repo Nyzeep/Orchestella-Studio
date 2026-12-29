@@ -540,6 +540,30 @@ class ProfileContracts(unittest.TestCase):
         ctl.code_health.assert_called_once_with(deadline, "same")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux guest worker timer")
+    def test_code_uml_http_timeout_never_exceeds_stage_or_remaining_budget(self):
+        import http.client
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        controller = module["Controller"]
+        ctl = controller.__new__(controller)
+        ctl.job, ctl.testing, ctl.profile = None, False, "code-server"
+        # For these clock readings, (now + budget) - now rounds above budget.
+        for now, method, path, headers, budget in [
+                (4.036, "GET", "/", {}, 12), (3.018, "GET", "/healthz", {}, 5),
+                (1.001, "POST", "/login", {}, 15), (2.002, "GET", "/?ew=true", {"Cookie": "synthetic"}, 30)]:
+            with self.subTest(budget=budget), mock.patch.object(time, "monotonic", return_value=now), \
+                    mock.patch.object(http.client, "HTTPConnection") as connection:
+                response = connection.return_value.getresponse.return_value
+                response.status, response.length, response.getheaders.return_value = 200, 2, []
+                response.read.return_value = b"ok"
+                for remaining, expected in [(120, budget), (0.25, 0.25)]:
+                    self.assertEqual(200, ctl.http(method, path, 8080, headers, deadline=now + remaining)[0])
+                    self.assertEqual(expected, connection.call_args.kwargs["timeout"])
+                with self.assertRaisesRegex(module["Failure"], "command-timeout"):
+                    ctl.http(method, path, 8080, headers, deadline=now)
+                self.assertEqual(2, connection.call_count)
+                self.assertEqual(2, connection.return_value.close.call_count)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses the Linux guest worker timer")
     def test_code_uml_http_stage_limits_wall_time_and_cancellation(self):
         import signal
         import http.client
