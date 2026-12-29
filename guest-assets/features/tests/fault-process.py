@@ -56,7 +56,7 @@ if target in ("held-stdout-timeout", "held-stdout-cancel", "status-io"):
     while True:
         try:
             alive = statfile.read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             alive = False
         if not alive or time.monotonic() >= deadline:
             break
