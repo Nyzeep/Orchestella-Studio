@@ -413,11 +413,27 @@ class FlutterWorkspaceController(
         return submitLaunch(request, record, restart = false)
     }
 
-    private fun submitLaunch(request: CommandRequest, record: HostInstanceRecord, restart: Boolean): CommandResult {
+    // The project route revalidates its token off-thread. Admit a cold boot
+    // only here, sharing the normal launch exclusion and completion receipt.
+    internal fun startForProject(id: String, launch: () -> HostActionOutcome): CommandResult {
+        val requestId = "project:${UUID.randomUUID()}"
+        val record = findRecord(id)
+        if (record == null || record.blocked || record.powerBlockReason != null ||
+            record.liveSessionAlive || record.status != InstanceStatus.STOPPED || stopRequestId(id) != null
+        ) return rejectedResult(requestId, "PROJECT_CHANGED", "实例状态已变化，请重新核对项目。")
+        return submitLaunch(CommandRequest(requestId, id, versionCounter.get(), false), record, false, launch)
+    }
+
+    private fun submitLaunch(
+        request: CommandRequest,
+        record: HostInstanceRecord,
+        restart: Boolean,
+        projectLaunch: (() -> HostActionOutcome)? = null,
+    ): CommandResult {
         val launch = PendingCommandInfo(
             requestId = request.requestId,
             instanceId = record.id,
-            action = if (restart) "restart" else "start",
+            action = if (projectLaunch != null) "project" else if (restart) "restart" else "start",
         )
         if (inFlightStarts.putIfAbsent(record.id, launch) != null) {
             return deduplicatedResult(request.requestId)
@@ -429,7 +445,11 @@ class FlutterWorkspaceController(
             pendingCommand = launch
         }
         val outcome = try {
-            if (restart) hostPort.requestRestartInstance(record.id) else hostPort.requestStartInstance(record.id)
+            when {
+                projectLaunch != null -> projectLaunch()
+                restart -> hostPort.requestRestartInstance(record.id)
+                else -> hostPort.requestStartInstance(record.id)
+            }
         } catch (ex: Exception) {
             val issue = if (restart) WorkspaceFailure.RESTART_EXCEPTION else WorkspaceFailure.START_EXCEPTION
             onDiagnostic(issue.logLine(ex))
@@ -1294,7 +1314,7 @@ class FlutterWorkspaceController(
             val restarting = launch?.action == "restart"
             // The previous boot may still be RUNNING or have reached STOPPED.
             // Neither is the result of the replacement launch.
-            val starting = restarting || (launch != null && !rec.liveSessionAlive)
+            val starting = restarting || launch?.action == "project" || (launch != null && !rec.liveSessionAlive)
             val effectiveStatus = when {
                 restarting -> InstanceStatus.PREPARING
                 rec.blocked -> InstanceStatus.UNAVAILABLE
@@ -1365,7 +1385,7 @@ class FlutterWorkspaceController(
         if (currentPending != null) {
             val pendingTarget = summaries.firstOrNull { it.id == currentPending.instanceId }
             val shouldClear = when {
-                currentPending.action == "restart" -> false // finishStart owns the whole handoff.
+                currentPending.action == "restart" || currentPending.action == "project" -> false
                 pendingTarget == null -> deleted(currentPending.instanceId)
                 currentPending.action == "start" ->
                     pendingTarget.status == InstanceStatus.RUNNING ||

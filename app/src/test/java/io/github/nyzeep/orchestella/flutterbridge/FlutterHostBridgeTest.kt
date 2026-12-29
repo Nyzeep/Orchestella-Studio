@@ -568,6 +568,29 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun projectBootOwnsItsReceiptUntilControlReadyAndNeverInvokesOrdinaryTerminalLaunch() {
+        val port = FakeHostPort()
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val id = "inst-debian"
+        val result = controller.startForProject(id) { HostActionOutcome(accepted = true) }
+        assertEquals(CommandStatus.ACCEPTED, result.status)
+        assertEquals(CommandStatus.DEDUPLICATED, controller.startForProject(id) { error("duplicate") }.status)
+        assertEquals(CommandStatus.DEDUPLICATED, controller.startInstance(CommandRequest("ordinary", id, 1, false)).status)
+        assertTrue(port.startedInstances.isEmpty())
+        port.records[1] = port.records[1].copy(liveSessionAlive = true, status = InstanceStatus.RUNNING)
+        val early = controller.refreshWorkspace()
+        assertEquals(InstanceStatus.PREPARING, early.instances.last().status)
+        assertEquals("project", early.pendingCommand?.action)
+        assertNull(controller.finishStart(id, "stale", null))
+        assertEquals(CommandStatus.COMPLETED, controller.finishStart(id, result.requestId, null)?.status)
+        assertEquals(InstanceStatus.RUNNING, controller.refreshWorkspace().instances.last().status)
+        assertEquals(CommandStatus.REJECTED, controller.startForProject(id) { error("running") }.status)
+        assertEquals(CommandStatus.REJECTED, controller.startForProject("missing") { error("missing") }.status)
+    }
+
+    @Test
     fun staleReconciliationDoesNotClearConcurrentExplicitSelection() {
         val settings = SettingsManager(InMemorySharedPreferences())
         settings.lastActiveInstanceId = "gone"
