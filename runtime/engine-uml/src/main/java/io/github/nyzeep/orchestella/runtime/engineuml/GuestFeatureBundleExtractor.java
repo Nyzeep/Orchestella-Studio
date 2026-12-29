@@ -179,7 +179,7 @@ public final class GuestFeatureBundleExtractor {
         return new Bundle(ordered, bundleSha256);
     }
 
-    private static String sha256Hex(byte[] bytes) {
+    static String sha256Hex(byte[] bytes) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             return toHex(md.digest(bytes));
@@ -188,7 +188,7 @@ public final class GuestFeatureBundleExtractor {
         }
     }
 
-    private static String toHex(byte[] bytes) {
+    static String toHex(byte[] bytes) {
         char[] out = new char[bytes.length * 2];
         for (int i = 0; i < bytes.length; i++) {
             int v = bytes[i] & 0xFF;

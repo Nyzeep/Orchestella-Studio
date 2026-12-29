@@ -625,6 +625,55 @@ public final class UmlInstanceRootfsProvisioner {
         }
     }
 
+    /** Caller holds the original reservation. Only the independent candidate may be writable. */
+    UmlGuestComponentUpgrader.Inventory runComponentGuest(
+            UmlLaunchSpec boot, Path disk, boolean writeCopy,
+            UmlGuestComponentUpgrader.Components components,
+            UmlRootReservationRegistry.Reservation reservation,
+            GenerationGuard generationGuard) throws IOException {
+        if (!reservation.normalizedPath().equals(validateTargetPath(boot.ubd0Path()))
+                || !reservation.instanceId().equals(components.instanceId()) || reservation.isReleased()
+                || (writeCopy ? Files.isSameFile(disk, reservation.normalizedPath())
+                        : !disk.equals(reservation.normalizedPath()))
+                || !disk.toString().matches("[^,:\\s]+")) {
+            throw new IOException("invalid maintenance disk");
+        }
+        GuestGenerationCheck check = () -> validateCurrentGeneration(
+                reservation.instanceId(), reservation.generation(), generationGuard);
+        check.run();
+        Path stage = Files.createTempDirectory(boot.runtimeDir(), "guest-components-");
+        boolean retain = false;
+        try {
+            applyModeBestEffort(stage, 0755);
+            toolchainStager.stageInto(stage);
+            components.stage(stage, writeCopy);
+            String tag = "ORC_COMPONENT_" + UUID.randomUUID() + " ";
+            writeUtf8(stage.resolve("um-command.sh"),
+                    UmlGuestComponentUpgrader.maintenanceCommand(writeCopy, tag), 0755, true);
+            UmlLaunchSpec helper = UmlLaunchSpec.builder()
+                    .kernelPath(boot.kernelPath()).stubExePath(boot.stubExePath())
+                    .memMb(components.profile().provisionMemMb())
+                    .vcpus(boot.vcpus()).smpKernel(boot.smpKernel())
+                    .rootMode(UmlLaunchSpec.RootMode.HOSTFS).ephemeralRootDir(stage)
+                    .runtimeDir(boot.runtimeDir())
+                    // Raw disk, no COW header detection. The original is also read-only at UBD level.
+                    .extraArgs(List.of("console=tty0", (writeCopy ? "ubd0d=" : "ubd0rd=") + disk))
+                    .build();
+            check.run();
+            String console = runStagedGuest(helper, check,
+                    new GuestTiming(90_000L, 1_000L, UmlRuntimeSupervisor.DEFAULT_FORCE_WAIT_MS,
+                            UmlRuntimeSupervisor.DEFAULT_CHANNELS_CLOSE_TIMEOUT_MS),
+                    ignored -> {}, output -> output.contains(tag + "DONE"));
+            check.run();
+            return components.read(console, tag);
+        } catch (ProvisionException failure) {
+            retain = REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason());
+            throw failure;
+        } finally {
+            if (!retain) deleteQuietly(stage);
+        }
+    }
+
     private static boolean hasShellRefreshResult(String output, String marker, String... statuses) {
         List<String> accepted = List.of(statuses);
         for (String rawLine : output.split("\\R")) {
