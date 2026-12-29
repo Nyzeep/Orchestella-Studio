@@ -41,6 +41,16 @@ public class WebLabReceiptTest {
         assertFalse(WebLabGuest.valid(null));
         assertThrows(IOException.class, () -> WebLabGuest.checkPage(new byte[]{(byte) 0xc0}));
         assertThrows(IOException.class, () -> WebLabGuest.checkPage(new byte[0]));
-        assertThrows(IOException.class, () -> WebLabGuest.checkPage(new byte[32769]));
+        assertThrows(IOException.class, () -> WebLabGuest.checkPage(new byte[WebLabGuest.LIMIT + 1]));
+        assertThrows(IOException.class, () -> WebLabGuest.checkPage(new byte[]{0, 42}));
+        for (String name : new String[]{"../outside", ".hidden", "a/b", "a\\b", "a\nSAVE", "a..b", "a;id"}) {
+            assertThrows(IOException.class, () -> new WebLabGuest.Target("developer", name, "index.html").request());
+        }
+        for (String entry : new String[]{"/index.html", "../index.html", "run.sh", "index.htm", "other/index.html"}) {
+            assertThrows(IOException.class, () -> new WebLabGuest.Target("developer", "中文", entry).request());
+        }
+        for (String user : new String[]{"root", "nobody", "-user", "name\nuser", "a;sh"}) {
+            assertThrows(IOException.class, () -> new WebLabGuest.Target(user, "中文", "index.html").request());
+        }
     }
 }

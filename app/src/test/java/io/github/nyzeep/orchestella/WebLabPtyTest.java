@@ -23,7 +23,8 @@ import org.junit.rules.TemporaryFolder;
 
 /** Real PTY and isolated Python. No package install or elevated host permissions. */
 public class WebLabPtyTest {
-    private static final String NAME = "web-lab-1beefa";
+    private static final String USER = System.getProperty("user.name");
+    private static final WebLabGuest.Target NAME = new WebLabGuest.Target(USER, "web-lab-1beefa", "public/index.html");
     private static final byte[] PAGE = "<h1>第一版</h1>".getBytes(UTF_8);
     @Rule public TemporaryFolder temp = new TemporaryFolder();
     private Path root;
@@ -33,7 +34,8 @@ public class WebLabPtyTest {
         assumeTrue(new File("/usr/bin/script").canExecute() && new File("/usr/bin/python3").canExecute()
                 && !"root".equals(System.getProperty("user.name")));
         root = temp.getRoot().toPath();
-        Path project = Files.createDirectories(root.resolve("exchange").resolve(NAME));
+        Path project = Files.createDirectories(root.resolve("oe-projects").resolve(NAME.name()));
+        Files.setPosixFilePermissions(project.getParent(), java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
         index = Files.createDirectories(project.resolve("public")).resolve("index.html");
         Files.write(index, PAGE);
         Files.write(project.resolve("run.sh"), "touch should-not-run".getBytes(UTF_8));
@@ -148,6 +150,39 @@ public class WebLabPtyTest {
             assertThrows(IOException.class, () -> guest.web.save(NAME, new byte[]{1}, new byte[]{2}));
         }
         assertArrayEquals(PAGE, Files.readAllBytes(index));
+    }
+
+    @Test(timeout = 20000) public void chineseCopyUsesOnlyItsDeclaredEntryAndOrdinaryOwner() throws Exception {
+        var selected = new WebLabGuest.Target(USER, "示例项目", "index.html");
+        var folder = Files.createDirectory(root.resolve("oe-projects").resolve(selected.name()));
+        var body = ("<h1>工作站</h1>" + "字".repeat(60000)).getBytes(UTF_8);
+        Files.write(folder.resolve("index.html"), body);
+        Files.createSymbolicLink(folder.resolve("public"), index.getParent());
+        try (Guest guest = new Guest()) {
+            assertTrue(guest.web.authorize(selected).matches("[0-9a-f]{64}"));
+        }
+        try (Guest guest = new Guest()) {
+            var wrong = new WebLabGuest.Target("other_user", selected.name(), selected.entry());
+            assertThrows(IOException.class, () -> guest.web.authorize(wrong));
+        }
+        try (Guest guest = new Guest()) {
+            var wrong = new WebLabGuest.Target(USER, selected.name(), NAME.entry());
+            assertThrows(IOException.class, () -> guest.web.start(wrong, PAGE));
+        }
+        try (Guest guest = new Guest()) {
+            var ticket = guest.web.start(selected, body);
+            assertArrayEquals(body, ticket.read(8000, body));
+            guest.web.stop();
+        }
+        try (Guest guest = new Guest()) {
+            guest.web.save(selected, body, PAGE);
+        }
+        assertArrayEquals(PAGE, Files.readAllBytes(folder.resolve("index.html")));
+        assertArrayEquals(PAGE, Files.readAllBytes(index));
+        Files.createLink(folder.resolve("alias"), folder.resolve("index.html"));
+        try (Guest guest = new Guest()) {
+            assertThrows(IOException.class, () -> guest.web.authorize(selected));
+        }
     }
 
     @Test(timeout = 15000) public void noLinkedIndexOrProjectEscape() throws Exception {

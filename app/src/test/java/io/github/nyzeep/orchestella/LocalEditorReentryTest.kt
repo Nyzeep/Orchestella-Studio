@@ -1,12 +1,66 @@
 package io.github.nyzeep.orchestella
 
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract.ExecutionStrategy
+import io.github.nyzeep.orchestella.runtime.contract.services.EndpointPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class LocalEditorReentryTest {
+    @Test fun sameInstanceWithADifferentProjectAlwaysRetiresThePageFirst() {
+        val tokens = listOf(null, "a".repeat(64), "b".repeat(64))
+        for (old in tokens) for (next in tokens) {
+            val events = mutableListOf<String>()
+            LocalEditorReentry.select("same", "same", false, { events.add("retire") },
+                { events.add("recreate") }, { events.add("finish") }, old, next)
+            assertEquals(if (old == next) emptyList<String>() else listOf("retire", "recreate"), events)
+        }
+    }
+
+    @Test fun loginAndLogoutKeepTheExactDirectoryIncludingMaximumLengthChineseNames() {
+        val origin = EndpointPolicy.loopback("http", 39415)
+        val name = "星".repeat(85)
+        val target = ProjectIdentity("a", "volume", name, "digest", "readWrite",
+            "index.html", "b".repeat(64), ProjectRoots.PRIVATE)
+        val scope = EditorDestination(target)
+        for (path in listOf("/", "/login", "/login/", "/logout", "/logout/")) {
+            val address = scope.address(origin, path)
+            val uri = origin.requireAllowedEditorNavigation(address)
+            assertTrue(uri.rawQuery.length < 1024)
+            assertEquals("folder=${target.path}", uri.query)
+            assertTrue(scope.matches(uri))
+            assertTrue(scope.matches(origin.requireAllowedEditorResource(address)))
+            for (query in listOf("", "?folder=/other", "?ew=true", "?workspace=/elsewhere.code-workspace",
+                "?${uri.rawQuery}&ew=1")) {
+                assertFalse(scope.matches(origin.requireAllowedEditorNavigation(origin.origin().resolve(path + query).toString())))
+            }
+        }
+        val empty = EditorDestination(null)
+        assertTrue(empty.address(origin, "/").endsWith("/?ew=true"))
+        assertFalse(empty.matches(origin.origin()))
+        assertThrows(ProjectProblem::class.java) { EditorDestination(target.copy(root = TerminalFileProtocol.DIRECTORY)) }
+        assertThrows(ProjectProblem::class.java) { EditorDestination(target.copy(name = "../other")) }
+        assertThrows(ProjectProblem::class.java) { EditorDestination(target.copy(name = "星".repeat(86))) }
+        assertThrows(ProjectProblem::class.java) { EditorDestination(target.copy(token = "")) }
+    }
+
+    @Test fun logoutDiagnosisNeverConfusesAReleasedPortWithAVisibleLoginForm() {
+        val attempt = EditorLogout(1L)
+        assertEquals("not-sent", attempt.failure(true))
+        attempt.requested(2L)
+        assertEquals("response-unconfirmed", attempt.failure(true))
+        attempt.loginLoaded(3L)
+        assertEquals("form-unconfirmed", attempt.failure(true))
+        assertEquals("port-released", attempt.failure(false))
+        assertFalse(attempt.confirm(4L, active = false, passwordVisible = true))
+        assertFalse(attempt.confirm(4L, active = true, passwordVisible = false))
+        assertTrue(attempt.confirm(5L, active = true, passwordVisible = true))
+        assertEquals(5L, attempt.confirmedAt)
+        assertFalse(EditorLogout(1L).confirm(2L, active = true, passwordVisible = true))
+    }
+
     @Test
     fun forwardingRequiresTheSameSupportedRuntimeAsTheComponentPicker() {
         val uml = ExecutionStrategy.USER_MODE_KERNEL

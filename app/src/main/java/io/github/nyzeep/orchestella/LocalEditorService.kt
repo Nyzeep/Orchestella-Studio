@@ -5,6 +5,9 @@ import io.github.nyzeep.orchestella.runtime.contract.BridgeClient
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Timer
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.schedule
 
 /** Only constructed for an admitted persistent W04 launch. Serialize mutations with its bridge RPCs. */
 internal class LocalEditorService(
@@ -27,7 +30,17 @@ internal class LocalEditorService(
                 json.opt("architecture") == "arm64" && json.opt("user") == user && GuestFeatureSessionPolicy.editorAccount(user) &&
                 json.opt("service_origin") == "http://127.0.0.1:8080" && json.opt("exposed") == false &&
                 json.opt("code_server_version") == "4.141.0" && json.opt("input_sha256") == SHA &&
-                json.opt("runtime_verified") == true && json.opt("job_active") == false
+                json.opt("runtime_verified") == true && json.opt("editor_scoped") == true &&
+                json.opt("job_active") == false
+        }
+
+        fun stopped(payload: String?): Boolean {
+            val status = LocalEditorReadiness.parse(payload) ?: return false
+            val receipt = JSONObject(requireNotNull(payload))
+            return status.state() in setOf("installed", "planned") && status.generation() == "none" &&
+                receipt.opt("phase") == "stopped" && receipt.opt("exposed") == false &&
+                receipt.opt("job_active_verified") == true && receipt.opt("job_active") == false &&
+                receipt.opt("authenticationConfigured") == false
         }
     }
 
@@ -69,10 +82,7 @@ internal class LocalEditorService(
         if (reservation == null || !current(client)) return
         val status = LocalEditorReadiness.parse(payload) ?: return
         if (!status.ready()) reservation?.disconnect()
-        if (status.state() !in setOf("installed", "planned") || status.exposed() ||
-            status.generation() != "none") return
-        val json = JSONObject(requireNotNull(payload))
-        if (json.opt("phase") == "stopped" && json.opt("job_active") == false && json.opt("exposed") == false) {
+        if (stopped(payload)) {
             reservation?.close()
             reservation = null
         }
@@ -84,11 +94,59 @@ internal class LocalEditorService(
         response.accepted() && verified(response.payload(), target.defaultUser(), expected) && current(client)
     }
 
+    /** Pin the real directory chain as the provisioned account on a fresh private PTY. */
+    fun directory(project: ProjectIdentity): String {
+        val client = session.bridgeClient() ?: throw IOException("missing control channel")
+        val account = instance(client).defaultUser()
+        if (project.instanceId != id || project.root != ProjectRoots.PRIVATE)
+            throw ProjectProblem("请在当前实例的普通用户目录中选择项目。")
+        val hub = session.secondaryTerminals() ?: throw ProjectProblem("请等待独立终端可用。")
+        val child = hub.open(132, 32, 5000)
+        val timeout = Timer("editor-project-check", true)
+        try {
+            timeout.schedule(15000) { runCatching { child.close() } }
+            val access = WebLabGuest(child.terminalOutput(), child.terminalInput()) { current(client) }
+            val key = access.authorize(WebLabGuest.Target(account, project.name, project.previewEntry))
+            if (!current(client)) throw ProjectProblem("实例已切换，请返回原项目。")
+            return key
+        } finally {
+            timeout.cancel()
+            child.close()
+        }
+    }
+
+    /** One confirmed mutation, followed only by generation-checked status reads. */
+    fun stop(expected: String): Boolean {
+        val client = session.bridgeClient() ?: return false
+        synchronized(client) {
+            if (!authenticated(client, expected)) return false
+            before(client, "STOP")
+            if (!current(client) || !client.feature("STOP", "code-server").accepted()) return false
+        }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
+        while (System.nanoTime() < deadline && current(client)) {
+            synchronized(client) {
+                if (!current(client)) return false
+                val response = client.feature("STATUS", "code-server")
+                if (response.accepted()) {
+                    observe(client, response.payload())
+                    if (stopped(response.payload())) return reservation == null && current(client)
+                    val state = LocalEditorReadiness.parse(response.payload())
+                    if (state?.ready() == true && state.generation() != expected) return false
+                }
+            }
+            Thread.sleep(400)
+        }
+        return false
+    }
+
     @Throws(IOException::class)
-    fun open(): ExecutionSession.ServiceForward {
+    fun open(): ExecutionSession.ServiceForward = openBound(null)
+
+    fun openBound(expected: String?): ExecutionSession.ServiceForward {
         val client = session.bridgeClient() ?: throw IOException("missing control channel")
         return synchronized(client) {
-            if (!authenticated(client, null)) throw IOException("editor verification failed")
+            if (!authenticated(client, expected)) throw IOException("editor verification failed")
             before(client, "START")
             requireNotNull(reservation).open { current(client) }
         }
