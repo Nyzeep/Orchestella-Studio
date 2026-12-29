@@ -94,13 +94,16 @@ private const val INTERRUPTED = "文件交换已中断。请先检查目标位�
 private const val NAME_RULE = "文件名限 60 个字符，以英文字母或数字开头，可含点、下划线和连字符。不能包含连续的点或以点结尾。"
 
 /** Keep the launch and tab, never an Activity, a visible terminal stream or a reusable PTY. */
-internal class TerminalProjectTarget(
+internal class TerminalProjectTarget @JvmOverloads constructor(
     internal val bound: TerminalFileTarget,
     internal val server: ServerWorkspacePolicy? = null,
+    internal val projectAccount: String? = null,
 ) : ProjectTarget {
     override val bindingKey = bound.instanceId
-    override val basePath = DIRECTORY
+    override val basePath = if (projectAccount == null) DIRECTORY else ProjectRoots.PRIVATE
     override fun current() = bound.current()
+
+    fun original() = if (projectAccount == null) this else TerminalProjectTarget(bound, server)
 
     private fun checkCurrent() {
         try {
@@ -147,21 +150,21 @@ internal class TerminalProjectTarget(
     private fun <T> transfer(action: (TerminalProjectProtocol) -> T): T {
         val child = openPort(transfer = true)
         try {
-            val wire = TerminalProjectProtocol(child.terminalOutput(), child.terminalInput(), ::current, bound.umlSerial)
+            val wire = TerminalProjectProtocol(child.terminalOutput(), child.terminalInput(), ::current, bound.umlSerial, projectAccount)
             // Limit silence independently of the overall project deadline. QEMU
             // can take longer to verify a tree with many entries in the shell.
             wire.watchStall(if (bound.umlSerial) 30_000L else 90_000L, child::close).use {
                 try {
                     return action(wire).also { checkCurrent() }
                 } catch (e: IOException) {
-                    if (wire.timedOut()) throw ProjectProblem("项目通道等待超时。请核对 $DIRECTORY 后再试。")
+                    if (wire.timedOut()) throw ProjectProblem("项目通道等待超时。请核对 $basePath 后再试。")
                     throw e
                 }
             }
         } catch (e: ProjectProblem) {
             throw e
         } catch (_: IOException) {
-            throw ProjectProblem("项目通道已中断。请检查 $DIRECTORY 中的项目后重试。")
+            throw ProjectProblem("项目通道已中断。请检查 $basePath 中的项目后重试。")
         } finally {
             child.close()
         }

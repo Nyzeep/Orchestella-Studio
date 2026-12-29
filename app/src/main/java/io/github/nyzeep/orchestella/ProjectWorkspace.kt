@@ -38,10 +38,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val setup = DebianWorkspace(activity,
         projects = { store },
         templates = ::templates,
-        newNotes = { create(it, ProjectTemplates.notes) },
+        newNotes = { create(it.original(), ProjectTemplates.notes) },
         backupNotes = ::backupNotes)
     private class Request(val target: ProjectTarget, val export: ProjectExport?, val readOnly: Boolean,
-                          val expected: ProjectLink?)
+                          val expected: ProjectLink?, val location: ProjectLocation)
     private var request: Request? = null
     private var job: Job? = null
     private val picker = activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -60,7 +60,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 } else if (pending.export != null) {
                     export(pending.target, pending.export, uri, flags)
                 } else connect(pending.target, uri, if (pending.readOnly) Intent.FLAG_GRANT_READ_URI_PERMISSION else flags,
-                    pending.expected)
+                    pending.expected, pending.location)
             }
         }
     }
@@ -77,26 +77,36 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             return showOptions(target)
         }
         activity.lifecycleScope.launch {
-            val release = runInterruptible(Dispatchers.IO) {
+            val selected = runInterruptible(Dispatchers.IO) {
                 runCatching {
                     val store = InstanceLifecycle.FileStore(activity.filesDir.toPath().resolve("instances"))
-                    val distro = store.load(target.bindingKey).distro()
-                    ServerWorkspacePolicy.select(target.bound.umlProfile, distro.id(), distro.version())
-                }.getOrNull()
+                    val instance = store.load(target.bindingKey)
+                    val distro = instance.distro()
+                    val release = ServerWorkspacePolicy.select(target.bound.umlProfile, distro.id(), distro.version())
+                    val user = instance.defaultUser()?.takeIf {
+                        instance.id() == target.bindingKey && instance.kernelProfile() == target.bound.umlProfile &&
+                            GuestFeatureSessionPolicy.privateServices(DesktopEntryPolicy.isolatedWaylandProfile,
+                                distro.id(), distro.version(), instance.kernelProfile()) &&
+                            GuestFeatureSessionPolicy.editorAccount(it)
+                    }
+                    TerminalProjectTarget(target.bound, release, user)
+                }.getOrNull() ?: target
             }
             activity.lifecycle.withResumed {
-                if (target.current()) showOptions(TerminalProjectTarget(target.bound, release))
+                if (target.current()) showOptions(selected)
             }
         }
     }
 
-    private fun showOptions(target: ProjectTarget) {
+    private fun showOptions(active: ProjectTarget) {
+        val original = (active as? TerminalProjectTarget)?.original() ?: active
+        val blocked = store.blocked(active)
+        val link = if (blocked) null else store.get(active)
+        val recovery = if (blocked) null else store.pending(active)
+        val target = if ((recovery?.link ?: link)?.privateRoot == true) active else original
         if (!target.current()) return message("会话已更换", "请重新打开项目目录。")
         if (request != null || job?.isActive == true) return toast("请先完成当前操作。")
         val actions = mutableListOf<Pair<String, () -> Unit>>()
-        val blocked = store.blocked(target)
-        val link = if (blocked) null else store.get(target)
-        val recovery = if (blocked) null else store.pending(target)
         if (recovery != null) {
             if (link == recovery.link) actions.add("检查手机写入进度" to {
                 work(target, "核对手机和恢复副本") {
@@ -110,7 +120,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 actions.add(label to {
                     work(target, "正在复核恢复副本") {
                         val digest = ProjectRules.digest(store.recoveryFiles(target, recovery, name))
-                        val next: () -> Unit = { pick(target, ProjectExport(name, unique("rescue"), digest, recovery)) }
+                        val plan = ProjectExport(store.location(target), name, unique("rescue"), digest, recovery)
+                        val next: () -> Unit = { pick(target, plan) }
                         next
                     }
                 })
@@ -127,18 +138,19 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 }
             })
         }
-        if (target is TerminalProjectTarget && target.server != null) {
-            if (web.supports(target)) actions.add("打开本地网页项目" to { web.show(target) })
-            actions.add("${target.server.title} 开发与服务器" to { setup.show(target) })
+        if (active is TerminalProjectTarget && active.server != null) {
+            if (web.supports(active) && recovery == null && !blocked) actions.add("打开本地网页项目" to { web.show(active) })
+            actions.add("${active.server.title} 开发与服务器" to { setup.show(active) })
         }
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
         actions.add(phoneFolder.label() to { phoneFolder.show(target) })
         if (!blocked && recovery == null) {
-            actions.add("关联手机项目目录" to { pick(target, null) })
-            actions.add("只读关联手机目录" to { pick(target, null, readOnly = true) })
+            actions.add("关联手机项目目录" to { pick(active, null) })
+            actions.add("只读关联手机目录" to { pick(active, null, readOnly = true) })
         }
-        if (!blocked && recovery == null) actions.add("从开发模板新建" to { templates(target) })
-        actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
+        if (!blocked && recovery == null) actions.add("从开发模板新建" to { templates(active) })
+        actions.add("另存 Linux 项目到手机" to { chooseExport(active) })
+        if (active !== original) actions.add("另存原交换目录中的项目" to { chooseExport(original) })
         if (link != null && recovery == null) actions.add("解除目录关联" to { forget(target, link) })
         val label = link?.let {
             val mode = when {
@@ -172,14 +184,21 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         } else "请在原项目以外选择保存位置。将新建文件夹 ${export.destination}，保留已有文件。"
         confirm(if (export == null) "关联项目目录" else "另存项目", rationale, "选择文件夹") {
             if (!target.current()) return@confirm toast("会话已更换。")
-            request = Request(target, export, readOnly, store.get(target))
-            try {
-                picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION or (if (readOnly) 0 else Intent.FLAG_GRANT_WRITE_URI_PERMISSION) or
-                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION))
-            } catch (_: RuntimeException) {
-                request = null
-                message("未能打开文件选择器", "请检查系统文件管理器是否可用。")
+            work(target, "核对项目位置") {
+                val source = export?.source ?: store.location(target)
+                store.checkLocation(target, source)
+                val next: () -> Unit = {
+                    request = Request(target, export, readOnly, store.get(target), source)
+                    try {
+                        picker.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or (if (readOnly) 0 else Intent.FLAG_GRANT_WRITE_URI_PERMISSION) or
+                                Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION))
+                    } catch (_: RuntimeException) {
+                        request = null
+                        message("未能打开文件选择器", "请检查系统文件管理器是否可用。")
+                    }
+                }
+                next
             }
         }
     }
@@ -187,8 +206,9 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun tree(target: ProjectTarget, uri: Uri) =
         AndroidProjectTree(activity.contentResolver, uri) { checkTarget(target) }
 
-    private fun connect(target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?) {
+    private fun connect(target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?, source: ProjectLocation) {
         work(target, "读取手机项目") {
+            store.checkLocation(target, source)
             if (store.blocked(target) || store.pending(target) != null) throw ProjectProblem("请先核对原关联和恢复记录。")
             if (store.get(target) != expected) throw ProjectProblem("当前关联已变化。")
             val phone = tree(target, uri)
@@ -197,7 +217,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             val name = ProjectRules.withSuffix(base, unique(""))
             val digest = ProjectRules.digest(files)
             val link = ProjectLink(uri, name, digest, flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0,
-                ProjectDiff.index(files))
+                ProjectDiff.index(files), privateRoot = source.root == ProjectRoots.PRIVATE)
             store.withGrant(uri, flags) {
                 checkTarget(target)
                 target.publish(name, files)
@@ -205,6 +225,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 if (ProjectRules.digest(target.snapshot(name)) != digest || ProjectRules.digest(phone.snapshot()) != digest) {
                     throw ProjectProblem("导入期间内容发生变化。未切换关联，请检查 Linux 副本 $name。")
                 }
+                store.checkLocation(target, source)
                 store.set(target, link, expected)
             }
             val next: () -> Unit = {
@@ -243,13 +264,13 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 store.set(target, link.revision(phone), link)
             }
             val preview = report.formatPreview()
-            val plan = ProjectExport(link.name, unique("copy"), b, link = link, phoneDigest = a)
+            val plan = ProjectExport(store.location(target), link.name, unique("copy"), b, link = link, phoneDigest = a)
             val canCombine = report.combined != null
             val canWrite = !pending && store.writable(link) && !report.hasStructuralChange
             val state = report.state
             val legacyCheck = if (link.legacy) {
-                val unchangedPhone = ProjectRules.matches(phone, link.digest, 1)
-                val unchangedLinux = ProjectRules.matches(linux, link.digest, 1)
+                val unchangedPhone = ProjectRules.matches(phone, link.digest, link.digestVersion)
+                val unchangedLinux = ProjectRules.matches(linux, link.digest, link.digestVersion)
                 when {
                     unchangedPhone && unchangedLinux -> "两端均与旧记录一致。"
                     unchangedPhone -> "仅手机原件与旧记录一致。"
@@ -360,7 +381,16 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
     }
 
-    private fun exportName(target: ProjectTarget, initial: String) {
+    private fun chooseExport(target: ProjectTarget) {
+        work(target, "核对项目位置") {
+            val source = store.location(target)
+            val initial = store.last(target).orEmpty()
+            val next: () -> Unit = { exportName(target, initial, source) }
+            next
+        }
+    }
+
+    private fun exportName(target: ProjectTarget, initial: String, source: ProjectLocation) {
         host.show(OeDialogSpec("另存 Linux 项目", "输入 ${target.basePath} 下的一级项目目录名。",
             input = OeDialogInput(label = "项目目录名", initial = initial),
             positive = OeDialogAction("下一步") { name ->
@@ -370,7 +400,9 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                         backupNotes(target, name)
                     } else {
                         work(target, "正在核对 Linux 项目") {
-                            val plan = ProjectExport(name, name, ProjectRules.digest(target.snapshot(name)))
+                            store.checkLocation(target, source)
+                            val plan = ProjectExport(source, name, name, ProjectRules.digest(target.snapshot(name)))
+                            store.checkLocation(target, source)
                             val next: () -> Unit = { pick(target, plan) }
                             next
                         }
@@ -404,7 +436,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                                 if (saved.keys != setOf("notes.sqlite3") || saved["notes.sqlite3"] == null) {
                                     throw ProjectProblem("备份已保存在 $path，请检查目录内容后重试。")
                                 }
-                                val plan = ProjectExport(destination, destination, ProjectRules.digest(saved))
+                                val plan = ProjectExport(store.location(target), destination, destination, ProjectRules.digest(saved))
                                 val chooseFolder: () -> Unit = { pick(target, plan) }
                                 chooseFolder
                             }
@@ -427,6 +459,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             }
             val files = store.exportFiles(target, plan) { tree(target, it).snapshot() }
             val digest = ProjectRules.digest(files)
+            store.checkLocation(target, plan.source)
             tree(target, uri).export(plan.destination, files)
             val done: () -> Unit = {
                 message(
@@ -446,7 +479,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             if (starter === ProjectTemplates.notes && target is TerminalProjectTarget && target.server != null) {
                 "便签 API · 先检查权限和端口" to { setup.inspectServer(target) }
             } else {
-                starter.title to { create(target, starter) }
+                starter.title to {
+                    val destination = if (target is TerminalProjectTarget && starter !== ProjectTemplates.web) target.original() else target
+                    create(destination, starter)
+                }
             }
         })
     }
@@ -456,10 +492,12 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         confirm(starter.title, starter.help + "\n\n${target.basePath}/$name", "创建项目") {
             work(target, "正在创建项目") {
                 if (store.blocked(target) || store.pending(target) != null) throw ProjectProblem("请先核对原关联和恢复记录。")
+                val source = store.location(target)
                 val expected = ProjectRules.digest(starter.files)
                 target.publish(name, starter.files)
                 val saved = target.snapshot(name)
                 if (ProjectRules.digest(saved) != expected) throw ProjectProblem("模板回读不一致，未切换项目。请检查 $name。")
+                store.checkLocation(target, source)
                 store.remember(target, name, saved)
                 val done: () -> Unit = {
                     if (target is TerminalProjectTarget && target.server != null && starter === ProjectTemplates.notes) {

@@ -3,7 +3,9 @@ package io.github.nyzeep.orchestella
 import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ProviderInfo
 import android.database.Cursor
 import android.database.MatrixCursor
@@ -63,7 +65,7 @@ class ProjectRoundTripTest {
     private val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
     private inner class Copy(override val bindingKey: String, files: ProjectFiles) : ProjectTarget {
-        override val basePath = guestHome
+        override val basePath = ProjectRoots.original(bindingKey)
         var active = true
         val copies = mutableMapOf("copy" to files)
         override fun current() = active
@@ -194,6 +196,7 @@ class ProjectRoundTripTest {
             store.set(other, link)
         }
         val summary = requireNotNull(links().recent("lite"))
+        assertEquals("invalid", ProjectLinks(app) { throw IOException() }.recent("lite")?.state)
         assertTrue(summary.hasPreview)
         assertFalse(summary.pendingWriteback)
         assertFalse(summary.toString().contains(tree.toString()))
@@ -208,6 +211,7 @@ class ProjectRoundTripTest {
         assertEquals("已保存", verified.files["index.html"]!!.decodeToString())
         assertEquals("$guestHome/copy", verified.identity.path)
         volume = "different"
+        assertEquals(null, store.last(phone))
         assertEquals("volumeChanged", store.recent("lite")?.state)
         assertThrows(ProjectProblem::class.java) { store.checkAccess(phone, link, true) }
         assertThrows(ProjectProblem::class.java) { store.resolve("lite", summary.token) }
@@ -224,6 +228,98 @@ class ProjectRoundTripTest {
         store.deleted("lite")
         assertEquals(null, links().recent("lite"))
         assertEquals("revoked", links().recent("other")?.state)
+    }
+
+    @Test fun previousUtf8RecordIsStillReadableButCannotAcquireWriteAuthorityByComparison() {
+        val files = mapOf("中文.html" to "原始".toByteArray())
+        val target = Copy("old", files)
+        val raw = org.json.JSONObject().put("name", "copy").put("uri", tree.toString())
+            .put("allowWrite", true).put("digestVersion", 2).put("digest", ProjectRules.digest(files))
+            .put("base", org.json.JSONObject(ProjectDiff.index(files))).toString()
+        val prefs = app.getSharedPreferences("project_directories_v1", 0)
+        prefs.edit().putString("link.old", raw).putString("last.old", "copy").commit()
+        app.contentResolver.takePersistableUriPermission(tree, read or write)
+        val store = links()
+        val link = requireNotNull(store.get(target))
+        assertTrue(link.legacy)
+        assertFalse(store.writable(link))
+        assertEquals(null, store.last(target))
+        assertEquals("legacy", store.recent("old")?.mode)
+        store.checkAccess(target, link)
+        assertThrows(ProjectProblem::class.java) { store.checkAccess(target, link, true) }
+        assertThrows(ProjectProblem::class.java) { link.revision(files) }
+        assertEquals(files, store.exportFiles(target, ProjectExport(store.location(target), "copy", "other",
+            link.digest, link = link, phoneDigest = link.digest)) { files })
+        assertEquals(raw, prefs.getString("link.old", null))
+    }
+
+    @Test fun independentExportRechecksTheVolumeEvenWithAnIdenticalNameAndDigest() {
+        val files = mapOf("index.html" to "原始".toByteArray())
+        val target = Copy("one", files)
+        val store = links()
+        val plan = ProjectExport(store.location(target), "copy", "out", ProjectRules.digest(files))
+        volume = "new"
+        assertThrows(ProjectProblem::class.java) { store.exportFiles(target, plan) { error("no phone") } }
+        val selected = plan.copy(source = store.location(target))
+        assertEquals(files, store.exportFiles(target, selected) { error("no phone") })
+        assertThrows(ProjectProblem::class.java) { store.exportFiles(Copy("two", files), selected) { error("no phone") } }
+    }
+
+    @Test fun failedCommitAfterMemoryMutationRestoresPendingAndBothRevisions() {
+        val original = mapOf("notes.md" to "original".toByteArray())
+        val updated = mapOf("notes.md" to "new".toByteArray())
+        File(backingRoot, "notes.md").writeText("original")
+        val target = Copy("failure", updated)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(original), true, ProjectDiff.index(original))
+        links().withGrant(tree, read or write) { links().set(target, link) }
+        val prefs = app.getSharedPreferences("project_directories_v1", 0)
+        var failAt = 2
+        val failing = object : SharedPreferences by prefs {
+            override fun edit(): SharedPreferences.Editor {
+                val editor = prefs.edit()
+                return object : SharedPreferences.Editor by editor {
+                    override fun putString(key: String, value: String?) = apply { editor.putString(key, value) }
+                    override fun remove(key: String) = apply { editor.remove(key) }
+                    override fun commit(): Boolean {
+                        if (--failAt != 0) return editor.commit()
+                        editor.apply()
+                        return false
+                    }
+                }
+            }
+        }
+        val context = object : ContextWrapper(app) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences = failing
+        }
+        val store = ProjectLinks(context) { projectFingerprint(it, volume) }
+        assertThrows(ProjectProblem::class.java) {
+            store.writeBack(target, link, "backup-failed", original, updated, safTree())
+        }
+        assertEquals("new", File(backingRoot, "notes.md").readText())
+        val restored = links()
+        val record = requireNotNull(restored.pending(target))
+        assertEquals(link, restored.get(target))
+        assertEquals("pending", restored.recent("failure")?.state)
+        assertEquals(original, restored.recoveryFiles(target, record, record.backup))
+        assertEquals(updated, restored.recoveryFiles(target, record, record.staged!!))
+        failAt = 1
+        assertThrows(ProjectProblem::class.java) { store.acknowledge(target, record) }
+        assertEquals(record, links().pending(target))
+    }
+
+    @Test fun reinitializingLiteDoesNotInheritThePreviousProject() {
+        val root = app.noBackupFilesDir.resolve("compat-lab-v1")
+        assertTrue(root.resolve("home").mkdirs())
+        val store = ProjectLinks(app)
+        val target = Copy("lite", emptyMap())
+        store.remember(target, "copy", emptyMap())
+        val token = requireNotNull(store.resolve("lite")).token
+        assertTrue(root.renameTo(app.noBackupFilesDir.resolve("saved-root")))
+        assertTrue(root.resolve("home").mkdirs())
+        assertEquals("invalid", store.recent("lite")?.state)
+        store.location(target)
+        assertEquals("volumeChanged", store.recent("lite")?.state)
+        assertThrows(ProjectProblem::class.java) { store.resolve("lite", token) }
     }
 
     @Test fun foregroundInputReadsOnlySelectedDocumentsWithoutBorrowingAPersistentLink() {
@@ -380,7 +476,7 @@ class ProjectRoundTripTest {
             val copies = mutableMapOf<String, ProjectFiles>()
             val target = object : ProjectTarget {
                 override val bindingKey = "lite-$cancel"
-                override val basePath = "/home"
+                override val basePath = ProjectRoots.original(bindingKey)
                 override fun current() = true
                 override fun publish(name: String, entries: ProjectFiles) { copies[name] = entries }
                 override fun snapshot(name: String) = copies.getValue(name)
@@ -422,7 +518,7 @@ class ProjectRoundTripTest {
         val changed = mapOf("notes.md" to "changed".toByteArray())
         val target = object : ProjectTarget {
             override val bindingKey = "legacy"
-            override val basePath = guestHome
+            override val basePath = ProjectRoots.original(bindingKey)
             override fun current() = true
             override fun publish(name: String, entries: ProjectFiles) {}
             override fun snapshot(name: String) = if (name == "copy") changed else old
@@ -489,7 +585,7 @@ class ProjectRoundTripTest {
         assertThrows(ProjectProblem::class.java) { store.writeBack(target, link, "reserve", old, newer, safTree()) }
         assertFalse("reserve" in target.copies)
         assertThrows(ProjectProblem::class.java) { link.revision(old) }
-        val save = ProjectExport("copy", "other", ProjectRules.digest(newer), null, link, link.digest)
+        val save = ProjectExport(store.location(target), "copy", "other", ProjectRules.digest(newer), null, link, link.digest)
         assertEquals(newer, store.exportFiles(target, save) { old })
         assertThrows(ProjectProblem::class.java) { store.exportFiles(target, save.copy(combine = true)) { old } }
         json.put("backup", "backup").put("expected", ProjectRules.digest(newer))
@@ -740,8 +836,8 @@ class ProjectRoundTripTest {
         assertThrows(ProjectProblem::class.java) { reopened.recoveryFiles(target, pending, pending.backup) }
         assertThrows(ProjectProblem::class.java) { reopened.acknowledge(target, pending) }
         volume = "original"
-        val plan = ProjectExport(pending.backup, "out", link.digest, pending)
-        val save = ProjectExport(requireNotNull(pending.staged), "result", pending.expected, pending)
+        val plan = ProjectExport(store.location(target), pending.backup, "out", link.digest, pending)
+        val save = ProjectExport(store.location(target), requireNotNull(pending.staged), "result", pending.expected, pending)
         app.contentResolver.releasePersistableUriPermission(tree, read or write)
         reopened.set(target, null)
         assertEquals(pending, store.pending(target))
@@ -766,7 +862,7 @@ class ProjectRoundTripTest {
         val link = ProjectLink(tree, "copy", ProjectRules.digest(base), false, ProjectDiff.index(base))
         val store = links()
         store.withGrant(tree, read) { store.set(target, link) }
-        val plan = ProjectExport("copy", "new", ProjectRules.digest(linux), null, link, ProjectRules.digest(phone), true)
+        val plan = ProjectExport(store.location(target), "copy", "new", ProjectRules.digest(linux), null, link, ProjectRules.digest(phone), true)
         val combined = store.exportFiles(target, plan) { phone }
         assertArrayEquals(phone["file"], combined["file"])
         assertArrayEquals(linux["file"], combined["file.linux"])

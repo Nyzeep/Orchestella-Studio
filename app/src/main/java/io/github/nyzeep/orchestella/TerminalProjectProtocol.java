@@ -59,6 +59,7 @@ final class TerminalProjectProtocol {
     private final OutputStream output;
     private final BooleanSupplier current;
     private final int uploadWindow;
+    private final String account;
     private volatile long progress = System.nanoTime();
     private volatile boolean timedOut;
     private int remaining = 16384;
@@ -68,6 +69,12 @@ final class TerminalProjectProtocol {
     }
 
     TerminalProjectProtocol(InputStream input, OutputStream output, BooleanSupplier current, boolean uml) {
+        this(input, output, current, uml, null);
+    }
+
+    TerminalProjectProtocol(InputStream input, OutputStream output, BooleanSupplier current, boolean uml, String account) {
+        if (account != null && !uml) throw new IllegalArgumentException("invalid project channel");
+        this.account = account;
         this.input = new DataInputStream(new BufferedInputStream(input));
         this.output = output;
         this.current = current;
@@ -216,7 +223,8 @@ final class TerminalProjectProtocol {
 
     private void begin(String method, String name, String meta) throws IOException {
         String width = Integer.toString(uploadWindow);
-        byte[] code = TerminalProjectGuest.PROGRAM.replace("%UPLOAD%", width).getBytes(US_ASCII);
+        String helper = TerminalProjectGuest.program(account);
+        byte[] code = helper.replace("%UPLOAD%", width).getBytes(US_ASCII);
         String program = Base64.getEncoder().encodeToString(code);
         send(PREPARE.replace("%UPLOAD%", width).replace("%LENGTH%", Integer.toString(program.length()))
                 .replace("%SUM%", digest(code)));
@@ -230,6 +238,7 @@ final class TerminalProjectProtocol {
         // strictly ordered NEXT lines, each at most 25 bytes including CRLF.
         remaining = 16384 + 32 * ((MAX_PACKET + uploadWindow - 1) / uploadWindow);
         if (boot.equals(PREFIX + "SHELL")) {
+            if (account != null) throw new ProjectProblem("普通用户项目需要 Python 3。请检查实例中的工具后再试。");
             code = TerminalProjectShell.PROGRAM.trim().replace("%UPLOAD%", width).getBytes(US_ASCII);
             program = Base64.getEncoder().encodeToString(code);
             send(TerminalProjectShell.LOADER.replace("%UPLOAD%", width)
@@ -304,9 +313,10 @@ final class TerminalProjectProtocol {
             if (!row.startsWith(PREFIX + "E")) return row;
             throw new ProjectProblem(switch (row.substring(PREFIX.length())) {
                 case "ETOOLS" -> TOOLS;
-                case "EBASE" -> "请检查 /mnt 和 /mnt/exchange 的权限。目录不能是链接，也不能允许其他账号写入。";
+                case "EBASE" -> "请检查项目根和上级目录的权限。目录不能是链接，也不能允许其他账号写入。";
+                case "EACCOUNT" -> "无法核对普通账号或项目目录归属，未更改原目录权限。";
                 case "EEXISTS" -> "Linux 已有同名项目、文件或链接。请换一个项目名。";
-                case "EMISSING" -> "未找到 Linux 项目。请检查 /mnt/exchange 下的目录名和大小写。";
+                case "EMISSING" -> "未找到 Linux 项目。请检查所选目录和大小写。";
                 case "EUNSAFE" -> "请检查目录权限、名称和大小写冲突。项目不能含 .git、.ssh、.env、链接或特殊文件。";
                 case "ESIZE" -> "项目最多 " + ProjectRules.COUNT + " 项、" + ProjectRules.DEPTH
                         + " 层路径。单文件最多 " + ProjectRules.EACH / 1048576 + " MiB，文件合计最多 "
