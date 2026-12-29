@@ -45,6 +45,7 @@ internal class ProjectLinks @JvmOverloads constructor(
     private val prefs = context.getSharedPreferences("project_directories_v1", Context.MODE_PRIVATE)
     private val resolver = context.contentResolver
     private val volumes = ProjectVolumes(context)
+    private val drafts = ProjectDraftStore(context)
 
     // SharedPreferences mutates its in-memory map even when commit returns false.
     // Restore just this instance's previous state while holding the process lock.
@@ -194,6 +195,41 @@ internal class ProjectLinks @JvmOverloads constructor(
     }
 
     fun recent(instanceId: String): ProjectSummary? = synchronized(lock) { selection(instanceId)?.summary }
+
+    fun saveDraft(identity: ProjectIdentity, entry: String, original: ByteArray, text: String): ProjectDraft =
+        synchronized(lock) {
+            if (resolve(identity.instanceId, identity.token) != identity || identity.previewEntry != entry) {
+                throw ProjectProblem("项目或预览入口已变化，未替换原草稿。")
+            }
+            ProjectDraft(ProjectLocation(identity.instanceId, identity.root, identity.volumeId), identity.name,
+                entry, identity.token, ProjectDraft.digest(original), text).also(drafts::save)
+        }
+
+    fun loadDraft(identity: ProjectIdentity): ProjectDraft? = synchronized(lock) {
+        if (resolve(identity.instanceId, identity.token) != identity) throw ProjectProblem("项目已变化。")
+        drafts.load(identity.instanceId)?.takeIf { it.belongsTo(identity) }
+    }
+
+    fun clearDraft(identity: ProjectIdentity, draft: ProjectDraft) = synchronized(lock) {
+        if (!draft.belongsTo(identity) || resolve(identity.instanceId, identity.token) != identity) {
+            throw ProjectProblem("项目已变化，已保留草稿。")
+        }
+        drafts.clear(draft)
+    }
+
+    // Manual rescue only. No grant, automatic replay or dependency on the current selection.
+    fun rescueDraft(target: ProjectTarget): ProjectDraft? = synchronized(lock) {
+        val draft = drafts.load(target.bindingKey) ?: return@synchronized null
+        if (!target.current() || draft.source.volume != volume(target.bindingKey)) {
+            throw ProjectProblem("请回到原实例卷查看草稿。")
+        }
+        draft
+    }
+
+    fun discardDraft(target: ProjectTarget, draft: ProjectDraft) = synchronized(lock) {
+        if (rescueDraft(target)?.revision != draft.revision) throw ProjectProblem("草稿已变化。")
+        drafts.clear(draft)
+    }
 
     fun resolve(instanceId: String, expectedToken: String? = null): ProjectIdentity? = synchronized(lock) {
         val selected = selection(instanceId)
@@ -424,6 +460,7 @@ internal class ProjectLinks @JvmOverloads constructor(
             .remove("notes." + instanceId).remove("web." + instanceId).remove("pending." + instanceId).apply()
         if (link != null) releaseUnused(link.uri)
         if (recovery != null && recovery.uri != link?.uri) releaseUnused(recovery.uri)
+        drafts.delete(instanceId)
     }
 
     fun set(target: ProjectTarget, value: ProjectLink?, expected: ProjectLink? = get(target)) = synchronized(lock) {

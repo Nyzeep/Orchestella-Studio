@@ -37,7 +37,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private val web = WebLabWorkspace(activity, projectBusy) { create(it, ProjectTemplates.web) }
     private val setup = DebianWorkspace(activity,
         projects = { store },
-        templates = ::templates,
+        templates = { selectTarget(it, ::templates) },
         newNotes = { create(it.original(), ProjectTemplates.notes) },
         backupNotes = ::backupNotes)
     private class Request(val target: ProjectTarget, val export: ProjectExport?, val readOnly: Boolean,
@@ -72,9 +72,11 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         setup.release()
     }
 
-    fun show(target: ProjectTarget) {
+    fun show(target: ProjectTarget) = selectTarget(target, ::showOptions)
+
+    private fun selectTarget(target: ProjectTarget, next: (ProjectTarget) -> Unit) {
         if (target !is TerminalProjectTarget || target.bound.umlProfile == null) {
-            return showOptions(target)
+            return next(target)
         }
         activity.lifecycleScope.launch {
             val selected = runInterruptible(Dispatchers.IO) {
@@ -93,7 +95,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 }.getOrNull() ?: target
             }
             activity.lifecycle.withResumed {
-                if (target.current()) showOptions(selected)
+                if (target.current()) next(selected)
             }
         }
     }
@@ -140,7 +142,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
         if (active is TerminalProjectTarget && active.server != null) {
             if (web.supports(active) && recovery == null && !blocked) actions.add("打开本地网页项目" to { web.show(active) })
-            actions.add("${active.server.title} 开发与服务器" to { setup.show(active) })
+            actions.add("${active.server.title} 开发与服务器" to { setup.show(active.original()) })
         }
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
         actions.add(phoneFolder.label() to { phoneFolder.show(target) })
@@ -151,6 +153,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         if (!blocked && recovery == null) actions.add("从开发模板新建" to { templates(active) })
         actions.add("另存 Linux 项目到手机" to { chooseExport(active) })
         if (active !== original) actions.add("另存原交换目录中的项目" to { chooseExport(original) })
+        actions.add("查看项目草稿" to { showDraft(active) })
         if (link != null && recovery == null) actions.add("解除目录关联" to { forget(target, link) })
         val label = link?.let {
             val mode = when {
@@ -381,6 +384,46 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
     }
 
+    private fun showDraft(target: ProjectTarget) {
+        work(target, "正在核对草稿") {
+            val draft = store.rescueDraft(target)
+            val next: () -> Unit = {
+                if (draft == null) message("没有待处理草稿", "内置网页编辑器在确认保存时保留一份草稿，读回成功后清除。")
+                else {
+                    val source = if (target is TerminalProjectTarget && draft.source.root != ProjectRoots.PRIVATE) {
+                        target.original()
+                    } else target
+                    val preview = draft.text.take(2048) + if (draft.text.length > 2048) "\n…仅展示开头，另存包含全文。" else ""
+                    host.show(OeDialogSpec("未确认保存的草稿",
+                        "${draft.name}/${draft.entry}\n可在原卷另存到新目录。草稿保留到确认保存、手动清除或删除实例。",
+                        longText = preview, positive = OeDialogAction("另存到新目录") {
+                            work(source, "正在核对并另存草稿") {
+                                store.checkLocation(source, draft.source)
+                                if (store.rescueDraft(source)?.revision != draft.revision) throw ProjectProblem("草稿已变化。")
+                                val name = unique("draft")
+                                val files = mapOf("index.html" to draft.text.toByteArray())
+                                source.publish(name, files)
+                                if (ProjectRules.digest(source.snapshot(name)) != ProjectRules.digest(files)) {
+                                    throw ProjectProblem("另存后核对失败，请检查 $name。草稿已保留。")
+                                }
+                                val done: () -> Unit = { created(source, name, "草稿已另存", "新目录中有 index.html，原件与草稿都已保留。") }
+                                done
+                            }
+                        }, neutral = OeDialogAction("清除草稿", true) {
+                            confirm("清除草稿？", "此操作无法撤销。手机与 Linux 项目文件不变。", "确认清除", true) {
+                                work(target, "正在清除草稿") {
+                                    store.discardDraft(target, draft)
+                                    val done: () -> Unit = { message("草稿已清除", "未更改项目文件。") }
+                                    done
+                                }
+                            }
+                        }, negative = OeDialogAction("返回"), modal = true))
+                }
+            }
+            next
+        }
+    }
+
     private fun chooseExport(target: ProjectTarget) {
         work(target, "核对项目位置") {
             val source = store.location(target)
@@ -396,7 +439,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             positive = OeDialogAction("下一步") { name ->
                 try {
                     ProjectRules.checkRoot(name)
-                    if (target is TerminalProjectTarget && setup.manages(target, name)) {
+                    if (target is TerminalProjectTarget && target.projectAccount == null && setup.manages(target, name)) {
                         backupNotes(target, name)
                     } else {
                         work(target, "正在核对 Linux 项目") {
@@ -413,7 +456,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             }, negative = OeDialogAction("取消"), modal = true))
     }
 
-    private fun backupNotes(target: TerminalProjectTarget, name: String) {
+    private fun backupNotes(requested: TerminalProjectTarget, name: String) {
+        val target = requested.original()
         val destination = unique("notes-backup")
         val path = "${target.basePath}/$destination"
         confirm("备份便签数据库？",
@@ -449,7 +493,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     }
 
     private fun export(target: ProjectTarget, plan: ProjectExport, uri: Uri, flags: Int) {
-        if (target is TerminalProjectTarget && setup.manages(target, plan.name)) {
+        if (target is TerminalProjectTarget && target.projectAccount == null && setup.manages(target, plan.name)) {
             return message("便签服务正在运行", "请使用本机服务器中的「备份便签数据库」，或停止服务后再另存整个项目。")
         }
         work(target, "正在另存项目") {
@@ -477,7 +521,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         val options = ProjectTemplates.available(target.bindingKey == "lite")
         menu("开发模板", "只创建源文件。内容可以先查看，运行命令由你决定。", options.map { starter ->
             if (starter === ProjectTemplates.notes && target is TerminalProjectTarget && target.server != null) {
-                "便签 API · 先检查权限和端口" to { setup.inspectServer(target) }
+                "便签 API · 先检查权限和端口" to { setup.inspectServer(target.original()) }
             } else {
                 starter.title to {
                     val destination = if (target is TerminalProjectTarget && starter !== ProjectTemplates.web) target.original() else target
@@ -501,7 +545,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 store.remember(target, name, saved)
                 val done: () -> Unit = {
                     if (target is TerminalProjectTarget && target.server != null && starter === ProjectTemplates.notes) {
-                        setup.created(target, name)
+                        setup.created(target.original(), name)
                     } else if (starter === ProjectTemplates.web && target is TerminalProjectTarget && web.supports(target)) {
                         web.created(target, name)
                     } else {
