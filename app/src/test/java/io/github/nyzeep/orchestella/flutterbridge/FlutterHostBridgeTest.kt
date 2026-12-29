@@ -591,6 +591,36 @@ class FlutterHostBridgeTest {
     }
 
     @Test
+    fun componentWorkCannotLookLikeABootOrAdmitConcurrentDiskActions() {
+        val port = FakeHostPort()
+        val controller = FlutterWorkspaceController(
+            port, SettingsManager(InMemorySharedPreferences()), ThemeStore(InMemorySharedPreferences()),
+        )
+        val id = "inst-debian"
+        assertNull(maintenanceStatus("IDLE"))
+        for (phase in listOf("CHECKING", "APPLYING", "STOP_UNCONFIRMED")) {
+            val copy = requireNotNull(maintenanceStatus(phase))
+            port.records[1] = port.records[1].copy(maintenance = copy)
+            val summary = controller.refreshWorkspace().instances.last()
+            assertEquals(InstanceStatus.UNAVAILABLE, summary.status)
+            assertEquals(copy, summary.statusDetail)
+            assertFalse(copy.contains("正在启动"))
+            assertFalse(summary.canStop || summary.canLaunch || summary.canOpenTerminal)
+            fun request(name: String) = CommandRequest("$phase-$name", id, 1, false)
+            val blocked = listOf(
+                controller.startInstance(request("start")), controller.stopInstance(request("stop")),
+                controller.resetInstanceState(request("reset")), controller.restartInstance(request("restart")),
+                controller.exportInstanceBackup(request("backup")), controller.cloneInstance(request("clone")),
+                controller.deleteInstance(InstanceDeleteRequest("$phase-delete", id, "确认删除")),
+                controller.openLocalEditor(id),
+            )
+            assertTrue(blocked.all { it.status == CommandStatus.REJECTED && it.errorCode == "COMPONENT_BUSY" })
+            assertEquals(CommandStatus.REJECTED, controller.startForProject(id) { error("busy") }.status)
+        }
+        assertTrue(port.startedInstances.isEmpty())
+    }
+
+    @Test
     fun staleReconciliationDoesNotClearConcurrentExplicitSelection() {
         val settings = SettingsManager(InMemorySharedPreferences())
         settings.lastActiveInstanceId = "gone"

@@ -255,6 +255,7 @@ data class HostInstanceRecord(
     val blocked: Boolean,
     val statusDetail: String? = null,
     val powerBlockReason: String? = null,
+    val maintenance: String? = null,
 )
 
 data class HostActionOutcome(
@@ -393,6 +394,7 @@ class FlutterWorkspaceController(
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
 
         if (inFlightStarts.containsKey(record.id)) return deduplicatedResult(request.requestId)
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         if (record.status == InstanceStatus.RUNNING && record.liveSessionAlive) {
             return CommandResult(
                 requestId = request.requestId,
@@ -418,7 +420,7 @@ class FlutterWorkspaceController(
     internal fun startForProject(id: String, launch: () -> HostActionOutcome): CommandResult {
         val requestId = "project:${UUID.randomUUID()}"
         val record = findRecord(id)
-        if (record == null || record.blocked || record.powerBlockReason != null ||
+        if (record == null || record.blocked || record.maintenance != null || record.powerBlockReason != null ||
             record.liveSessionAlive || record.status != InstanceStatus.STOPPED || stopRequestId(id) != null
         ) return rejectedResult(requestId, "PROJECT_CHANGED", "实例状态已变化，请重新核对项目。")
         return submitLaunch(CommandRequest(requestId, id, versionCounter.get(), false), record, false, launch)
@@ -519,6 +521,7 @@ class FlutterWorkspaceController(
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
 
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         record.powerBlockReason?.let { return rejectedResult(request.requestId, "ARCH_UPGRADE_BUSY", it) }
         if (inFlightStarts.containsKey(record.id) && !record.liveSessionAlive) {
             return rejectedResult(request.requestId, "START_IN_PROGRESS", "实例正在启动，终端就绪后可关机")
@@ -824,6 +827,7 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         record.powerBlockReason?.let { return rejectedResult(request.requestId, "ARCH_UPGRADE_BUSY", it) }
         if (inFlightStarts.containsKey(record.id)) return deduplicatedResult(request.requestId)
         if (record.status != InstanceStatus.RUNNING && record.status != InstanceStatus.DISCONNECTED) {
@@ -838,6 +842,7 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         if (record.status == InstanceStatus.RUNNING || record.status == InstanceStatus.PREPARING) {
             return rejectedResult(request.requestId, "INSTANCE_RUNNING", "请先关机后再克隆实例，确保磁盘镜像一致")
         }
@@ -851,6 +856,7 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         if (record.liveSessionAlive) {
             return rejectedResult(request.requestId, "LIVE_SESSION_ACTIVE", "运行会话仍在线，请使用正常关机或强制断电")
         }
@@ -874,6 +880,7 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         if (record.status == InstanceStatus.RUNNING ||
             record.status == InstanceStatus.PREPARING ||
             record.status == InstanceStatus.SUSPENDED
@@ -895,6 +902,7 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         if (record.status != InstanceStatus.STOPPED) {
             return rejectedResult(
                 request.requestId,
@@ -921,6 +929,7 @@ class FlutterWorkspaceController(
         }
         val record = findRecord(request.instanceId)
             ?: return rejectedResult(request.requestId, "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
+        record.maintenance?.let { return rejectedResult(request.requestId, "COMPONENT_BUSY", it) }
         if (record.status == InstanceStatus.RUNNING ||
             record.status == InstanceStatus.PREPARING ||
             record.status == InstanceStatus.SUSPENDED ||
@@ -939,6 +948,7 @@ class FlutterWorkspaceController(
     override fun openLocalEditor(instanceId: String): CommandResult {
         val record = findRecord(instanceId)
             ?: return rejectedResult("editor:$instanceId", "INSTANCE_NOT_FOUND", "实例不存在，请刷新实例列表。")
+        record.maintenance?.let { return rejectedResult("editor:$instanceId", "COMPONENT_BUSY", it) }
         val outcome = hostPort.launchLocalEditor(record)
         return mapMutationOutcome("editor:$instanceId", outcome, refreshOnSuccess = false, defaultError = "EDITOR_FAILED")
     }
@@ -1316,6 +1326,7 @@ class FlutterWorkspaceController(
             // Neither is the result of the replacement launch.
             val starting = restarting || launch?.action == "project" || (launch != null && !rec.liveSessionAlive)
             val effectiveStatus = when {
+                rec.maintenance != null -> InstanceStatus.UNAVAILABLE
                 restarting -> InstanceStatus.PREPARING
                 rec.blocked -> InstanceStatus.UNAVAILABLE
                 starting && rec.status in startTransitionStates -> InstanceStatus.PREPARING
@@ -1344,7 +1355,7 @@ class FlutterWorkspaceController(
                 canStop = rec.powerBlockReason == null && (effectiveStatus == InstanceStatus.RUNNING ||
                     (effectiveStatus == InstanceStatus.PREPARING && !starting) ||
                     effectiveStatus == InstanceStatus.DISCONNECTED),
-                statusDetail = rec.powerBlockReason ?: when {
+                statusDetail = rec.maintenance ?: rec.powerBlockReason ?: when {
                     restarting -> "正在重启 Linux，终端就绪后可连接"
                     starting && effectiveStatus == InstanceStatus.PREPARING ->
                         rec.statusDetail?.takeIf { rec.status == InstanceStatus.PREPARING && it.isNotBlank() }

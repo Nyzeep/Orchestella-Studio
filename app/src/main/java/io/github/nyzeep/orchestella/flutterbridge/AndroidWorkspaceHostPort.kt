@@ -51,6 +51,7 @@ import io.github.nyzeep.orchestella.ServerLeaseRegistry
 import io.github.nyzeep.orchestella.StandaloneUmlPreflightProbe
 import io.github.nyzeep.orchestella.TerminalActivity
 import io.github.nyzeep.orchestella.UmlInstanceLauncher
+import io.github.nyzeep.orchestella.UmlGuestMaintenance
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
 import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract
 import io.github.nyzeep.orchestella.runtime.contract.PortForwardingEngine
@@ -97,6 +98,14 @@ internal fun projectedInstanceStatus(state: InstanceLifecycle.State, live: Boole
         InstanceLifecycle.State.INTERRUPTED,
         InstanceLifecycle.State.CRASHED -> InstanceStatus.ERROR
     }
+
+internal fun maintenanceStatus(phase: String): String? = when (phase) {
+    "IDLE" -> null
+    "CHECKING" -> "正在检查来宾组件，请等待检查结束。"
+    "APPLYING" -> "正在更新来宾组件并验证副本，请勿启动或修改实例。"
+    "STOP_UNCONFIRMED" -> "维护进程退出未确认，原盘仍锁定。请先核对运行状态和备份。"
+    else -> "组件维护状态待核对，请稍后刷新。"
+}
 
 private fun launchDetail(instanceId: String, launching: Boolean): String? {
     if (!launching) return null
@@ -252,7 +261,9 @@ class AndroidWorkspaceHostPort(
             val displayName = if (version.isEmpty()) brand else "$brand $version"
 
             val launching = InstanceLaunchGuard.isInFlight(instance.id())
-            val status = projectedInstanceStatus(instance.state(), liveAlive, launching)
+            val maintenance = maintenanceStatus(UmlGuestMaintenance.phase(instance.id()))
+            val status = if (maintenance != null) InstanceStatus.UNAVAILABLE
+                else projectedInstanceStatus(instance.state(), liveAlive, launching)
             val umlBlocker = if (liveAlive) null else umlLaunchBlocker(instance)
             val liveNetworkHint = session?.networkStatusHint()
 
@@ -271,9 +282,10 @@ class AndroidWorkspaceHostPort(
                 diskGb = ((hw?.diskCapacityBytes() ?: (8L * GIB)) / GIB),
                 liveSessionAlive = liveAlive,
                 supportsRfbDisplay = session?.capabilityMatrix()?.supportsRfbDisplay() == true,
-                blocked = umlBlocker != null,
+                blocked = maintenance != null || umlBlocker != null,
+                maintenance = maintenance,
                 powerBlockReason = ArchPowerGuard.BUSY.takeIf { ArchPowerGuard.of(session)?.busy == true },
-                statusDetail = when {
+                statusDetail = maintenance ?: when {
                     umlBlocker != null -> umlBlocker
                     status == InstanceStatus.PREPARING -> launchDetail(instance.id(), launching)
                     status == InstanceStatus.RUNNING ->
@@ -497,7 +509,9 @@ class AndroidWorkspaceHostPort(
         val version = instance.distro().version().trim()
         val displayName = if (version.isEmpty()) brand else "$brand $version"
 
-        val status = projectedInstanceStatus(instance.state(), liveAlive, launching)
+        val maintenance = maintenanceStatus(UmlGuestMaintenance.phase(instance.id()))
+        val status = if (maintenance != null) InstanceStatus.UNAVAILABLE
+            else projectedInstanceStatus(instance.state(), liveAlive, launching)
 
         val canOpenDesktop = DesktopEntryPolicy.effectiveCanLaunchDesktop(
             instanceRunning = status == InstanceStatus.RUNNING,
@@ -523,7 +537,7 @@ class AndroidWorkspaceHostPort(
             canStop = !powerBlocked && (status == InstanceStatus.RUNNING ||
                 (status == InstanceStatus.PREPARING && !launching) ||
                 status == InstanceStatus.DISCONNECTED),
-            statusDetail = if (powerBlocked) ArchPowerGuard.BUSY else umlBlocker ?: when (status) {
+            statusDetail = maintenance ?: if (powerBlocked) ArchPowerGuard.BUSY else umlBlocker ?: when (status) {
                 InstanceStatus.PREPARING -> launchDetail(instance.id(), launching)
                 InstanceStatus.RUNNING -> qemuTerminalStatusDetail(live, instance.isProvisioned)
                 InstanceStatus.DISCONNECTED -> "运行会话已中断，请复位状态或重新启动"
@@ -565,12 +579,12 @@ class AndroidWorkspaceHostPort(
         val crashSummary = instance.crashDiagnostic()?.let { diag ->
             "上次运行异常退出（退出码 ${diag.exitCode()}），请检查实例日志"
         }
-        val canExport = ColdBackupGuard.canExport(
+        val canExport = maintenance == null && ColdBackupGuard.canExport(
             instance.state(),
             hasSession = session != null,
             launching = launching,
         )
-        val canModifyHw = InstanceActionSafety.canUpdateHardware(instance.state())
+        val canModifyHw = maintenance == null && InstanceActionSafety.canUpdateHardware(instance.state())
 
         return InstanceDetailData(
             summary = summary,
@@ -594,12 +608,12 @@ class AndroidWorkspaceHostPort(
             crashSummary = crashSummary,
             canModifyHardware = canModifyHw,
             hardwareLockReason = if (canModifyHw) null else "请先关机后再调整硬件配额",
-            canClone = InstanceActionSafety.canClone(instance.state()),
-            canResetState = instance.state() == InstanceLifecycle.State.INTERRUPTED ||
+            canClone = maintenance == null && InstanceActionSafety.canClone(instance.state()),
+            canResetState = maintenance == null && (instance.state() == InstanceLifecycle.State.INTERRUPTED ||
                 instance.state() == InstanceLifecycle.State.CRASHED ||
                 status == InstanceStatus.DISCONNECTED ||
-                instance.state() == InstanceLifecycle.State.SUSPENDED,
-            canDelete = InstanceActionSafety.canDelete(instance.state()),
+                instance.state() == InstanceLifecycle.State.SUSPENDED),
+            canDelete = maintenance == null && InstanceActionSafety.canDelete(instance.state()),
             canExportBackup = canExport,
             exportBlockReason = if (canExport) null else "仅完全关机且无活动会话时支持冷备份导出",
             portForwardCount = pfRules.size.toLong(),
@@ -628,11 +642,12 @@ class AndroidWorkspaceHostPort(
         )
 
     override fun deleteInstance(instanceId: String): HostActionOutcome {
+        if (InstanceLaunchGuard.isInFlight(instanceId)) return WorkspaceFailure.DELETE_FAILED.outcome()
         return try {
             lifecycleController.delete(instanceId)
             // Removal has already succeeded. Only release grants owned by this feature.
             runCatching { io.github.nyzeep.orchestella.ProjectLinks(appContext).deleted(instanceId) }
-            HostActionOutcome(accepted = true, completed = true, message = "实例及磁盘卷已永久删除")
+            HostActionOutcome(accepted = true, completed = true, message = "已删除实例及其受管磁盘。")
         } catch (ex: Exception) {
             failed(WorkspaceFailure.DELETE_FAILED, ex)
         }
