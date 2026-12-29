@@ -43,8 +43,7 @@ if [[ $pass != 3 ]]; then
         sleep .1
     done
     grep -q OE_XBPS_LISTEN /run/oe-http.log
-    timeout 120 xbps-install -S
-    xbps-query -L | grep -F 'http://127.0.0.1:19223 (RSA signed)'
+    /bin/sh "$state/transaction" sync
     if [[ $pass == 1 ]]; then
         rc=0
         /bin/sh "$state/transaction" no || rc=$?

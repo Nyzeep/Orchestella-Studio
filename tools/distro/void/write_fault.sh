@@ -53,8 +53,7 @@ for i in {1..50}; do
     sleep .1
 done
 grep -q OE_XBPS_LISTEN /run/oe-http.log
-timeout 120 xbps-install -S
-xbps-query -L | grep -F 'http://127.0.0.1:19223 (RSA signed)'
+/bin/sh transaction sync
 [[ $(xbps-query -p pkgver xbps) == xbps-0.59.2_3 ]]
 installed() {
     sha256sum /var/db/xbps/pkgdb-*.plist /usr/bin/xbps-install /usr/lib/{libc.so,libcrypto.so.3}
