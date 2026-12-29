@@ -322,6 +322,45 @@ class ProjectRoundTripTest {
         assertThrows(ProjectProblem::class.java) { store.resolve("lite", token) }
     }
 
+    @Test fun explicitSaveDraftReopensOnlyAgainstTheSameIdentityAndOriginal() {
+        val original = "原始内容".toByteArray()
+        val files = mapOf("index.html" to original)
+        val target = Copy("draft", files)
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(files), false, ProjectDiff.index(files))
+        val store = links()
+        store.withGrant(tree, read) { store.set(target, link) }
+        val identity = requireNotNull(store.resolve("draft"))
+        assertEquals(null, store.loadDraft(identity))
+        assertThrows(ProjectProblem::class.java) { store.saveDraft(identity, "other", original, "错误入口") }
+        val first = store.saveDraft(identity, "index.html", original, "第一次")
+        val latest = store.saveDraft(identity, "index.html", original, "第二次")
+        assertTrue(latest.matches(original))
+        assertFalse(latest.matches("别的版本".toByteArray()))
+        assertThrows(ProjectProblem::class.java) { store.clearDraft(identity, first) }
+        assertThrows(ProjectProblem::class.java) { store.saveDraft(identity, "index.html", byteArrayOf(), "变动") }
+        assertThrows(ProjectProblem::class.java) {
+            store.saveDraft(identity, "index.html", original, "a".repeat(ProjectDraft.MAX_BYTES + 1))
+        }
+        assertEquals("第二次", links().loadDraft(identity)?.text)
+        app.contentResolver.releasePersistableUriPermission(tree, read)
+        assertThrows(ProjectProblem::class.java) { links().loadDraft(identity) }
+        assertEquals(latest.revision, links().rescueDraft(target)?.revision)
+        volume = "other"
+        assertThrows(ProjectProblem::class.java) { store.rescueDraft(target) }
+        volume = "original"
+        store.remember(target, "另一项目", files)
+        val other = requireNotNull(store.resolve("draft"))
+        assertEquals(null, store.loadDraft(other))
+        assertThrows(ProjectProblem::class.java) { store.saveDraft(other, "index.html", original, "不同项目") }
+        store.discardDraft(target, latest)
+        val next = store.saveDraft(other, "index.html", original, "新内容")
+        links().clearDraft(other, next)
+        assertEquals(null, store.rescueDraft(target))
+        store.saveDraft(other, "index.html", original, "删除实例")
+        links().deleted("draft")
+        assertEquals(null, store.rescueDraft(target))
+    }
+
     @Test fun foregroundInputReadsOnlySelectedDocumentsWithoutBorrowingAPersistentLink() {
         val dir = File(backingRoot, "资料").apply { mkdir() }
         val doc = File(dir, "notes 1.md").apply { writeText("live") }
