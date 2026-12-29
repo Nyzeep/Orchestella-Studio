@@ -52,6 +52,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmRingFormat;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlVolumeInspector;
 import io.github.nyzeep.orchestella.runtime.instance.GatewaySlotArbiter;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import io.github.nyzeep.orchestella.runtime.instance.UmlComponentStorage;
 import io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry;
 import io.github.nyzeep.orchestella.runtime.network.download.ResilientDownloadEngine;
 import java.io.ByteArrayOutputStream;
@@ -1993,6 +1994,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         Path root = instance.rootVolume();
         var reservation = reservationRegistry.acquire(root, id, generation);
         boolean retain = false;
+        UmlComponentStorage storage = null;
         UmlInstanceBudget.MemoryLease memory = null;
         try {
             String distro = instance.distro().id();
@@ -2024,13 +2026,15 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     .ubd0Path(root).runtimeDir(runtime).build();
             var components = new UmlGuestComponentUpgrader.Components(
                     id, instance.provisioningEvidence().rootfsSha256(), profile, bundle);
+            storage = instanceStore.reserveComponentStorage(id, approvedVolumeSha256);
             return UmlComponentVolume.maintain(instanceProvisioner, boot, components, reservation,
-                    guard, instanceWriteLock, approvedVolumeSha256);
+                    guard, instanceWriteLock, approvedVolumeSha256, storage.transactionDir());
         } catch (UmlInstanceRootfsProvisioner.ProvisionException failure) {
             retain = UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason());
             throw failure;
         } finally {
             if (!retain) {
+                if (storage != null) storage.close();
                 if (memory != null) instanceBudget.release(memory);
                 reservationRegistry.release(reservation);
             }

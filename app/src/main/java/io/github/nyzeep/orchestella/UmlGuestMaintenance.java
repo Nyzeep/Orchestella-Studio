@@ -43,7 +43,30 @@ public final class UmlGuestMaintenance {
         }
     }
 
-    private static final ConcurrentHashMap<String, Ticket> TICKETS = new ConcurrentHashMap<>();
+    static final class Confirmations {
+        private final ConcurrentHashMap<String, Ticket> entries = new ConcurrentHashMap<>();
+
+        void issue(Ticket ticket) {
+            entries.put(ticket.identity().id(), ticket);
+        }
+
+        void invalidate(String id) {
+            entries.remove(id);
+        }
+
+        Ticket consume(String id, String token) {
+            Ticket current = entries.get(id);
+            if (current == null || !current.token().equals(token)) return null;
+            return entries.remove(id, current) ? current : null;
+        }
+    }
+
+    private static final Confirmations TICKETS = new Confirmations();
+    private static final ConcurrentHashMap<String, String> PHASES = new ConcurrentHashMap<>();
+
+    public static String phase(String instanceId) {
+        return instanceId == null ? "IDLE" : PHASES.getOrDefault(instanceId, "IDLE");
+    }
 
     public static Result inspect(Context context, String instanceId) {
         return run(context, instanceId, null);
@@ -56,8 +79,8 @@ public final class UmlGuestMaintenance {
 
     private static Result run(Context context, String id, String confirmation) {
         if (id == null || id.isBlank()) return expired();
-        Ticket ticket = TICKETS.remove(id);
-        if (confirmation != null && (ticket == null || !ticket.token().equals(confirmation))) return expired();
+        Ticket ticket = confirmation == null ? null : TICKETS.consume(id, confirmation);
+        if (confirmation != null && ticket == null) return expired();
         try {
             Context app = context.getApplicationContext();
             Path files = app.getFilesDir().toPath();
@@ -66,6 +89,9 @@ public final class UmlGuestMaintenance {
             if (!id.equals(instance.id()) || !supported(instance)) {
                 return status("UNSUPPORTED", "目前仅支持完整档 UML 中使用 systemd 的实例。");
             }
+            if (!instance.isProvisioned() || instance.provisioningEvidence().rootfsSha256() == null) {
+                return identityMismatch();
+            }
             if (!eligible(instance, files) || OfflineInstanceStopReset.INSTANCE.androidProbe(app.getFilesDir())
                     .probe(instance) != RuntimeProcessSupervisor.StopResult.ALREADY_STOPPED) {
                 return blocked();
@@ -73,6 +99,8 @@ public final class UmlGuestMaintenance {
             Identity selected = Identity.of(instance);
             String generation = InstanceLaunchGuard.begin(id);
             if (generation == null) return blocked();
+            PHASES.put(id, confirmation == null ? "CHECKING" : "APPLYING");
+            if (confirmation == null) TICKETS.invalidate(id);
             boolean retain = false;
             try {
                 GuestFeatureBundleExtractor.Bundle bundle;
@@ -90,22 +118,30 @@ public final class UmlGuestMaintenance {
                 var inventory = result.inventory();
                 if (confirmation != null) {
                     return new Result("APPLIED", inventory.currentSha256(), target, List.of(), "",
-                            "组件文件已更新并核验，已保留原盘。请启动实例检查登录和服务。");
+                            "组件已更新并核验，已保留独立回退卷。请启动实例检查登录和服务。如需恢复，请把更新前导出的备份导入新实例。");
                 }
                 if (inventory.changedFiles().isEmpty()) {
                     return new Result("CURRENT", inventory.currentSha256(), target, List.of(), "",
                             "组件文件、执行权限和版本记录均与当前应用一致。");
                 }
                 String token = UUID.randomUUID().toString();
-                TICKETS.put(id, new Ticket(selected, result.volumeSha256(), target, token, System.nanoTime()));
+                TICKETS.issue(new Ticket(selected, result.volumeSha256(), target, token, System.nanoTime()));
                 return new Result("AVAILABLE", inventory.currentSha256(), target, inventory.changedFiles(), token,
-                        "请先备份。更新会替换列出的受管文件，包括手动改动。副本核验通过后才会切换并保留原盘。");
+                        "请先导出备份。更新会替换列出的受管文件，包括手动改动。需另存更新副本和回退卷，核验通过后才会切换。");
             } catch (UmlInstanceRootfsProvisioner.ProvisionException failure) {
+                if (UmlInstanceRootfsProvisioner.REASON_COMPONENT_IDENTITY.equals(failure.reason())) {
+                    return identityMismatch();
+                }
                 retain = UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason());
                 if (retain) return status("BLOCKED", "无法确认维护进程已退出，已锁定原盘。请先检查运行状态。");
                 throw failure;
             } finally {
-                if (!retain) InstanceLaunchGuard.end(id, generation);
+                if (retain) {
+                    PHASES.put(id, "STOP_UNCONFIRMED");
+                } else {
+                    PHASES.remove(id);
+                    InstanceLaunchGuard.end(id, generation);
+                }
             }
         } catch (StorageContract.InsufficientStorageException insufficient) {
             return status("BLOCKED", "可用空间不足，无法创建独立副本。原盘已保留，请释放空间后重新检查。");
@@ -114,7 +150,7 @@ public final class UmlGuestMaintenance {
         }
     }
 
-    static boolean supported(InstanceLifecycle.Instance instance) {
+    public static boolean supported(InstanceLifecycle.Instance instance) {
         return instance.executionIdentity().strategy().strategy() == FullLinuxContract.ExecutionStrategy.USER_MODE_KERNEL
                 && "full-smp-arm64".equals(instance.kernelProfile())
                 && UmlDistroCapabilityCatalog.resolveRuntimeProfile(instance.distro().id(), instance.distro().version(),
@@ -148,6 +184,10 @@ public final class UmlGuestMaintenance {
 
     private static Result blocked() {
         return status("BLOCKED", "请先正常关闭已装配的实例，并确认磁盘未被占用。");
+    }
+
+    private static Result identityMismatch() {
+        return status("BLOCKED", "实例身份与磁盘装配记录不匹配或来源无法核验。请核对原实例和备份，未执行更新。");
     }
 
     private static Result status(String state, String message) {

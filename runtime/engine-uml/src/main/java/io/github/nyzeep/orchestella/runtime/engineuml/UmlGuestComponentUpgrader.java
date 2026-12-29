@@ -156,19 +156,34 @@ public final class UmlGuestComponentUpgrader {
                 "$b" mkdir -p /dev "$r"
                 [ -b /dev/ubda ] || "$b" mknod -m 0660 /dev/ubda b 98 0
                 mount_readonly() { "$b" mount -t ext4 -o ro,noload /dev/ubda "$r"; }
+                wrong_identity() {
+                    "$b" umount "$r"
+                    printf '%sIDENTITY_MISMATCH\\n' '@@TAG@@'
+                    trap - EXIT
+                    "$b" poweroff -f
+                    exit 0
+                }
+                trusted_dir() {
+                    [ ! -L "$1" ] && [ -d "$1" ] || exit 1
+                    [ "$("$b" stat -c %u "$1")" = 0 ]
+                    perms=$("$b" stat -c %a "$1")
+                    [ "$((0$perms & 0133))" -eq "$((0111))" ]
+                }
                 check_root() {
+                    trusted_dir "$r"
                     for dir in etc etc/orchestella usr usr/local usr/local/lib; do
-                        [ ! -L "$r/$dir" ] && [ -d "$r/$dir" ] || exit 1
+                        trusted_dir "$r/$dir"
                     done
                     marker="$r/etc/orchestella/provision-marker"
-                    [ ! -L "$marker" ] && [ -f "$marker" ] || exit 1
-                    [ "$("$b" stat -c %s "$marker")" -le 4096 ]
+                    [ ! -L "$marker" ] && [ -f "$marker" ] || wrong_identity
+                    [ "$("$b" stat -c %s "$marker")" -le 4096 ] || wrong_identity
                     while read -r key; do
-                        [ "$("$b" grep -Fxc "$key" "$marker")" = 1 ]
-                        [ "$("$b" grep -c "^${key%%=*}=" "$marker")" = 1 ]
+                        [ "$("$b" grep -Fxc "$key" "$marker")" = 1 ] || wrong_identity
+                        [ "$("$b" grep -c "^${key%%=*}=" "$marker")" = 1 ] || wrong_identity
                     done < /identity
                     dir="$r/usr/local/lib/orchestella"
-                    [ ! -L "$dir" ] && { [ ! -e "$dir" ] || [ -d "$dir" ]; } || exit 1
+                    [ ! -L "$dir" ]
+                    if [ -e "$dir" ]; then trusted_dir "$dir"; fi
                 }
                 select_target() {
                     case "$name" in
@@ -187,7 +202,8 @@ public final class UmlGuestComponentUpgrader {
                     else
                         sum=$("$b" sha256sum < "$file")
                         bits=$("$b" stat -c %a "$file")
-                        seen=0$bits:${sum%% *}
+                        padded=$(printf '0%03o' "0$bits")
+                        seen=$padded:${sum%% *}
                     fi
                 }
                 mount_readonly

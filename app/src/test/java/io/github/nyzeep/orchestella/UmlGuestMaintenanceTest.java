@@ -33,4 +33,16 @@ public class UmlGuestMaintenanceTest {
             assertEquals("", result.confirmationToken());
         }
     }
+
+    @Test public void staleApprovalDoesNotConsumeAReplacementTicket() {
+        var queue = new UmlGuestMaintenance.Confirmations();
+        var first = new UmlGuestMaintenance.Ticket(selected("first", "one.raw"), "old", "t", "a", 1);
+        var next = new UmlGuestMaintenance.Ticket(selected("first", "one.raw"), "new", "t", "b", 2);
+        queue.issue(first);
+        queue.issue(next);
+        assertEquals(null, queue.consume("first", "a"));
+        assertEquals(next, queue.consume("first", "b"));
+        assertEquals(null, queue.consume("first", "b"));
+        assertEquals("IDLE", UmlGuestMaintenance.phase("first"));
+    }
 }

@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Clock;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Before;
@@ -48,7 +49,7 @@ public class UmlComponentVolumeTest {
 
     private UmlComponentVolume.Inspection execute(String approval, UmlComponentVolume.Guest helper)
             throws IOException {
-        return UmlComponentVolume.execute(root, TARGET, approval, ignored -> Long.MAX_VALUE,
+        return UmlComponentVolume.execute(root, TARGET, approval, root.getParent(), ignored -> Long.MAX_VALUE,
                 this, active::get, helper);
     }
 
@@ -69,7 +70,7 @@ public class UmlComponentVolumeTest {
             return VERIFIED;
         });
         assertEquals(VERIFIED, result.inventory());
-        Path backup = root.resolveSibling("volume.raw.components-" + approved + ".previous");
+        Path backup = root.resolveSibling("disk.previous");
         assertFalse(Files.isSameFile(root, backup));
         assertArrayEquals(original, Files.readAllBytes(backup));
         assertEquals(77, Files.readAllBytes(root)[4096]);
@@ -103,13 +104,44 @@ public class UmlComponentVolumeTest {
     @Test public void rejectsUnconfirmedStaleAndOutOfSpaceWithoutInvokingWriter() throws Exception {
         UmlComponentVolume.Guest forbidden = (p, w) -> { throw new AssertionError("unexpected guest"); };
         assertThrows(StorageContract.InsufficientStorageException.class, () ->
-                UmlComponentVolume.execute(root, TARGET, approved, p -> 0, this, active::get, forbidden));
+                UmlComponentVolume.execute(root, TARGET, approved, root.getParent(), p -> 0, this, active::get, forbidden));
         assertThrows(IOException.class, () -> execute("", forbidden));
         assertThrows(IOException.class, () -> execute("f".repeat(64), forbidden));
         assertArrayEquals(original, Files.readAllBytes(root));
         original[1120] = 4;
         Files.write(root, original);
         assertThrows(IOException.class, () -> execute(null, forbidden));
+    }
+
+    @Test public void interruptionBetweenRenamesCannotTurnRecoveryIntoALiveAlias() throws Exception {
+        Path backup = root.resolveSibling("disk.previous");
+        assertThrows(IOException.class, () -> UmlComponentVolume.execute(root, TARGET, approved, root.getParent(),
+                ignored -> Long.MAX_VALUE, this, () -> !Files.exists(backup), (copy, write) -> {
+                    writeByte(copy, 4096);
+                    return VERIFIED;
+                }));
+        assertFalse(Files.isSameFile(root, backup));
+        assertArrayEquals(original, Files.readAllBytes(root));
+        try (RandomAccessFile live = new RandomAccessFile(root.toFile(), "rw")) {
+            live.seek(8192);
+            live.write(55);
+        }
+        execute(null, (p, w) -> VERIFIED);
+        assertFalse(Files.exists(root.resolveSibling("candidate.part")));
+        assertFalse(Files.exists(root.resolveSibling("recovery.part")));
+        assertArrayEquals(original, Files.readAllBytes(backup));
+        assertEquals(55, Files.readAllBytes(root)[8192]);
+        assertThrows(IOException.class, () -> execute(approved, (p, w) -> VERIFIED));
+    }
+
+    @Test public void refusesAnExistingCorruptRecoveryPointBeforeWriting() throws Exception {
+        Path backup = root.resolveSibling("disk.previous");
+        Files.write(backup, new byte[]{3});
+        assertThrows(IOException.class, () -> execute(approved, (p, w) -> {
+            throw new AssertionError("corrupt recovery point");
+        }));
+        assertArrayEquals(new byte[]{3}, Files.readAllBytes(backup));
+        assertArrayEquals(original, Files.readAllBytes(root));
     }
 
     @Test public void checksEachFileAndModeEvenWhenTheMarkerSaysCurrent() throws Exception {
@@ -133,5 +165,27 @@ public class UmlComponentVolumeTest {
         assertThrows(IllegalArgumentException.class, () -> new Components("instance", TARGET,
                 UmlDistroCapabilityCatalog.resolveRuntimeProfile(
                         "void", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64), bundle));
+    }
+
+    @Test public void interruptedSpawnKeepsTheStageAndOriginalLeaseUntilReaped() throws Exception {
+        var registry = new UmlRootReservationRegistry();
+        var lease = registry.acquire(root, "instance", "gen");
+        var profile = UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                "debian", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64);
+        var components = new Components("instance", TARGET, profile, GuestInitTestFixture.loadFeatureBundle());
+        var spec = UmlLaunchSpec.builder().kernelPath("/kernel").stubExePath("/stub")
+                .rootMode(UmlLaunchSpec.RootMode.EXT4_UBD).ubd0Path(root).runtimeDir(root.getParent()).build();
+        var provisioner = new UmlInstanceRootfsProvisioner((helper, c, r) -> {
+            assertTrue(helper.argv().contains("ubd0rd=" + root));
+            assertFalse(helper.argv().contains("ubd0=" + root));
+            throw new IOException("interrupted spawn", new InterruptedException());
+        }, registry, stage -> {}, path -> Long.MAX_VALUE, Clock.systemUTC());
+        var failure = assertThrows(UmlInstanceRootfsProvisioner.ProvisionException.class, () ->
+                provisioner.runComponentGuest(spec, root, false, components, lease, (id, gen) -> true));
+        assertEquals(UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED, failure.reason());
+        assertTrue(registry.isReserved(root));
+        try (var entries = Files.list(root.getParent())) {
+            assertTrue(entries.anyMatch(path -> Files.isRegularFile(path.resolve("um-command.sh"))));
+        }
     }
 }
