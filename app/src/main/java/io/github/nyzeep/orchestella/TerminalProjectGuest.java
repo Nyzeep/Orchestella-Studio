@@ -4,10 +4,11 @@ package io.github.nyzeep.orchestella;
 final class TerminalProjectGuest {
     private TerminalProjectGuest() {}
 
-    static final String PROGRAM = TerminalProjectProtocol.limits("""
+    private static final String BODY = TerminalProjectProtocol.limits("""
             import hashlib, os, signal, stat, struct, sys, unicodedata as ud
 
             window = %WINDOW%
+            folder = "oe-projects" if account else "exchange"
 
             def reply(text):
                 print("OE_PROJECT:" + text)
@@ -82,10 +83,55 @@ final class TerminalProjectGuest {
             def same(parent, leaf, info):
                 return os.path.samestat(os.lstat(leaf, dir_fd=parent), info)
 
+            def private_user():
+                import pwd
+                try:
+                    user = pwd.getpwnam(account)
+                    uid, gid = user.pw_uid, user.pw_gid
+                    require(1000 <= uid < 65534 and 0 < gid < 65534 and user.pw_name == account
+                            and user.pw_dir == "/home/" + account and user.pw_shell in
+                            ("/bin/sh", "/bin/bash", "/usr/bin/bash"), "ACCOUNT")
+                    require(os.fstat(mount).st_uid == 0, "ACCOUNT")
+                    if os.geteuid() == 0:
+                        etc = directory(None, "/etc")
+                        config = directory(etc, "orchestella")
+                        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+                        with os.fdopen(os.open("instance-user", flags, dir_fd=config), "rb") as f:
+                            info = os.fstat(f.fileno())
+                            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                                    and stat.S_IMODE(info.st_mode) == 0o600, "ACCOUNT")
+                            require(f.read(18) in (account.encode(), account.encode() + b"\\n"), "ACCOUNT")
+                        os.close(config)
+                        os.close(etc)
+                        if method == "PUT":
+                            try:
+                                os.mkdir(folder, 0o700, dir_fd=mount)
+                            except FileExistsError:
+                                pass
+                            else:
+                                # Only the new directory under the root-owned, pinned parent.
+                                fresh = directory(mount, folder)
+                                info = os.fstat(fresh)
+                                require(info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o700 and
+                                        same(mount, folder, info) and not os.listdir(fresh), "ACCOUNT")
+                                os.fchown(fresh, uid, gid)
+                                os.close(fresh)
+                        os.setgroups([])
+                        os.setgid(gid)
+                        os.setuid(uid)
+                    require(os.getresuid() == (uid, uid, uid) and os.getresgid() == (gid, gid, gid)
+                            and 0 not in os.getgroups(), "ACCOUNT")
+                    os.chdir("/")
+                except (OSError, KeyError, ValueError):
+                    require(False, "ACCOUNT")
+
             def here():
-                for parent, leaf, fd in ((None, sys.argv[1], mount), (mount, "exchange", base)):
+                for parent, leaf, fd in ((None, sys.argv[1], mount), (mount, folder, base)):
                     info = os.fstat(fd)
                     require(trusted(info) and same(parent, leaf, info), "BASE")
+                if account:
+                    require(info.st_uid == os.geteuid() and info.st_gid == os.getegid()
+                            and stat.S_IMODE(info.st_mode) == 0o700, "ACCOUNT")
 
             def slot(writing):
                 here()
@@ -111,6 +157,8 @@ final class TerminalProjectGuest {
                         check(path, seen)
                     info = os.lstat(leaf, dir_fd=parent)
                     require(info.st_dev == os.fstat(base).st_dev, "UNSAFE")
+                    if account:
+                        require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "UNSAFE")
                     marks[path] = stamp(info)
                     if stat.S_ISDIR(info.st_mode):
                         fd = directory(parent, leaf)
@@ -252,12 +300,14 @@ final class TerminalProjectGuest {
                 require(valid(name) and digest(request.encode("utf-8")) == checksum)
                 try:
                     mount = directory(None, sys.argv[1])
-                    if method == "PUT":
+                    if account:
+                        private_user()
+                    elif method == "PUT":
                         try:
                             os.mkdir("exchange", 0o700, dir_fd=mount)
                         except FileExistsError:
                             pass
-                    base = directory(mount, "exchange")
+                    base = directory(mount, folder)
                     here()
                 except FileNotFoundError:
                     require(False, "MISSING" if method == "GET" else "BASE")
@@ -273,4 +323,14 @@ final class TerminalProjectGuest {
             except OSError:
                 require(False, "IO")
             """);
+
+    static final String PROGRAM = "account = \"\"\n" + BODY;
+
+    static String program(String account) {
+        if (account == null) return PROGRAM;
+        if (!account.matches("[a-z_][a-z0-9_-]{1,15}") || account.equals("root") || account.equals("nobody")) {
+            throw new IllegalArgumentException("invalid project account");
+        }
+        return "account = \"" + account + "\"\n" + BODY;
+    }
 }

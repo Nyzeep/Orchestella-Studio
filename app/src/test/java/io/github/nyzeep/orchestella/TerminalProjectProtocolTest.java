@@ -91,6 +91,18 @@ public class TerminalProjectProtocolTest {
         }
     }
 
+    @Test public void privateProjectsCannotUseShellFallbackOrAnUntrustedAccount() {
+        for (String user : List.of("root", "nobody", "", "../user", "user\n", "user'")) {
+            assertThrows(IllegalArgumentException.class, () -> TerminalProjectGuest.program(user));
+        }
+        assertThrows(IllegalArgumentException.class, () -> new TerminalProjectProtocol(
+                new ByteArrayInputStream(new byte[0]), sent, () -> true, false, "editor"));
+        var protocol = new TerminalProjectProtocol(new ByteArrayInputStream("OE_PROJECT:SHELL\n".getBytes(US_ASCII)),
+                sent, () -> true, true, "editor");
+        assertThrows(ProjectProblem.class, () -> protocol.publish("demo", Map.of()));
+        assertFalse(sent.toString(US_ASCII).contains("PUT demo"));
+    }
+
     @Test(timeout = 5000) public void umlSilentLoaderAndMissingFirstCreditCloseOnlyTheBlockedChannel() throws Exception {
         for (boolean ready : List.of(false, true)) {
             sent.reset();
