@@ -11,9 +11,12 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlGuestComponentUpgrader.
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGuestComponentUpgrader.Inventory;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Before;
@@ -59,6 +62,53 @@ public class UmlComponentVolumeTest {
             disk.seek(offset);
             disk.write(77);
         }
+    }
+
+    @Test public void zeroCheckMatchesByteComparisonAtEveryOffsetIncludingTheLastByte() {
+        byte[] zeros = new byte[64 * 1024];
+        byte[] buffer = new byte[zeros.length];
+        var words = ByteBuffer.wrap(buffer).order(ByteOrder.nativeOrder()).asLongBuffer();
+        assertTrue(UmlComponentVolume.isFullZeroBlock(words, buffer.length));
+        for (int offset = 0; offset < buffer.length; offset++) {
+            buffer[offset] = (byte) (1 << (offset % 8));
+            assertEquals(Arrays.equals(buffer, zeros), UmlComponentVolume.isFullZeroBlock(words, buffer.length));
+            buffer[offset] = 0;
+        }
+        assertTrue(UmlComponentVolume.isFullZeroBlock(words, buffer.length));
+    }
+
+    @Test public void shortReadsAreNeverHolesEvenWithZeroOrStaleBufferTails() {
+        byte[] buffer = new byte[64 * 1024];
+        var words = ByteBuffer.wrap(buffer).order(ByteOrder.nativeOrder()).asLongBuffer();
+        for (int count = 0; count < buffer.length; count++) {
+            assertFalse(UmlComponentVolume.isFullZeroBlock(words, count));
+            buffer[count] = -1;
+            assertFalse(UmlComponentVolume.isFullZeroBlock(words, count));
+            buffer[count] = 0;
+        }
+    }
+
+    @Test public void sparseCopiesAndSpaceBudgetIncludeBothBoundaryBytesAndTheShortTail() throws Exception {
+        int block = 64 * 1024;
+        byte[] data = Arrays.copyOf(original, 4 * block + 37);
+        data[2 * block - 1] = 1;
+        data[2 * block] = -1;
+        Files.write(root, data);
+        String digest = execute(null, (path, write) -> VERIFIED).volumeSha256();
+        // Three written blocks, one hole and a short all-zero tail, for each independent copy.
+        long needed = 2L * (3 * block + 37) + (64L << 20);
+        var shortage = assertThrows(StorageContract.InsufficientStorageException.class, () ->
+                UmlComponentVolume.execute(root, TARGET, digest, root.getParent(), p -> needed - 1,
+                        this, active::get, (path, write) -> { throw new AssertionError("unexpected guest"); }));
+        assertEquals(needed, shortage.requiredBytes());
+        UmlComponentVolume.execute(root, TARGET, digest, root.getParent(), p -> needed,
+                this, active::get, (path, write) -> {
+                    assertTrue(write);
+                    assertArrayEquals(data, Files.readAllBytes(path));
+                    return VERIFIED;
+                });
+        assertArrayEquals(data, Files.readAllBytes(root));
+        assertArrayEquals(data, Files.readAllBytes(root.resolveSibling("disk.previous")));
     }
 
     @Test public void commitsOnlyTheVerifiedCopyAndKeepsIndependentOriginal() throws Exception {

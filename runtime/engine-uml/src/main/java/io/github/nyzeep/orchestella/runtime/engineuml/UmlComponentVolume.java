@@ -10,6 +10,7 @@ import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.LongBuffer;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -24,7 +25,7 @@ import java.util.function.BooleanSupplier;
 
 /** A component transaction never boots the installed OS or writes to the current root device. */
 public final class UmlComponentVolume {
-    private static final byte[] ZERO = new byte[64 * 1024];
+    private static final int BLOCK_BYTES = 64 * 1024;
     private static final long HEADROOM = 64L << 20;
 
     private UmlComponentVolume() {}
@@ -167,6 +168,15 @@ public final class UmlComponentVolume {
 
     private record Fingerprint(String sha256, long size, long copyBytes) {}
 
+    static boolean isFullZeroBlock(LongBuffer words, int count) {
+        // Short reads are always copied. A full block contains only complete words.
+        if (count != BLOCK_BYTES) return false;
+        for (int i = 0; i < BLOCK_BYTES / Long.BYTES; i++) {
+            if (words.get(i) != 0L) return false;
+        }
+        return true;
+    }
+
     private static Fingerprint scan(Path source, Path copy) throws IOException {
         MessageDigest hash;
         try {
@@ -178,12 +188,13 @@ public final class UmlComponentVolume {
         long bytes = 0;
         try (var input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
              RandomAccessFile output = copy == null ? null : new RandomAccessFile(copy.toFile(), "rw")) {
-            byte[] buffer = new byte[ZERO.length];
+            byte[] buffer = new byte[BLOCK_BYTES];
+            LongBuffer words = ByteBuffer.wrap(buffer).order(ByteOrder.nativeOrder()).asLongBuffer();
             int count;
             while ((count = input.read(buffer)) != -1) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
                 hash.update(buffer, 0, count);
-                if (count != ZERO.length || !Arrays.equals(buffer, ZERO)) {
+                if (!isFullZeroBlock(words, count)) {
                     if (output != null) {
                         output.seek(size);
                         output.write(buffer, 0, count);
