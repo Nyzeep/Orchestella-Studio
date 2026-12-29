@@ -295,6 +295,127 @@ public final class RuntimeProcessSupervisorTest {
         }
     }
 
+    @Test(timeout = 10_000)
+    public void openServiceForwardSkipsReservedPortsAndClosesSkippedCandidates() throws Exception {
+        String instanceId = "t4-skip-reserved";
+        Process process = TestProcesses.longRunning();
+        File apiSocket = temporaryFolder.newFile("t4-skip-reserved.sock");
+        FakeForwardingApi api = new FakeForwardingApi();
+        NetworkGatewayDaemon.ForwardingEngine engine =
+                new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
+        NetworkGatewayDaemon.Running gateway = new NetworkGatewayDaemon.Running(
+                "/tmp/net.yaml", 24198, process, instanceId, apiSocket, engine);
+        NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
+        QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
+                "t4-r-ctl", "t4-r-term", null, null, null, handleFor(process), instanceId, gateway);
+        int[] ports = {3632, 3633, 41234};
+        List<Boolean> closed = new ArrayList<>();
+        List<Boolean> skippedClosedBeforeSuccess = new ArrayList<>();
+        AtomicInteger next = new AtomicInteger();
+        try {
+            ExecutionSession.ServiceForward forward = session.openServiceForward(18080, () -> {
+                int idx = next.getAndIncrement();
+                if (idx == 2) {
+                    skippedClosedBeforeSuccess.addAll(closed);
+                }
+                closed.add(false);
+                return new QemuInstanceLauncher.Session.PortCandidate() {
+                    @Override public int localPort() { return ports[idx]; }
+                    @Override public void close() { closed.set(idx, true); }
+                };
+            });
+            assertEquals(41234, forward.hostPort());
+            assertEquals(List.of(false, false), skippedClosedBeforeSuccess);
+            assertEquals(List.of(true, true, true), closed);
+            assertEquals(1, session.trackedServiceForwardCount());
+            assertEquals(1, api.exposes.get());
+            assertEquals(0, api.unexposes.get());
+            forward.close();
+            assertEquals(0, session.trackedServiceForwardCount());
+            assertEquals(1, api.unexposes.get());
+        } finally {
+            NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
+            process.destroyForcibly();
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void openServiceForwardFailsWithoutTrackingWhenOnlyReservedPortsExist() throws Exception {
+        String instanceId = "t4-all-reserved";
+        Process process = TestProcesses.longRunning();
+        File apiSocket = temporaryFolder.newFile("t4-all-reserved.sock");
+        FakeForwardingApi api = new FakeForwardingApi();
+        NetworkGatewayDaemon.ForwardingEngine engine =
+                new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
+        NetworkGatewayDaemon.Running gateway = new NetworkGatewayDaemon.Running(
+                "/tmp/net.yaml", 24199, process, instanceId, apiSocket, engine);
+        NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
+        QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
+                "t4-a-ctl", "t4-a-term", null, null, null, handleFor(process), instanceId, gateway);
+        List<Boolean> closed = new ArrayList<>();
+        AtomicInteger next = new AtomicInteger();
+        try {
+            boolean threw = false;
+            try {
+                session.openServiceForward(18080, () -> {
+                    int idx = next.getAndIncrement();
+                    closed.add(false);
+                    int port = (idx % 2 == 0) ? 3632 : 3633;
+                    return new QemuInstanceLauncher.Session.PortCandidate() {
+                        @Override public int localPort() { return port; }
+                        @Override public void close() { closed.set(idx, true); }
+                    };
+                });
+            } catch (IOException expected) {
+                threw = true;
+            }
+            assertTrue("must reject when only reserved ports are returned", threw);
+            assertEquals(16, closed.size());
+            assertFalse("every skipped candidate must be closed", closed.contains(false));
+            assertEquals(0, session.trackedServiceForwardCount());
+            assertEquals(0, api.exposes.get());
+            assertEquals(0, api.unexposes.get());
+        } finally {
+            NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
+            process.destroyForcibly();
+        }
+    }
+
+    @Test(timeout = 10_000)
+    public void openServiceForwardRetainsTrackingOnlyWhenRollbackUnexposeFails() throws Exception {
+        String instanceId = "t4-rollback-fail";
+        Process process = TestProcesses.longRunning();
+        File apiSocket = temporaryFolder.newFile("t4-rollback-fail.sock");
+        FakeForwardingApi api = new FakeForwardingApi();
+        api.failPostExposeRefresh = true;
+        api.failUnexpose = true;
+        NetworkGatewayDaemon.ForwardingEngine engine =
+                new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
+        NetworkGatewayDaemon.Running gateway = new NetworkGatewayDaemon.Running(
+                "/tmp/net.yaml", 24200, process, instanceId, apiSocket, engine);
+        NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
+        QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
+                "t4-rb-ctl", "t4-rb-term", null, null, null, handleFor(process), instanceId, gateway);
+        try {
+            IOException caught = null;
+            try {
+                session.openServiceForward(18080, () -> new QemuInstanceLauncher.Session.PortCandidate() {
+                    @Override public int localPort() { return 41236; }
+                    @Override public void close() {}
+                });
+            } catch (IOException expected) {
+                caught = expected;
+            }
+            assertTrue(caught != null && caught.getMessage().contains("本地转发撤销未确认"));
+            assertEquals(1, session.trackedServiceForwardCount());
+            assertEquals(StopResult.CONFIRMED, session.stopRuntime(200));
+            assertEquals(0, session.trackedServiceForwardCount());
+        } finally {
+            NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
+            process.destroyForcibly();
+        }
+    }
+
     private static QemuProcessLauncher.ProcessHandle handleFor(Process process) {
         return new QemuProcessLauncher.ProcessHandle() {
             @Override public int waitFor() throws InterruptedException { return process.waitFor(); }
@@ -324,9 +445,15 @@ public final class RuntimeProcessSupervisorTest {
         final Map<String, String> mappings = new HashMap<>();
         final AtomicInteger exposes = new AtomicInteger();
         final AtomicInteger unexposes = new AtomicInteger();
+        volatile boolean failPostExposeRefresh;
+        volatile boolean failUnexpose;
 
-        @Override public String request(String method, String endpoint, String body) {
+        @Override public String request(String method, String endpoint, String body) throws IOException {
             if (method.equals("GET")) {
+                if (failPostExposeRefresh && exposes.get() > 0) {
+                    failPostExposeRefresh = false;
+                    throw new IOException("simulated post-expose refresh failure");
+                }
                 StringBuilder json = new StringBuilder("[");
                 for (Map.Entry<String, String> entry : mappings.entrySet()) {
                     if (json.length() > 1) json.append(',');
@@ -342,6 +469,9 @@ public final class RuntimeProcessSupervisorTest {
                 mappings.put(local, remote);
             } else {
                 unexposes.incrementAndGet();
+                if (failUnexpose) {
+                    throw new IOException("simulated unexpose failure");
+                }
                 // Simulates the real gvproxy round-trip budget: a reintroduced
                 // per-forward unexpose must also fail the bounded-window assertion.
                 try {

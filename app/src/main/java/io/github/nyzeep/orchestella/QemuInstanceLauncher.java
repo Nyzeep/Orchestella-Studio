@@ -384,31 +384,80 @@ public final class QemuInstanceLauncher {
             return closing || gateway == null ? null : gateway.forwardingEngine();
         }
 
+        private static final int MAX_SERVICE_FORWARD_PORT_ATTEMPTS = 16;
+
+        interface PortCandidate extends java.io.Closeable {
+            int localPort();
+            @Override void close() throws IOException;
+        }
+
+        @FunctionalInterface
+        interface PortOpener {
+            PortCandidate open() throws IOException;
+        }
+
         @Override public synchronized ServiceForward openServiceForward(int guestPort) throws IOException {
+            return openServiceForward(guestPort, () -> {
+                java.net.ServerSocket candidate = new java.net.ServerSocket(0, 1,
+                        java.net.InetAddress.getByName("127.0.0.1"));
+                return new PortCandidate() {
+                    @Override public int localPort() { return candidate.getLocalPort(); }
+                    @Override public void close() throws IOException { candidate.close(); }
+                };
+            });
+        }
+
+        synchronized ServiceForward openServiceForward(int guestPort, PortOpener portOpener) throws IOException {
             if (closing) throw new IOException("session is closing");
             if (guestPort != 18080) throw new IOException("service port is not approved");
             if (instanceId == null) throw new IOException("service owner is unavailable");
             PortForwardingEngine.Live engine = portForwardingEngine();
             if (engine == null || !engine.isRunning()) throw new IOException("gateway forwarding is unavailable");
-            int port;
-            try (java.net.ServerSocket candidate = new java.net.ServerSocket(0, 1,
-                    java.net.InetAddress.getByName("127.0.0.1"))) { port = candidate.getLocalPort(); }
+            int port = allocateServiceForwardHostPort(portOpener);
             io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule rule =
                     io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule.defaultRule(
                             java.util.UUID.randomUUID().toString(),
                             io.github.nyzeep.orchestella.runtime.contract.Protocol.TCP, port, guestPort);
+            if (!engine.supportsRule(rule)) {
+                throw new IOException("service forwarding rule is not supported");
+            }
             SessionServiceForward forward = new SessionServiceForward(rule, port, engine);
-            serviceForwards.add(forward);
             try {
                 engine.addRule(rule);
                 if (!engine.isApplied(rule)) throw new IOException("service forwarding was not confirmed");
+                serviceForwards.add(forward);
                 return forward;
             } catch (IOException failure) {
-                try { forward.close(); } catch (IOException removal) {
+                // Retain tracking only if rolling back a potentially exposed rule fails;
+                // pre-exposure rejections (reserved ports / unsupported rules) are never added.
+                try {
+                    engine.removeRule(rule);
+                } catch (IOException removal) {
                     failure.addSuppressed(removal);
-                    failure = new IOException("本地转发撤销未确认，请停止实例以关闭监听", failure);
+                    serviceForwards.add(forward);
+                    throw new IOException("本地转发撤销未确认，请停止实例以关闭监听", failure);
                 }
                 throw failure;
+            }
+        }
+
+        private static int allocateServiceForwardHostPort(PortOpener portOpener) throws IOException {
+            java.util.List<PortCandidate> skipped = new java.util.ArrayList<>();
+            try {
+                for (int attempt = 0; attempt < MAX_SERVICE_FORWARD_PORT_ATTEMPTS; attempt++) {
+                    PortCandidate candidate = portOpener.open();
+                    int port = candidate.localPort();
+                    if (!io.github.nyzeep.orchestella.runtime.contract.PortForwardingRule.isReservedHostPort(port)) {
+                        candidate.close();
+                        return port;
+                    }
+                    skipped.add(candidate);
+                }
+                throw new IOException("no unreserved loopback port available for service forwarding");
+            } finally {
+                for (PortCandidate socket : skipped) {
+                    try { socket.close(); } catch (IOException ignored) { /* best-effort cleanup */ }
+                }
             }
         }
 
