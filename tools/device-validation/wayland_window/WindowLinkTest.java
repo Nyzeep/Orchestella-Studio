@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package io.github.nyzeep.orchestella.qa.s2r03window;
+package io.github.nyzeep.orchestella.qa.s2r04window;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -25,6 +25,22 @@ public final class WindowLinkTest {
     }
 
     private static void checkDecode() throws IOException {
+        byte[] two = new byte[WindowLink.TILE_BYTES * 2];
+        two[WindowLink.TILE_BYTES] = (byte)(WindowLink.TILES - 1);
+        WindowLink.validateTiles(2, two, false);
+        for (int id : new int[]{0, WindowLink.TILES, 255}) {
+            two[WindowLink.TILE_BYTES] = (byte)id;
+            try {
+                WindowLink.validateTiles(2, two, false);
+                throw new AssertionError("accepted invalid tile");
+            } catch (IOException expected) {}
+        }
+        for (int count : new int[]{-1, 0, 2, Integer.MAX_VALUE, WindowLink.TILES}) {
+            try {
+                WindowLink.validateTiles(count, two, true);
+                throw new AssertionError("accepted incomplete first frame");
+            } catch (IOException expected) {}
+        }
         byte[] base = new byte[WindowLink.STRIDE * WindowLink.HEIGHT];
         byte[] expected = base.clone();
         expected[0] = 7;
@@ -48,13 +64,28 @@ public final class WindowLinkTest {
         reject(base, 0, 1, row, hash);
     }
 
+    private static String reassemble(byte[] rgb, byte[] tiles) {
+        for (int pos = 0; pos < tiles.length;) {
+            int tile = tiles[pos++] & 255, columns = WindowLink.WIDTH / WindowLink.TW;
+            int x = (tile % columns) * WindowLink.TW, y = (tile / columns) * WindowLink.TH;
+            for (int row = y; row < y + WindowLink.TH; row++) {
+                System.arraycopy(tiles, pos, rgb, row * WindowLink.STRIDE + 3*x, WindowLink.TW * 3);
+                pos += WindowLink.TW * 3;
+            }
+        }
+        return WindowLink.hex(WindowLink.digest(rgb));
+    }
+
     public static void main(String[] args) throws Exception {
         checkDecode();
         if (args.length == 0) return;
+        boolean direct = !"live".equals(args[0]);
+        byte[] reference = "check".equals(args[0]) ? new byte[WindowLink.STRIDE * WindowLink.HEIGHT] : null;
+        StringBuilder receipts = new StringBuilder(), decoded = new StringBuilder();
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
         try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
-            server.setSoTimeout(15000);
+            server.setSoTimeout(30000);
             Files.write(Paths.get("endpoint"), (server.getLocalPort() + "\n").getBytes(StandardCharsets.US_ASCII),
                     StandardOpenOption.CREATE_NEW);
             Files.write(Paths.get("endpoint"), key, StandardOpenOption.APPEND);
@@ -69,19 +100,26 @@ public final class WindowLinkTest {
                     int extra = phase == 0 ? 48 : 0;
                     for (int i = 0; i < commands[phase].length + extra; i++) {
                         String command = i < commands[phase].length ? commands[phase][i] : "type x";
+                        if (direct && i == 0) command = "focus direct";
                         long sent = System.nanoTime();
                         WindowLink.Frame f = link.request(command);
                         if (f == null) {
+                            Files.write(Paths.get("received.txt"), receipts.toString().getBytes(StandardCharsets.US_ASCII),
+                                    StandardOpenOption.CREATE_NEW);
+                            Files.write(Paths.get("timings.txt"), decoded.toString().getBytes(StandardCharsets.US_ASCII),
+                                    StandardOpenOption.CREATE_NEW);
                             System.out.println("exit_ack");
                             return;
                         }
                         if (f.gen != ++floor) throw new AssertionError("sequence");
-                        Files.write(Paths.get("frame-" + f.gen + ".z"), f.compressed, StandardOpenOption.CREATE_NEW);
+                        if (!direct) Files.write(Paths.get("frame-" + f.gen + ".z"), f.compressed, StandardOpenOption.CREATE_NEW);
+                        String image = direct ? (reference != null ? reassemble(reference, f.compressed) : "-") : f.hash;
+                        String wire = direct ? f.hash : WindowLink.hex(WindowLink.digest(f.compressed));
                         String row = link.id + " " + f.seq + " " + f.gen + " " + command.split(" ")[0]
-                                + " " + f.top + " " + f.rows + " " + f.hash + " "
-                                + WindowLink.hex(WindowLink.digest(f.compressed)) + " " + sent + " " + f.received + "\n";
-                        Files.write(Paths.get("received.txt"), row.getBytes(StandardCharsets.US_ASCII),
-                                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+                                + " " + f.top + " " + f.rows + " " + image + " "
+                                + wire + " " + sent + " " + f.received + "\n";
+                        receipts.append(row);
+                        decoded.append(f.gen).append(" ").append(f.decoded).append("\n");
                     }
                 }
             }

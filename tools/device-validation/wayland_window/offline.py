@@ -10,7 +10,7 @@ import tempfile
 import time
 
 SOURCE = Path(__file__).resolve().parent
-TEST = "io.github.nyzeep.orchestella.qa.s2r03window.WindowLinkTest"
+TEST = "io.github.nyzeep.orchestella.qa.s2r04window.WindowLinkTest"
 
 
 def status(path):
@@ -54,7 +54,7 @@ def reap(*children, timeout=3):
         raise RuntimeError(f"cleanup incomplete for {len(failures)} process(es)") from failures[0]
 
 
-def run(out):
+def run(out, mode="live"):
     if os.getuid() == 0:
         raise ValueError("run as an unprivileged user")
     out.mkdir(mode=0o700)
@@ -80,7 +80,7 @@ def run(out):
                     time.sleep(.05)
                 else:
                     raise TimeoutError("compositor readiness")
-                host = subprocess.Popen(["java", "-Xmx96m", "-cp", tmp, TEST, "live"],
+                host = subprocess.Popen(["java", "-Xmx96m", "-cp", tmp, TEST, mode],
                                         cwd=tmp, env=env, stdout=receipt)
                 wait_ready(host, decoder)
                 with (out / "guest.jsonl").open("xb") as trace:
@@ -94,7 +94,7 @@ def run(out):
                 try:
                     reap(host, comp)
                 finally:
-                    for name in ("frame-*.z", "received.txt", "oe-qa-notes.txt"):
+                    for name in ("frame-*.z", "received.txt", "timings.txt", "oe-qa-notes.txt"):
                         for file in home.glob(name):
                             shutil.copyfile(file, out / file.name)
 
@@ -102,4 +102,6 @@ def run(out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    run(parser.parse_args().output.resolve())
+    parser.add_argument("--mode", choices=("live", "direct", "check"), default="live")
+    args = parser.parse_args()
+    run(args.output.resolve(), args.mode)
