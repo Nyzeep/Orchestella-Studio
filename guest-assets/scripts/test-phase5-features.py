@@ -419,6 +419,94 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual("a" * 32, ctl._verify_code_start(time.monotonic() + 3))
         self.assertEqual(2, ctl.code_health.call_count)
 
+    def test_code_uml_only_explicit_upgrade_changes_exact_old_unit_and_keeps_default_history(self):
+        self.code_archive()
+        self.ctl("install", "code-server")
+        self.wait("code-server", {"installed"}, require_inactive=True)
+        unit = self.root / "etc/systemd/system/orchestella-code-server.service"
+        original = unit.read_bytes()
+        self.assertNotIn(b"--user-data-dir", original)
+        self._configure_uml_baseline()
+        home = self.root / "home/orchestella"
+        config = home / ".config/code-server/config.yaml"
+        credentials = config.read_bytes()
+        history = home / ".local/share/code-server/coder.json"
+        history.parent.mkdir(parents=True)
+        history.write_bytes(b'{"query":{"folder":"/previous"}}')
+        (self.root / "code-server.tar.gz").unlink()
+        self.assertEqual("editor-upgrade-required", self.ctl("probe", "code-server")[1]["reason"])
+        self.assertEqual(original, unit.read_bytes())
+        self.fixture(stale_unit=True)
+        self.ctl("install", "code-server")
+        self.wait("code-server", {"failed"}, require_inactive=True)
+        self.assertEqual(original, unit.read_bytes())
+        self.fixture(stale_unit=False)
+        self.ctl("install", "code-server")
+        self.wait("code-server", {"installed"}, require_inactive=True)
+        managed = "/" + (home / ".orchestella-code-server").relative_to(self.root).as_posix()
+        self.assertIn("--ignore-last-opened --user-data-dir " + managed, unit.read_text())
+        self.assertEqual(original, (self.root / "var/lib/orchestella/features/code-server-before-workspace.service").read_bytes())
+        self.assertEqual(credentials, config.read_bytes())
+        self.assertEqual(b'{"query":{"folder":"/previous"}}', history.read_bytes())
+        modified = original + b"# local override\n"
+        unit.write_bytes(modified)
+        self.assertNotEqual(0, self.ctl("install", "code-server")[0])
+        self.assertEqual(modified, unit.read_bytes())
+
+    @unittest.skipUnless(os.name == "posix", "requires Unix symlinks")
+    def test_code_editor_data_is_not_a_link_to_default_settings(self):
+        from types import SimpleNamespace
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        ctl = module["Controller"](SimpleNamespace(test_root=self.root, test_runner="unused",
+                                                   profile="code-server", worker=False, action="status"))
+        directory = self.root / "home/orchestella/.orchestella-code-server"
+        directory.symlink_to(self.root)
+        with self.assertRaisesRegex(module["Failure"], "unsafe-directory"):
+            ctl.editor_data()
+        directory.unlink()
+        directory.mkdir()
+        (directory / "coder.json").symlink_to(self.root / "fixture.json")
+        with self.assertRaisesRegex(module["Failure"], "unsafe-directory"):
+            ctl.editor_data()
+
+    def test_code_uml_auth_check_never_reopens_the_last_folder(self):
+        import http.client
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        ctl = module["Controller"].__new__(module["Controller"])
+        ctl.job, ctl.testing, ctl.profile = None, False, "code-server"
+        ctl.directory = self.root
+        suffix = "a" * 32
+        (self.root / "code-server-cookie.json").write_text(json.dumps({"suffix": suffix}))
+        ctl.credentials = mock.Mock(return_value=("synthetic", "same"))
+        ctl.code_port = mock.Mock(return_value=8080)
+        paths = []
+
+        def respond():
+            request = http.return_value.request.call_args
+            method, path = request.args
+            headers = request.kwargs["headers"]
+            paths.append((method, path))
+            status, response, body = 302, [], b""
+            if path == "/healthz":
+                status, body = 200, b'{"status":"alive"}'
+            elif method == "POST" and path == "/login":
+                response = [("Set-Cookie", "code-server-session-" + suffix + "=synthetic")]
+            elif "Cookie" in headers:
+                if path == "/?ew=true":
+                    status, body = 200, b"vscode workbench"
+                else:
+                    response = [("Location", "/?folder=%2Fprevious")]
+            return mock.Mock(status=status, length=len(body), read=lambda _: body, getheaders=lambda: response)
+
+        with mock.patch.object(http.client, "HTTPConnection") as http:
+            http.return_value.getresponse.side_effect = respond
+            ctl.code_health(time.monotonic() + 120, "same")
+            self.assertEqual([("GET", "/"), ("GET", "/healthz"), ("POST", "/login"),
+                              ("GET", "/?ew=true")], paths)
+            for path in ("/?folder=/previous", "/?ew=true&folder=/previous", "/?ew=true#other"):
+                with self.assertRaisesRegex(module["Failure"], "unsafe-health-endpoint"):
+                    ctl.http("GET", path, 8080, {"Cookie": "synthetic"}, deadline=time.monotonic() + 30)
+
     def test_code_uml_only_one_login_after_listener_even_if_authentication_times_out(self):
         module = runpy.run_path(str(FEATURES / "profilectl.py"))
         controller = module["Controller"]

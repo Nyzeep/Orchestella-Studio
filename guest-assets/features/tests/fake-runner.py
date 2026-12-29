@@ -104,6 +104,12 @@ def systemctl_fixture(service_args):
                 pass
             fixture.pop("http_pid", None)
     elif operation == "show" and name == "orchestella-code-server.service":
+        if "--property=ExecStart,NeedDaemonReload" in service_args:
+            unit = path("/etc/systemd/system/" + name).read_text()
+            command, = [line.removeprefix("ExecStart=") for line in unit.splitlines() if line.startswith("ExecStart=")]
+            print("ExecStart={ argv[]=" + command + " ; }")
+            print("NeedDaemonReload=" + ("yes" if fixture.get("stale_unit") else "no"))
+            sys.exit(0)
         print("ActiveState=" + ("active" if services.get(name) else "inactive"))
         print("InvocationID=" + fixture.get("code_invocation", "a" * 32))
         sys.exit(0)
