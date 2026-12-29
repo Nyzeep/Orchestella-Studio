@@ -20,11 +20,21 @@ import java.util.function.BooleanSupplier;
 /** One launch-owned PTY. Only the fixed helper runs. The edited page travels as bytes, never shell input. */
 final class WebLabGuest {
     static final int PORT = 8000;
-    static final int LIMIT = 32 * 1024;
+    static final int LIMIT = 256 * 1024;
     private static final int WINDOW = 1536;
 
     static final class Problem extends IOException {
         Problem(String message) { super(message); }
+    }
+
+    record Target(String user, String name, String entry) {
+        String request() throws IOException {
+            ProjectRules.INSTANCE.checkRoot(name);
+            if (user == null || !user.matches("[a-z_][a-z0-9_-]{1,15}") || user.equals("root") || user.equals("nobody")
+                    || entry != null && !"index.html".equals(entry) && !"public/index.html".equals(entry)) throw invalid();
+            return user + " " + Base64.getEncoder().encodeToString(name.getBytes(UTF_8)) + " "
+                    + (entry == null ? "-" : entry);
+        }
     }
 
     // Neither the authorization value nor the independent response marker is put in a URL or log.
@@ -66,7 +76,8 @@ final class WebLabGuest {
     }
 
     private static final String PROGRAM = """
-            import errno, fcntl, hashlib, http.client, http.server, os, re, secrets, select, signal, socket, stat, sys, time
+            import errno, fcntl, hashlib, http.client, http.server, os, pwd, re, secrets, select, signal, socket, stat, sys, time, threading
+            limit = %LIMIT%
             def reply(text):
                 print("WEB:" + text)
             def need(ok, code="UNSAFE"):
@@ -75,16 +86,37 @@ final class WebLabGuest {
                     sys.exit(1)
             def safe(info):
                 return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
+            def account(name):
+                need(re.fullmatch("[a-z_][a-z0-9_-]{1,15}", name) and name not in ("root","nobody"))
+                user = pwd.getpwnam(name)
+                uid, gid = user.pw_uid, user.pw_gid
+                need(1000 <= uid < 65534 and 0 < gid < 65534 and user.pw_name == name
+                     and user.pw_dir == "/home/" + name and user.pw_shell in ("/bin/sh","/bin/bash","/usr/bin/bash"))
+                if os.geteuid() == 0:
+                    fd = os.open("/etc/orchestella/instance-user",os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK)
+                    with os.fdopen(fd,"rb") as marker:
+                        info = os.fstat(fd)
+                        need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                             and stat.S_IMODE(info.st_mode) == 0o600)
+                        need(marker.read(18) in (name.encode(), name.encode()+b"\\n"))
+                    os.setgroups([])
+                    os.setgid(gid)
+                    os.setuid(uid)
+                need(os.getresuid() == (uid,uid,uid) and os.getresgid() == (gid,gid,gid) and 0 not in os.getgroups())
+            def here():
+                for parent, part, child in chain:
+                    info = os.fstat(child)
+                    need(safe(info) and os.path.samestat(info, os.lstat(part,dir_fd=parent)), "CHANGED")
             def read_file(fd):
                 info = os.fstat(fd)
                 need(stat.S_ISREG(info.st_mode) and safe(info) and info.st_uid == os.geteuid() and info.st_nlink == 1)
                 with os.fdopen(os.dup(fd), "rb") as stream:
                     stream.seek(0)
-                    return stream.read(32769)
+                    return stream.read(limit+1)
             def digest(data):
                 return hashlib.sha256(data).hexdigest()
             def upload(size):
-                need(0 < size <= 32768)
+                need(0 < size <= limit)
                 body = bytearray()
                 while len(body) < size:
                     reply("NEXT " + str(len(body)))
@@ -109,6 +141,7 @@ final class WebLabGuest {
                     need(os.path.samestat(staged, os.lstat(tmp, dir_fd=directory)))
                     need(os.path.samestat(original, os.lstat("index.html", dir_fd=directory))
                          and read_file(fd) == page, "CHANGED")
+                    here()
                     os.replace(tmp, "index.html", src_dir_fd=directory, dst_dir_fd=directory)
                     tmp = None
                     os.fsync(directory)
@@ -147,10 +180,14 @@ final class WebLabGuest {
                     signal.alarm(5)
                     probe = http.client.HTTPConnection("127.0.0.1", 8000, timeout=2)
                     probe.request("GET", "/", headers={"Authorization": "Bearer " + auth})
-                    server.handle_request()
+                    # A page can exceed the loopback send buffer. Drain both
+                    # ends of the initial content check concurrently.
+                    handler = threading.Thread(target=server.handle_request,daemon=True)
+                    handler.start()
                     response = probe.getresponse()
                     need(response.status == 200 and response.getheader("X-Web-Lab") == marker and response.read() == page)
                     probe.close()
+                    handler.join()
                     signal.alarm(0)
                     reply("READY " + auth + " " + marker)
                     last = time.monotonic()
@@ -166,7 +203,8 @@ final class WebLabGuest {
                 reply("STOPPED")
             try:
                 reply("REQUEST " + str(os.getpid()))
-                action, name, expected, size, checksum = sys.stdin.buffer.readline(256).decode("ascii").split()
+                request = sys.stdin.buffer.readline(640).decode("ascii").split()
+                action, name = request[:2]
                 if action == "CHECK":
                     # The original single-process helper must be gone, even if START was
                     # delayed and it had not bound the port when its owner disconnected.
@@ -181,16 +219,48 @@ final class WebLabGuest {
                         reply("EXITED " + name)
                         sys.exit(0)
                     need(False, "PENDING")
-                need(re.fullmatch("web-lab-[0-9a-f]{6}", name))
-                directory = None
-                for part in (sys.argv[1], "exchange", name, "public"):
-                    directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-                    need(safe(os.fstat(directory)))
+                action, user, encoded, entry, expected, size, checksum = request
+                account(user)
+                raw = base64.b64decode(encoded,validate=True)
+                name = raw.decode("utf-8")
+                need(0 < len(raw) <= 255 and name[0].isalnum() and not name.endswith(".")
+                     and ".." not in name and not re.search(r"[\\x00-\\x1f/\\\\]", name))
+                need(entry in ("index.html","public/index.html") or entry == "-" and action == "ACCESS")
+                directory, chain = None, []
+                parts = [sys.argv[1], "oe-projects", name]
+                if entry == "public/index.html":
+                    parts.append("public")
+                for pos, part in enumerate(parts):
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    info = os.fstat(child)
+                    need(safe(info))
+                    if pos:
+                        need(info.st_uid == os.geteuid() and info.st_dev == os.fstat(directory).st_dev)
+                    if pos == 1:
+                        need(info.st_gid == os.getegid() and stat.S_IMODE(info.st_mode) == 0o700)
+                    if pos >= 2 and action == "ACCESS":
+                        need(info.st_mode & 0o700 == 0o700, "READONLY")
+                    chain.append((directory,part,child))
+                    directory = child
+                here()
                 flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                if action == "ACCESS":
+                    if entry != "-":
+                        check = os.open("index.html", flags, dir_fd=directory)
+                        info = os.fstat(check)
+                        need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and safe(info)
+                             and info.st_uid == os.geteuid() and info.st_dev == os.fstat(directory).st_dev)
+                        need(info.st_mode & 0o600 == 0o600, "READONLY")
+                    here()
+                    identity = [(os.fstat(child).st_dev,os.fstat(child).st_ino) for _,_,child in chain]
+                    reply("ACCESS " + digest(repr((os.geteuid(),identity)).encode()))
+                    sys.exit(0)
                 fd = os.open("index.html", flags, dir_fd=directory)
                 original = os.fstat(fd)
+                need(original.st_dev == os.fstat(directory).st_dev)
                 page = read_file(fd)
-                need(0 < len(page) <= 32768 and digest(page) == expected, "CHANGED")
+                need(0 < len(page) <= limit and digest(page) == expected, "CHANGED")
+                here()
                 if action == "SAVE":
                     data = upload(int(size))
                     need(digest(data) == checksum)
@@ -201,7 +271,10 @@ final class WebLabGuest {
             except OSError as error:
                 reply("BUSY" if error.errno == errno.EADDRINUSE else "UNSAFE")
                 sys.exit(1)
-            """;
+            except (KeyError,ValueError):
+                reply("UNSAFE")
+                sys.exit(1)
+            """.replace("%LIMIT%", Integer.toString(LIMIT));
 
     private static final String PREPARE = "exec /bin/sh -c 'PATH=/usr/bin:/bin; export PATH; "
             + "stty -echo -echonl raw -iexten -ixoff min 1 time 0 || exit 1; "
@@ -225,22 +298,31 @@ final class WebLabGuest {
 
     static boolean valid(String name) { return name != null && name.matches("web-lab-[0-9a-f]{6}"); }
 
-    Ticket start(String name, byte[] expected) throws IOException {
-        validate(name, expected);
+    String authorize(Target target) throws IOException {
+        String request = target.request();
+        begin();
+        send(("ACCESS " + request + " - 0 -\n").getBytes(US_ASCII));
+        String result = reply();
+        if (!result.matches("ACCESS [0-9a-f]{64}")) throw invalid();
+        return result.substring(7);
+    }
+
+    Ticket start(Target target, byte[] expected) throws IOException {
+        String request = validate(target, expected);
         pendingPid = begin();
-        send(("START " + name + " " + digest(expected) + " 0 -\n").getBytes(US_ASCII));
+        send(("START " + request + " " + digest(expected) + " 0 -\n").getBytes(US_ASCII));
         String receipt = reply();
         if (!ready(receipt)) throw invalid();
         String[] fields = receipt.split(" ");
         return new Ticket(fields[1], fields[2]);
     }
 
-    void save(String name, byte[] expected, byte[] next) throws IOException {
+    void save(Target target, byte[] expected, byte[] next) throws IOException {
         checkPage(next);
-        validate(name, expected);
+        String request = validate(target, expected);
         begin();
         String sum = digest(next);
-        send(("SAVE " + name + " " + digest(expected) + " " + next.length + " " + sum + "\n").getBytes(US_ASCII));
+        send(("SAVE " + request + " " + digest(expected) + " " + next.length + " " + sum + "\n").getBytes(US_ASCII));
         sendParts(next, "NEXT ", true);
         expect("SAVED " + sum);
     }
@@ -269,9 +351,10 @@ final class WebLabGuest {
         return receipt.matches("READY [a-f0-9]{64} [a-f0-9]{32}");
     }
 
-    private static void validate(String name, byte[] expected) throws IOException {
-        if (!valid(name)) throw new Problem("请选择原始网页模板目录。");
+    private static String validate(Target target, byte[] expected) throws IOException {
+        if (target.entry() == null) throw new Problem("没有指定静态网页入口。");
         checkPage(expected);
+        return target.request();
     }
 
     private int begin() throws IOException {
@@ -294,8 +377,9 @@ final class WebLabGuest {
 
     static void checkPage(byte[] page) throws Problem {
         if (page.length == 0 || page.length > LIMIT || !Arrays.equals(page, new String(page, UTF_8).getBytes(UTF_8))) {
-            throw new Problem("请使用非空的 UTF-8 网页，大小不超过 32 KiB。");
+            throw new Problem("请使用非空的 UTF-8 网页，大小不超过 256 KiB。");
         }
+        for (byte value : page) if (value == 0) throw new Problem("网页含无效字符。");
     }
 
     private void sendParts(byte[] bytes, String prefix, boolean first) throws IOException {

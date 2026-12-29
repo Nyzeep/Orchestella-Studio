@@ -3833,6 +3833,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
         private void publishShellReady() {
             timeline.mark(LaunchTimeline.Stage.SHELL_READY);
+            if (network != null && editor != null) network.shellReady(generation, this::privateServicesAvailable);
         }
 
         public void markSystemdReady() {

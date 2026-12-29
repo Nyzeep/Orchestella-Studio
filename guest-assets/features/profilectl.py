@@ -1518,7 +1518,10 @@ class Controller:
                 atomic_json(cookie_path, cookie)
             if not re.fullmatch("[0-9a-f]{32}", cookie.get("suffix", "")):
                 raise Failure("invalid-cookie-suffix")
-            self.unit(UNITS[self.profile][0], self.service_body("/opt/orchestella/code-server/%s/bin/code-server --config %s/.config/code-server/config.yaml --cookie-suffix %s --disable-telemetry --disable-update-check" % (pin["version"], self.home, cookie["suffix"])))
+            if self.managed_editor():
+                self.editor_data()
+            command = self.editor_command(pin, cookie["suffix"], self.managed_editor())
+            self.unit(UNITS[self.profile][0], self.service_body(command))
         self.run(["systemctl", "daemon-reload"], reason="unit-reload-failed")
 
     def configure_subids(self):
@@ -1558,6 +1561,102 @@ class Controller:
                 file = Path("/usr/bin", helper)
                 if not file.is_file() or file.stat().st_uid != 0 or not file.stat().st_mode & stat.S_ISUID:
                     raise Failure("uidmap-helper-unavailable")
+
+    def managed_editor(self):
+        return (self.profile == "code-server" and self.is_uml_runtime() and
+                self.distro() == {"distro": "debian", "distro_version": "13", "architecture": "arm64"})
+
+    def editor_command(self, pin, suffix, managed):
+        command = ("/opt/orchestella/code-server/%s/bin/code-server --config %s/.config/code-server/config.yaml "
+                   "--cookie-suffix %s --disable-telemetry --disable-update-check" %
+                   (pin["version"], self.home, suffix))
+        if managed:
+            command += " --ignore-last-opened --user-data-dir " + self.home + "/.orchestella-code-server"
+        return command
+
+    def editor_data(self):
+        # The service creates its own private data as the ordinary account.
+        uid, _ = self.user()
+        home = self.path(self.home)
+        data = home / ".orchestella-code-server"
+        for path, owner in ((home.parent, 0), (home, uid), (data, uid)):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                if path == data:
+                    return
+                raise
+            if not stat.S_ISDIR(info.st_mode) or not self.testing and (
+                    info.st_uid != owner or info.st_mode & (0o077 if path == data else 0o022)):
+                raise Failure("unsafe-directory")
+        try:
+            info = (data / "coder.json").lstat()
+        except FileNotFoundError:
+            return
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                not self.testing and (info.st_uid != uid or info.st_mode & 0o022)):
+            raise Failure("unsafe-directory")
+
+    def editor_unit(self):
+        # Never silently replace a locally modified service or a foreign unit.
+        path = self.path("/etc/systemd/system/" + UNITS["code-server"][0])
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 8192 or
+                not self.testing and (info.st_uid != 0 or info.st_mode & 0o022)):
+            raise Failure("unit-collision")
+        suffix = read_json(self.directory / "code-server-cookie.json", {}).get("suffix")
+        if not isinstance(suffix, str) or not re.fullmatch("[0-9a-f]{32}", suffix):
+            raise Failure("invalid-cookie-suffix")
+        prefix = "# Orchestella owned unit schema=%s\n" % self.inputs()["units_version"]
+        pin = self.code_pin()
+        current = path.read_bytes()
+        command = self.editor_command(pin, suffix, True)
+        expected = (prefix + self.service_body(command)).encode()
+        if current != expected and current != (prefix + self.service_body(self.editor_command(pin, suffix, False))).encode():
+            raise Failure("unit-collision")
+        return path, current, expected, command
+
+    def verify_editor_unit(self):
+        self.editor_data()
+        _, current, expected, command = self.editor_unit()
+        if current != expected:
+            raise Failure("editor-upgrade-required")
+        _, output = self.run(["systemctl", "show", "--property=ExecStart,NeedDaemonReload",
+                              UNITS["code-server"][0]], timeout=15, merge_stderr=False)
+        if ("NeedDaemonReload=no" not in output.splitlines() or output.count("argv[]=") != 1 or
+                "argv[]=" + command + " ;" not in output):
+            raise Failure("unit-reload-failed")
+
+    def upgrade_editor(self):
+        pin = self.code_pin()
+        installed = self.path("/opt/orchestella/code-server/" + pin["version"])
+        if (self.state().get("input_sha256") != pin["sha256"] or
+                read_json(installed / ".orchestella-input.json", {}).get("sha256") != pin["sha256"] or
+                not (installed / "bin/code-server").is_file()):
+            raise Failure("installed-input-mismatch")
+        self.credentials()
+        self.editor_data()
+        path, old, expected, _ = self.editor_unit()
+        if old == expected:
+            return False
+        backup = self.directory / "code-server-before-workspace.service"
+        if backup.is_symlink() or backup.exists() and backup.read_bytes() != old:
+            raise Failure("unit-collision")
+        if not backup.exists():
+            atomic_bytes(backup, old)
+        if backup.read_bytes() != old or path.read_bytes() != old:
+            raise Failure("unit-collision")
+        self.check_cancel()
+        try:
+            atomic_bytes(path, expected, 0o644)
+            self.run(["systemctl", "daemon-reload"], reason="unit-reload-failed")
+            self.verify_editor_unit()
+        except (Failure, OSError):
+            if not path.is_symlink() and path.read_bytes() == expected:
+                atomic_bytes(path, old, 0o644)
+                self.run(["systemctl", "daemon-reload"], reason="unit-reload-failed", cancellable=False)
+            raise
+        return True
 
     def code_pin(self):
         pin = self.inputs().get("code_server")
@@ -1824,7 +1923,9 @@ class Controller:
     def http(self, method, path, port, headers=None, body=None, address="127.0.0.1", deadline=None):
         import http.client
 
-        if not path.startswith("/") or "?" in path or "#" in path:
+        empty_window = (path == "/?ew=true" and method == "GET" and deadline is not None
+                        and self.profile == "code-server" and "Cookie" in (headers or {}))
+        if not path.startswith("/") or ("?" in path and not empty_window) or "#" in path:
             raise Failure("unsafe-health-endpoint")
         timeout = 1
         # Only _verify_uml_code_start supplies a deadline. Cold workbench loading,
@@ -1893,7 +1994,10 @@ class Controller:
         session = cookie.get(cookie_name)
         if status not in (302, 303) or session is None or not session.value or len(session.value) > 4096:
             raise Failure("code-server-auth-failed")
-        status, _, data = self.http("GET", "/", port, {"Cookie": cookie_name + "=" + session.value, "Accept": "text/html"},
+        # The authenticated root redirects to the previous project on older units.
+        # Request an empty workbench for this probe only. No redirect or login replay.
+        target = "/?ew=true" if deadline is not None else "/"
+        status, _, data = self.http("GET", target, port, {"Cookie": cookie_name + "=" + session.value, "Accept": "text/html"},
                                     deadline=deadline)
         if status != 200 or not any(marker in data.lower() for marker in (b"vscode", b"workbench")):
             raise Failure("code-server-auth-failed")
@@ -1942,6 +2046,8 @@ class Controller:
                 and self.port_open(self.code_port()))
 
     def start_code(self):
+        if self.managed_editor():
+            self.verify_editor_unit()
         _, config_digest = self.credentials(with_digest=True)
         pin = self.code_pin()
         installed = self.path("/opt/orchestella/code-server/" + pin["version"])
@@ -1961,7 +2067,8 @@ class Controller:
             raise Failure("command-timeout")
         self.save(state="ready", phase="authenticated-http", reason="none", health="authenticated-http", code_server_version=pin["version"],
                   service_origin="http://127.0.0.1:8080", guest_relay=False, guest_relay_address="none", authenticationConfigured=True,
-                  code_invocation=invocation, config_sha256=config_digest)
+                  code_invocation=invocation, config_sha256=config_digest,
+                  **({"editor_data_version": 1} if self.managed_editor() else {}))
 
     def _verify_code_start(self, deadline, config_digest=None):
         if self._uml_code_bus():
@@ -2914,11 +3021,12 @@ class Controller:
                 self.ensure_disk()
                 if self.state()["installed"]:
                     self.stop_profile()
-                self.signed_packages()
-                self.save(phase="configuration")
-                self.configure()
-                if self.profile == "code-server":
-                    self.install_code()
+                if not (self.state()["installed"] and self.managed_editor() and self.upgrade_editor()):
+                    self.signed_packages()
+                    self.save(phase="configuration")
+                    self.configure()
+                    if self.profile == "code-server":
+                        self.install_code()
                 self.check_cancel()
                 self.save(state="installed", installed=True, phase="complete", units_version=self.inputs()["units_version"], user=self.username, reason="none",
                           input_sha256=self.code_pin()["sha256"] if self.profile == "code-server" else "none")
@@ -3048,6 +3156,11 @@ class Controller:
                 # publication, even if the worker settled during video probes.
                 with self.mutex():
                     return self.public(), 0
+            if state["installed"] and not job_running and self.managed_editor():
+                _, current, expected, _ = self.editor_unit()
+                if current != expected:
+                    state = dict(state, state="failed", phase="recovery-required", reason="editor-upgrade-required",
+                                 generation="none", health="unverified", authenticationConfigured=False)
             return self.public(state), 0
         if action == "probe":
             metadata = self.distro()
@@ -3067,6 +3180,8 @@ class Controller:
                           recommended_ram_bytes={"desktop-labwc": 1024 << 20, "podman": 1024 << 20, "code-server": 1024 << 20, "docker-cli": 256 << 20, "docker-engine": 1024 << 20}[self.profile],
                           backend=desktop_backend if self.profile == "desktop-labwc" else "rootless-slirp4netns" if self.profile == "podman" else "local-service" if self.profile == "code-server" else "dockerd-systemd" if self.profile == "docker-engine" else "cli-only",
                           research_status="signed-packages-and-fixed-inputs", resource_estimate="planning-budget-not-measured")
+            if self.managed_editor():
+                result["editor_scoped"] = result["state"] == "ready" and result.get("editor_data_version") == 1
             return result, 0
         if action in ("expose", "unexpose"):
             if self.profile != "code-server":
@@ -3086,7 +3201,11 @@ class Controller:
                     current_user = self.username
                 except Failure:
                     current_user = None
-                if current_user is not None and current.get("user") == current_user and current["units_version"] == self.inputs()["units_version"] and (self.profile != "code-server" or current.get("input_sha256") == self.code_pin()["sha256"]):
+                needs_scope = False
+                if self.managed_editor():
+                    _, existing, expected, _ = self.editor_unit()
+                    needs_scope = existing != expected
+                if not needs_scope and current_user is not None and current.get("user") == current_user and current["units_version"] == self.inputs()["units_version"] and (self.profile != "code-server" or current.get("input_sha256") == self.code_pin()["sha256"]):
                     return self.public(), 0
             if action == "start" and current["state"] in ("ready", "awaiting-frame") and current.get("user") == self.username and current.get("verified_boot") == self.boot_id():
                 if self.profile == "code-server":

@@ -46,6 +46,7 @@ internal object LocalEditorReadiness {
             "installing" -> "正在安装 code-server，请等待安装结束。"
             "starting" -> "正在启动 code-server，请等待认证检查完成。"
             "failed" -> when (status.reason()) {
+                "editor-upgrade-required" -> "旧版服务还没有独立工作区。请在「功能」页确认修复 code-server，再启动服务。"
                 "auth-unverified" -> "code-server 认证配置未通过检查，请恢复密码认证。"
                 "port-conflict", "port-in-use" -> "code-server 监听端口已被占用，请先停止冲突进程后重试。"
                 "service-not-active" -> "code-server 服务尚未运行，请在「功能」页组件卡片中重新启动。"

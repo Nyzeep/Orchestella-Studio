@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.webkit.CookieManager
@@ -16,6 +17,7 @@ import android.webkit.WebViewClient
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.addCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -43,6 +45,7 @@ import java.util.concurrent.Executors
 /** A single selected editor origin with temporary, explicit service forwarding. */
 class LocalEditorActivity : AppCompatActivity() {
     companion object {
+        const val EXTRA_PROJECT_TOKEN = "projectToken"
         private val editorWork = Executors.newSingleThreadExecutor()
         @Volatile private var owner: LocalEditorActivity? = null
         @Volatile private var pendingRevocation: LocalEditorActivity? = null
@@ -72,12 +75,28 @@ class LocalEditorActivity : AppCompatActivity() {
     private lateinit var manage: MaterialButton
     private var canManage = false
     private var needsRevocation = false
-    private var editorGeneration: String? = null
+    @Volatile private var editorGeneration: String? = null
+    private val links by lazy { ProjectLinks(applicationContext) }
+    @Volatile private var destination: EditorDestination? = null
+    private var directoryKey: String? = null
+    private var requestedToken: String? = null
+    @Volatile private var pauseEpoch = 0L
+    @Volatile private var paused = false
+    @Volatile private var stopping = false
+    @Volatile internal var lastLogout: EditorLogout? = null
+        private set
+    @Volatile internal var editorAuthenticatedAt = -1L
+        private set
+    private var receipt: String? = null
+    private val backgroundTimeout = Runnable {
+        if (!closed && !foreground && paused) disconnectPrivate()
+    }
     private lateinit var column: LinearLayout
     private lateinit var header: LinearLayout
-    private var web: WebView? = null
+    @Volatile private var web: WebView? = null
     private lateinit var lanButton: MaterialButton
     private lateinit var signOut: MaterialButton
+    private lateinit var stopService: MaterialButton
     private var id: String? = null
     @Volatile private var forward: ExecutionSession.ServiceForward? = null
     @Volatile private var lan: LocalTcpRelay? = null
@@ -87,21 +106,28 @@ class LocalEditorActivity : AppCompatActivity() {
     @Volatile private var ownedSession: ExecutionSession? = null
     private val health = object : Runnable {
         override fun run() {
-            if (closed || !foreground || policy == null || !cookiesReady || !healthPending.compareAndSet(false, true)) return
+            if (closed || stopping || !foreground || policy == null || !cookiesReady || !healthPending.compareAndSet(false, true)) return
+            val epoch = pauseEpoch
+            val endpoint = policy
+            val resuming = paused
             work.execute {
                 try {
-                    if (closed || !foreground) return@execute
-                    authenticated = currentAuthentication()
+                    if (closed || stopping || !foreground || epoch != pauseEpoch || policy !== endpoint) return@execute
+                    authenticated = currentAuthentication(resuming)
                     val alive = forward?.isActive == true && healthy() && authenticated
+                    if (closed || stopping || !foreground || epoch != pauseEpoch || policy !== endpoint) return@execute
                     if (!alive) {
+                        val failure = logoutFailure()
                         val revoked = cleanup()
-                        main.post { if (!closed) showProblem("连接已中断，请检查服务和认证状态后重试。", revoked) }
+                        main.post { if (!closed && !stopping) showProblem(failure ?: "项目、服务或本机连接已变化。请重新检查。", revoked) }
                         return@execute
                     }
                     main.post {
-                        if (!closed) {
+                        if (!closed && !stopping && epoch == pauseEpoch && foreground && policy === endpoint) {
+                            if (resuming) resumePage()
                             status.text = when {
                                 lan?.binding() != null -> "局域网已显式开启：0.0.0.0:${lan?.binding()?.port()}，十分钟内自动关闭。"
+                                destination != null -> privateStatus()
                                 else -> "仅本机访问 · 使用 code-server 密码登录"
                             }
                             lanButton.text = if (lan?.binding() != null) "关闭局域网协作" else "开启局域网协作"
@@ -110,7 +136,12 @@ class LocalEditorActivity : AppCompatActivity() {
                     }
                 } finally {
                     healthPending.set(false)
-                    main.post { if (!closed && foreground && policy != null) main.postDelayed(this, 2000) }
+                    main.post {
+                        if (!closed && !stopping && foreground && policy != null) {
+                            main.removeCallbacks(this)
+                            main.postDelayed(this, if (paused) 0 else 2000)
+                        }
+                    }
                 }
             }
         }
@@ -123,7 +154,17 @@ class LocalEditorActivity : AppCompatActivity() {
         owner?.takeIf { it !== this }?.retireEditor()
         owner = this
         id = intent.getStringExtra("instanceId")
+        requestedToken = projectToken(intent)
         if (id.isNullOrBlank()) { finish(); return }
+        onBackPressedDispatcher.addCallback(this) {
+            if (web == null || destination == null) finish()
+            else OeDialogHost.attach(this@LocalEditorActivity).show(OeDialogSpec(
+                title = "关闭编辑器窗口？",
+                message = "请先保存更改。关闭窗口会收回手机上的临时入口，实例中的服务仍会运行。",
+                positive = OeDialogAction("关闭窗口") { finish() },
+                negative = OeDialogAction("取消"),
+            ))
+        }
         status = TextView(this).apply {
             OeLegacyViewStyle.text(this, OeTypeRole.Caption)
         }
@@ -153,12 +194,22 @@ class LocalEditorActivity : AppCompatActivity() {
             setOnClickListener {
                 OeDialogHost.attach(this@LocalEditorActivity).show(OeDialogSpec(
                     title = "已保存文件？",
-                    message = "注销此页面的登录。其他客户端仍可使用原密码。要停止服务，请返回「功能」页停止 code-server。",
+                    message = "注销此页面的登录，其他会话或已复制的凭据可能仍然有效。要结束当前访问，请停止 code-server。",
                     positive = OeDialogAction("注销") {
-                        val endpoint = policy ?: return@OeDialogAction
-                        val url = endpoint.origin().resolve("/logout").toString()
-                        if (allowed(url, false)) web?.loadUrl(url)
+                        signOutPage()
                     },
+                    negative = OeDialogAction("取消"),
+                ))
+            }
+        }
+        stopService = MaterialButton(this).apply {
+            text = "停止服务"
+            OeLegacyViewStyle.action(this)
+            setOnClickListener {
+                OeDialogHost.attach(this@LocalEditorActivity).show(OeDialogSpec(
+                    title = "停止 code-server？",
+                    message = "请先保存文件。所有连接都会中断，临时入口将被收回。Linux 实例继续运行。",
+                    positive = OeDialogAction("确认停服", destructive = true) { stopEditor() },
                     negative = OeDialogAction("取消"),
                 ))
             }
@@ -170,6 +221,7 @@ class LocalEditorActivity : AppCompatActivity() {
             addView(status, LinearLayout.LayoutParams(0, -2, 1f))
             addView(lanButton, LinearLayout.LayoutParams(0, -2, 1f))
             addView(signOut, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(stopService, LinearLayout.LayoutParams(0, -2, 1f))
             visibility = View.GONE
         }
         column = LinearLayout(this).apply {
@@ -235,6 +287,10 @@ class LocalEditorActivity : AppCompatActivity() {
     }
 
     private fun connect() {
+        receipt = null
+        lastLogout = null
+        paused = false
+        editorAuthenticatedAt = -1
         summary.text = "正在检查实例、code-server 认证和本机连接…"
         explanation.text = "此检查不会安装软件或开启局域网。"
         retry.visibility = View.GONE
@@ -255,6 +311,8 @@ class LocalEditorActivity : AppCompatActivity() {
                 if (session !is QemuInstanceLauncher.Session && session !is UmlInstanceLauncher.Session) {
                     error(LocalEditorReadiness.UNSUPPORTED)
                 }
+                if (requestedToken != null && session !is UmlInstanceLauncher.Session)
+                    error("此项目需要受管的 Debian 13 完整档。")
                 canManage = true
                 ownedSession = session
                 val client = session.bridgeClient() ?: error("控制通道不可用")
@@ -267,10 +325,19 @@ class LocalEditorActivity : AppCompatActivity() {
                 editorGeneration = checked!!.generation()
                 authenticated = true
                 if (session is UmlInstanceLauncher.Session) {
+                    val service = session.editorService() ?: error(LocalEditorReadiness.UNSUPPORTED)
+                    val selection = requestedToken?.let { token ->
+                        links.resolve(selectedId, token) ?: throw ProjectProblem("项目已失效，请重新选择。")
+                    }
+                    destination = EditorDestination(selection)
+                    directoryKey = selection?.let(service::directory)
+                    val relay = session.portForwardingEngine() as? UmlPasstNetwork ?: error("未找到本机中继。")
+                    if (!relay.awaitReady(12000) || !bindingCurrent(false) || closed)
+                        error("请核对当前项目及终端的网络状态。可在实例中重新检查本机中继。")
                     forward = try {
-                        session.openServiceForward(LocalEditorService.PORT)
+                        service.openBound(checked.generation())
                     } catch (_: java.io.IOException) {
-                        error("请检查 code-server 4.141.0 的普通用户、认证和本机连接，并核对是否有指向 8080 的局域网规则。")
+                        error("请先更新来宾组件并修复 code-server，再核对普通用户、认证和 8080 端口的局域网规则。")
                     }
                 } else {
                     needsRevocation = true
@@ -293,10 +360,12 @@ class LocalEditorActivity : AppCompatActivity() {
                     error("编辑器转发或本次认证检查未通过，请重新检查。")
                 }
                 val selected = policy ?: error("服务访问范围已撤销")
+                editorAuthenticatedAt = SystemClock.elapsedRealtimeNanos()
                 main.post { openEditor(selected) }
             } catch (failure: Exception) {
                 val revoked = cleanup() && pendingRevocation == null
-                val message = if (failure is IllegalStateException) failure.message else null
+                val message = if (failure is IllegalStateException || failure is ProjectProblem ||
+                    failure is WebLabGuest.Problem) failure.message else null
                 main.post { if (!closed) showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
             }
         }
@@ -304,7 +373,7 @@ class LocalEditorActivity : AppCompatActivity() {
 
     // A missing WebView provider must not prevent an offline user from
     // seeing service diagnostics or opening the terminal.
-    private fun openEditor(selected: EndpointPolicy) {
+    private fun openEditor(selected: EndpointPolicy, logout: EditorLogout? = null) {
         fun current() = !closed && owner === this && policy === selected
         fun unavailable() {
             cookiesReady = false
@@ -320,6 +389,9 @@ class LocalEditorActivity : AppCompatActivity() {
         val privateOnly = ownedSession is UmlInstanceLauncher.Session
         lanButton.visibility = if (privateOnly) View.GONE else View.VISIBLE
         signOut.visibility = if (privateOnly) View.VISIBLE else View.GONE
+        stopService.visibility = signOut.visibility
+        signOut.isEnabled = logout == null
+        stopService.isEnabled = true
         if (privateOnly && !foreground) {
             disconnectPrivate()
             return
@@ -339,9 +411,38 @@ class LocalEditorActivity : AppCompatActivity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(page, false)
             page.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    !allowed(request.url.toString(), false)
-                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                    if (allowed(request.url.toString(), true)) null else denied()
+                    web !== page || !allowed(request.url.toString(), !request.isForMainFrame)
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                    if (web !== page || !allowed(request.url.toString(), true)) return denied()
+                    if (request.isForMainFrame && request.url.path == "/logout")
+                        logout?.requested(SystemClock.elapsedRealtimeNanos())
+                    return null
+                }
+                override fun onPageFinished(view: WebView, url: String) {
+                    if (!privateOnly || !current() || web !== view) return
+                    if (!allowed(url, false)) {
+                        disconnectPrivate("页面没有返回指定项目，已关闭本机入口。请重新核对项目。")
+                        return
+                    }
+                    val path = android.net.Uri.parse(url).path?.trimEnd('/')
+                    if (path.isNullOrEmpty()) {
+                        receipt = null
+                        status.text = privateStatus()
+                    }
+                    if (path != "/login" || logout == null || logout !== lastLogout || logout.confirmedAt >= 0) return
+                    logout.loginLoaded(SystemClock.elapsedRealtimeNanos())
+                    // Observe one boolean only. No credentials or document contents cross the WebView boundary.
+                    view.evaluateJavascript("!!document.querySelector('input[type=password]')?.getClientRects().length") { visible ->
+                        if (!current() || web !== view || logout !== lastLogout || view.url != url) return@evaluateJavascript
+                        if (logout.confirm(SystemClock.elapsedRealtimeNanos(), forward?.isActive == true, visible == "true")) {
+                            receipt = "此窗口已注销 · 服务仍在运行"
+                            signOut.isEnabled = true
+                            status.text = privateStatus()
+                            view.clearHistory()
+                            if (!paused && foreground) view.visibility = View.VISIBLE
+                        }
+                    }
+                }
                 override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler,
                     error: android.net.http.SslError) { handler.cancel() }
             }
@@ -350,21 +451,84 @@ class LocalEditorActivity : AppCompatActivity() {
                 serviceWorkerWebSettings.allowContentAccess = false
                 setServiceWorkerClient(EditorWorker(this@LocalEditorActivity))
             }
-            CookieManager.getInstance().removeAllCookies {
-                if (!current() || web !== page) return@removeAllCookies
+            fun load() {
+                if (!current() || web !== page) return
+                if (privateOnly && !foreground) return disconnectPrivate()
                 try {
-                    CookieManager.getInstance().flush()
-                    WebStorage.getInstance().deleteAllData()
-                    page.clearCache(true)
+                    if (logout == null) {
+                        CookieManager.getInstance().flush()
+                        WebStorage.getInstance().deleteAllData()
+                        page.clearCache(true)
+                    } else page.visibility = View.INVISIBLE
                     cookiesReady = true
-                    page.loadUrl(selected.origin().toString())
+                    val url = if (!privateOnly) selected.origin().toString()
+                        else checkNotNull(destination).address(selected, if (logout == null) "/" else "/logout")
+                    page.loadUrl(url)
                     column.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
                     guidance.visibility = View.GONE
                     header.visibility = View.VISIBLE
+                    if (privateOnly) status.text = privateStatus()
                     main.post(health)
                 } catch (_: RuntimeException) { unavailable() }
             }
+            if (logout != null) load() else CookieManager.getInstance().removeAllCookies { load() }
         } catch (_: RuntimeException) { unavailable() }
+    }
+
+    private fun privateStatus() = receipt ?: destination?.project?.let { "仅本机 · ${it.name.take(28)}" }
+        ?: "仅本机 · 空工作区"
+
+    private fun logoutFailure(): String? {
+        val pending = lastLogout?.takeIf { it.confirmedAt < 0 } ?: return null
+        return when (pending.failure(forward?.isActive == true)) {
+            "port-released" -> "注销期间本机入口已失效，未确认注销。"
+            "not-sent" -> "未观察到注销请求，已关闭窗口连接。"
+            "response-unconfirmed" -> "未确认注销后的登录页面，请检查服务。"
+            else -> "登录页面未显示密码框，未确认注销。"
+        }
+    }
+
+    private fun signOutPage() {
+        val endpoint = policy ?: return
+        if (closed || stopping || paused || destination == null || !cookiesReady || !foreground) return
+        val attempt = EditorLogout(SystemClock.elapsedRealtimeNanos())
+        lastLogout = attempt
+        receipt = "正在注销此窗口…"
+        cookiesReady = false
+        main.removeCallbacks(health)
+        // Separate the authenticated HTTP logout from the workbench's unload
+        // prompts. The fresh view shares the cookie jar but no editor history.
+        disposeWeb()
+        openEditor(endpoint, attempt)
+        main.postDelayed({
+            if (lastLogout === attempt && !closed && !stopping && policy === endpoint)
+                logoutFailure()?.let { disconnectPrivate(it) }
+        }, 30000)
+    }
+
+    private fun stopEditor() {
+        val session = ownedSession as? UmlInstanceLauncher.Session ?: return
+        val generation = editorGeneration ?: return
+        if (closed || stopping || !foreground || paused) return
+        stopping = true
+        cookiesReady = false
+        main.removeCallbacks(health)
+        disposeWeb()
+        header.visibility = View.GONE
+        guidance.visibility = View.VISIBLE
+        summary.text = "正在核对本次服务并停止…"
+        explanation.text = "等待来宾确认停服和本机端口释放。"
+        work.execute {
+            val stopped = try {
+                session.editorService()?.stop(generation) == true && forward?.isActive != true
+            } catch (_: Exception) { false }
+            val revoked = cleanup()
+            main.post {
+                stopping = false
+                if (!closed) showProblem(if (stopped && revoked) "code-server 已停止，本机入口已收回。"
+                    else "未能确认停服。请在「功能」页核对服务状态。", revoked)
+            }
+        }
     }
 
     private fun disposeWeb() {
@@ -384,26 +548,45 @@ class LocalEditorActivity : AppCompatActivity() {
             closed = closed,
             retire = ::retireEditor,
             recreate = { recreate() },
-            finish = { finish() }
+            finish = { finish() },
+            currentToken = requestedToken,
+            selectedToken = projectToken(intent)
         )
+        if (!closed && destination != null && web != null) {
+            pausePage()
+            if (foreground) main.post(health)
+        }
     }
+
+    private fun projectToken(intent: Intent): String? =
+        if (intent.hasExtra(EXTRA_PROJECT_TOKEN)) intent.getStringExtra(EXTRA_PROJECT_TOKEN).orEmpty() else null
 
     private fun allowed(address: String, resource: Boolean): Boolean {
         return try {
             if (closed || owner !== this || !cookiesReady) return false
             if (ownedSession is UmlInstanceLauncher.Session && forward?.isActive != true) return false
             val expected = policy ?: return false
-            if (resource) expected.requireAllowedEditorResource(address) else expected.requireAllowedEditorNavigation(address)
-            true
+            val uri = if (resource) expected.requireAllowedEditorResource(address) else expected.requireAllowedEditorNavigation(address)
+            if (ownedSession is UmlInstanceLauncher.Session) destination?.matches(uri, resource) == true else true
         } catch (_: Exception) { false }
     }
 
-    private fun currentAuthentication(): Boolean = try {
+    private fun bindingCurrent(checkDirectory: Boolean): Boolean {
+        val session = ownedSession as? UmlInstanceLauncher.Session ?: return false
+        val selected = destination ?: return false
+        val expected = selected.project ?: return requestedToken == null
+        val actual = links.resolve(id ?: return false, expected.token) ?: return false
+        if (actual != expected) return false
+        return !checkDirectory || (session.editorService()?.directory(actual) == directoryKey &&
+            links.resolve(actual.instanceId, actual.token) == actual)
+    }
+
+    private fun currentAuthentication(checkDirectory: Boolean = false): Boolean = try {
         val session = ownedSession
         val client = if (session != null && ExecutionSessionRegistry.get(id) === session) session.bridgeClient() else null
         if (session is UmlInstanceLauncher.Session) {
-            client != null && editorGeneration != null &&
-                session.editorService()?.authenticated(client, editorGeneration) == true
+            client != null && editorGeneration != null && bindingCurrent(checkDirectory) &&
+                session.editorService()?.authenticated(client, editorGeneration) == true && bindingCurrent(false)
         } else {
             val result = client?.feature("STATUS", "code-server")
             result != null && result.accepted() && editorGeneration != null &&
@@ -472,6 +655,8 @@ class LocalEditorActivity : AppCompatActivity() {
 
     private fun cleanup(): Boolean {
         cookiesReady = false
+        destination = null
+        directoryKey = null
         authenticated = false
         editorGeneration = null
         policy = null
@@ -519,23 +704,53 @@ class LocalEditorActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         foreground = true
+        main.removeCallbacks(backgroundTimeout)
         if (!closed && policy != null && cookiesReady) main.post(health)
     }
 
     override fun onStop() {
         foreground = false
         main.removeCallbacks(health)
-        if (ownedSession is UmlInstanceLauncher.Session) disconnectPrivate()
+        if (ownedSession is UmlInstanceLauncher.Session && !closed && !stopping) {
+            if (isFinishing || isChangingConfigurations) retireEditor()
+            else if (web == null || !cookiesReady) disconnectPrivate()
+            else {
+                pausePage()
+                main.postDelayed(backgroundTimeout, 20000)
+            }
+        }
         try { closeLan() } catch (_: Exception) { work.execute { cleanup() } }
         super.onStop()
     }
 
-    private fun disconnectPrivate() {
+    private fun pausePage() {
+        pauseEpoch++
+        paused = true
+        web?.visibility = View.INVISIBLE
+        web?.onPause()
+        header.visibility = View.GONE
+        summary.text = "正在复核项目和服务…"
+        explanation.text = "同一实例、目录和服务均有效时继续编辑。"
+        guidance.visibility = View.VISIBLE
+    }
+
+    private fun resumePage() {
+        paused = false
+        web?.onResume()
+        if (lastLogout?.confirmedAt != -1L) web?.visibility = View.VISIBLE
+        guidance.visibility = View.GONE
+        header.visibility = View.VISIBLE
+    }
+
+    private fun disconnectPrivate(reason: String = "离开页面后已断开本机编辑器连接。请重新检查并登录。") {
+        pauseEpoch++
+        main.removeCallbacks(backgroundTimeout)
+        main.removeCallbacks(health)
         cookiesReady = false
         disposeWeb()
         work.execute {
             val revoked = cleanup()
-            main.post { if (!closed) showProblem("离开页面后已断开本机编辑器连接。请重新检查并登录。", revoked) }
+            main.post { if (!closed) showProblem(reason, revoked) }
         }
     }
 

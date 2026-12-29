@@ -699,26 +699,124 @@ public final class UmlPasstNetworkTest {
         }
     }
 
-    @Test(timeout = 15000)
+    @Test(timeout = 40000)
     public void invalidRelayTokenFailsAuthAndMarksGuestSetupUnavailable() throws Exception {
         Path runtimeDir = tmp.newFolder("runtime-badauth").toPath();
         Path netRoot = tmp.newFolder("network-badauth").toPath();
         String wrongToken = "f".repeat(64);
+        AtomicInteger starts = new AtomicInteger();
         try (FakeRelayServer relay = new FakeRelayServer(wrongToken, true)) {
             FakeRouteMonitor routes = new FakeRouteMonitor("net", null);
             UmlPasstNetwork network = new UmlPasstNetwork(
                     runtimeDir, netRoot, "inst-badauth", TOKEN,
                     () -> "/fake/libuml_passt.so",
                     10, () -> {},
-                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false),
+                    createFakeRelayLauncher(relay, starts, false, () -> false),
                     routes);
             try {
                 network.restoreBeforePublish();
                 network.start();
-                awaitStatus(network, UmlPasstNetwork.Status.GUEST_SETUP_UNAVAILABLE, 10_000L);
+                // Wait for the exhausted worker. STARTING can mask the first failure.
+                assertFalse(network.awaitReady(35000));
+                assertEquals(3, starts.get());
+                assertEquals(0, network.loopbackEpoch());
+                assertFalse(network.startup().coldRetryUsed());
+                assertEquals(UmlPasstNetwork.Status.GUEST_SETUP_UNAVAILABLE, network.status());
             } finally {
                 network.closeAfterGuestExit();
             }
+        }
+    }
+
+    @Test(timeout = 20000)
+    public void onlyCurrentShellCanWakeAnExhaustedColdRelay() throws Exception {
+        exerciseColdRelay(false, false);
+    }
+
+    @Test(timeout = 20000)
+    public void shellDuringLastAttemptAllowsExactlyOneExtraAttempt() throws Exception {
+        exerciseColdRelay(true, false);
+    }
+
+    @Test(timeout = 20000)
+    public void replacementAfterShellRegistrationCannotSpendTheRetry() throws Exception {
+        exerciseColdRelay(true, true);
+    }
+
+    private void exerciseColdRelay(boolean earlyShell, boolean superseded) throws Exception {
+        AtomicInteger starts = new AtomicInteger();
+        AtomicInteger readyEvents = new AtomicInteger();
+        AtomicBoolean owner = new AtomicBoolean(true);
+        CountDownLatch thirdSpawn = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        try (FakeRelayServer late = new FakeRelayServer("f".repeat(64), true);
+             FakeRelayServer live = new FakeRelayServer(TOKEN, true)) {
+            UmlPasstNetwork.PasstLauncher launcher = (argv, pid) -> {
+                int n = starts.incrementAndGet();
+                if (n < 3 || n == 4 && earlyShell) throw new IOException("not ready yet");
+                if (n == 3 && earlyShell) {
+                    thirdSpawn.countDown();
+                    try {
+                        assertTrue(resume.await(3, TimeUnit.SECONDS));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException(interrupted);
+                    }
+                }
+                return createFakeRelayLauncher(n == 3 ? late : live, new AtomicInteger(), false, () -> false)
+                        .spawn(argv, pid);
+            };
+            var network = new UmlPasstNetwork(tmp.newFolder().toPath(), tmp.newFolder().toPath(),
+                    "cold", "boot", TOKEN, () -> "/fake/libuml_passt.so", 10, () -> {}, launcher,
+                    new FakeRouteMonitor(null, null), new LoopbackEndpointRegistry());
+            try {
+                network.restoreBeforePublish();
+                network.setLoopbackReadyListener(readyEvents::incrementAndGet);
+                network.start();
+                if (earlyShell) {
+                    assertTrue(thirdSpawn.await(5, TimeUnit.SECONDS));
+                    network.shellReady("boot", owner::get);
+                    if (superseded) owner.set(false);
+                    resume.countDown();
+                    if (superseded) {
+                        assertFalse(network.awaitReady(12000));
+                        assertEquals(UmlPasstNetwork.Status.GUEST_SETUP_UNAVAILABLE, network.status());
+                        assertFalse(network.startup().coldRetryUsed());
+                        assertEquals(3, starts.get());
+                        assertEquals(0, readyEvents.get());
+                        return;
+                    }
+                } else {
+                    assertFalse(network.awaitReady(12000));
+                    assertEquals(UmlPasstNetwork.Status.GUEST_SETUP_UNAVAILABLE, network.status());
+                    network.shellReady("old", () -> true);
+                    network.shellReady("boot", () -> false);
+                    assertFalse(network.awaitReady(300));
+                    assertEquals(3, starts.get());
+                    network.shellReady("boot", () -> true);
+                }
+                assertEquals(!earlyShell, network.awaitReady(12000));
+                assertEquals(4, starts.get());
+                assertTrue(network.startup().coldRetryUsed());
+                network.shellReady("boot", () -> true);
+                if (earlyShell) {
+                    assertEquals(-1, network.startup().relayReadyNanos());
+                    assertFalse(network.awaitReady(300));
+                    assertEquals(4, starts.get());
+                    network.refresh();
+                    assertTrue(network.awaitReady(3000));
+                }
+                assertTrue(network.checkRelay());
+                assertTrue(network.startup().relayReadyNanos() > 0);
+                assertEquals(1, network.loopbackEpoch());
+                assertEquals(UmlPasstNetwork.Status.OFFLINE, network.status());
+            } finally {
+                resume.countDown();
+                network.closeAfterGuestExit();
+            }
+            network.shellReady("boot", () -> true);
+            assertEquals(earlyShell ? 5 : 4, starts.get());
+            assertEquals(1, readyEvents.get());
         }
     }
 
