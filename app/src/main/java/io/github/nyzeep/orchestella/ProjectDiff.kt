@@ -59,13 +59,16 @@ internal object ProjectDiff {
         val phoneTotalBytes: Long,
         val linuxFileCount: Int,
         val linuxTotalBytes: Long,
-        val phoneDigestPrefix: String,
-        val linuxDigestPrefix: String,
+        val phoneDigest: String,
+        val linuxDigest: String,
         val entries: List<Entry>,
         val caseConflicts: List<Pair<String, String>>,
         val hasStructuralChange: Boolean,
         val combined: ProjectFiles?,
     ) {
+        val phoneDigestPrefix get() = phoneDigest.take(12)
+        val linuxDigestPrefix get() = linuxDigest.take(12)
+
         fun formatPreview(maxEntries: Int = 8, maxChars: Int = 900): String = buildString {
             if (entries.any { it.side != Side.UNKNOWN }) {
                 appendLine(listOf(Side.PHONE, Side.LINUX, Side.BOTH).joinToString(" · ") { side ->
@@ -173,12 +176,17 @@ internal object ProjectDiff {
         }
         val conflicts = findCaseConflicts(allKeys)
         val changes = if (base == null) entries else {
-            val a = index(phone)
-            val b = index(linux)
+            // Both complete trees have already been validated and hashed. Only
+            // divergent paths need a per-file comparison against the sync base.
+            fun revision(files: ProjectFiles, path: String): String? {
+                if (path !in files) return null
+                val bytes = files[path] ?: return "dir"
+                return ProjectRules.digest(mapOf("file" to bytes))
+            }
             entries.map { entry ->
                 entry.copy(side = when (base[entry.path]) {
-                    a[entry.path] -> Side.LINUX
-                    b[entry.path] -> Side.PHONE
+                    revision(phone, entry.path) -> Side.LINUX
+                    revision(linux, entry.path) -> Side.PHONE
                     else -> Side.BOTH
                 })
             }
@@ -196,8 +204,8 @@ internal object ProjectDiff {
             phoneTotalBytes = phone.values.sumOf { (it?.size ?: 0).toLong() },
             linuxFileCount = linux.values.count { it != null },
             linuxTotalBytes = linux.values.sumOf { (it?.size ?: 0).toLong() },
-            phoneDigestPrefix = phoneDigest.take(12),
-            linuxDigestPrefix = linuxDigest.take(12),
+            phoneDigest = phoneDigest,
+            linuxDigest = linuxDigest,
             entries = changes.sortedByDescending { it.side == Side.BOTH }.map {
                 if (combined == null) it else it.copy(alternate = alternates[it.path])
             },

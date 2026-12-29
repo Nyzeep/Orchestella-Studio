@@ -59,7 +59,7 @@ internal fun projectFingerprint(vararg fields: String): String {
         md.update(ByteBuffer.allocate(4).putInt(bytes.size).array())
         md.update(bytes)
     }
-    return md.digest().joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
+    return ProjectRules.hex(md.digest())
 }
 
 /** Use the persisted mapping and filesystem identity. Inodes, modification times,
