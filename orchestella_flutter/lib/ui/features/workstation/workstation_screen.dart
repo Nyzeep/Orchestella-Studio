@@ -32,6 +32,7 @@ import '../theme_studio/theme_studio_screen.dart';
 import 'widgets/floating_glass_dock.dart';
 import 'widgets/instance_switcher_section.dart';
 import 'widgets/primary_instance_deck.dart';
+import 'widgets/project_tasks.dart';
 import 'widgets/resource_activity.dart';
 import 'widgets/telemetry_meter_strip.dart';
 import 'widgets/workstation_status_ribbon.dart';
@@ -141,7 +142,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
     FocusManager.instance.addListener(_onPrimaryFocusChanged);
     _lifecycle = AppLifecycleListener(
-      onPause: () => widget.viewModel.expireSuccesses(),
+      onPause: () {
+        widget.viewModel.expireSuccesses();
+        unawaited(widget.viewModel.tasks.leaveProject());
+      },
       onResume: _refreshOnResume,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -247,6 +251,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     }
     if (hasSubpage != _hadOpenSubpage ||
         _previousTab != widget.viewModel.activeTab) {
+      unawaited(widget.viewModel.tasks.leaveProject());
       if (!_hadOpenSubpage) _finishOutgoingScrolls();
       _hostController.setHotScrollActive(false);
       if (_previousTab != widget.viewModel.activeTab) _resource.value = null;
@@ -426,12 +431,14 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                 )
                               : vm.settingsSubpage != null
                               ? switch (vm.settingsSubpage) {
+                                  'tasks' => TaskCenter(vm: vm),
                                   'system' => SettingsSubScreen(
                                     key: const ValueKey('settings_sub_screen'),
                                     viewModel: vm,
                                     onClose: _closeSettings,
                                   ),
-                                  'guest_features' => GuestFeaturesScreen(
+                                  'guest_features' || 'editor_services' => GuestFeaturesScreen(
+                                    showEditorFirst: vm.settingsSubpage == 'editor_services',
                                     key: const ValueKey(
                                       'guest_features_screen',
                                     ),
@@ -795,15 +802,34 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         ],
       );
 
-      return FocusTraversalGroup(
-        policy: OrderedTraversalPolicy(),
-        child: OrchestellaGlassHost(
-          controller: _hostController,
-          reduceTransparency: vm.reduceTransparency,
-          highContrast: vm.highContrast,
-          lowRamDevice: vm.lowRamDevice,
-          backdrop: backdropContent,
-          overlay: overlayChrome,
+      return CallbackShortcuts(
+        bindings: {
+          if (vm.activeTab == 'workstation' && !vm.detailSheetOpen)
+            const SingleActivator(LogicalKeyboardKey.keyJ, control: true, shift: true):
+                () => vm.openSettingsSubpage('tasks'),
+          if (vm.activeTab == 'workstation' &&
+              !vm.detailSheetOpen &&
+              !vm.bridgeDisconnected &&
+              active != null &&
+              vm.snapshot?.pendingCommand?.instanceId != active.id &&
+              vm.tasks.status(active.id)?.project?.editable == true)
+            const SingleActivator(LogicalKeyboardKey.keyO, control: true, shift: true):
+                () => vm.tasks.openProject(active),
+        },
+        child: Focus(
+          autofocus: true,
+          skipTraversal: true,
+          child: FocusTraversalGroup(
+            policy: OrderedTraversalPolicy(),
+            child: OrchestellaGlassHost(
+              controller: _hostController,
+              reduceTransparency: vm.reduceTransparency,
+              highContrast: vm.highContrast,
+              lowRamDevice: vm.lowRamDevice,
+              backdrop: backdropContent,
+              overlay: overlayChrome,
+            ),
+          ),
         ),
       );
     },
@@ -815,6 +841,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       context,
       title: '工作站工具',
       actions: const [
+        OpticalMenuAction(
+          id: 'tasks',
+          label: '任务中心',
+          iconAsset: OrchestellaIconAssets.icOeLog,
+        ),
         OpticalMenuAction(
           id: 'create',
           label: '新建实例',
@@ -1050,6 +1081,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           id,
     ];
     final bodyChildren = <Widget>[section(toolbar)];
+    if (ProjectTasks.visible(vm)) bodyChildren.add(section(ProjectTasks(vm: vm)));
     if (!primaryVisible && errorBanner != null) {
       bodyChildren.add(section(errorBanner));
     }

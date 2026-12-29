@@ -138,6 +138,27 @@ void main() {
     expect(repo.commandFeedback.message, isNot(exported));
   });
 
+  testWidgets('task center resumes a cold export without opening a second picker', (t) async {
+    final bridge = await _show(t, 'instances');
+    await tap(t, 'instance_detail_btn_inst-debian');
+    await tap(t, 'detail_backup_btn');
+    final id = bridge.exportId!;
+    await tap(t, 'instance_detail_back_btn');
+    await tap(t, 'dock_item_workstation');
+    bridge.pushCommandEvent(result(id, CommandStatus.accepted, 'EXPORT_WRITING'));
+    await t.pumpAndSettle();
+    await tap(t, 'workspace_tasks');
+    expect(find.textContaining('正在导出冷备份'), findsOneWidget);
+    expect(find.text('Debian 12 Bookworm'), findsOneWidget);
+    await tap(t, 'tasks_back');
+    bridge.pushCommandEvent(result(id, CommandStatus.completed, exported));
+    await t.pumpAndSettle();
+    expect(find.text(exported), findsNothing);
+    await tap(t, 'workspace_tasks');
+    expect(find.text(exported), findsOneWidget);
+    expect(bridge.exportBackupCalls, ['inst-debian']);
+  });
+
   testWidgets('late result cannot attach to a new detail page or to home', (
     t,
   ) async {
@@ -376,6 +397,30 @@ void main() {
     bridge.pushCommandEvent(
       result(bridge.importId, CommandStatus.completed, '已结束'),
     );
+  });
+
+  test('progress is nonterminal and cannot migrate between archive receipts', () async {
+    final bridge = _Bridge();
+    final repo = WorkspaceRepository(bridge: bridge);
+    addTearDown(repo.dispose);
+    await repo.initialize();
+    await repo.importInstanceArchive();
+    final id = bridge.importId;
+    void progress(String key, String step) =>
+        bridge.pushCommandEvent(result(key, CommandStatus.accepted, step));
+    progress('$id-old', 'IMPORT_INSPECT');
+    progress(id, 'EXPORT_WRITING');
+    expect(repo.backups.value!.progress, isNull);
+    progress(id, 'IMPORT_INSPECT');
+    expect(repo.backups.value!.progress, contains('核验备份'));
+    progress(id, 'IMPORT_WRITING');
+    progress(id, 'private/provider');
+    expect(repo.backups.value!.progress, contains('校验新实例'));
+    expect(repo.backups.busy, isTrue);
+    bridge.pushCommandEvent(result(id, CommandStatus.completed, '导入成功'));
+    progress(id, 'IMPORT_INSPECT');
+    expect(repo.backups.value!.progress, isNull);
+    expect(repo.backups.busy, isFalse);
   });
 
   test('sanitizeBackupBannerMessage maps raw English exceptions and strips URIs', () {

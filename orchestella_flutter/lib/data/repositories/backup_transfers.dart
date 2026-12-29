@@ -6,6 +6,7 @@ import '../services/workspace_bridge_service.dart';
 typedef BackupNotice = ({
   Object? owner,
   String? instanceId,
+  String? progress,
   CommandResult? result,
 });
 
@@ -57,7 +58,7 @@ class BackupTransfers extends ValueNotifier<BackupNotice?> {
     if (busy) return refusal('ARCHIVE_BUSY', '已有备份任务，请等待结果。');
     _receipt = null;
     _early.clear();
-    value = (owner: owner, instanceId: instanceId, result: null);
+    value = (owner: owner, instanceId: instanceId, progress: null, result: null);
     CommandResult reply;
     try {
       reply = instanceId == null
@@ -104,8 +105,23 @@ class BackupTransfers extends ValueNotifier<BackupNotice?> {
     // wait until the user dismisses it or starts another operation.
     if (_disposed ||
         (!busy && value?.result?.errorCode != 'ARCHIVE_UNKNOWN') ||
-        importing != (value!.instanceId == null) ||
-        result.status == CommandStatus.accepted) {
+        importing != (value!.instanceId == null)) {
+      return true;
+    }
+    if (result.status == CommandStatus.accepted) {
+      if (!busy || id != _receipt) return true;
+      final step = switch ((importing, result.message)) {
+        (true, 'IMPORT_INSPECT') => '正在核验备份信息和兼容性。',
+        (true, 'IMPORT_CONFIRM') => '请确认备份导入选项。',
+        (true, 'IMPORT_WRITING') => '正在导入并校验新实例，请勿重复导入。',
+        (false, 'EXPORT_PREFLIGHT') => '正在核对停机状态和备份条件。',
+        (false, 'EXPORT_WRITING') => '正在导出冷备份，请等待写入完成。',
+        _ => null,
+      };
+      final current = value!;
+      if (step != null) {
+        value = (owner: current.owner, instanceId: current.instanceId, progress: step, result: null);
+      }
       return true;
     }
     if (_receipt == null && busy) {
@@ -122,6 +138,7 @@ class BackupTransfers extends ValueNotifier<BackupNotice?> {
     value = (
       owner: current.owner,
       instanceId: current.instanceId,
+      progress: null,
       result: result,
     );
   }

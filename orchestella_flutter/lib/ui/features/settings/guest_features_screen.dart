@@ -23,12 +23,14 @@ class GuestFeaturesScreen extends StatefulWidget {
     required this.onClose,
     this.instanceId,
     this.onReturnToTerminal,
+    this.showEditorFirst = false,
   });
 
   final WorkstationViewModel viewModel;
   final VoidCallback onClose;
   final VoidCallback? onReturnToTerminal;
   final String? instanceId;
+  final bool showEditorFirst;
 
   @override
   State<GuestFeaturesScreen> createState() => _GuestFeaturesScreenState();
@@ -204,6 +206,7 @@ class _GuestFeaturesScreenState extends State<GuestFeaturesScreen> {
                                   if (data.instanceId case final id?) ...[
                                     GuestDesktopCard(
                                       key: ValueKey('guest_desktop_$id'),
+                                      showEditorFirst: widget.showEditorFirst,
                                       instanceId: id,
                                       instanceName:
                                           displayName ?? data.instanceName,

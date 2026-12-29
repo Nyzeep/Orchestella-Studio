@@ -49,7 +49,7 @@ class BackupBanner extends StatelessWidget {
         child: failed
             ? OpticalErrorBanner(message: '$prefix$text', onDismiss: dismiss)
             : OpticalInfoBanner(
-                message: '$prefix$text',
+                message: '$prefix${notice.progress ?? text}',
                 onDismiss: result == null ? null : dismiss,
               ),
       );
