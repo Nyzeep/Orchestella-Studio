@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.runtime.instance;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -51,6 +52,7 @@ public class UmlComponentStorageTest {
         Path fake = Files.createFile(root.resolveSibling("system.raw.components-" + digest + ".previous"));
         Files.createFile(recovery.resolve("candidate.part"));
         try (var lease = store.reserveComponentStorage(id, null)) {
+            assertNull(lease.transactionDir());
             assertFalse(Files.exists(recovery.resolve("candidate.part")));
             assertThrows(IllegalStateException.class, () -> store.delete(id));
         }
