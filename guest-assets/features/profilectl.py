@@ -616,7 +616,24 @@ class Controller:
             return self._username
         marker = self.root / IDENTITY_FILE.lstrip("/") if self.testing else Path(IDENTITY_FILE)
         try:
-            descriptor = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            if self.testing and os.name != "posix":
+                descriptor = os.open(marker, os.O_RDONLY)
+            else:
+                flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                parent = os.open(self.path("/etc"), flags)
+                try:
+                    for name in ("orchestella", "instance-user"):
+                        info = os.fstat(parent)
+                        if not self.testing and (info.st_uid != 0 or info.st_mode & 0o022):
+                            raise Failure("unsafe-instance-identity")
+                        if name == "instance-user":
+                            descriptor = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+                        else:
+                            child = os.open(name, flags, dir_fd=parent)
+                            os.close(parent)
+                            parent = child
+                finally:
+                    os.close(parent)
         except FileNotFoundError:
             raise Failure("ordinary-user-action-required") from None
         except OSError:
@@ -625,7 +642,7 @@ class Controller:
             info = os.fstat(descriptor)
             # A sentinel-marked synthetic root may model POSIX modes on a Windows mount.
             mode = self.fixture.get("identity_mode", stat.S_IMODE(info.st_mode)) if self.testing else stat.S_IMODE(info.st_mode)
-            if not stat.S_ISREG(info.st_mode) or not 2 <= info.st_size <= 17 or mode != 0o600 or not self.testing and info.st_uid != 0:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 2 <= info.st_size <= 17 or mode != 0o600 or not self.testing and info.st_uid != 0:
                 raise Failure("unsafe-instance-identity")
             contents = bytearray()
             while len(contents) <= 17:
@@ -3156,11 +3173,15 @@ class Controller:
                 # publication, even if the worker settled during video probes.
                 with self.mutex():
                     return self.public(), 0
-            if state["installed"] and not job_running and self.managed_editor():
+            # A failed installation or interrupted operation is more specific
+            # than its pre-existing, still unmodified service template.
+            if state["installed"] and state["state"] in ("installed", "ready") and not job_running and self.managed_editor():
                 _, current, expected, _ = self.editor_unit()
                 if current != expected:
                     state = dict(state, state="failed", phase="recovery-required", reason="editor-upgrade-required",
                                  generation="none", health="unverified", authenticationConfigured=False)
+                else:
+                    state = dict(state, editor_unit_current=True)
             return self.public(state), 0
         if action == "probe":
             metadata = self.distro()

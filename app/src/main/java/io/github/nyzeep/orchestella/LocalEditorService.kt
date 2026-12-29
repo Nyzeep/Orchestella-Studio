@@ -42,6 +42,20 @@ internal class LocalEditorService(
                 receipt.opt("job_active_verified") == true && receipt.opt("job_active") == false &&
                 receipt.opt("authenticationConfigured") == false
         }
+
+        /** The stopped job is the revision to which an explicit Start click applies. */
+        fun startRevision(payload: String?, user: String): String? {
+            val state = LocalEditorReadiness.parse(payload) ?: return null
+            if (!state.installed() || state.state() != "installed" || state.generation() != "none" ||
+                state.reason() != "none" || !GuestFeatureSessionPolicy.editorAccount(user)) return null
+            val json = JSONObject(requireNotNull(payload))
+            if (json.opt("editor_unit_current") != true || json.opt("job_active_verified") != true ||
+                json.opt("job_active") != false || json.opt("exposed") != false || json.opt("user") != user ||
+                json.opt("authenticationConfigured") != false || json.opt("input_sha256") != SHA ||
+                json.opt("distro") != "debian" || json.opt("distro_version") != "13" ||
+                json.opt("architecture") != "arm64" || json.opt("phase") !in setOf("complete", "stopped")) return null
+            return (json.opt("job_id") as? String)?.takeIf { it.matches(Regex("[0-9a-f]{32}")) }
+        }
     }
 
     private var reservation: UmlPasstNetwork.PrivateService? = null
@@ -112,6 +126,22 @@ internal class LocalEditorService(
         } finally {
             timeout.cancel()
             child.close()
+        }
+    }
+
+    /** Re-read under the component RPC lock. Never retry an ambiguous START. */
+    fun startOnce(revision: String, allowed: () -> Boolean): String {
+        val client = session.bridgeClient() ?: throw IOException("missing control channel")
+        return synchronized(client) {
+            val user = instance(client).defaultUser()
+            val state = client.feature("PROBE", "code-server")
+            if (!state.accepted() || startRevision(state.payload(), user) != revision || !allowed())
+                throw ProjectProblem("服务或项目状态已变化，请重新检查。")
+            before(client, "START")
+            if (!current(client) || !allowed()) throw ProjectProblem("本次启动确认已失效。")
+            val result = client.feature("START", "code-server")
+            if (!result.accepted()) throw ProjectProblem("启动请求未获确认，请检查服务状态。")
+            result.payload() ?: throw ProjectProblem("未收到启动回执，请检查服务状态。")
         }
     }
 

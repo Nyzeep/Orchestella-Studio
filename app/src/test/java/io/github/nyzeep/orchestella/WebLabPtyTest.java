@@ -65,7 +65,14 @@ public class WebLabPtyTest {
                 @Override public void write(byte[] bytes) throws IOException {
                     assertTrue(bytes.length <= 2048);
                     if (new String(bytes, UTF_8).startsWith("exec /bin/sh")) {
-                        bytes = new String(bytes, UTF_8).replace(" /mnt ", " . ").getBytes(UTF_8);
+                        // Simulate just the two trusted root-owned ancestors in
+                        // this unprivileged namespace. The real loader and all
+                        // project, file and account checks are unchanged.
+                        bytes = new String(bytes, UTF_8).replace(" /mnt ", " . ")
+                                .replace("exec(code)", "exec(code.replace(b\"need(pos or info.st_uid == 0)\","
+                                        + "b\"need(pos or info.st_uid == os.geteuid())\")"
+                                        + ".replace(b\"os.fstat(etc).st_uid == 0 and safe(os.fstat(etc))\","
+                                        + "b\"not os.fstat(etc).st_mode & 0o022\"))").getBytes(UTF_8);
                     }
                     proc.getOutputStream().write(bytes);
                     proc.getOutputStream().flush();

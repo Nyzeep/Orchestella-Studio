@@ -144,6 +144,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private BooleanSupplier shellOwner;
     private boolean coldRetryUsed;
     private long relayReadyNanos = -1;
+    private int refreshRequests;
     private java.util.function.LongSupplier clock = System::nanoTime;
     private long nextReadinessTimeoutMs = START_TIMEOUT_MS;
     private int relayLeaseSeq;
@@ -389,11 +390,11 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 && !coldRetryUsed && shellOwner != null && shellOwner.getAsBoolean();
     }
 
-    record Startup(long relayReadyNanos, boolean coldRetryUsed) {}
+    record Startup(long relayReadyNanos, boolean coldRetryUsed, int refreshRequests) {}
 
     Startup startup() {
         synchronized (lock) {
-            return new Startup(relayReadyNanos, coldRetryUsed);
+            return new Startup(relayReadyNanos, coldRetryUsed, refreshRequests);
         }
     }
 
@@ -1224,6 +1225,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     public void refresh() throws IOException {
         synchronized (lock) {
             requireListeners();
+            refreshRequests++;
             if (attemptCount >= START_ATTEMPTS) {
                 attemptCount = 0;
                 lock.notifyAll();

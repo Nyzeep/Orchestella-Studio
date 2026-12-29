@@ -798,6 +798,7 @@ public final class UmlPasstNetworkTest {
                 assertEquals(!earlyShell, network.awaitReady(12000));
                 assertEquals(4, starts.get());
                 assertTrue(network.startup().coldRetryUsed());
+                assertEquals(0, network.startup().refreshRequests());
                 network.shellReady("boot", () -> true);
                 if (earlyShell) {
                     assertEquals(-1, network.startup().relayReadyNanos());
@@ -805,6 +806,7 @@ public final class UmlPasstNetworkTest {
                     assertEquals(4, starts.get());
                     network.refresh();
                     assertTrue(network.awaitReady(3000));
+                    assertEquals(1, network.startup().refreshRequests());
                 }
                 assertTrue(network.checkRelay());
                 assertTrue(network.startup().relayReadyNanos() > 0);

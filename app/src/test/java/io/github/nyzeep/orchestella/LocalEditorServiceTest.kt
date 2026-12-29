@@ -11,6 +11,23 @@ import org.robolectric.annotation.Config
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35])
 class LocalEditorServiceTest {
+    @Test fun coldStartRequiresAnIdleVerifiedInstallationOrConfirmedStop() {
+        val job = "a".repeat(32)
+        val state = """{"version":1,"profile":"code-server","state":"installed","installed":true,"phase":"stopped",
+            "job_id":"$job","job_active_verified":true,"job_active":false,"editor_unit_current":true,
+            "generation":"none","reason":"none","user":"developer","distro":"debian","distro_version":"13",
+            "architecture":"arm64","exposed":false,"authenticationConfigured":false,
+            "input_sha256":"e5cc78da1d631c6cf6162f9b18eeaa8ee9d3239e1a88bb99d0602cdc5fa1852d"}""".replace("\n", "")
+        fun eligible(json: String) = LocalEditorService.startRevision(json, "developer") == job
+        assertTrue(eligible(state))
+        assertTrue(eligible(state.replace("stopped", "complete")))
+        for ((key, wrong) in mapOf("generation" to job, "job_active" to true, "editor_unit_current" to false,
+            "job_active_verified" to false, "reason" to "restart-required", "state" to "starting",
+            "phase" to "recovery-required", "user" to "root", "job_id" to "none", "exposed" to true)) {
+            assertFalse(key, eligible(JSONObject(state).put(key, wrong).toString()))
+        }
+    }
+
     @Test fun closingTheWindowOrPendingStopDoesNotProveServiceShutdown() {
         val receipt = """{"version":1,"profile":"code-server","state":"installed","installed":true,
             "generation":"none","phase":"stopped","exposed":false,"authenticationConfigured":false,

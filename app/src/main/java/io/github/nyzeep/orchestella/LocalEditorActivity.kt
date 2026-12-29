@@ -72,6 +72,11 @@ class LocalEditorActivity : AppCompatActivity() {
     private lateinit var summary: TextView
     private lateinit var explanation: TextView
     private lateinit var retry: MaterialButton
+    private lateinit var startButton: MaterialButton
+    private data class StartOffer(val service: LocalEditorService, val revision: String, val directory: String,
+                                  val epoch: Long, val expires: Long)
+    private var offer: StartOffer? = null
+    private var checkWhenVisible = true
     private lateinit var manage: MaterialButton
     private var canManage = false
     private var needsRevocation = false
@@ -248,6 +253,11 @@ class LocalEditorActivity : AppCompatActivity() {
         summary = label(OeTypeRole.Body).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         explanation = label(OeTypeRole.Caption)
         retry = button("重新检查", true) { connect() }
+        startButton = button("启动并打开", true) {
+            val approval = offer ?: return@button
+            offer = null
+            connect(approval)
+        }.apply { visibility = View.GONE }
         manage = button("管理 code-server") {
             val selected = id ?: return@button
             startActivity(if (canManage) WorkstationRoute.guestFeatures(this, selected)
@@ -260,6 +270,7 @@ class LocalEditorActivity : AppCompatActivity() {
             addView(label(OeTypeRole.PageTitle).apply { text = "本地编辑器" })
             addView(summary)
             addView(explanation)
+            addView(startButton)
             addView(manage)
             addView(retry)
             addView(button("返回") { finish() })
@@ -269,11 +280,12 @@ class LocalEditorActivity : AppCompatActivity() {
         column.addView(header)
         setContentView(column)
         ThemeApplier.bind(this)
-        connect()
     }
 
     private fun showProblem(message: String, revoked: Boolean) {
         main.removeCallbacks(health)
+        offer = null
+        startButton.visibility = View.GONE
         disposeWeb()
         header.visibility = View.GONE
         lanButton.isEnabled = false
@@ -286,7 +298,10 @@ class LocalEditorActivity : AppCompatActivity() {
         retry.visibility = View.VISIBLE
     }
 
-    private fun connect() {
+    private fun connect(approval: StartOffer? = null) {
+        offer = null
+        startButton.visibility = View.GONE
+        val epoch = pauseEpoch
         receipt = null
         lastLogout = null
         paused = false
@@ -318,21 +333,73 @@ class LocalEditorActivity : AppCompatActivity() {
                 val client = session.bridgeClient() ?: error("控制通道不可用")
                 val ready = if (session is UmlInstanceLauncher.Session) client.isControlAuthenticated else client.isReady
                 if (!ready) error("控制通道尚未认证")
-                val state = client.feature("STATUS", "code-server")
-                val checked = if (state.accepted()) LocalEditorReadiness.parse(state.payload()) else null
+                val project = requestedToken?.let { token ->
+                    links.resolve(selectedId, token) ?: throw ProjectProblem("项目已失效，请重新选择。")
+                }
+                val service = (session as? UmlInstanceLauncher.Session)?.editorService()
+                if (service != null) destination = EditorDestination(project)
+                fun active() = !closed && !stopping && foreground && !paused && epoch == pauseEpoch &&
+                    ExecutionSessionRegistry.get(id) === session && service != null && bindingCurrent(false)
+                val state = client.feature(if (project != null) "PROBE" else "STATUS", "code-server")
+                var payload = if (state.accepted()) state.payload() else null
+                var checked = LocalEditorReadiness.parse(payload)
+                if (project != null && service != null) {
+                    val revision = LocalEditorService.startRevision(payload, instance.defaultUser())
+                    if (revision != null || checked?.state() == "starting" || checked?.ready() == true) {
+                        val until = SystemClock.elapsedRealtime() + 45000
+                        while (!session.hasAvailableSecondaryTerminal() && active() && SystemClock.elapsedRealtime() < until)
+                            Thread.sleep(250)
+                        if (!active()) throw ProjectProblem("请在前台重新确认项目。")
+                        val stamp = service.directory(project)
+                        directoryKey = stamp
+                        if (approval != null) {
+                            fun approved() = approval.service === service && approval.revision == revision &&
+                                approval.directory == stamp && approval.epoch == epoch &&
+                                SystemClock.elapsedRealtime() < approval.expires && active()
+                            if (!approved()) throw ProjectProblem("本次启动确认已失效，请重新检查。")
+                            payload = service.startOnce(approval.revision, ::approved)
+                            checked = LocalEditorReadiness.parse(payload)
+                        } else if (revision != null) {
+                            val choice = StartOffer(service, revision, stamp, epoch, SystemClock.elapsedRealtime() + 60000)
+                            main.post {
+                                if (!closed && foreground && pauseEpoch == epoch && !paused) {
+                                    offer = choice
+                                    summary.text = "启动 code-server 并打开「${project.name}」？"
+                                    explanation.text = "将以实例普通用户启动本机服务。只打开 Linux 副本，不会写回手机。"
+                                    startButton.visibility = View.VISIBLE
+                                }
+                            }
+                            return@execute
+                        }
+                        if (checked?.state() == "starting") {
+                            val generation = checkNotNull(checked).generation()
+                            if (generation == "none") throw ProjectProblem("服务正在停止，请稍后检查。")
+                            main.post { if (!closed) summary.text = "正在等待 code-server 完成认证…" }
+                            val deadline = SystemClock.elapsedRealtime() + 150000
+                            while (true) {
+                                if (!active() || SystemClock.elapsedRealtime() >= deadline)
+                                    throw ProjectProblem("已停止等待。服务可能仍在启动，请重新检查。")
+                                Thread.sleep(1500)
+                                if (!active()) throw ProjectProblem("会话已变化。")
+                                val next = client.feature("STATUS", "code-server")
+                                if (!next.accepted()) continue
+                                val body = next.payload() ?: continue
+                                checked = LocalEditorReadiness.parse(body)
+                                if (checked?.generation() != generation)
+                                    throw ProjectProblem("服务代次已变化，请重新检查。")
+                                if (checked.state() != "starting" && !(checked.ready() && JSONObject(body).opt("job_active") == true)) break
+                            }
+                        }
+                    }
+                }
                 if (!LocalEditorReadiness.ready(checked)) error(LocalEditorReadiness.guidance(checked, true))
                 if (closed || ExecutionSessionRegistry.get(id) !== session) error("实例已更换，请重新检查。")
                 editorGeneration = checked!!.generation()
                 authenticated = true
                 if (session is UmlInstanceLauncher.Session) {
-                    val service = session.editorService() ?: error(LocalEditorReadiness.UNSUPPORTED)
-                    val selection = requestedToken?.let { token ->
-                        links.resolve(selectedId, token) ?: throw ProjectProblem("项目已失效，请重新选择。")
-                    }
-                    destination = EditorDestination(selection)
-                    directoryKey = selection?.let(service::directory)
+                    if (service == null) error(LocalEditorReadiness.UNSUPPORTED)
                     val relay = session.portForwardingEngine() as? UmlPasstNetwork ?: error("未找到本机中继。")
-                    if (!relay.awaitReady(12000) || !bindingCurrent(false) || closed)
+                    if (!relay.awaitReady(12000) || !active() || !bindingCurrent(true))
                         error("请核对当前项目及终端的网络状态。可在实例中重新检查本机中继。")
                     forward = try {
                         service.openBound(checked.generation())
@@ -356,7 +423,8 @@ class LocalEditorActivity : AppCompatActivity() {
                     forward = session.openServiceForward(18080)
                 }
                 policy = EndpointPolicy.loopback("http", forward!!.hostPort())
-                if (closed || !healthy() || !currentAuthentication() || forward?.isActive != true) {
+                if (closed || !healthy() || !currentAuthentication() || forward?.isActive != true ||
+                    session is UmlInstanceLauncher.Session && !active()) {
                     error("编辑器转发或本次认证检查未通过，请重新检查。")
                 }
                 val selected = policy ?: error("服务访问范围已撤销")
@@ -471,7 +539,22 @@ class LocalEditorActivity : AppCompatActivity() {
                     main.post(health)
                 } catch (_: RuntimeException) { unavailable() }
             }
-            if (logout != null) load() else CookieManager.getInstance().removeAllCookies { load() }
+            if (logout != null) load() else CookieManager.getInstance().removeAllCookies {
+                if (!privateOnly) load()
+                else work.execute {
+                    // The relay or cookie callback can take seconds. Re-open the
+                    // exact directory chain before publishing a login surface.
+                    val valid = try {
+                        current() && foreground && web === page && forward?.isActive == true &&
+                            bindingCurrent(true)
+                    } catch (_: Exception) { false }
+                    main.post {
+                        if (current() && web === page) {
+                            if (valid) load() else disconnectPrivate("项目目录或权限已变化，已取消打开。")
+                        }
+                    }
+                }
+            }
         } catch (_: RuntimeException) { unavailable() }
     }
 
@@ -555,6 +638,8 @@ class LocalEditorActivity : AppCompatActivity() {
         if (!closed && destination != null && web != null) {
             pausePage()
             if (foreground) main.post(health)
+        } else if (!closed && web == null && !stopping && retry.visibility == View.VISIBLE) {
+            if (foreground) connect() else checkWhenVisible = true
         }
     }
 
@@ -705,6 +790,10 @@ class LocalEditorActivity : AppCompatActivity() {
         super.onStart()
         foreground = true
         main.removeCallbacks(backgroundTimeout)
+        if (!closed && checkWhenVisible) {
+            checkWhenVisible = false
+            connect()
+        }
         if (!closed && policy != null && cookiesReady) main.post(health)
     }
 
@@ -744,6 +833,8 @@ class LocalEditorActivity : AppCompatActivity() {
 
     private fun disconnectPrivate(reason: String = "离开页面后已断开本机编辑器连接。请重新检查并登录。") {
         pauseEpoch++
+        offer = null
+        startButton.visibility = View.GONE
         main.removeCallbacks(backgroundTimeout)
         main.removeCallbacks(health)
         cookiesReady = false

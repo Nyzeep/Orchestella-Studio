@@ -88,17 +88,25 @@ final class WebLabGuest {
                 return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022
             def account(name):
                 need(re.fullmatch("[a-z_][a-z0-9_-]{1,15}", name) and name not in ("root","nobody"))
-                user = pwd.getpwnam(name)
-                uid, gid = user.pw_uid, user.pw_gid
-                need(1000 <= uid < 65534 and 0 < gid < 65534 and user.pw_name == name
-                     and user.pw_dir == "/home/" + name and user.pw_shell in ("/bin/sh","/bin/bash","/usr/bin/bash"))
+                flags = os.O_NOFOLLOW|os.O_RDONLY|os.O_DIRECTORY
+                etc = os.open("/etc",flags)
+                need(os.fstat(etc).st_uid == 0 and safe(os.fstat(etc)))
                 if os.geteuid() == 0:
-                    fd = os.open("/etc/orchestella/instance-user",os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK)
+                    owner = os.open("orchestella",flags,dir_fd=etc)
+                    need(os.fstat(owner).st_uid == 0 and safe(os.fstat(owner)))
+                    fd = os.open("instance-user",os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK,dir_fd=owner)
                     with os.fdopen(fd,"rb") as marker:
                         info = os.fstat(fd)
                         need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
                              and stat.S_IMODE(info.st_mode) == 0o600)
                         need(marker.read(18) in (name.encode(), name.encode()+b"\\n"))
+                    os.close(owner)
+                os.close(etc)
+                user = pwd.getpwnam(name)
+                uid, gid = user.pw_uid, user.pw_gid
+                need(1000 <= uid < 65534 and 0 < gid < 65534 and user.pw_name == name
+                     and user.pw_dir == "/home/" + name and user.pw_shell in ("/bin/sh","/bin/bash","/usr/bin/bash"))
+                if os.geteuid() == 0:
                     os.setgroups([])
                     os.setgid(gid)
                     os.setuid(uid)
@@ -234,6 +242,7 @@ final class WebLabGuest {
                     child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                     info = os.fstat(child)
                     need(safe(info))
+                    need(pos or info.st_uid == 0)
                     if pos:
                         need(info.st_uid == os.geteuid() and info.st_dev == os.fstat(directory).st_dev)
                     if pos == 1:

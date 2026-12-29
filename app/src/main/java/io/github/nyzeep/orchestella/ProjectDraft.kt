@@ -75,9 +75,12 @@ internal class ProjectDraftStore(private val context: Context) {
         }
     }
 
-    fun save(draft: ProjectDraft) {
+    fun save(draft: ProjectDraft, expectedRevision: String?) {
         val id = draft.source.instanceId
         val current = load(id)
+        if (current?.revision != expectedRevision) {
+            throw ProjectProblem("草稿已变化或尚未选择续编，请先查看草稿。")
+        }
         if (current != null && (current.token != draft.token || current.originalDigest != draft.originalDigest)) {
             throw ProjectProblem("尚有另一版草稿。请先在「项目目录」中另存或清除。")
         }

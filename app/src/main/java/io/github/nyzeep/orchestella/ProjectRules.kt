@@ -138,16 +138,28 @@ internal object ProjectRules {
         return digest(files) == expected
     }
 
+    fun hex(bytes: ByteArray): String {
+        val result = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val b = bytes[i].toInt() and 255
+            result[2 * i] = Character.forDigit(b ushr 4, 16)
+            result[2 * i + 1] = Character.forDigit(b and 15, 16)
+        }
+        return result.concatToString()
+    }
+
     fun digest(files: ProjectFiles): String {
         check(files)
         val md = MessageDigest.getInstance("SHA-256")
+        val frame = ByteBuffer.allocate(8)
         for ((name, bytes) in files.toSortedMap(order)) {
             val key = name.toByteArray(Charsets.UTF_8)
-            md.update(ByteBuffer.allocate(8).putInt(key.size).putInt(bytes?.size ?: -1).array())
+            frame.clear()
+            md.update(frame.putInt(key.size).putInt(bytes?.size ?: -1).array())
             md.update(key)
             if (bytes != null) md.update(bytes)
         }
-        return md.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+        return hex(md.digest())
     }
 
     enum class State { SAME, PHONE, LINUX, CONFLICT }

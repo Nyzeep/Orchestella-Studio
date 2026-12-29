@@ -438,11 +438,14 @@ class ProfileContracts(unittest.TestCase):
         self.assertEqual(original, unit.read_bytes())
         self.fixture(stale_unit=True)
         self.ctl("install", "code-server")
-        self.wait("code-server", {"failed"}, require_inactive=True)
+        failed = self.wait("code-server", {"failed"}, require_inactive=True)
+        self.assertEqual("unit-reload-failed", failed["reason"])
+        self.assertEqual("unit-reload-failed", self.ctl("probe", "code-server")[1]["reason"])
         self.assertEqual(original, unit.read_bytes())
         self.fixture(stale_unit=False)
         self.ctl("install", "code-server")
         self.wait("code-server", {"installed"}, require_inactive=True)
+        self.assertTrue(self.ctl("probe", "code-server")[1]["editor_unit_current"])
         managed = "/" + (home / ".orchestella-code-server").relative_to(self.root).as_posix()
         self.assertIn("--ignore-last-opened --user-data-dir " + managed, unit.read_text())
         self.assertEqual(original, (self.root / "var/lib/orchestella/features/code-server-before-workspace.service").read_bytes())
@@ -452,6 +455,21 @@ class ProfileContracts(unittest.TestCase):
         unit.write_bytes(modified)
         self.assertNotEqual(0, self.ctl("install", "code-server")[0])
         self.assertEqual(modified, unit.read_bytes())
+
+    @unittest.skipUnless(os.name == "posix", "requires Unix symlinks")
+    def test_code_editor_rejects_linked_identity_parents(self):
+        from types import SimpleNamespace
+        module = runpy.run_path(str(FEATURES / "profilectl.py"))
+        for relative in ("etc", "etc/orchestella", "etc/orchestella/instance-user"):
+            path = self.root / relative
+            moved = path.rename(path.with_name(path.name + "-old"))
+            path.symlink_to(moved)
+            ctl = module["Controller"](SimpleNamespace(test_root=self.root, test_runner="unused",
+                                                       profile="code-server", worker=False, action="status"))
+            with self.assertRaisesRegex(module["Failure"], "unsafe-instance-identity"):
+                _ = ctl.username
+            path.unlink()
+            moved.rename(path)
 
     @unittest.skipUnless(os.name == "posix", "requires Unix symlinks")
     def test_code_editor_data_is_not_a_link_to_default_settings(self):
