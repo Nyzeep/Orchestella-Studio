@@ -526,8 +526,22 @@ void main() {
       '所选文件不是有效的 ZIP 备份归档，请重新选择（错误码：ARCHIVE_NOT_ZIP）',
       '请先核对 SHA-256（错误码：ARCHIVE_POLICY_VOLUME_FORMAT_CONFLICT）',
       '尚未确认备份结果，请先核对，勿重复操作。',
+      '需要 4 GiB 空间，可用 512 MiB，请清理后重试。',
+      'Debian 13 的 ARM64 备份需要 ext4 卷（错误码：ARCHIVE_POLICY_REFUSED）',
+      'Kali 备份中的 code-server 配置不是 UTF-8，请重新导出。',
     ]) {
       expect(render(text), text);
+    }
+    for (final text in [
+      '读取失败，密码为 123456',
+      '校验失败，令牌：1234',
+      '导入失败，电话 12345678901',
+      '无法读取：/data/user/0/私密.txt',
+      '备份中包含 ext4.secret',
+      '请检查 192.0.2.1',
+      '请检查文件（错误码：ARCHIVE_MY_PRIVATE_KEY）',
+    ]) {
+      expect(render(text), contains('IMPORT_HOST_ERROR'), reason: text);
     }
   });
 }
