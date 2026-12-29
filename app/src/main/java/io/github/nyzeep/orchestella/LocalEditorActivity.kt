@@ -5,9 +5,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -38,7 +40,6 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
-import java.net.SocketTimeoutException
 import java.net.URL
 import java.time.Instant
 import java.util.concurrent.Executors
@@ -110,7 +111,39 @@ class LocalEditorActivity : AppCompatActivity() {
     @Volatile private var closed = false
     @Volatile private var authenticated = false
     @Volatile private var ownedSession: ExecutionSession? = null
+    @Volatile private var firstClose = EditorTelemetry.FirstCloseRecorder()
     private val recheck = EditorRecheck()
+    private fun logEditor(line: String) {
+        runCatching { Log.i(EditorTelemetry.LOG_TAG, line) }
+    }
+    private fun samePageMask(endpoint: EndpointPolicy, page: WebView, visible: Any, epoch: Long): Int =
+        EditorTelemetry.samePageMask(
+            closed = closed,
+            stopping = stopping,
+            foreground = foreground,
+            cookiesReady = cookiesReady,
+            ownerMatch = owner === this@LocalEditorActivity,
+            epochMatch = epoch == pauseEpoch,
+            policyMatch = policy === endpoint,
+            webMatch = web === page,
+            visibilityMatch = visibility.current === visible,
+        )
+    private fun recordFirstClose(
+        reason: EditorTelemetry.CloseReason,
+        failMask: Int = 0,
+        check: EditorCheck? = null,
+        detail: String = "none",
+    ) {
+        firstClose.record(reason, failMask, recheck.pending != null, check, detail)?.let(::logEditor)
+    }
+    private data class PageCheckOutcome(
+        val check: EditorCheck,
+        val probeCheck: EditorCheck? = null,
+        val probeSummary: EditorTelemetry.ProbeSummary? = null,
+        val http: EditorTelemetry.HttpResult? = null,
+        val stage: String = "none",
+        val errorClass: String = "none",
+    )
     private val health = object : Runnable {
         override fun run() {
             val endpoint = policy ?: return
@@ -121,14 +154,27 @@ class LocalEditorActivity : AppCompatActivity() {
             val epoch = pauseEpoch
             val attempt = recheck.pending
             val resuming = paused
-            fun samePage() = !closed && !stopping && foreground && cookiesReady && owner === this@LocalEditorActivity &&
-                epoch == pauseEpoch && policy === endpoint && web === page && visibility.current === visible
+            fun samePage() = samePageMask(endpoint, page, visible, epoch) == 0
             if (!samePage() || !healthPending.compareAndSet(false, true)) return
+            val checkStartMs = SystemClock.elapsedRealtime()
             work.execute {
-                val check = if (samePage()) checkPage(session, lease, resuming) else EditorCheck.OWNER_LOST
+                val outcome = if (samePage()) checkPageDetailed(session, lease, resuming)
+                    else PageCheckOutcome(EditorCheck.OWNER_LOST, stage = "pre_worker")
+                val elapsedMs = SystemClock.elapsedRealtime() - checkStartMs
                 main.post {
                     healthPending.set(false)
-                    if (!samePage()) {
+                    val failMask = samePageMask(endpoint, page, visible, epoch)
+                    val curForward = forward
+                    val hasForward = curForward != null
+                    val sameForward = curForward === lease
+                    val leaseActive = lease.isActive
+                    if (failMask != 0) {
+                        logEditor(EditorTelemetry.formatCheck(
+                            result = outcome.check, probe = outcome.probeCheck, http = outcome.http,
+                            elapsedMs = elapsedMs, hasForward = hasForward, sameForward = sameForward,
+                            leaseActive = leaseActive, resuming = resuming, recheckPending = recheck.pending != null,
+                            samePageFailMask = failMask, stage = outcome.stage, errorClass = outcome.errorClass,
+                        ))
                         // A resume or a fresh page may have posted a check while this one was in flight.
                         if (!closed && !stopping && foreground && cookiesReady && policy != null && web != null) {
                             main.removeCallbacks(this)
@@ -138,12 +184,21 @@ class LocalEditorActivity : AppCompatActivity() {
                     }
                     val result = when {
                         ownedSession !== session || ExecutionSessionRegistry.get(id) !== session -> EditorCheck.OWNER_LOST
-                        forward !== lease || !lease.isActive -> EditorCheck.FORWARD_LOST
-                        else -> check
+                        curForward !== lease || !leaseActive -> EditorCheck.FORWARD_LOST
+                        else -> outcome.check
+                    }
+                    if (result != EditorCheck.VERIFIED || resuming || attempt != null) {
+                        outcome.probeSummary?.let { logEditor(EditorTelemetry.formatProbe(it)) }
+                        logEditor(EditorTelemetry.formatCheck(
+                            result = result, probe = outcome.probeCheck, http = outcome.http,
+                            elapsedMs = elapsedMs, hasForward = hasForward, sameForward = sameForward,
+                            leaseActive = leaseActive, resuming = resuming, recheckPending = recheck.pending != null,
+                            samePageFailMask = failMask, stage = outcome.stage, errorClass = outcome.errorClass,
+                        ))
                     }
                     val eligible = session is UmlInstanceLauncher.Session && destination?.project != null &&
                         lastLogout?.confirmedAt != -1L
-                    val action = recheck.complete(attempt, result, samePage(), eligible, SystemClock.elapsedRealtime()) {
+                    val action = recheck.complete(attempt, result, failMask == 0, eligible, SystemClock.elapsedRealtime()) {
                         // The single editor worker may still be waiting for a PTY. Revoke the
                         // captured listener independently. Its close checks the exact lease.
                         if (forward === lease && ownedSession === session && policy === endpoint) {
@@ -161,7 +216,13 @@ class LocalEditorActivity : AppCompatActivity() {
                             val ticket = checkNotNull(recheck.pending)
                             main.postDelayed({
                                 if (!closed && web === page && recheck.expire(ticket)) {
-                                    disconnectPrivate("服务复核已超时。请重新检查连接。")
+                                    disconnectPrivate(
+                                        reason = "服务复核已超时。请重新检查连接。",
+                                        closeReason = EditorTelemetry.CloseReason.RECHECK_EXPIRED,
+                                        failMask = samePageMask(endpoint, page, visible, pauseEpoch),
+                                        check = result,
+                                        detail = outcome.http?.failure?.name ?: outcome.stage,
+                                    )
                                 }
                             }, EditorRecheck.LIMIT_MS)
                             main.postDelayed(this, EditorRecheck.DELAY_MS)
@@ -177,7 +238,14 @@ class LocalEditorActivity : AppCompatActivity() {
                             lanButton.isEnabled = session is QemuInstanceLauncher.Session
                             main.postDelayed(this, 2000)
                         }
-                        EditorRecheck.Action.CLOSE -> disconnectPrivate(logoutFailure() ?: result.message())
+                        EditorRecheck.Action.CLOSE -> disconnectPrivate(
+                            reason = logoutFailure() ?: result.message(),
+                            closeReason = if (attempt != null) EditorTelemetry.CloseReason.RECHECK_EXPIRED
+                                else EditorTelemetry.CloseReason.HEALTH_CHECK,
+                            failMask = failMask,
+                            check = result,
+                            detail = outcome.http?.failure?.name ?: outcome.stage,
+                        )
                         EditorRecheck.Action.IGNORE -> Unit
                     }
                 }
@@ -340,6 +408,7 @@ class LocalEditorActivity : AppCompatActivity() {
     private fun connect(approval: EditorStartOffer? = null) {
         val visible = visibility.current ?: return
         val operation = operations.begin()
+        firstClose = EditorTelemetry.FirstCloseRecorder()
         offer = null
         startButton.visibility = View.GONE
         val epoch = pauseEpoch
@@ -489,12 +558,14 @@ class LocalEditorActivity : AppCompatActivity() {
                 editorAuthenticatedAt = SystemClock.elapsedRealtimeNanos()
                 postResult(operation) {
                     if (project == null || visibility.current === visible && epoch == pauseEpoch) openEditor(selected)
-                    else if (!closed && policy === selected) disconnectPrivate()
+                    else if (!closed && policy === selected) disconnectPrivate(closeReason = EditorTelemetry.CloseReason.VISIBILITY_CHANGED)
                 }
             } catch (failure: Exception) {
+                logEditor(EditorTelemetry.formatConnectError(failure, forward != null, forward?.isActive == true))
                 val revoked = cleanup() && pendingRevocation == null
                 val message = if (failure is IllegalStateException || failure is ProjectProblem ||
                     failure is WebLabGuest.Problem) failure.message else null
+                recordFirstClose(EditorTelemetry.CloseReason.CONNECT_FAIL, detail = EditorTelemetry.safeClassName(failure))
                 postResult(operation) { showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
             }
         }
@@ -507,6 +578,7 @@ class LocalEditorActivity : AppCompatActivity() {
         fun unavailable() {
             if (!current()) return
             val operation = operations.begin()
+            recordFirstClose(EditorTelemetry.CloseReason.WEBVIEW_UNAVAILABLE)
             cookiesReady = false
             disposeWeb()
             work.execute {
@@ -524,7 +596,7 @@ class LocalEditorActivity : AppCompatActivity() {
         signOut.isEnabled = logout == null
         stopService.isEnabled = true
         if (privateOnly && !foreground) {
-            disconnectPrivate()
+            disconnectPrivate(closeReason = EditorTelemetry.CloseReason.VISIBILITY_CHANGED)
             return
         }
         try {
@@ -552,7 +624,10 @@ class LocalEditorActivity : AppCompatActivity() {
                 override fun onPageFinished(view: WebView, url: String) {
                     if (!privateOnly || !current() || web !== view) return
                     if (!allowed(url, false)) {
-                        disconnectPrivate("页面没有返回指定项目，已关闭本机入口。请重新核对项目。")
+                        disconnectPrivate(
+                            "页面没有返回指定项目，已关闭本机入口。请重新核对项目。",
+                            closeReason = EditorTelemetry.CloseReason.PAGE_FINISHED_DENIED,
+                        )
                         return
                     }
                     val path = android.net.Uri.parse(url).path?.trimEnd('/')
@@ -576,6 +651,20 @@ class LocalEditorActivity : AppCompatActivity() {
                 }
                 override fun onReceivedSslError(view: WebView, handler: android.webkit.SslErrorHandler,
                     error: android.net.http.SslError) { handler.cancel() }
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
+                    EditorTelemetry.handleRenderProcessGone(
+                        didCrash = detail.didCrash(),
+                        priorityAtExit = detail.rendererPriorityAtExit(),
+                        log = ::logEditor,
+                    ) { message ->
+                        if (web === view && !closed) {
+                            disconnectPrivate(
+                                reason = message,
+                                closeReason = EditorTelemetry.CloseReason.WEBVIEW_RENDER_GONE,
+                                detail = if (detail.didCrash()) "crash" else "killed",
+                            )
+                        }
+                    }
             }
             if (android.os.Build.VERSION.SDK_INT >= 24) android.webkit.ServiceWorkerController.getInstance().apply {
                 serviceWorkerWebSettings.allowFileAccess = false
@@ -584,7 +673,7 @@ class LocalEditorActivity : AppCompatActivity() {
             }
             fun load() {
                 if (!current() || web !== page) return
-                if (privateOnly && !foreground) return disconnectPrivate()
+                if (privateOnly && !foreground) return disconnectPrivate(closeReason = EditorTelemetry.CloseReason.VISIBILITY_CHANGED)
                 try {
                     if (logout == null) {
                         CookieManager.getInstance().flush()
@@ -613,7 +702,10 @@ class LocalEditorActivity : AppCompatActivity() {
                     } catch (_: Exception) { false }
                     main.post {
                         if (current() && web === page) {
-                            if (valid) load() else disconnectPrivate("项目目录或权限已变化，已取消打开。")
+                            if (valid) load() else disconnectPrivate(
+                                "项目目录或权限已变化，已取消打开。",
+                                closeReason = EditorTelemetry.CloseReason.LOGIN_CHECK_FAILED,
+                            )
                         }
                     }
                 }
@@ -649,7 +741,9 @@ class LocalEditorActivity : AppCompatActivity() {
         openEditor(endpoint, attempt)
         main.postDelayed({
             if (lastLogout === attempt && !closed && !stopping && policy === endpoint)
-                logoutFailure()?.let { disconnectPrivate(it) }
+                logoutFailure()?.let {
+                    disconnectPrivate(it, closeReason = EditorTelemetry.CloseReason.SIGN_OUT_TIMEOUT)
+                }
         }, 30000)
     }
 
@@ -658,6 +752,7 @@ class LocalEditorActivity : AppCompatActivity() {
         val generation = editorGeneration ?: return
         if (closed || stopping || !foreground || paused) return
         val operation = operations.begin()
+        recordFirstClose(EditorTelemetry.CloseReason.USER_STOP)
         stopping = true
         cookiesReady = false
         main.removeCallbacks(health)
@@ -703,7 +798,10 @@ class LocalEditorActivity : AppCompatActivity() {
         )
         if (!closed && destination != null && web != null) {
             if (recheck.pending != null) {
-                disconnectPrivate("原窗口仍在复核。请重新确认项目。")
+                disconnectPrivate(
+                    "原窗口仍在复核。请重新确认项目。",
+                    closeReason = EditorTelemetry.CloseReason.ON_NEW_INTENT,
+                )
                 return
             }
             pausePage()
@@ -752,40 +850,81 @@ class LocalEditorActivity : AppCompatActivity() {
         }
     } catch (_: Exception) { false }
 
-    private fun checkPage(
+    private fun checkPageDetailed(
         session: ExecutionSession, lease: ExecutionSession.ServiceForward, resuming: Boolean,
-    ): EditorCheck {
+    ): PageCheckOutcome {
+        var stage = "owner_entry"
         return try {
-            if (session !== ownedSession || ExecutionSessionRegistry.get(id) !== session) return EditorCheck.OWNER_LOST
-            if (lease !== forward || !lease.isActive) return EditorCheck.FORWARD_LOST
+            if (session !== ownedSession || ExecutionSessionRegistry.get(id) !== session)
+                return PageCheckOutcome(EditorCheck.OWNER_LOST, stage = stage)
+            stage = "lease_entry"
+            if (lease !== forward || !lease.isActive)
+                return PageCheckOutcome(EditorCheck.FORWARD_LOST, stage = stage)
             if (session !is UmlInstanceLauncher.Session) {
-                return if (currentAuthentication()) checkHttp() else EditorCheck.REJECTED
+                stage = "legacy_auth"
+                if (!currentAuthentication()) return PageCheckOutcome(EditorCheck.REJECTED, stage = stage)
+                stage = "http"
+                val http = checkHttpDetailed()
+                return PageCheckOutcome(http.check, http = http, stage = stage, errorClass = http.errorClass)
             }
-            val client = session.bridgeClient() ?: return EditorCheck.OWNER_LOST
-            val expected = editorGeneration ?: return EditorCheck.OWNER_LOST
-            val service = session.editorService() ?: return EditorCheck.OWNER_LOST
-            if (!bindingCurrent(false)) return EditorCheck.OWNER_LOST
-            val probe = service.check(client, expected)
-            val result = if (probe == EditorCheck.VERIFIED) checkHttp() else probe
-            when {
+            stage = "bridge_client"
+            val client = session.bridgeClient() ?: return PageCheckOutcome(EditorCheck.OWNER_LOST, stage = stage)
+            stage = "generation"
+            val expected = editorGeneration ?: return PageCheckOutcome(EditorCheck.OWNER_LOST, stage = stage)
+            stage = "editor_service"
+            val service = session.editorService() ?: return PageCheckOutcome(EditorCheck.OWNER_LOST, stage = stage)
+            stage = "binding_pre"
+            if (!bindingCurrent(false)) return PageCheckOutcome(EditorCheck.OWNER_LOST, stage = stage)
+            stage = "probe"
+            var probeSummary: EditorTelemetry.ProbeSummary? = null
+            val probe = service.check(client, expected) { probeSummary = it }
+            val http = if (probe == EditorCheck.VERIFIED) {
+                stage = "http"
+                checkHttpDetailed()
+            } else null
+            val result = http?.check ?: probe
+            stage = "post_identity"
+            val outcome = when {
                 !client.isControlAuthenticated || session.bridgeClient() !== client ||
-                    session.editorService() !== service || editorGeneration != expected -> EditorCheck.OWNER_LOST
-                lease !== forward || !lease.isActive -> EditorCheck.FORWARD_LOST
-                !bindingCurrent(resuming && result == EditorCheck.VERIFIED) -> EditorCheck.OWNER_LOST
-                else -> result
+                    session.editorService() !== service || editorGeneration != expected ->
+                    PageCheckOutcome(EditorCheck.OWNER_LOST, probe, probeSummary, http, stage)
+                lease !== forward || !lease.isActive ->
+                    PageCheckOutcome(EditorCheck.FORWARD_LOST, probe, probeSummary, http, "post_forward")
+                else -> {
+                    stage = "binding_post"
+                    if (!bindingCurrent(resuming && result == EditorCheck.VERIFIED))
+                        PageCheckOutcome(EditorCheck.OWNER_LOST, probe, probeSummary, http, stage)
+                    else PageCheckOutcome(result, probe, probeSummary, http, "done", http?.errorClass ?: "none")
+                }
             }
-        } catch (_: Exception) { EditorCheck.OWNER_LOST }
+            outcome
+        } catch (failure: Exception) {
+            logEditor(EditorTelemetry.formatBindingError(stage, failure))
+            PageCheckOutcome(EditorCheck.OWNER_LOST, stage = stage, errorClass = EditorTelemetry.safeClassName(failure))
+        }
     }
 
-    private fun healthy() = checkHttp() == EditorCheck.VERIFIED
+    private fun healthy() = checkHttpDetailed().check == EditorCheck.VERIFIED
 
-    private fun checkHttp(): EditorCheck {
+    private fun checkHttpDetailed(): EditorTelemetry.HttpResult {
+        val startMs = SystemClock.elapsedRealtime()
+        var stage = EditorTelemetry.HttpStage.NONE
         var connected = false
+        var lastStatus = -1
         return try {
-            val endpoint = policy ?: return EditorCheck.OWNER_LOST
+            val endpoint = policy ?: return EditorTelemetry.HttpResult(
+                EditorCheck.OWNER_LOST, stage, EditorTelemetry.HttpFailure.OWNER_LOST,
+                lastStatus, SystemClock.elapsedRealtime() - startMs,
+            )
             val origin = endpoint.origin().toString()
-            fun request(path: String, check: (HttpURLConnection) -> Boolean): Boolean {
+            fun request(
+                currentStage: EditorTelemetry.HttpStage,
+                path: String,
+                check: (HttpURLConnection) -> EditorTelemetry.HttpFailure,
+            ): EditorTelemetry.HttpFailure {
+                stage = currentStage
                 connected = false
+                lastStatus = -1
                 val connection = URL(origin + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection
                 try {
                     connection.connectTimeout = 2000
@@ -800,8 +939,11 @@ class LocalEditorActivity : AppCompatActivity() {
                 } finally { connection.disconnect() }
             }
             val uml = ownedSession is UmlInstanceLauncher.Session
-            val alive = request("healthz") {
-                it.responseCode == 200 && (!uml || it.inputStream.bufferedReader().use { reader ->
+            val healthResult = request(EditorTelemetry.HttpStage.HEALTHZ, "healthz") {
+                lastStatus = it.responseCode
+                if (lastStatus != 200) return@request EditorTelemetry.HttpFailure.HTTP_STATUS
+                if (!uml) return@request EditorTelemetry.HttpFailure.OK
+                it.inputStream.bufferedReader().use { reader ->
                     val body = CharArray(1025)
                     var count = 0
                     while (count < body.size) {
@@ -809,15 +951,30 @@ class LocalEditorActivity : AppCompatActivity() {
                         if (n < 0) break
                         count += n
                     }
-                    count < body.size && JSONObject(String(body, 0, count)).opt("status") == "alive"
-                })
-            } && (!uml || request("") {
-                it.responseCode in setOf(302, 303, 401, 403)
-            })
-            if (alive) EditorCheck.VERIFIED else EditorCheck.HTTP_DENIED
-        } catch (_: SocketTimeoutException) {
-            if (connected) EditorCheck.HTTP_TIMEOUT else EditorCheck.HTTP_DENIED
-        } catch (_: Exception) { EditorCheck.HTTP_DENIED }
+                    when {
+                        count >= body.size -> EditorTelemetry.HttpFailure.BODY_LIMIT
+                        JSONObject(String(body, 0, count)).opt("status") == "alive" -> EditorTelemetry.HttpFailure.OK
+                        else -> EditorTelemetry.HttpFailure.BAD_JSON
+                    }
+                }
+            }
+            val finalFailure = if (healthResult != EditorTelemetry.HttpFailure.OK || !uml) healthResult
+            else request(EditorTelemetry.HttpStage.ROOT, "") {
+                lastStatus = it.responseCode
+                if (lastStatus in setOf(302, 303, 401, 403)) EditorTelemetry.HttpFailure.OK
+                else EditorTelemetry.HttpFailure.HTTP_STATUS
+            }
+            val check = if (finalFailure == EditorTelemetry.HttpFailure.OK) EditorCheck.VERIFIED else EditorCheck.HTTP_DENIED
+            EditorTelemetry.HttpResult(check, stage, finalFailure, lastStatus, SystemClock.elapsedRealtime() - startMs)
+        } catch (error: Exception) {
+            val failure = EditorTelemetry.classifyHttpException(error, connected)
+            val check = if (failure == EditorTelemetry.HttpFailure.READ_TIMEOUT) EditorCheck.HTTP_TIMEOUT
+                else EditorCheck.HTTP_DENIED
+            EditorTelemetry.HttpResult(
+                check, stage, failure, lastStatus,
+                SystemClock.elapsedRealtime() - startMs, EditorTelemetry.safeClassName(error),
+            )
+        }
     }
 
     private fun enableLan() {
@@ -915,7 +1072,10 @@ class LocalEditorActivity : AppCompatActivity() {
         if (!closed && !stopping && requestedToken != null) {
             when {
                 recheck.pending != null || offer != null || !cookiesReady ->
-                    disconnectPrivate("窗口已离开前台。请重新检查项目和服务。")
+                    disconnectPrivate(
+                        "窗口已离开前台。请重新检查项目和服务。",
+                        closeReason = EditorTelemetry.CloseReason.ON_PAUSE,
+                    )
                 web != null && !paused -> pausePage()
             }
         }
@@ -927,7 +1087,8 @@ class LocalEditorActivity : AppCompatActivity() {
         main.removeCallbacks(health)
         if (ownedSession is UmlInstanceLauncher.Session && !closed && !stopping) {
             if (isFinishing || isChangingConfigurations) retireEditor()
-            else if (web == null || !cookiesReady || recheck.pending != null) disconnectPrivate()
+            else if (web == null || !cookiesReady || recheck.pending != null)
+                disconnectPrivate(closeReason = EditorTelemetry.CloseReason.ON_STOP)
             else {
                 pausePage()
                 main.postDelayed(backgroundTimeout, 20000)
@@ -952,12 +1113,22 @@ class LocalEditorActivity : AppCompatActivity() {
         paused = false
         web?.isEnabled = true
         web?.onResume()
-        if (lastLogout?.confirmedAt != -1L) web?.visibility = View.VISIBLE
+        if (lastLogout?.confirmedAt != -1L) {
+            web?.visibility = View.VISIBLE
+            web?.requestFocus()
+        }
         guidance.visibility = View.GONE
         header.visibility = View.VISIBLE
     }
 
-    private fun disconnectPrivate(reason: String = "离开页面后已断开本机编辑器连接。请重新检查并登录。") {
+    private fun disconnectPrivate(
+        reason: String = "离开页面后已断开本机编辑器连接。请重新检查并登录。",
+        closeReason: EditorTelemetry.CloseReason = EditorTelemetry.CloseReason.ON_STOP,
+        failMask: Int = 0,
+        check: EditorCheck? = null,
+        detail: String = "none",
+    ) {
+        recordFirstClose(closeReason, failMask, check, detail)
         val operation = operations.begin()
         pauseEpoch++
         offer = null
@@ -974,6 +1145,7 @@ class LocalEditorActivity : AppCompatActivity() {
 
     private fun retireEditor() {
         if (!retired.compareAndSet(false, true)) return
+        recordFirstClose(EditorTelemetry.CloseReason.RETIRE)
         closed = true
         foreground = false
         cookiesReady = false

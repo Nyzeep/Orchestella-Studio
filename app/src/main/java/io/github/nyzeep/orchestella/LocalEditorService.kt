@@ -152,11 +152,47 @@ internal class LocalEditorService(
         response.accepted() && verified(response.payload(), target.defaultUser(), expected) && current(client)
     }
 
-    fun check(client: BridgeClient, expected: String): EditorCheck = synchronized(client) {
+    fun check(client: BridgeClient, expected: String): EditorCheck =
+        check(client, expected, null)
+
+    fun check(
+        client: BridgeClient,
+        expected: String,
+        onProbe: ((EditorTelemetry.ProbeSummary) -> Unit)?,
+    ): EditorCheck = synchronized(client) {
         val target = instance(client)
         val response = client.feature("PROBE", "code-server")
+        val payload = response.payload()
+        onProbe?.invoke(summarizeProbe(response.accepted(), response.responseKind(), payload, expected))
         if (!current(client)) return@synchronized EditorCheck.OWNER_LOST
-        checkProbe(response.accepted(), response.responseKind(), response.payload(), target.defaultUser(), expected)
+        checkProbe(response.accepted(), response.responseKind(), payload, target.defaultUser(), expected)
+    }
+
+    private fun summarizeProbe(
+        accepted: Boolean,
+        kind: String?,
+        payload: String?,
+        expected: String,
+    ): EditorTelemetry.ProbeSummary {
+        var state: String? = null
+        var phase: String? = null
+        var reason: String? = null
+        var genPresent = false
+        var genMatches = false
+        if (payload != null) {
+            try {
+                val json = JSONObject(payload)
+                state = json.opt("state") as? String
+                phase = json.opt("phase") as? String
+                reason = json.opt("reason") as? String
+                val generation = json.opt("generation") as? String
+                genPresent = !generation.isNullOrEmpty() && generation != "none"
+                genMatches = !generation.isNullOrEmpty() && generation == expected
+            } catch (_: Exception) {
+                state = "unparsed"
+            }
+        }
+        return EditorTelemetry.probeSummary(accepted, kind, state, phase, reason, genPresent, genMatches)
     }
 
     /** Pin the real directory chain as the provisioned account on a fresh private PTY. */
