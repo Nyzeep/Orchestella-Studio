@@ -865,14 +865,30 @@ public final class InstanceStorageManager {
         dst.flip();
     }
 
+    /** Measured before creating an import volume, not an estimate of archive size. */
+    public static final class ImportSpaceException extends IOException {
+        private static final long serialVersionUID = 1L;
+        private final long usableBytes;
+        private final long minimumBytes;
+
+        public ImportSpaceException(long usableBytes, long minimumBytes) {
+            super("insufficient disk space for archive import: usable="
+                    + usableBytes + " bytes, required>=" + minimumBytes + " bytes");
+            this.usableBytes = usableBytes;
+            this.minimumBytes = minimumBytes;
+        }
+
+        public long usableBytes() { return usableBytes; }
+        public long minimumBytes() { return minimumBytes; }
+    }
+
     private static void requireMinimumFreeSpace(Path dir, long minimumBytes) throws IOException {
         if (minimumBytes <= 0L) return;
         try {
             FileStore fs = Files.getFileStore(dir);
             long usable = fs.getUsableSpace();
             if (usable < minimumBytes) {
-                throw new IOException("insufficient disk space for archive import: usable="
-                        + usable + " bytes, required>=" + minimumBytes + " bytes");
+                throw new ImportSpaceException(usable, minimumBytes);
             }
         } catch (UnsupportedOperationException | SecurityException ignored) {
             // Custom virtual FileSystem in tests may not report FileStore space.

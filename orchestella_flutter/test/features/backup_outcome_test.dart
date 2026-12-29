@@ -527,6 +527,7 @@ void main() {
       '请先核对 SHA-256（错误码：ARCHIVE_POLICY_VOLUME_FORMAT_CONFLICT）',
       '尚未确认备份结果，请先核对，勿重复操作。',
       '需要 4 GiB 空间，可用 512 MiB，请清理后重试。',
+      '可用存储空间不足，当前可用1023 KiB 1023 字节，导入前至少需预留64 MiB，请清理手机存储空间后重新导入（错误码：ARCHIVE_SPACE_FULL）',
       'Debian 13 的 ARM64 备份需要 ext4 卷（错误码：ARCHIVE_POLICY_REFUSED）',
       'Kali 备份中的 code-server 配置不是 UTF-8，请重新导出。',
     ]) {
@@ -534,6 +535,8 @@ void main() {
     }
     for (final text in [
       '读取失败，密码为 123456',
+      '读取失败，口令为测试文本',
+      '验证码为 6 个字符',
       '校验失败，令牌：1234',
       '导入失败，电话 12345678901',
       '无法读取：/data/user/0/私密.txt',

@@ -2,6 +2,7 @@ package io.github.nyzeep.orchestella.flutterbridge
 
 import io.github.nyzeep.orchestella.ArchPowerGuard
 import io.github.nyzeep.orchestella.runtime.contract.ExecutionPolicyContract
+import io.github.nyzeep.orchestella.runtime.instance.InstanceStorageManager.ImportSpaceException
 import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -322,6 +323,22 @@ internal object FlutterHostErrorCopy {
         }
     }
 
+    // Keep both sides exact, including a one-byte shortfall. Never infer
+    // quantities from provider text or treat this margin as the archive size.
+    private fun importSpaceDetail(error: ImportSpaceException): String? {
+        val available = error.usableBytes()
+        val minimum = error.minimumBytes()
+        if (available < 0 || minimum <= available || minimum / (1024 * 1024) > 999999) return null
+        fun size(bytes: Long) = buildList {
+            val mib = bytes / (1024 * 1024)
+            val kib = bytes / 1024 % 1024
+            if (mib > 0) add("$mib MiB")
+            if (kib > 0) add("$kib KiB")
+            if (bytes == 0L || bytes % 1024 != 0L) add("${bytes % 1024} 字节")
+        }.joinToString(" ")
+        return "可用存储空间不足，当前可用${size(available)}，导入前至少需预留${size(minimum)}"
+    }
+
     private fun mapArchiveError(
         op: Operation,
         causes: List<Throwable>,
@@ -456,7 +473,8 @@ internal object FlutterHostErrorCopy {
                 operation = op,
                 code = op.defaultOuterCode,
                 detailCode = if (isExport) "EXPORT_SPACE_FULL" else "ARCHIVE_SPACE_FULL",
-                headline = "可用存储空间不足",
+                headline = causes.filterIsInstance<ImportSpaceException>().firstOrNull()
+                    ?.takeIf { op == Operation.IMPORT }?.let(::importSpaceDetail) ?: "可用存储空间不足",
                 nextStep = if (isExport) {
                     "请清理目标位置空间后重新导出"
                 } else {
