@@ -25,6 +25,38 @@ import org.robolectric.annotation.Config;
 @RunWith(AndroidJUnit4.class)
 @Config(sdk = 35, qualifiers = "w640dp-h300dp-land-mdpi")
 public class LocalEditorWindowTest {
+    @Test public void pauseWithoutStopRequiresANewForegroundCheckAndIgnoresTheOlderResult() throws Exception {
+        Intent intent = new Intent(ApplicationProvider.getApplicationContext(), LocalEditorActivity.class)
+                .putExtra("instanceId", UUID.randomUUID().toString())
+                .putExtra("projectToken", "a".repeat(64));
+        var scene = Robolectric.buildActivity(LocalEditorActivity.class, intent).setup();
+        try {
+            View content = scene.get().findViewById(android.R.id.content);
+            scene.pause();
+            awaitStatus(content, "窗口已离开前台");
+            scene.resume();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            awaitStatus(content, "窗口已离开前台");
+            View retry = find(content, v -> v instanceof TextView label && v.isShown() &&
+                    "重新检查".contentEquals(label.getText()));
+            assertNotNull(retry);
+            assertTrue(retry.performClick());
+            awaitStatus(content, "实例未运行");
+            assertNull(find(content, v -> v instanceof WebView || v instanceof TextView label && v.isShown() &&
+                    "启动并打开".contentEquals(label.getText())));
+        } finally { scene.pause().stop().destroy(); }
+    }
+
+    private static void awaitStatus(View content, String expected) throws InterruptedException {
+        for (int n = 0; n < 100; n++) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            if (find(content, v -> v instanceof TextView label && v.isShown() &&
+                    label.getText().toString().contains(expected)) != null) return;
+            Thread.sleep(25);
+        }
+        fail("Editor did not display the expected status");
+    }
+
     @Test public void offlineGuideAndRetryNeedNeitherWebViewNorLanAndRespectSystemBars() throws Exception {
         Intent intent = new Intent(ApplicationProvider.getApplicationContext(), LocalEditorActivity.class)
                 .putExtra("instanceId", UUID.randomUUID().toString());

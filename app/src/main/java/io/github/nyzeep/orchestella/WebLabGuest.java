@@ -75,6 +75,48 @@ final class WebLabGuest {
         }
     }
 
+    // Sent only for the cold re-entry check. The authenticated PROBE separately
+    // verifies the exact unit template. This is a snapshot, never a STOP receipt.
+    private static final String RESTART_CHECK = """
+            def idle_boot(user):
+                import subprocess
+                def run(*args):
+                    result = subprocess.run(args, cwd="/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, timeout=3, env={"PATH":"/usr/bin:/bin","LC_ALL":"C"})
+                    need(result.returncode == 0 and not result.stderr, "UNVERIFIED")
+                    return result.stdout
+                unit = "orchestella-code-server.service"
+                wanted = dict(Id=unit, LoadState="loaded", ActiveState="inactive", SubState="dead",
+                              FragmentPath="/etc/systemd/system/" + unit, NeedDaemonReload="no",
+                              DropInPaths="", Job="", MainPID="0", ControlPID="0", User=user, Result="success")
+                try:
+                    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+                        boot = f.read(38)
+                    need(len(boot) == 37 and boot.endswith("\\n"), "UNVERIFIED")
+                    fields = run("/usr/bin/systemctl", "--system", "show", "--no-pager", "--all",
+                                 "--property=" + ",".join(wanted), unit).decode("ascii").splitlines()
+                    need(len(fields) == len(wanted) and set(fields) == {k+"="+v for k,v in wanted.items()}, "UNVERIFIED")
+                    # Reject a local port in either family, even on a non-loopback address.
+                    for table, digits, remote in (("/proc/net/tcp", 8, "rem_address"),
+                                                  ("/proc/net/tcp6", 32, "remote_address")):
+                        with open(table, encoding="ascii") as stream:
+                            header = stream.readline(512)
+                            names = ["sl", "local_address", remote, "st", "tx_queue", "rx_queue", "tr",
+                                     "tm->when", "retrnsmt", "uid", "timeout", "inode"]
+                            need(header.endswith("\\n") and header.split() == names, "UNVERIFIED")
+                            address = re.compile(r"[0-9A-F]{%d}:[0-9A-F]{4}" % digits)
+                            for line in stream:
+                                row = line.split()
+                                need(line.endswith("\\n") and len(row) >= 10 and re.fullmatch("[0-9]+:", row[0])
+                                     and address.fullmatch(row[1]) and address.fullmatch(row[2])
+                                     and re.fullmatch("[0-9A-F]{2}", row[3]) and not row[1].endswith(":1F90"), "UNVERIFIED")
+                    # Bound but not yet listening sockets are absent from procfs.
+                    need(not run("/usr/bin/ss", "-H", "-n", "-t", "-B", "sport = :8080"), "UNVERIFIED")
+                    return boot[:-1]
+                except (subprocess.SubprocessError, OSError, ValueError):
+                    need(False, "UNVERIFIED")
+            """;
+
     private static final String PROGRAM = """
             import errno, fcntl, hashlib, http.client, http.server, os, pwd, re, secrets, select, signal, socket, stat, sys, time, threading
             limit = %LIMIT%
@@ -233,7 +275,8 @@ final class WebLabGuest {
                 name = raw.decode("utf-8")
                 need(0 < len(raw) <= 255 and name[0].isalnum() and not name.endswith(".")
                      and ".." not in name and not re.search(r"[\\x00-\\x1f/\\\\]", name))
-                need(entry in ("index.html","public/index.html") or entry == "-" and action == "ACCESS")
+                access = action in ("ACCESS","RESTART_CHECK")
+                need(entry in ("index.html","public/index.html") or entry == "-" and access)
                 directory, chain = None, []
                 parts = [sys.argv[1], "oe-projects", name]
                 if entry == "public/index.html":
@@ -247,13 +290,14 @@ final class WebLabGuest {
                         need(info.st_uid == os.geteuid() and info.st_dev == os.fstat(directory).st_dev)
                     if pos == 1:
                         need(info.st_gid == os.getegid() and stat.S_IMODE(info.st_mode) == 0o700)
-                    if pos >= 2 and action == "ACCESS":
+                    if pos >= 2 and access:
                         need(info.st_mode & 0o700 == 0o700, "READONLY")
                     chain.append((directory,part,child))
                     directory = child
                 here()
                 flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
-                if action == "ACCESS":
+                if access:
+                    boot = idle_boot(user) if action == "RESTART_CHECK" else None
                     if entry != "-":
                         check = os.open("index.html", flags, dir_fd=directory)
                         info = os.fstat(check)
@@ -262,7 +306,8 @@ final class WebLabGuest {
                         need(info.st_mode & 0o600 == 0o600, "READONLY")
                     here()
                     identity = [(os.fstat(child).st_dev,os.fstat(child).st_ino) for _,_,child in chain]
-                    reply("ACCESS " + digest(repr((os.geteuid(),identity)).encode()))
+                    key = digest(repr((os.geteuid(),identity)).encode())
+                    reply("ACCESS " + key if boot is None else "RESTART " + key + " " + boot)
                     sys.exit(0)
                 fd = os.open("index.html", flags, dir_fd=directory)
                 original = os.fstat(fd)
@@ -316,6 +361,22 @@ final class WebLabGuest {
         return result.substring(7);
     }
 
+    record RestartEvidence(String directory, String bootId) {}
+
+    RestartEvidence restartEvidence(Target target) throws IOException {
+        String request = target.request();
+        begin(RESTART_CHECK + PROGRAM);
+        send(("RESTART_CHECK " + request + " - 0 -\n").getBytes(US_ASCII));
+        String result = reply();
+        if (!current.getAsBoolean() || Thread.currentThread().isInterrupted() ||
+                !result.matches("RESTART [0-9a-f]{64} [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}") ||
+                result.endsWith(" 00000000-0000-0000-0000-000000000000")) {
+            throw new Problem("未能确认实例已重启且服务和端口空闲，请检查服务状态。");
+        }
+        String[] fields = result.split(" ");
+        return new RestartEvidence(fields[1], fields[2]);
+    }
+
     Ticket start(Target target, byte[] expected) throws IOException {
         String request = validate(target, expected);
         pendingPid = begin();
@@ -367,7 +428,11 @@ final class WebLabGuest {
     }
 
     private int begin() throws IOException {
-        byte[] code = PROGRAM.getBytes(US_ASCII);
+        return begin(PROGRAM);
+    }
+
+    private int begin(String program) throws IOException {
+        byte[] code = program.getBytes(US_ASCII);
         byte[] body = Base64.getEncoder().encode(code);
         send(PREPARE.replace("%SUM%", digest(code)).replace("%LENGTH%", Integer.toString(body.length)).getBytes(US_ASCII));
         int remaining = 16384;

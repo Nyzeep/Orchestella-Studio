@@ -15,9 +15,22 @@ internal class LocalEditorService(
     private val id: String,
     private val store: InstanceLifecycle.Store,
 ) {
+    data class StartRevision(val job: String, val verifiedBoot: String? = null, val currentBoot: String? = null)
+
     companion object {
         const val PORT = 8080
         private const val SHA = "e5cc78da1d631c6cf6162f9b18eeaa8ee9d3239e1a88bb99d0602cdc5fa1852d"
+        private val uuid = Regex("[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+        private fun bootId(value: String) = value.matches(uuid) && value.any { it != '0' && it != '-' }
+
+        private fun pinned(json: JSONObject, user: String) =
+            GuestFeatureSessionPolicy.editorAccount(user) && json.opt("user") == user &&
+                json.opt("distro") == "debian" && json.opt("distro_version") == "13" &&
+                json.opt("architecture") == "arm64" && json.opt("input_sha256") == SHA &&
+                json.opt("exposed") == false && json.opt("job_active") == false
+
+        private fun runtime(json: JSONObject) = json.opt("code_server_version") == "4.141.0" &&
+            json.opt("service_origin") == "http://127.0.0.1:8080"
 
         fun verified(payload: String?, user: String, expected: String?): Boolean {
             val status = LocalEditorReadiness.parse(payload) ?: return false
@@ -26,12 +39,34 @@ internal class LocalEditorService(
             // PROBE rechecks os-release, architecture, boot, systemd invocation, config and listener.
             // Require explicit booleans even if an older helper would default a missing field to false.
             val json = JSONObject(requireNotNull(payload))
-            return json.opt("distro") == "debian" && json.opt("distro_version") == "13" &&
-                json.opt("architecture") == "arm64" && json.opt("user") == user && GuestFeatureSessionPolicy.editorAccount(user) &&
-                json.opt("service_origin") == "http://127.0.0.1:8080" && json.opt("exposed") == false &&
-                json.opt("code_server_version") == "4.141.0" && json.opt("input_sha256") == SHA &&
-                json.opt("runtime_verified") == true && json.opt("editor_scoped") == true &&
-                json.opt("job_active") == false
+            return pinned(json, user) && runtime(json) && json.opt("runtime_verified") == true &&
+                json.opt("reason") == "none" && json.opt("phase") == "authenticated-http" &&
+                json.opt("guest_relay") == false && json.opt("job_active_verified") == true &&
+                json.opt("editor_unit_current") == true && json.opt("editor_data_version") == 1 &&
+                json.opt("editor_scoped") == true
+        }
+
+        /** This classifies an existing editor's PROBE. Only VERIFIED can authorize access. */
+        fun checkProbe(accepted: Boolean, kind: String, payload: String?, user: String, expected: String): EditorCheck {
+            if (!accepted) {
+                return if (kind == "features-unavailable" && payload == null) EditorCheck.UNAVAILABLE
+                else EditorCheck.REJECTED
+            }
+            if (kind != "ok-features" || payload == null) return EditorCheck.REJECTED
+            if (verified(payload, user, expected)) return EditorCheck.VERIFIED
+            val state = LocalEditorReadiness.parse(payload) ?: return EditorCheck.REJECTED
+            if (!state.installed() || state.state() != "failed" ||
+                state.reason() !in setOf("command-timeout", "command-failed")) return EditorCheck.REJECTED
+            val json = JSONObject(payload)
+            // A read of systemd timed out. The controller clears the public generation, retaining
+            // the prior job only. This is neither an authorization nor evidence of a stopped service.
+            return if (pinned(json, user) && runtime(json) && json.opt("phase") == "verification-pending" &&
+                json.opt("generation") == "none" && json.opt("job_id") == expected &&
+                json.opt("job_active_verified") == true && json.opt("guest_relay") == false &&
+                json.opt("editor_data_version") == 1 && !json.has("editor_unit_current") &&
+                json.opt("runtime_verified") == false && json.opt("editor_scoped") == false &&
+                json.opt("health") == "unverified" && json.opt("authenticationConfigured") == false
+            ) EditorCheck.PROBE_PENDING else EditorCheck.REJECTED
         }
 
         fun stopped(payload: String?): Boolean {
@@ -43,18 +78,27 @@ internal class LocalEditorService(
                 receipt.opt("authenticationConfigured") == false
         }
 
-        /** The stopped job is the revision to which an explicit Start click applies. */
-        fun startRevision(payload: String?, user: String): String? {
+        /** A plain stopped receipt never certifies the state of a service from a previous boot. */
+        fun startRevision(payload: String?, user: String): String? =
+            startRevision(payload, user, null)?.job
+
+        /** Only the explicit project path can provide independent proof of an idle unit and port. */
+        fun startRevision(payload: String?, user: String, currentBoot: (() -> String)?): StartRevision? {
             val state = LocalEditorReadiness.parse(payload) ?: return null
-            if (!state.installed() || state.state() != "installed" || state.generation() != "none" ||
-                state.reason() != "none" || !GuestFeatureSessionPolicy.editorAccount(user)) return null
+            if (!state.installed() || state.state() != "installed" || state.generation() != "none") return null
             val json = JSONObject(requireNotNull(payload))
-            if (json.opt("editor_unit_current") != true || json.opt("job_active_verified") != true ||
-                json.opt("job_active") != false || json.opt("exposed") != false || json.opt("user") != user ||
-                json.opt("authenticationConfigured") != false || json.opt("input_sha256") != SHA ||
-                json.opt("distro") != "debian" || json.opt("distro_version") != "13" ||
-                json.opt("architecture") != "arm64" || json.opt("phase") !in setOf("complete", "stopped")) return null
-            return (json.opt("job_id") as? String)?.takeIf { it.matches(Regex("[0-9a-f]{32}")) }
+            if (!pinned(json, user) || json.opt("editor_unit_current") != true ||
+                json.opt("job_active_verified") != true || json.opt("authenticationConfigured") != false) return null
+            val job = (json.opt("job_id") as? String)?.takeIf { it.matches(Regex("[0-9a-f]{32}")) } ?: return null
+            if (state.reason() == "none" && json.opt("phase") in setOf("complete", "stopped")) return StartRevision(job)
+            // profilectl clears the generation after reboot but retains the last verification phase.
+            if (state.reason() != "restart-required" || json.opt("phase") != "authenticated-http" ||
+                !runtime(json) || json.opt("generation") != "none" || json.opt("health") != "unverified" ||
+                json.opt("guest_relay") != false || json.opt("runtime_verified") != false ||
+                json.opt("editor_scoped") != false || json.opt("editor_data_version") != 1) return null
+            val previous = (json.opt("verified_boot") as? String)?.takeIf { bootId(it) } ?: return null
+            val actual = currentBoot?.invoke() ?: return null
+            return if (actual != previous && bootId(actual)) StartRevision(job, previous, actual) else null
         }
     }
 
@@ -108,8 +152,20 @@ internal class LocalEditorService(
         response.accepted() && verified(response.payload(), target.defaultUser(), expected) && current(client)
     }
 
+    fun check(client: BridgeClient, expected: String): EditorCheck = synchronized(client) {
+        val target = instance(client)
+        val response = client.feature("PROBE", "code-server")
+        if (!current(client)) return@synchronized EditorCheck.OWNER_LOST
+        checkProbe(response.accepted(), response.responseKind(), response.payload(), target.defaultUser(), expected)
+    }
+
     /** Pin the real directory chain as the provisioned account on a fresh private PTY. */
-    fun directory(project: ProjectIdentity): String {
+    fun directory(project: ProjectIdentity) = inspectDirectory(project) { guest, target -> guest.authorize(target) }
+
+    fun restartEvidence(project: ProjectIdentity) =
+        inspectDirectory(project) { guest, target -> guest.restartEvidence(target) }
+
+    private fun <T> inspectDirectory(project: ProjectIdentity, inspect: (WebLabGuest, WebLabGuest.Target) -> T): T {
         val client = session.bridgeClient() ?: throw IOException("missing control channel")
         val account = instance(client).defaultUser()
         if (project.instanceId != id || project.root != ProjectRoots.PRIVATE)
@@ -120,7 +176,7 @@ internal class LocalEditorService(
         try {
             timeout.schedule(15000) { runCatching { child.close() } }
             val access = WebLabGuest(child.terminalOutput(), child.terminalInput()) { current(client) }
-            val key = access.authorize(WebLabGuest.Target(account, project.name, project.previewEntry))
+            val key = inspect(access, WebLabGuest.Target(account, project.name, project.previewEntry))
             if (!current(client)) throw ProjectProblem("实例已切换，请返回原项目。")
             return key
         } finally {
@@ -130,12 +186,19 @@ internal class LocalEditorService(
     }
 
     /** Re-read under the component RPC lock. Never retry an ambiguous START. */
-    fun startOnce(revision: String, allowed: () -> Boolean): String {
+    fun startOnce(
+        revision: StartRevision, project: ProjectIdentity, directory: String, allowed: () -> Boolean,
+    ): String {
         val client = session.bridgeClient() ?: throw IOException("missing control channel")
         return synchronized(client) {
             val user = instance(client).defaultUser()
             val state = client.feature("PROBE", "code-server")
-            if (!state.accepted() || startRevision(state.payload(), user) != revision || !allowed())
+            val verified = if (!state.accepted() || !allowed()) null else startRevision(state.payload(), user) {
+                val proof = restartEvidence(project)
+                if (proof.directory() != directory) throw ProjectProblem("项目目录已变化，请重新检查。")
+                proof.bootId()
+            }
+            if (verified != revision || !allowed())
                 throw ProjectProblem("服务或项目状态已变化，请重新检查。")
             before(client, "START")
             if (!current(client) || !allowed()) throw ProjectProblem("本次启动确认已失效。")

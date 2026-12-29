@@ -38,6 +38,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.time.Instant
 import java.util.concurrent.Executors
@@ -73,9 +74,9 @@ class LocalEditorActivity : AppCompatActivity() {
     private lateinit var explanation: TextView
     private lateinit var retry: MaterialButton
     private lateinit var startButton: MaterialButton
-    private data class StartOffer(val service: LocalEditorService, val revision: String, val directory: String,
-                                  val epoch: Long, val expires: Long)
-    private var offer: StartOffer? = null
+    private val visibility = EditorForeground()
+    private val operations = EditorOperations()
+    private var offer: EditorStartOffer? = null
     private var checkWhenVisible = true
     private lateinit var manage: MaterialButton
     private var canManage = false
@@ -109,26 +110,63 @@ class LocalEditorActivity : AppCompatActivity() {
     @Volatile private var closed = false
     @Volatile private var authenticated = false
     @Volatile private var ownedSession: ExecutionSession? = null
+    private val recheck = EditorRecheck()
     private val health = object : Runnable {
         override fun run() {
-            if (closed || stopping || !foreground || policy == null || !cookiesReady || !healthPending.compareAndSet(false, true)) return
+            val endpoint = policy ?: return
+            val page = web ?: return
+            val session = ownedSession ?: return
+            val lease = forward ?: return
+            val visible = visibility.current ?: return
             val epoch = pauseEpoch
-            val endpoint = policy
+            val attempt = recheck.pending
             val resuming = paused
+            fun samePage() = !closed && !stopping && foreground && cookiesReady && owner === this@LocalEditorActivity &&
+                epoch == pauseEpoch && policy === endpoint && web === page && visibility.current === visible
+            if (!samePage() || !healthPending.compareAndSet(false, true)) return
             work.execute {
-                try {
-                    if (closed || stopping || !foreground || epoch != pauseEpoch || policy !== endpoint) return@execute
-                    authenticated = currentAuthentication(resuming)
-                    val alive = forward?.isActive == true && healthy() && authenticated
-                    if (closed || stopping || !foreground || epoch != pauseEpoch || policy !== endpoint) return@execute
-                    if (!alive) {
-                        val failure = logoutFailure()
-                        val revoked = cleanup()
-                        main.post { if (!closed && !stopping) showProblem(failure ?: "项目、服务或本机连接已变化。请重新检查。", revoked) }
-                        return@execute
+                val check = if (samePage()) checkPage(session, lease, resuming) else EditorCheck.OWNER_LOST
+                main.post {
+                    healthPending.set(false)
+                    if (!samePage()) {
+                        // A resume or a fresh page may have posted a check while this one was in flight.
+                        if (!closed && !stopping && foreground && cookiesReady && policy != null && web != null) {
+                            main.removeCallbacks(this)
+                            main.post(this)
+                        }
+                        return@post
                     }
-                    main.post {
-                        if (!closed && !stopping && epoch == pauseEpoch && foreground && policy === endpoint) {
+                    val result = when {
+                        ownedSession !== session || ExecutionSessionRegistry.get(id) !== session -> EditorCheck.OWNER_LOST
+                        forward !== lease || !lease.isActive -> EditorCheck.FORWARD_LOST
+                        else -> check
+                    }
+                    val eligible = session is UmlInstanceLauncher.Session && destination?.project != null &&
+                        lastLogout?.confirmedAt != -1L
+                    val action = recheck.complete(attempt, result, samePage(), eligible, SystemClock.elapsedRealtime()) {
+                        // The single editor worker may still be waiting for a PTY. Revoke the
+                        // captured listener independently. Its close checks the exact lease.
+                        if (forward === lease && ownedSession === session && policy === endpoint) {
+                            Thread({ runCatching { lease.close() } }, "editor-lease-revoke").start()
+                        }
+                    }
+                    if (action == EditorRecheck.Action.IGNORE) return@post
+                    authenticated = action == EditorRecheck.Action.DISPLAY
+                    main.removeCallbacks(this)
+                    when (action) {
+                        EditorRecheck.Action.COVER -> {
+                            pausePage()
+                            page.clearFocus()
+                            page.isEnabled = false
+                            val ticket = checkNotNull(recheck.pending)
+                            main.postDelayed({
+                                if (!closed && web === page && recheck.expire(ticket)) {
+                                    disconnectPrivate("服务复核已超时。请重新检查连接。")
+                                }
+                            }, EditorRecheck.LIMIT_MS)
+                            main.postDelayed(this, EditorRecheck.DELAY_MS)
+                        }
+                        EditorRecheck.Action.DISPLAY -> {
                             if (resuming) resumePage()
                             status.text = when {
                                 lan?.binding() != null -> "局域网已显式开启：0.0.0.0:${lan?.binding()?.port()}，十分钟内自动关闭。"
@@ -136,16 +174,11 @@ class LocalEditorActivity : AppCompatActivity() {
                                 else -> "仅本机访问 · 使用 code-server 密码登录"
                             }
                             lanButton.text = if (lan?.binding() != null) "关闭局域网协作" else "开启局域网协作"
-                            lanButton.isEnabled = ownedSession is QemuInstanceLauncher.Session && alive && authenticated
+                            lanButton.isEnabled = session is QemuInstanceLauncher.Session
+                            main.postDelayed(this, 2000)
                         }
-                    }
-                } finally {
-                    healthPending.set(false)
-                    main.post {
-                        if (!closed && !stopping && foreground && policy != null) {
-                            main.removeCallbacks(this)
-                            main.postDelayed(this, if (paused) 0 else 2000)
-                        }
+                        EditorRecheck.Action.CLOSE -> disconnectPrivate(logoutFailure() ?: result.message())
+                        EditorRecheck.Action.IGNORE -> Unit
                     }
                 }
             }
@@ -282,6 +315,12 @@ class LocalEditorActivity : AppCompatActivity() {
         ThemeApplier.bind(this)
     }
 
+    private fun postResult(operation: Long, update: () -> Unit) {
+        main.post {
+            if (!closed && owner === this) operations.applyIfCurrent(operation, update)
+        }
+    }
+
     private fun showProblem(message: String, revoked: Boolean) {
         main.removeCallbacks(health)
         offer = null
@@ -298,7 +337,9 @@ class LocalEditorActivity : AppCompatActivity() {
         retry.visibility = View.VISIBLE
     }
 
-    private fun connect(approval: StartOffer? = null) {
+    private fun connect(approval: EditorStartOffer? = null) {
+        val visible = visibility.current ?: return
+        val operation = operations.begin()
         offer = null
         startButton.visibility = View.GONE
         val epoch = pauseEpoch
@@ -338,34 +379,51 @@ class LocalEditorActivity : AppCompatActivity() {
                 }
                 val service = (session as? UmlInstanceLauncher.Session)?.editorService()
                 if (service != null) destination = EditorDestination(project)
-                fun active() = !closed && !stopping && foreground && !paused && epoch == pauseEpoch &&
+                fun active() = operation == operations.current && !closed && !stopping && foreground && !paused && epoch == pauseEpoch &&
+                    (project == null || visibility.current === visible) &&
                     ExecutionSessionRegistry.get(id) === session && service != null && bindingCurrent(false)
                 val state = client.feature(if (project != null) "PROBE" else "STATUS", "code-server")
                 var payload = if (state.accepted()) state.payload() else null
                 var checked = LocalEditorReadiness.parse(payload)
                 if (project != null && service != null) {
-                    val revision = LocalEditorService.startRevision(payload, instance.defaultUser())
-                    if (revision != null || checked?.state() == "starting" || checked?.ready() == true) {
+                    fun awaitTerminal() {
                         val until = SystemClock.elapsedRealtime() + 45000
                         while (!session.hasAvailableSecondaryTerminal() && active() && SystemClock.elapsedRealtime() < until)
                             Thread.sleep(250)
+                        if (!active() || !session.hasAvailableSecondaryTerminal()) throw ProjectProblem("请在前台重新确认项目。")
+                    }
+                    var proven: WebLabGuest.RestartEvidence? = null
+                    val revision = LocalEditorService.startRevision(payload, instance.defaultUser()) {
+                        awaitTerminal()
+                        service.restartEvidence(project).also { proven = it }.bootId()
+                    }
+                    if (revision != null || checked?.state() == "starting" || checked?.ready() == true) {
+                        val stamp = proven?.directory() ?: run {
+                            awaitTerminal()
+                            service.directory(project)
+                        }
                         if (!active()) throw ProjectProblem("请在前台重新确认项目。")
-                        val stamp = service.directory(project)
                         directoryKey = stamp
                         if (approval != null) {
-                            fun approved() = approval.service === service && approval.revision == revision &&
-                                approval.directory == stamp && approval.epoch == epoch &&
-                                SystemClock.elapsedRealtime() < approval.expires && active()
-                            if (!approved()) throw ProjectProblem("本次启动确认已失效，请重新检查。")
-                            payload = service.startOnce(approval.revision, ::approved)
+                            fun approved() = active() && approval.matches(service, revision, stamp, pauseEpoch,
+                                SystemClock.elapsedRealtime(), visibility.current)
+                            payload = approval.once(service, revision, stamp, pauseEpoch, SystemClock.elapsedRealtime(),
+                                visibility.current) {
+                                service.startOnce(approval.revision, project, stamp, ::approved)
+                            } ?: throw ProjectProblem("本次启动确认已失效，请重新检查。")
                             checked = LocalEditorReadiness.parse(payload)
+                            if (approval.revision.currentBoot != null && checked?.generation() == approval.revision.job)
+                                throw ProjectProblem("服务未返回新的启动标识，请检查服务状态。")
                         } else if (revision != null) {
-                            val choice = StartOffer(service, revision, stamp, epoch, SystemClock.elapsedRealtime() + 60000)
-                            main.post {
-                                if (!closed && foreground && pauseEpoch == epoch && !paused) {
+                            val choice = EditorStartOffer(service, revision, stamp, epoch,
+                                SystemClock.elapsedRealtime() + 60000, visible)
+                            postResult(operation) {
+                                if (!closed && foreground && pauseEpoch == epoch && !paused && visibility.current === visible) {
                                     offer = choice
                                     summary.text = "启动 code-server 并打开「${project.name}」？"
-                                    explanation.text = "将以实例普通用户启动本机服务。只打开 Linux 副本，不会写回手机。"
+                                    explanation.text = if (revision.currentBoot != null)
+                                        "实例已重启，已核实旧服务未运行且端口空闲。确认后将以普通用户启动新服务，只打开 Linux 副本。"
+                                    else "将以实例普通用户启动本机服务。只打开 Linux 副本，不会写回手机。"
                                     startButton.visibility = View.VISIBLE
                                 }
                             }
@@ -374,7 +432,7 @@ class LocalEditorActivity : AppCompatActivity() {
                         if (checked?.state() == "starting") {
                             val generation = checkNotNull(checked).generation()
                             if (generation == "none") throw ProjectProblem("服务正在停止，请稍后检查。")
-                            main.post { if (!closed) summary.text = "正在等待 code-server 完成认证…" }
+                            postResult(operation) { summary.text = "正在等待 code-server 完成认证…" }
                             val deadline = SystemClock.elapsedRealtime() + 150000
                             while (true) {
                                 if (!active() || SystemClock.elapsedRealtime() >= deadline)
@@ -429,12 +487,15 @@ class LocalEditorActivity : AppCompatActivity() {
                 }
                 val selected = policy ?: error("服务访问范围已撤销")
                 editorAuthenticatedAt = SystemClock.elapsedRealtimeNanos()
-                main.post { openEditor(selected) }
+                postResult(operation) {
+                    if (project == null || visibility.current === visible && epoch == pauseEpoch) openEditor(selected)
+                    else if (!closed && policy === selected) disconnectPrivate()
+                }
             } catch (failure: Exception) {
                 val revoked = cleanup() && pendingRevocation == null
                 val message = if (failure is IllegalStateException || failure is ProjectProblem ||
                     failure is WebLabGuest.Problem) failure.message else null
-                main.post { if (!closed) showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
+                postResult(operation) { showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
             }
         }
     }
@@ -444,12 +505,14 @@ class LocalEditorActivity : AppCompatActivity() {
     private fun openEditor(selected: EndpointPolicy, logout: EditorLogout? = null) {
         fun current() = !closed && owner === this && policy === selected
         fun unavailable() {
+            if (!current()) return
+            val operation = operations.begin()
             cookiesReady = false
             disposeWeb()
             work.execute {
                 val revoked = cleanup()
-                main.post {
-                    if (!closed) showProblem("无法打开系统 WebView。请检查它是否已启用，再重新检查。", revoked)
+                postResult(operation) {
+                    showProblem("无法打开系统 WebView。请检查它是否已启用，再重新检查。", revoked)
                 }
             }
         }
@@ -574,6 +637,7 @@ class LocalEditorActivity : AppCompatActivity() {
     private fun signOutPage() {
         val endpoint = policy ?: return
         if (closed || stopping || paused || destination == null || !cookiesReady || !foreground) return
+        operations.begin()
         val attempt = EditorLogout(SystemClock.elapsedRealtimeNanos())
         lastLogout = attempt
         receipt = "正在注销此窗口…"
@@ -593,6 +657,7 @@ class LocalEditorActivity : AppCompatActivity() {
         val session = ownedSession as? UmlInstanceLauncher.Session ?: return
         val generation = editorGeneration ?: return
         if (closed || stopping || !foreground || paused) return
+        val operation = operations.begin()
         stopping = true
         cookiesReady = false
         main.removeCallbacks(health)
@@ -606,15 +671,16 @@ class LocalEditorActivity : AppCompatActivity() {
                 session.editorService()?.stop(generation) == true && forward?.isActive != true
             } catch (_: Exception) { false }
             val revoked = cleanup()
-            main.post {
+            postResult(operation) {
                 stopping = false
-                if (!closed) showProblem(if (stopped && revoked) "code-server 已停止，本机入口已收回。"
+                showProblem(if (stopped && revoked) "code-server 已停止，本机入口已收回。"
                     else "未能确认停服。请在「功能」页核对服务状态。", revoked)
             }
         }
     }
 
     private fun disposeWeb() {
+        recheck.cancel()
         val page = web ?: return
         web = null
         column.removeView(page)
@@ -636,10 +702,14 @@ class LocalEditorActivity : AppCompatActivity() {
             selectedToken = projectToken(intent)
         )
         if (!closed && destination != null && web != null) {
+            if (recheck.pending != null) {
+                disconnectPrivate("原窗口仍在复核。请重新确认项目。")
+                return
+            }
             pausePage()
             if (foreground) main.post(health)
         } else if (!closed && web == null && !stopping && retry.visibility == View.VISIBLE) {
-            if (foreground) connect() else checkWhenVisible = true
+            if (visibility.current != null) connect() else checkWhenVisible = true
         }
     }
 
@@ -682,11 +752,40 @@ class LocalEditorActivity : AppCompatActivity() {
         }
     } catch (_: Exception) { false }
 
-    private fun healthy(): Boolean {
+    private fun checkPage(
+        session: ExecutionSession, lease: ExecutionSession.ServiceForward, resuming: Boolean,
+    ): EditorCheck {
         return try {
-            val endpoint = policy ?: return false
+            if (session !== ownedSession || ExecutionSessionRegistry.get(id) !== session) return EditorCheck.OWNER_LOST
+            if (lease !== forward || !lease.isActive) return EditorCheck.FORWARD_LOST
+            if (session !is UmlInstanceLauncher.Session) {
+                return if (currentAuthentication()) checkHttp() else EditorCheck.REJECTED
+            }
+            val client = session.bridgeClient() ?: return EditorCheck.OWNER_LOST
+            val expected = editorGeneration ?: return EditorCheck.OWNER_LOST
+            val service = session.editorService() ?: return EditorCheck.OWNER_LOST
+            if (!bindingCurrent(false)) return EditorCheck.OWNER_LOST
+            val probe = service.check(client, expected)
+            val result = if (probe == EditorCheck.VERIFIED) checkHttp() else probe
+            when {
+                !client.isControlAuthenticated || session.bridgeClient() !== client ||
+                    session.editorService() !== service || editorGeneration != expected -> EditorCheck.OWNER_LOST
+                lease !== forward || !lease.isActive -> EditorCheck.FORWARD_LOST
+                !bindingCurrent(resuming && result == EditorCheck.VERIFIED) -> EditorCheck.OWNER_LOST
+                else -> result
+            }
+        } catch (_: Exception) { EditorCheck.OWNER_LOST }
+    }
+
+    private fun healthy() = checkHttp() == EditorCheck.VERIFIED
+
+    private fun checkHttp(): EditorCheck {
+        var connected = false
+        return try {
+            val endpoint = policy ?: return EditorCheck.OWNER_LOST
             val origin = endpoint.origin().toString()
             fun request(path: String, check: (HttpURLConnection) -> Boolean): Boolean {
+                connected = false
                 val connection = URL(origin + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection
                 try {
                     connection.connectTimeout = 2000
@@ -694,11 +793,14 @@ class LocalEditorActivity : AppCompatActivity() {
                     connection.instanceFollowRedirects = false
                     connection.useCaches = false
                     connection.setRequestProperty("Connection", "close")
+                    if (path.isEmpty()) connection.setRequestProperty("Accept", "text/html")
+                    connection.connect()
+                    connected = true
                     return check(connection)
                 } finally { connection.disconnect() }
             }
             val uml = ownedSession is UmlInstanceLauncher.Session
-            request("healthz") {
+            val alive = request("healthz") {
                 it.responseCode == 200 && (!uml || it.inputStream.bufferedReader().use { reader ->
                     val body = CharArray(1025)
                     var count = 0
@@ -710,10 +812,12 @@ class LocalEditorActivity : AppCompatActivity() {
                     count < body.size && JSONObject(String(body, 0, count)).opt("status") == "alive"
                 })
             } && (!uml || request("") {
-                it.setRequestProperty("Accept", "text/html")
                 it.responseCode in setOf(302, 303, 401, 403)
             })
-        } catch (_: Exception) { false }
+            if (alive) EditorCheck.VERIFIED else EditorCheck.HTTP_DENIED
+        } catch (_: SocketTimeoutException) {
+            if (connected) EditorCheck.HTTP_TIMEOUT else EditorCheck.HTTP_DENIED
+        } catch (_: Exception) { EditorCheck.HTTP_DENIED }
     }
 
     private fun enableLan() {
@@ -793,6 +897,11 @@ class LocalEditorActivity : AppCompatActivity() {
         super.onStart()
         foreground = true
         main.removeCallbacks(backgroundTimeout)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        visibility.resume()
         if (!closed && checkWhenVisible) {
             checkWhenVisible = false
             connect()
@@ -800,12 +909,25 @@ class LocalEditorActivity : AppCompatActivity() {
         if (!closed && policy != null && cookiesReady) main.post(health)
     }
 
+    override fun onPause() {
+        visibility.pause()
+        main.removeCallbacks(health)
+        if (!closed && !stopping && requestedToken != null) {
+            when {
+                recheck.pending != null || offer != null || !cookiesReady ->
+                    disconnectPrivate("窗口已离开前台。请重新检查项目和服务。")
+                web != null && !paused -> pausePage()
+            }
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
         foreground = false
         main.removeCallbacks(health)
         if (ownedSession is UmlInstanceLauncher.Session && !closed && !stopping) {
             if (isFinishing || isChangingConfigurations) retireEditor()
-            else if (web == null || !cookiesReady) disconnectPrivate()
+            else if (web == null || !cookiesReady || recheck.pending != null) disconnectPrivate()
             else {
                 pausePage()
                 main.postDelayed(backgroundTimeout, 20000)
@@ -828,6 +950,7 @@ class LocalEditorActivity : AppCompatActivity() {
 
     private fun resumePage() {
         paused = false
+        web?.isEnabled = true
         web?.onResume()
         if (lastLogout?.confirmedAt != -1L) web?.visibility = View.VISIBLE
         guidance.visibility = View.GONE
@@ -835,6 +958,7 @@ class LocalEditorActivity : AppCompatActivity() {
     }
 
     private fun disconnectPrivate(reason: String = "离开页面后已断开本机编辑器连接。请重新检查并登录。") {
+        val operation = operations.begin()
         pauseEpoch++
         offer = null
         startButton.visibility = View.GONE
@@ -844,7 +968,7 @@ class LocalEditorActivity : AppCompatActivity() {
         disposeWeb()
         work.execute {
             val revoked = cleanup()
-            main.post { if (!closed) showProblem(reason, revoked) }
+            postResult(operation) { showProblem(reason, revoked) }
         }
     }
 
