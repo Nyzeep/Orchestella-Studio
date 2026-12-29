@@ -75,9 +75,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     fun show(target: ProjectTarget) = selectTarget(target, ::showOptions)
 
     private fun selectTarget(target: ProjectTarget, next: (ProjectTarget) -> Unit) {
-        if (target !is TerminalProjectTarget || target.bound.umlProfile == null) {
+        if (target !is TerminalProjectTarget || !target.bound.umlSerial) {
             return next(target)
         }
+        val w04 = DesktopEntryPolicy.isolatedWaylandProfile
         activity.lifecycleScope.launch {
             val selected = runInterruptible(Dispatchers.IO) {
                 runCatching {
@@ -85,17 +86,23 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                     val instance = store.load(target.bindingKey)
                     val distro = instance.distro()
                     val release = ServerWorkspacePolicy.select(target.bound.umlProfile, distro.id(), distro.version())
-                    val user = instance.defaultUser()?.takeIf {
-                        instance.id() == target.bindingKey && instance.kernelProfile() == target.bound.umlProfile &&
-                            GuestFeatureSessionPolicy.privateServices(DesktopEntryPolicy.isolatedWaylandProfile,
-                                distro.id(), distro.version(), instance.kernelProfile()) &&
-                            GuestFeatureSessionPolicy.editorAccount(it)
-                    }
+                    if (w04) require(instance.id() == target.bindingKey && target.bound.umlProfile != null &&
+                        instance.kernelProfile() == target.bound.umlProfile)
+                    val user = if (GuestFeatureSessionPolicy.privateServices(w04, distro.id(), distro.version(),
+                            instance.kernelProfile())) {
+                        instance.defaultUser().also { require(GuestFeatureSessionPolicy.editorAccount(it)) }
+                    } else null
                     TerminalProjectTarget(target.bound, release, user)
-                }.getOrNull() ?: target
+                }.getOrNull()
             }
             activity.lifecycle.withResumed {
-                if (target.current()) next(selected)
+                if (!target.current()) return@withResumed
+                if (w04 && selected == null) {
+                    host.show(OeDialogSpec("尚不能核对实例和普通账号", "已暂停新建与关联。请重试，或手动另存原交换目录中的项目。",
+                        positive = OeDialogAction("重新核对") { selectTarget(target, next) },
+                        neutral = OeDialogAction("另存原项目") { chooseExport(target.original()) },
+                        negative = OeDialogAction("返回"), modal = true))
+                } else next(selected ?: target)
             }
         }
     }
@@ -542,12 +549,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
         work(target, "正在另存项目") {
             if (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) throw PhoneDocuments.AccessDenied()
-            if (uri == store.get(target)?.uri || uri == plan.recovery?.link?.uri) {
-                throw ProjectProblem("请选择原项目以外的目录，避免把副本写进原件。")
-            }
+            store.checkDestination(target, plan, uri)
             val files = store.exportFiles(target, plan) { tree(target, requireNotNull(plan.link)).snapshot() }
             val digest = ProjectRules.digest(files)
-            store.checkLocation(target, plan.source)
+            store.checkDestination(target, plan, uri)
             AndroidProjectTree(activity.contentResolver, uri) { checkTarget(target) }.export(plan.destination, files)
             val done: () -> Unit = {
                 message(

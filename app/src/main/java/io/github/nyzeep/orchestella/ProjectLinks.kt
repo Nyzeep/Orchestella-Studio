@@ -42,7 +42,7 @@ internal data class ProjectExport(
 
 /** Keep recovery metadata, never file contents. Do not revoke another instance's shared grant. */
 internal class ProjectLinks @JvmOverloads constructor(
-    context: Context,
+    private val context: Context,
     private val volumeOf: ((String) -> String)? = null,
 ) {
     private val prefs = context.getSharedPreferences("project_directories_v1", Context.MODE_PRIVATE)
@@ -211,13 +211,15 @@ internal class ProjectLinks @JvmOverloads constructor(
 
     fun recent(instanceId: String): ProjectSummary? = synchronized(lock) { selection(instanceId)?.summary }
 
-    fun saveDraft(identity: ProjectIdentity, entry: String, original: ByteArray, text: String): ProjectDraft =
+    @JvmOverloads
+    fun saveDraft(identity: ProjectIdentity, entry: String, original: ByteArray, text: String,
+                  expectedRevision: String? = null): ProjectDraft =
         synchronized(lock) {
             if (resolve(identity.instanceId, identity.token) != identity || identity.previewEntry != entry) {
                 throw ProjectProblem("项目或预览入口已变化，未替换原草稿。")
             }
             ProjectDraft(ProjectLocation(identity.instanceId, identity.root, identity.volumeId), identity.name,
-                entry, identity.token, ProjectDraft.digest(original), text).also(drafts::save)
+                entry, identity.token, ProjectDraft.digest(original), text).also { drafts.save(it, expectedRevision) }
         }
 
     fun loadDraft(identity: ProjectIdentity): ProjectDraft? = synchronized(lock) {
@@ -335,6 +337,13 @@ internal class ProjectLinks @JvmOverloads constructor(
         if (write && (link.legacy || link.digestVersion != ProjectRules.VERSION || !link.allowWrite || !grant.isWritePermission)) {
             throw ProjectProblem("此实例没有写回权限。可另存到新目录，或重新关联并允许写回。")
         }
+    }
+
+    fun checkDestination(target: ProjectTarget, plan: ProjectExport, destination: Uri) {
+        checkLocation(target, plan.source)
+        val sources = setOfNotNull(get(target)?.uri, pending(target)?.link?.uri, plan.link?.uri, plan.recovery?.link?.uri)
+        for (source in sources) ProjectDestination.check(context, source, destination)
+        checkLocation(target, plan.source)
     }
 
     fun exportFiles(target: ProjectTarget, plan: ProjectExport, readPhone: (Uri) -> ProjectFiles): ProjectFiles {

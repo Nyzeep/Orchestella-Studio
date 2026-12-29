@@ -433,13 +433,16 @@ class ProjectRoundTripTest {
         assertEquals(null, store.loadDraft(identity))
         assertThrows(ProjectProblem::class.java) { store.saveDraft(identity, "other", original, "错误入口") }
         val first = store.saveDraft(identity, "index.html", original, "第一次")
-        val latest = store.saveDraft(identity, "index.html", original, "第二次")
+        assertThrows(ProjectProblem::class.java) { links().saveDraft(identity, "index.html", original, "未选择续编") }
+        assertEquals("第一次", links().loadDraft(identity)?.text)
+        val latest = store.saveDraft(identity, "index.html", original, "第二次", first.revision)
+        assertThrows(ProjectProblem::class.java) { links().saveDraft(identity, "index.html", original, "过期回调", first.revision) }
         assertTrue(latest.matches(original))
         assertFalse(latest.matches("别的版本".toByteArray()))
         assertThrows(ProjectProblem::class.java) { store.clearDraft(identity, first) }
-        assertThrows(ProjectProblem::class.java) { store.saveDraft(identity, "index.html", byteArrayOf(), "变动") }
+        assertThrows(ProjectProblem::class.java) { store.saveDraft(identity, "index.html", byteArrayOf(), "变动", latest.revision) }
         assertThrows(ProjectProblem::class.java) {
-            store.saveDraft(identity, "index.html", original, "a".repeat(ProjectDraft.MAX_BYTES + 1))
+            store.saveDraft(identity, "index.html", original, "a".repeat(ProjectDraft.MAX_BYTES + 1), latest.revision)
         }
         assertEquals("第二次", links().loadDraft(identity)?.text)
         app.contentResolver.releasePersistableUriPermission(tree, read)
@@ -456,9 +459,33 @@ class ProjectRoundTripTest {
         val next = store.saveDraft(other, "index.html", original, "新内容")
         links().clearDraft(other, next)
         assertEquals(null, store.rescueDraft(target))
+        assertThrows(ProjectProblem::class.java) { store.saveDraft(other, "index.html", original, "已清除", next.revision) }
         store.saveDraft(other, "index.html", original, "删除实例")
         links().deleted("draft")
         assertEquals(null, store.rescueDraft(target))
+    }
+
+    @Test fun exportRejectsRootAliasSubtreeOrAnUnverifiedNegativeFromTheSameProvider() {
+        val another = DocumentsContract.buildTreeDocumentUri(authority, "another")
+        val alias = tree.buildUpon().appendQueryParameter("alias", "1").build()
+        fun check(uri: Uri, canonical: (Uri) -> Uri? = { null },
+                  child: (Uri, Uri) -> Boolean = { _, value -> DocumentsContract.getDocumentId(value) == "known" }) =
+            ProjectDestination.verify(tree, uri, canonical, child) { "known" }
+        assertThrows(ProjectProblem::class.java) { check(tree) }
+        assertThrows(ProjectProblem::class.java) { check(alias) }
+        assertThrows(ProjectProblem::class.java) { check(another, { tree }) }
+        assertThrows(ProjectProblem::class.java) { check(another) { _, _ -> true } }
+        assertThrows(ProjectProblem::class.java) { check(another) { _, _ -> false } }
+        assertThrows(ProjectProblem::class.java) { check(another) { _, _ -> throw SecurityException() } }
+        check(another)
+        val target = Copy("reader", emptyMap())
+        val store = links()
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(emptyMap()))
+        store.withGrant(tree, read) { store.set(target, link) }
+        val plan = ProjectExport(store.location(target), "copy", "other", link.digest)
+        assertThrows(ProjectProblem::class.java) { store.checkDestination(target, plan, alias) }
+        store.checkDestination(target, plan, DocumentsContract.buildTreeDocumentUri("independent.documents", "root"))
+        assertEquals(0, writeOpens)
     }
 
     @Test fun foregroundInputReadsOnlySelectedDocumentsWithoutBorrowingAPersistentLink() {
@@ -980,6 +1007,8 @@ class ProjectRoundTripTest {
         app.contentResolver.releasePersistableUriPermission(tree, read or write)
         reopened.set(target, null)
         assertEquals(pending, store.pending(target))
+        assertThrows(ProjectProblem::class.java) { reopened.checkDestination(target, plan, tree) }
+        assertEquals("pending", reopened.recent(target.bindingKey)?.state)
         target.copies["copy"] = emptyMap()
         assertEquals(pending.expected, ProjectRules.digest(reopened.exportFiles(target, save) { error("revoked") }))
         val verified = reopened.exportFiles(target, plan) { error("revoked") }
