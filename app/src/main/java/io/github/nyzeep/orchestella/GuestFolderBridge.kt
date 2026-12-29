@@ -231,6 +231,8 @@ internal class GuestFolderBridge(
         internal const val FRAME = 2048
         private const val HEADER = 8
         internal const val BODY = FRAME - HEADER
+        // Per foreground phone put session, including failed provider creates.
+        // These limits never control project synchronization or phone checkout.
         internal const val MAX_FILE = 4 * 1024 * 1024
         internal const val MAX_TOTAL = 16 * 1024 * 1024
         internal const val MAX_FILES = 32

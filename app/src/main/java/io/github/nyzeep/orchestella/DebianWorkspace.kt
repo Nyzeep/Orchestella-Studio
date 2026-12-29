@@ -345,11 +345,16 @@ internal class DebianWorkspace(
     }
 
     private fun selectNotes(target: TerminalProjectTarget) {
-        display(OeDialogSpec("选择便签项目", "输入 ${target.basePath} 下由便签模板生成的目录名。",
-            input = OeDialogInput("项目目录名", projects().last(target)?.takeIf(DebianSetup::isNotesProject).orEmpty()),
-            positive = OeDialogAction("下一步") { confirmStart(target, it) },
-            neutral = OeDialogAction("新建项目") { if (current(target)) newNotes(target) },
-            negative = OeDialogAction("取消"), modal = true))
+        val exchange = target.original()
+        activity.lifecycleScope.launch {
+            val last = runInterruptible(Dispatchers.IO) { projects().last(exchange)?.takeIf(DebianSetup::isNotesProject) }
+            if (!current(exchange) || running != null || job?.isActive == true) return@launch
+            display(OeDialogSpec("选择便签项目", "输入 ${exchange.basePath} 下由便签模板生成的目录名。",
+                input = OeDialogInput("项目目录名", last.orEmpty()),
+                positive = OeDialogAction("下一步") { confirmStart(exchange, it) },
+                neutral = OeDialogAction("新建项目") { if (current(exchange)) newNotes(exchange) },
+                negative = OeDialogAction("取消"), modal = true))
+        }
     }
 
     private fun confirmStart(target: TerminalProjectTarget, name: String) {

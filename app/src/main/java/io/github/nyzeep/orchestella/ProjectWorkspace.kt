@@ -59,7 +59,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                     message("无法访问目录", "请选择系统文件管理器中的一个项目文件夹。")
                 } else if (pending.export != null) {
                     export(pending.target, pending.export, uri, flags)
-                } else connect(pending.target, uri, if (pending.readOnly) Intent.FLAG_GRANT_READ_URI_PERMISSION else flags,
+                } else review(pending.target, uri, if (pending.readOnly) Intent.FLAG_GRANT_READ_URI_PERMISSION else flags,
                     pending.expected, pending.location)
             }
         }
@@ -113,7 +113,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             if (link == recovery.link) actions.add("检查手机写入进度" to {
                 work(target, "核对手机和恢复副本") {
                     store.checkAccess(target, link)
-                    val detail = store.inspect(target, recovery, tree(target, link.uri))
+                    val detail = store.inspect(target, recovery, tree(target, link))
                     val done: () -> Unit = { message("检查结果", detail) }
                     done
                 }
@@ -161,7 +161,9 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 it.allowWrite -> "写回前需确认"
                 else -> "本实例只读"
             }
-            "手动同步 · $mode\n手机原件  ${sourceLabel(it.uri)}\nLinux 副本  ${target.basePath}/${it.name}\n两端独立保存，修改不会自动传到另一端。"
+            val exclusions = it.excluded.sorted().joinToString("、").ifEmpty { "无" }
+            "手动同步 · $mode\n手机原件  ${it.sourceName ?: sourceLabel(it.uri)}\nLinux 副本  ${target.basePath}/${it.name}\n" +
+                "两端独立保存，修改不会自动传到另一端。\n${ProjectPreflight.PROTECTED} 额外排除目录为$exclusions。"
         } ?: "关联后在 Linux 创建独立副本，修改后手动同步。只想临时读文件，可选「按需打开手机目录」。\n每个文件最多 4 MiB，共 8 MiB、192 项、6 层。支持中文，每个名称最多 255 个 UTF-8 字节。"
         val warning = if (blocked) {
             "关联或恢复记录无法识别，已保留记录并暂停同步。请检查 Linux 备份目录，仍可手动另存其他项目。\n\n"
@@ -183,7 +185,9 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         if (!target.current() || request != null || job?.isActive == true) return toast("请重新打开项目。")
         val rationale = if (export == null) {
             val mode = if (readOnly) "只记住读取权限，不能写回原目录。" else "记住系统授予的读写权限，写回前会再次确认。"
-            "选择可信的项目文件夹，在 Linux 创建独立副本。$mode\n跳过 .git、.ssh 和 .env 系列。原关联的副本仍保留。"
+            "请选择可信的项目文件夹。$mode\n${ProjectPreflight.LIMITS}\n${ProjectPreflight.PROTECTED}\n" +
+                "选好后先查看范围，可按需排除 node_modules、build 或 __pycache__ 目录。" +
+                "确认后才读取文件并创建 Linux 副本。原关联的副本仍保留。"
         } else "请在原项目以外选择保存位置。将新建文件夹 ${export.destination}，保留已有文件。"
         confirm(if (export == null) "关联项目目录" else "另存项目", rationale, "选择文件夹") {
             if (!target.current()) return@confirm toast("会话已更换。")
@@ -206,26 +210,61 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
     }
 
-    private fun tree(target: ProjectTarget, uri: Uri) =
-        AndroidProjectTree(activity.contentResolver, uri) { checkTarget(target) }
+    private fun tree(target: ProjectTarget, link: ProjectLink) =
+        AndroidProjectTree(activity.contentResolver, link.uri, link.excluded, link.sourceName) { checkTarget(target) }
 
-    private fun connect(target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?, source: ProjectLocation) {
+    private fun review(
+        target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?, source: ProjectLocation,
+        excluded: Set<String> = emptySet(),
+    ) {
+        work(target, "正在检查目录范围") {
+            store.checkLocation(target, source)
+            if (store.blocked(target) || store.pending(target) != null || store.get(target) != expected) {
+                throw ProjectProblem("项目关联或恢复状态已变化，请重新选择。")
+            }
+            val report = AndroidProjectTree(activity.contentResolver, uri, excluded, null) { checkTarget(target) }.preflight()
+            val next: () -> Unit = {
+                val options = mutableListOf<Pair<String, () -> Unit>>()
+                if (report.allowed) options.add("确认创建副本" to {
+                    connect(target, uri, flags, expected, source, excluded, report)
+                })
+                for (name in ProjectPreflight.optional) {
+                    val selected = name in excluded
+                    options.add((if (selected) "取消排除 $name" else "排除 $name 目录") to {
+                        review(target, uri, flags, expected, source, if (selected) excluded - name else excluded + name)
+                    })
+                }
+                options.add("取消" to {})
+                val mode = if (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) "只读关联" else "手动确认写回"
+                val filter = excluded.sorted().joinToString("、").ifEmpty { "无" }
+                menu("确认项目范围", report.describe() + "\n\n$mode。额外排除目录（各层同名）为$filter。" +
+                    "\n${ProjectPreflight.LIMITS}\n${ProjectPreflight.PROTECTED}", options)
+            }
+            next
+        }
+    }
+
+    private fun connect(
+        target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?, source: ProjectLocation,
+        excluded: Set<String>, report: ProjectPreflight,
+    ) {
         work(target, "读取手机项目") {
             store.checkLocation(target, source)
             if (store.blocked(target) || store.pending(target) != null) throw ProjectProblem("请先核对原关联和恢复记录。")
             if (store.get(target) != expected) throw ProjectProblem("当前关联已变化。")
-            val phone = tree(target, uri)
-            val files = phone.snapshot()
+            val phone = AndroidProjectTree(activity.contentResolver, uri, excluded, report.folder) { checkTarget(target) }
+            val files = phone.confirmed(report)
             val base = phone.folderName().takeIf { runCatching { ProjectRules.checkRoot(it) }.isSuccess } ?: "project"
             val name = ProjectRules.withSuffix(base, unique(""))
             val digest = ProjectRules.digest(files)
             val link = ProjectLink(uri, name, digest, flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0,
-                ProjectDiff.index(files), privateRoot = source.root == ProjectRoots.PRIVATE)
+                ProjectDiff.index(files), privateRoot = source.root == ProjectRoots.PRIVATE,
+                excluded = excluded, sourceName = report.folder)
             store.withGrant(uri, flags) {
                 checkTarget(target)
                 target.publish(name, files)
                 checkTarget(target)
-                if (ProjectRules.digest(target.snapshot(name)) != digest || ProjectRules.digest(phone.snapshot()) != digest) {
+                if (ProjectRules.digest(target.snapshot(name)) != digest || ProjectRules.digest(phone.confirmed(report)) != digest) {
                     throw ProjectProblem("导入期间内容发生变化。未切换关联，请检查 Linux 副本 $name。")
                 }
                 store.checkLocation(target, source)
@@ -247,7 +286,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun compare(target: ProjectTarget, link: ProjectLink) {
         work(target, "正在比较两端文件") {
             store.checkAccess(target, link)
-            val phone = tree(target, link.uri).snapshot()
+            val phone = tree(target, link).snapshot()
             val linux = target.snapshot(link.name)
             ProjectRules.checkVersion(phone.keys, link.digestVersion)
             ProjectRules.checkVersion(linux.keys, link.digestVersion)
@@ -259,8 +298,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 linux = linux,
                 base = link.base,
             )
-            val a = ProjectRules.digest(phone)
-            val b = ProjectRules.digest(linux)
+            val a = report.phoneDigest
+            val b = report.linuxDigest
             store.checkAccess(target, link)
             val pending = store.pending(target) != null
             if (!link.legacy && !pending && report.state == ProjectRules.State.SAME && (a != link.digest || link.base == null)) {
@@ -269,7 +308,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             val preview = report.formatPreview()
             val plan = ProjectExport(store.location(target), link.name, unique("copy"), b, link = link, phoneDigest = a)
             val canCombine = report.combined != null
-            val canWrite = !pending && store.writable(link) && !report.hasStructuralChange
+            val inScope = runCatching { ProjectPreflight.checkIncluded(linux, link.excluded) }.isSuccess
+            val canWrite = !pending && inScope && store.writable(link) && !report.hasStructuralChange
             val state = report.state
             val legacyCheck = if (link.legacy) {
                 val unchangedPhone = ProjectRules.matches(phone, link.digest, link.digestVersion)
@@ -299,6 +339,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                         "手机目录有更新", "将在 Linux 新建副本并切换关联，保留原副本 ${link.name}。\n\n$preview",
                         OeDialogAction("获取新版本") { pull(target, link, a) },
                     )
+                    !inScope -> previewDialog("副本中出现已排除的目录", "可将完整 Linux 项目另存到新目录。手机原件将保留。\n\n$preview", save)
                     !canWrite -> previewDialog("请另存到新目录", "当前关联只读或涉及删除、改名、类型变化。手机原件将保留。\n\n$preview", save)
                     else -> previewDialog(
                         "写回前差异预览",
@@ -323,7 +364,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun pull(target: ProjectTarget, link: ProjectLink, expected: String) {
         work(target, "正在获取新版本") {
             store.checkAccess(target, link)
-            val files = tree(target, link.uri).snapshot()
+            val files = tree(target, link).snapshot()
             if (ProjectRules.digest(files) != expected || store.get(target) != link ||
                 ProjectRules.digest(target.snapshot(link.name)) != link.digest) throw ProjectProblem("内容已变化，请重新比较。")
             val name = unique("project")
@@ -332,7 +373,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             store.checkAccess(target, link)
             if (ProjectRules.digest(target.snapshot(name)) != expected ||
                 ProjectRules.digest(target.snapshot(link.name)) != link.digest ||
-                ProjectRules.digest(tree(target, link.uri).snapshot()) != expected) {
+                ProjectRules.digest(tree(target, link).snapshot()) != expected) {
                 throw ProjectProblem("获取期间内容发生变化，未切换关联。请检查 Linux 副本 $name。")
             }
             store.set(target, link.copy(name = name).revision(files), link)
@@ -344,7 +385,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
     private fun push(target: ProjectTarget, link: ProjectLink, original: String, digest: String) {
         work(target, "正在备份并写回") {
             store.checkAccess(target, link, write = true)
-            val old = tree(target, link.uri).snapshot()
+            val old = tree(target, link).snapshot()
             val files = target.snapshot(link.name)
             if (ProjectRules.digest(old) != original || ProjectRules.digest(files) != digest) {
                 throw ProjectProblem("预览后内容已变化，请重新比较。")
@@ -353,7 +394,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             val backup = unique("backup")
             val path = "${target.basePath}/$backup"
             val record = try {
-                store.writeBack(target, link, backup, old, files, tree(target, link.uri))
+                store.writeBack(target, link, backup, old, files, tree(target, link))
             } catch (e: Exception) {
                 if (store.pending(target)?.backup != backup) throw e
                 throw ProjectProblem(
@@ -465,22 +506,25 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             "在实例内备份") {
             if (!setup.manages(target, name)) return@confirm toast("便签服务已变化，请重新检测。")
             work(target, "正在备份并核验便签", timeoutMs = 60_000L) {
+                val source = store.location(target)
                 val child = target.openGuestPort()
                 val count = try {
                     setup.copyDatabase(child, target, name, destination)
                 } catch (problem: DebianSetup.Problem) {
                     throw ProjectProblem(problem.message.orEmpty())
                 } finally { child.close() }
-                checkTarget(target)
+                store.checkLocation(target, source)
                 val done: () -> Unit = {
                     host.show(OeDialogSpec("备份已核验", "$count 条便签\n$path/notes.sqlite3\n\n副本仅保存在实例内。请在删除实例前另存。",
                         positive = OeDialogAction("另存到手机") {
                             work(target, "正在核对便签备份") {
+                                store.checkLocation(target, source)
                                 val saved = target.snapshot(destination)
                                 if (saved.keys != setOf("notes.sqlite3") || saved["notes.sqlite3"] == null) {
                                     throw ProjectProblem("备份已保存在 $path，请检查目录内容后重试。")
                                 }
-                                val plan = ProjectExport(store.location(target), destination, destination, ProjectRules.digest(saved))
+                                store.checkLocation(target, source)
+                                val plan = ProjectExport(source, destination, destination, ProjectRules.digest(saved))
                                 val chooseFolder: () -> Unit = { pick(target, plan) }
                                 chooseFolder
                             }
@@ -501,10 +545,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
             if (uri == store.get(target)?.uri || uri == plan.recovery?.link?.uri) {
                 throw ProjectProblem("请选择原项目以外的目录，避免把副本写进原件。")
             }
-            val files = store.exportFiles(target, plan) { tree(target, it).snapshot() }
+            val files = store.exportFiles(target, plan) { tree(target, requireNotNull(plan.link)).snapshot() }
             val digest = ProjectRules.digest(files)
             store.checkLocation(target, plan.source)
-            tree(target, uri).export(plan.destination, files)
+            AndroidProjectTree(activity.contentResolver, uri) { checkTarget(target) }.export(plan.destination, files)
             val done: () -> Unit = {
                 message(
                     "项目已另存",

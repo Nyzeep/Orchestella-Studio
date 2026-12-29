@@ -6,22 +6,27 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import java.io.IOException
 import java.security.MessageDigest
-import java.util.Locale
 
 /** Never convert a tree URI into a filesystem path. All child identifiers remain
  * scoped to the selected grant. Provider metadata and directory order are untrusted. */
 internal class AndroidProjectTree(
     private val resolver: ContentResolver,
     private val tree: Uri,
+    private val excluded: Set<String>,
+    expectedFolder: String?,
     private val valid: () -> Unit,
 ) {
+    constructor(resolver: ContentResolver, tree: Uri, valid: () -> Unit) : this(resolver, tree, emptySet(), null, valid)
+
+    init { require(ProjectPreflight.optional.containsAll(excluded)) }
+
     private val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-    private var selectedName: String? = null
+    private var selectedName: String? = expectedFolder
     private val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
         Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE)
 
     private data class Node(val uri: Uri, val name: String, val directory: Boolean, val length: Long?)
-    private data class Scan(val files: ProjectFiles, val nodes: Map<String, Uri>)
+    private data class Scan(val files: ProjectFiles, val nodes: Map<String, Uri>, val omitted: Set<Uri> = emptySet())
 
     private fun rows(parent: Uri, children: Boolean): List<Node> {
         valid()
@@ -32,13 +37,15 @@ internal class AndroidProjectTree(
         return cursor.use {
             val index = columns.map(it::getColumnIndexOrThrow)
             val result = mutableListOf<Node>()
+            val ids = mutableSetOf<String>()
             while (it.moveToNext()) {
                 valid()
-                if (result.size >= if (children) ProjectRules.COUNT else 1) {
-                    throw ProjectProblem("项目目录超过 192 项。请选用子目录。")
+                if (result.size >= if (children) MAX_LISTING else 1) {
+                    throw ProjectProblem("单层清单过大或文档信息重复。请选择更小的项目文件夹。")
                 }
                 val child = it.getString(index[0]) ?: throw IOException()
                 if (child.isEmpty() || child.length > 4096 || (!children && id != child)) throw IOException()
+                if (children && (id == child || !ids.add(child))) throw ProjectProblem("文件提供方返回重复或循环文档。")
                 result += Node(
                     DocumentsContract.buildDocumentUriUsingTree(tree, child),
                     it.getString(index[1]) ?: throw IOException(),
@@ -56,12 +63,19 @@ internal class AndroidProjectTree(
 
     fun folderName(): String = rows(root, false).single().also {
         if (!it.directory) throw IOException()
-        if (!PhoneFolder.safeName(it.name)) {
+        if (!PhoneFolder.safeName(it.name) || tree.authority == "com.android.externalstorage.documents" &&
+            DocumentsContract.getTreeDocumentId(tree).trimEnd('/').endsWith(':')) {
             throw ProjectProblem("不能关联隐藏目录，请选用普通项目文件夹。")
         }
         if (selectedName != null && selectedName != it.name) throw ProjectProblem("手机目录已改名，请重新选择。")
         selectedName = it.name
     }.name
+
+    fun checkLink(link: ProjectLink) {
+        if (link.uri != tree || link.excluded != excluded || link.sourceName != null && folderName() != link.sourceName) {
+            throw ProjectProblem("授权目录或排除范围已变化，请重新核对关联。")
+        }
+    }
 
     private fun verified(uri: Uri, name: String, directory: Boolean): Node =
         rows(uri, false).single().also {
@@ -95,11 +109,15 @@ internal class AndroidProjectTree(
 
     fun snapshot(): ProjectFiles = scan(root).files
 
-    private fun scan(directory: Uri): Scan {
-        folderName()
+    fun confirmed(report: ProjectPreflight): ProjectFiles {
+        return scan(root, report).files
+    }
+
+    private fun scan(directory: Uri, report: ProjectPreflight? = null): Scan {
         val files = linkedMapOf<String, ByteArray?>()
+        val omitted = mutableSetOf<Uri>()
         var remaining = ProjectRules.TOTAL
-        val nodes = walk(directory) { key, entry ->
+        val nodes = walk(directory, report, omitted) { key, entry ->
             files[key] = if (entry.directory) null else {
                 val bytes = read(entry, minOf(remaining.coerceAtLeast(1), ProjectRules.EACH))
                 if (bytes.size > remaining) throw PhoneDocuments.TooLarge()
@@ -108,7 +126,7 @@ internal class AndroidProjectTree(
             }
         }
         ProjectRules.check(files)
-        return Scan(files, nodes)
+        return Scan(files, nodes, omitted)
     }
 
     /** Only for interrupted writes. The union of two valid versions fits in twice
@@ -146,28 +164,105 @@ internal class AndroidProjectTree(
         return result
     }
 
-    private fun walk(directory: Uri, accept: (String, Node) -> Unit): Map<String, Uri> {
-        val nodes = mutableMapOf("" to directory)
-        val seen = mutableSetOf(directory)
-        val names = mutableSetOf<String>()
+    /** Metadata, never file bodies. Preserve identity for omitted nodes too: an
+     * excluded secret may not reappear under another name or document ID. */
+    private fun listing(directory: Uri, review: Boolean, omitted: MutableSet<Uri>? = null): Pair<Map<String, Node>, ProjectPreflight> {
+        val folder = folderName()
+        val nodes = linkedMapOf<String, Node>()
+        val seen = mutableSetOf(root, directory)
+        val skipped = mutableMapOf<String, Int>()
+        val issues = linkedSetOf<String>()
+        val metadata = mutableListOf<String>()
+        var files = 0
+        var folders = 0
+        var depth = 0
+        var bytes = 0L
+        var unknown = 0
+        var incomplete = false
+        fun issue(message: String) {
+            if (!review) throw ProjectProblem(message)
+            if (issues.size < 5) issues.add(message)
+        }
         fun visit(parent: Uri, prefix: String, level: Int) {
-            for (entry in rows(parent, true)) {
-                val lower = entry.name.lowercase(Locale.ROOT)
-                if (lower in setOf(".git", ".ssh", ".env") ||
-                    lower.startsWith(".env.")) continue
-                if (level > ProjectRules.DEPTH || nodes.size > ProjectRules.COUNT) {
-                    throw ProjectProblem("请选择最多 6 层、192 项的项目目录。")
+            val entries = try { rows(parent, true) } catch (problem: ProjectProblem) {
+                if (!review) throw problem
+                issue(problem.message.orEmpty())
+                incomplete = true
+                return
+            }
+            if (seen.size + entries.size > MAX_LISTING + 2) {
+                issue("目录清单超过 $MAX_LISTING 项。")
+                incomplete = true
+                return
+            }
+            val names = mutableSetOf<String>()
+            for (entry in entries) {
+                if (!ProjectRules.fits(entry.name) || !names.add(ProjectRules.alias(entry.name)) || !seen.add(entry.uri)) {
+                    throw ProjectProblem("目录含超长名称、重名项或重复文档，请检查文件提供方。")
                 }
-                ProjectRules.checkName(entry.name)
+            }
+            for (entry in entries) {
                 val key = prefix + entry.name
-                if (!names.add(ProjectRules.alias(key)) || !seen.add(entry.uri)) throw ProjectProblem("检测到重名项或循环引用。")
-                verified(entry.uri, entry.name, entry.directory)
-                nodes[key] = entry.uri
-                accept(key, entry)
-                if (entry.directory) visit(entry.uri, "$key/", level + 1)
+                val skip = ProjectPreflight.omitted(entry.name, entry.directory, excluded)
+                if (review) metadata.add(projectFingerprint(key, entry.uri.toString(), entry.directory.toString(),
+                    entry.length.toString(), skip.orEmpty()))
+                if (skip != null) {
+                    omitted?.add(entry.uri)
+                    skipped[skip] = (skipped[skip] ?: 0) + 1
+                    continue
+                }
+                depth = maxOf(depth, level)
+                if (entry.directory) folders++ else {
+                    files++
+                    val size = entry.length
+                    if (size == null) unknown++ else {
+                        bytes += minOf(size, Long.MAX_VALUE - bytes)
+                        if (review && size > ProjectRules.EACH) {
+                            val label = if (PhoneFolder.safeName(entry.name)) entry.name.take(64) else "不支持的名称"
+                            issue("单件超过 4 MiB，$label。")
+                        }
+                    }
+                }
+                if (level > ProjectRules.DEPTH || folders + files > ProjectRules.COUNT) {
+                    issue("项目超过 6 层或 192 项。")
+                    incomplete = true
+                    continue
+                }
+                try { ProjectRules.checkName(entry.name) } catch (problem: ProjectProblem) {
+                    issue(if (entry.directory && entry.name in ProjectPreflight.optional)
+                        "目录 ${entry.name} 不符合名称规则，可明确排除。" else "含不支持的名称，请先调整文件名。")
+                    incomplete = true
+                    continue
+                }
+                nodes[key] = entry
+                if (entry.directory) {
+                    verified(entry.uri, entry.name, true)
+                    visit(entry.uri, "$key/", level + 1)
+                }
             }
         }
         visit(directory, "", 1)
+        if (review && bytes > ProjectRules.TOTAL) issue("已知总大小超过 8 MiB。")
+        val fingerprint = if (review) projectFingerprint(tree.toString(), excluded.sorted().joinToString(),
+            *metadata.sorted().toTypedArray()) else ""
+        return nodes to ProjectPreflight(folder, files, folders, depth, bytes, unknown, skipped, issues.toList(),
+            incomplete, fingerprint)
+    }
+
+    fun preflight() = listing(root, true).second
+
+    private fun walk(directory: Uri, report: ProjectPreflight? = null, omitted: MutableSet<Uri>? = null,
+                     accept: (String, Node) -> Unit): Map<String, Uri> {
+        val (plan, current) = listing(directory, report != null, omitted)
+        if (report != null && (!report.allowed || current != report)) {
+            throw ProjectProblem("目录范围已变化，请重新检查后再创建副本。")
+        }
+        val nodes = mutableMapOf("" to directory)
+        for ((key, entry) in plan) {
+            if (!entry.directory) verified(entry.uri, entry.name, false)
+            nodes[key] = entry.uri
+            accept(key, entry)
+        }
         return nodes
     }
 
@@ -229,9 +324,12 @@ internal class AndroidProjectTree(
                     !read(verified(it, leaf, false), ProjectRules.EACH).contentEquals(old.files[path])) {
                     throw ProjectProblem("手机文件在保存时已变化。请检查已写入的项目和备份。")
                 }
-            } ?: create(parent, leaf, bytes == null, paths.values).also { paths[path] = it }
+            } ?: create(parent, leaf, bytes == null, paths.values + old.omitted + root).also { paths[path] = it }
             if (bytes != null) {
                 requireChild(currentParent(path), leaf, uri, false)
+                if (path !in old.files && read(verified(uri, leaf, false), 1).isNotEmpty()) {
+                    throw ProjectProblem("新文档已有内容，请核对目标，不会继续写入。")
+                }
                 valid()
                 (resolver.openOutputStream(uri, "wt") ?: throw IOException()).use { sink ->
                     var offset = 0
@@ -260,6 +358,7 @@ internal class AndroidProjectTree(
     }
 
     fun update(expected: String, entries: ProjectFiles, beforeFile: () -> Unit = {}, beforeWrite: () -> Unit = {}) {
+        ProjectPreflight.checkIncluded(entries, excluded)
         val before = scan(root)
         if (ProjectRules.digest(before.files) != expected) throw ProjectProblem("手机目录已变化，请重新比较。")
         beforeWrite()
@@ -268,5 +367,6 @@ internal class AndroidProjectTree(
 
     private companion object {
         const val CHUNK = 64 * 1024
+        const val MAX_LISTING = 512
     }
 }

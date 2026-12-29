@@ -61,6 +61,8 @@ class ProjectRoundTripTest {
     private var writeOpens = 0
     private var beforeSecondWrite: (() -> Unit)? = null
     private var unknownLength = false
+    private var duplicateSecretId = false
+    private var reads = 0
     private val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
     private val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
 
@@ -143,6 +145,9 @@ class ProjectRoundTripTest {
                         idToFile["conflict-case"] = dup
                         cursor.addRow(arrayOf<Any?>("conflict-case", "NOTES.MD", "text/markdown", 1L))
                     }
+                    if (duplicateSecretId && target == backingRoot) {
+                        cursor.addRow(arrayOf<Any?>(idOf(File(backingRoot, "index.html")), ".env", "text/plain", 1L))
+                    }
                 } else {
                     val name = when {
                         target == backingRoot -> rootName
@@ -158,6 +163,7 @@ class ProjectRoundTripTest {
 
             override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
                 if (revoked) throw SecurityException("revoked")
+                if (mode == "r") reads++
                 val id = DocumentsContract.getDocumentId(uri)
                 val target = idToFile[id] ?: throw IOException("missing")
                 if (mode.contains("w")) {
@@ -182,6 +188,86 @@ class ProjectRoundTripTest {
 
     private fun safTree(valid: () -> Unit = { if (revoked) throw PhoneDocuments.AccessDenied() }) =
         AndroidProjectTree(app.contentResolver, tree, valid)
+
+    @Test fun reviewNeverReadsBodiesAndRequiresExplicitStableExclusions() {
+        val old = "手机内容".toByteArray()
+        File(backingRoot, "index.html").writeBytes(old)
+        File(backingRoot, ".env.local").writeText("secret")
+        for (name in listOf(".git", ".ssh") + ProjectPreflight.optional) {
+            val dir = File(backingRoot, name).apply { mkdir() }
+            File(dir, "keep.txt").writeText("protected")
+        }
+        val all = safTree().preflight()
+        assertFalse(all.allowed)
+        assertTrue(all.describe().contains("__pycache__"))
+        assertFalse("build" in all.skipped || "node_modules" in all.skipped)
+        assertEquals(0, reads)
+        val excluded = ProjectPreflight.optional.toSet()
+        val phone = AndroidProjectTree(app.contentResolver, tree, excluded, rootName) {}
+        val report = phone.preflight()
+        assertTrue(report.allowed)
+        assertEquals(1, report.files)
+        assertEquals(0, report.folders)
+        assertEquals(old.size.toLong(), report.bytes)
+        assertEquals(1, report.depth)
+        assertEquals(excluded + setOf(".git", ".ssh", ".env.*"), report.skipped.keys)
+        assertEquals(0, reads)
+        val baseline = phone.confirmed(report)
+        assertEquals(setOf("index.html"), baseline.keys)
+        assertEquals(1, reads)
+        val target = Copy("lite", baseline)
+        val store = links()
+        val link = ProjectLink(tree, "copy", ProjectRules.digest(baseline), true, ProjectDiff.index(baseline),
+            excluded = excluded, sourceName = rootName)
+        store.withGrant(tree, read or write) { store.set(target, link) }
+        assertEquals(link, links().get(target))
+        val changed = mapOf("index.html" to "改".toByteArray())
+        target.copies["copy"] = changed
+        assertThrows(ProjectProblem::class.java) { store.writeBack(target, link, "backup", baseline, changed, safTree()) }
+        assertThrows(ProjectProblem::class.java) { phone.update(link.digest, changed + ("build" to null)) }
+        store.writeBack(target, link, "backup-scope", baseline, changed, phone)
+        assertEquals("改", File(backingRoot, "index.html").readText())
+        assertEquals("protected", File(backingRoot, "build/keep.txt").readText())
+        assertEquals("secret", File(backingRoot, ".env.local").readText())
+        assertEquals(excluded, links().get(target)?.excluded)
+        rootName = "elsewhere"
+        assertThrows(ProjectProblem::class.java) { phone.snapshot() }
+    }
+
+    @Test fun changedMetadataOrExcludedIdAliasCannotReachContent() {
+        File(backingRoot, "index.html").writeText("a")
+        val plan = safTree().preflight()
+        File(backingRoot, "more").writeText("b")
+        assertThrows(ProjectProblem::class.java) { safTree().confirmed(plan) }
+        duplicateSecretId = true
+        val ambiguous = safTree().preflight()
+        assertFalse(ambiguous.allowed)
+        assertTrue(ambiguous.incomplete)
+        assertTrue(ambiguous.describe().contains("重复"))
+        assertThrows(ProjectProblem::class.java) { safTree().confirmed(ambiguous) }
+        assertThrows(ProjectProblem::class.java) { safTree().snapshot() }
+        assertEquals(0, reads)
+    }
+
+    @Test fun reviewReportsLimitsEvenWhenKnownLengthsAreMissing() {
+        val big = File(backingRoot, "big.bin")
+        big.writeBytes(ByteArray(ProjectRules.EACH + 1))
+        val known = safTree().preflight()
+        assertFalse(known.allowed)
+        assertTrue(known.describe().contains("big.bin"))
+        assertEquals(0, reads)
+        unknownLength = true
+        val unknown = safTree().preflight()
+        assertTrue(unknown.allowed)
+        assertEquals(1, unknown.unknown)
+        assertThrows(PhoneDocuments.TooLarge::class.java) { safTree().confirmed(unknown) }
+        val nested = File(backingRoot, "a/b/c/d/e/f/g").apply { mkdirs() }
+        assertTrue(nested.isDirectory)
+        val deep = safTree().preflight()
+        assertFalse(deep.allowed)
+        assertEquals(7, deep.depth)
+        assertTrue(deep.incomplete)
+    }
 
     @Test fun recentRechecksVolumeTokenAndGrantWithoutPublishingPrivatePaths() {
         val files = mapOf("index.html" to "原文".toByteArray())
@@ -263,6 +349,20 @@ class ProjectRoundTripTest {
         val selected = plan.copy(source = store.location(target))
         assertEquals(files, store.exportFiles(target, selected) { error("no phone") })
         assertThrows(ProjectProblem::class.java) { store.exportFiles(Copy("two", files), selected) { error("no phone") } }
+    }
+
+    @Test fun notesBackupUsesTheOriginalExchangeAndRefusesTheOtherRoot() {
+        val files = mapOf("notes.sqlite3" to byteArrayOf(1, 2, 3))
+        val ordinary = Copy("server", files)
+        val privateTarget = object : ProjectTarget by ordinary { override val basePath = ProjectRoots.PRIVATE }
+        val store = links()
+        val name = "notes-backup-abcdef"
+        ordinary.copies[name] = files
+        val plan = ProjectExport(store.location(ordinary), name, name, ProjectRules.digest(files))
+        assertEquals(TerminalFileProtocol.DIRECTORY, plan.source.root)
+        assertThrows(ProjectProblem::class.java) { store.exportFiles(privateTarget, plan) { error("no link") } }
+        safTree().export(name, store.exportFiles(ordinary, plan) { error("no link") })
+        assertArrayEquals(files.getValue("notes.sqlite3"), safTree().snapshot()["$name/notes.sqlite3"])
     }
 
     @Test fun failedCommitAfterMemoryMutationRestoresPendingAndBothRevisions() {
@@ -937,6 +1037,9 @@ class ProjectRoundTripTest {
         repeat(ProjectRules.COUNT) { File(backingRoot, "file$it").createNewFile() }
         assertEquals(ProjectRules.COUNT, safTree().snapshot().size)
         File(backingRoot, "extra").createNewFile()
+        val report = safTree().preflight()
+        assertFalse(report.allowed)
+        assertEquals(193, report.files)
         assertThrows(ProjectProblem::class.java) { safTree().snapshot() }
     }
 

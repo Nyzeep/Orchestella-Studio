@@ -15,10 +15,13 @@ internal data class ProjectLink @JvmOverloads constructor(
     val digestVersion: Int = ProjectRules.VERSION,
     val volumeBound: Boolean = true,
     val privateRoot: Boolean = false,
+    val excluded: Set<String> = emptySet(),
+    val sourceName: String? = null,
 ) {
     val legacy get() = digestVersion == 1 || !volumeBound
     fun revision(files: ProjectFiles): ProjectLink {
         if (legacy || digestVersion != ProjectRules.VERSION) throw ProjectProblem("旧版关联只读，请重新关联。")
+        ProjectPreflight.checkIncluded(files, excluded)
         return copy(digest = ProjectRules.digest(files), base = ProjectDiff.index(files))
     }
 }
@@ -69,6 +72,8 @@ internal class ProjectLinks @JvmOverloads constructor(
     private fun encode(link: ProjectLink) = JSONObject().put("uri", link.uri.toString()).put("name", link.name)
         .put("digest", link.digest).put("digestVersion", link.digestVersion).put("allowWrite", link.allowWrite).apply {
             link.base?.let { put("base", JSONObject(it)) }
+            if (link.excluded.isNotEmpty()) put("excluded", org.json.JSONArray(link.excluded.sorted()))
+            link.sourceName?.let { put("sourceName", it) }
         }
 
     private fun decode(value: String?): ProjectLink? = try {
@@ -91,9 +96,19 @@ internal class ProjectLinks @JvmOverloads constructor(
             }
             val uri = Uri.parse(item.get("uri") as String)
             require(uri.scheme == "content" && !uri.authority.isNullOrBlank() && android.provider.DocumentsContract.isTreeUri(uri))
+            val sourceName = if (item.has("sourceName")) {
+                (item.get("sourceName") as String).also { require(PhoneFolder.safeName(it)) }
+            } else null
+            val excluded = if (item.has("excluded")) {
+                val list = item.getJSONArray("excluded")
+                require(item.has("schema") && list.length() in 1..ProjectPreflight.optional.size)
+                (0 until list.length()).map { list.get(it) as String }.toSet().also {
+                    require(it.size == list.length() && ProjectPreflight.optional.containsAll(it))
+                }
+            } else emptySet()
             ProjectLink(uri, name, digest,
                 if (item.has("allowWrite")) item.get("allowWrite") as Boolean else false, base, version,
-                item.has("schema"), item.optString("root") == ProjectRoots.PRIVATE)
+                item.has("schema"), item.optString("root") == ProjectRoots.PRIVATE, excluded, sourceName)
         }
     } catch (_: Exception) { null }
 
@@ -344,6 +359,7 @@ internal class ProjectLinks @JvmOverloads constructor(
 
     fun inspect(target: ProjectTarget, record: PendingWrite, phone: AndroidProjectTree): String {
         checkAccess(target, record.link)
+        phone.checkLink(record.link)
         val now = phone.progressIndex()
         ProjectRules.checkVersion(now.keys, record.link.digestVersion)
         checkAccess(target, record.link)
@@ -353,18 +369,22 @@ internal class ProjectLinks @JvmOverloads constructor(
             if (bytes == null) emptyList() else digest.digest(bytes).toList()
         }
         val before = index(original)
-        if (now == before) return "手机内容与写回前一致。可另存待写版本。"
-        val staged = record.staged ?: return "手机内容与写回前不同。请另存写回前备份。"
+        val staged = record.staged ?: return if (now == before) "手机内容与写回前一致。请核对原件。"
+            else "手机内容与写回前不同。请另存写回前备份。"
         val desired = recoveryFiles(target, record, staged)
         val changed = ProjectRules.changes(original, desired)
         val after = index(desired)
-        if (now == after) return "手机内容与待写版本一致。请核对后再清除提醒。"
-        val written = changed.count { now[it] == after[it] }
+        if (now == before) return "手机内容与写回前一致。${changed.size} 项未见写入，可另存待写版本。"
+        if (now == after) return "手机内容与待写版本一致，已核对 ${changed.size} 项。请确认后再清除提醒。"
+        val written = changed.filter { now[it] == after[it] }
+        val untouched = changed.filter { now[it] == before[it] }
         val unknown = (now.keys + after.keys).filter { now[it] != after[it] && now[it] != before[it] }
         return buildString {
-            append("可能只写入了部分文件。应变更 ${changed.size} 项，已有 $written 项与待写版本一致。")
+            append("应变更 ${changed.size} 项，已有 ${written.size} 项与待写版本一致。")
+            if (written.isNotEmpty()) append("\n已完成核对\n" + written.take(4).joinToString("\n"))
+            if (untouched.isNotEmpty()) append("\n未见写入或仍为原版（${untouched.size} 项）\n" + untouched.take(4).joinToString("\n"))
             if (unknown.isNotEmpty()) append("\n缺失、未写完或另有修改（${unknown.size} 项）\n" + unknown.take(6).joinToString("\n"))
-            append("\n请先另存恢复副本，再核对手机文件。")
+            append("\n不会自动补写。请先另存恢复副本，再核对手机文件。")
         }
     }
 
@@ -379,6 +399,7 @@ internal class ProjectLinks @JvmOverloads constructor(
      * cancellation, re-entry, permission loss or a concurrent Linux edit. */
     fun writeBack(target: ProjectTarget, link: ProjectLink, backup: String, old: ProjectFiles,
                   files: ProjectFiles, phone: AndroidProjectTree): PendingWrite {
+        ProjectPreflight.checkIncluded(files, link.excluded)
         val expected = ProjectRules.digest(files)
         val staged = "save-" + backup.removePrefix("backup-")
         val record = PendingWrite(link, backup, expected, staged)
@@ -390,6 +411,7 @@ internal class ProjectLinks @JvmOverloads constructor(
             }
         }
         verify()
+        phone.checkLink(link)
         if (pending(target) != null) throw ProjectProblem("请先核对上次写回的备份。")
         if (ProjectRules.digest(old) != link.digest) throw ProjectProblem("预览已变化，请重新比较。")
         ProjectRules.changes(old, files)
