@@ -722,6 +722,69 @@ public final class UmlPasstNetworkTest {
         }
     }
 
+    @Test(timeout = 20000)
+    public void onlyCurrentShellCanWakeAnExhaustedColdRelay() throws Exception {
+        exerciseColdRelay(false);
+    }
+
+    @Test(timeout = 20000)
+    public void shellDuringLastAttemptAllowsExactlyOneExtraAttempt() throws Exception {
+        exerciseColdRelay(true);
+    }
+
+    private void exerciseColdRelay(boolean stillUnavailable) throws Exception {
+        AtomicInteger starts = new AtomicInteger();
+        AtomicInteger readyEvents = new AtomicInteger();
+        try (FakeRelayServer late = new FakeRelayServer("f".repeat(64), true);
+             FakeRelayServer live = new FakeRelayServer(TOKEN, true)) {
+            UmlPasstNetwork.PasstLauncher launcher = (argv, pid) -> {
+                int n = starts.incrementAndGet();
+                if (n < 3 || n == 4 && stillUnavailable) throw new IOException("not ready yet");
+                return createFakeRelayLauncher(n == 3 ? late : live, new AtomicInteger(), false, () -> false)
+                        .spawn(argv, pid);
+            };
+            var network = new UmlPasstNetwork(tmp.newFolder().toPath(), tmp.newFolder().toPath(),
+                    "cold", "boot", TOKEN, () -> "/fake/libuml_passt.so", 10, () -> {}, launcher,
+                    new FakeRouteMonitor(null, null), new LoopbackEndpointRegistry());
+            try {
+                network.restoreBeforePublish();
+                network.setLoopbackReadyListener(readyEvents::incrementAndGet);
+                network.start();
+                if (stillUnavailable) {
+                    network.shellReady("boot", () -> true);
+                } else {
+                    assertFalse(network.awaitReady(12000));
+                    assertEquals(UmlPasstNetwork.Status.GUEST_SETUP_UNAVAILABLE, network.status());
+                    network.shellReady("old", () -> true);
+                    network.shellReady("boot", () -> false);
+                    assertFalse(network.awaitReady(300));
+                    assertEquals(3, starts.get());
+                    network.shellReady("boot", () -> true);
+                }
+                assertEquals(!stillUnavailable, network.awaitReady(12000));
+                assertEquals(4, starts.get());
+                assertTrue(network.startup().coldRetryUsed());
+                network.shellReady("boot", () -> true);
+                if (stillUnavailable) {
+                    assertEquals(-1, network.startup().relayReadyNanos());
+                    assertFalse(network.awaitReady(300));
+                    assertEquals(4, starts.get());
+                    network.refresh();
+                    assertTrue(network.awaitReady(3000));
+                }
+                assertTrue(network.checkRelay());
+                assertTrue(network.startup().relayReadyNanos() > 0);
+                assertEquals(1, network.loopbackEpoch());
+                assertEquals(UmlPasstNetwork.Status.OFFLINE, network.status());
+            } finally {
+                network.closeAfterGuestExit();
+            }
+            network.shellReady("boot", () -> true);
+            assertEquals(stillUnavailable ? 5 : 4, starts.get());
+            assertEquals(1, readyEvents.get());
+        }
+    }
+
     @Test(timeout = 15000)
     public void refreshResetsExhaustedRetryBudgetAndUnconfirmedExitThrows() throws Exception {
         Path runtimeDir = tmp.newFolder("runtime-retry").toPath();

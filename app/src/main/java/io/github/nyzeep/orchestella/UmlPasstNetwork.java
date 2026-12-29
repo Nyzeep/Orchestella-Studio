@@ -141,6 +141,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private String executable;
     private HostRoute route;
     private int attemptCount;
+    private BooleanSupplier shellOwner;
+    private boolean coldRetryUsed;
+    private long relayReadyNanos = -1;
+    private java.util.function.LongSupplier clock = System::nanoTime;
     private long nextReadinessTimeoutMs = START_TIMEOUT_MS;
     private int relayLeaseSeq;
     private long authenticationEpoch;
@@ -190,6 +194,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 allowHostLoopbackForGpu,
                 limitPolicy);
         nextReadinessTimeoutMs = initialNetworkTimeout;
+        clock = android.os.SystemClock::elapsedRealtimeNanos;
     }
 
     UmlPasstNetwork(
@@ -327,7 +332,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                     return false;
                 }
                 if (attempt == null && attemptCount >= START_ATTEMPTS
-                        && status != Status.STARTING && status != Status.WAITING_FOR_SHELL) {
+                        && status != Status.STARTING && status != Status.WAITING_FOR_SHELL
+                        && !canRetryColdStart()) {
                     return false;
                 }
                 long remainingMs = deadline - monotonicMillis();
@@ -364,6 +370,30 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     private Attempt readyAttempt() {
         synchronized (lock) {
             return closed || attempt == null || attempt.cancelled || !attempt.ready ? null : attempt;
+        }
+    }
+
+    // A bridge-authenticated shell prompt can arrive before or after the last
+    // readiness timeout. Only the original worker may spend this extra attempt.
+    void shellReady(String expectedGeneration, BooleanSupplier current) {
+        synchronized (lock) {
+            if (closed || !generation.equals(expectedGeneration) || shellOwner != null
+                    || coldRetryUsed || authenticationEpoch != 0 || !current.getAsBoolean()) return;
+            shellOwner = current;
+            if (attemptCount >= START_ATTEMPTS) lock.notifyAll();
+        }
+    }
+
+    private boolean canRetryColdStart() {
+        return status == Status.GUEST_SETUP_UNAVAILABLE && authenticationEpoch == 0
+                && !coldRetryUsed && shellOwner != null && shellOwner.getAsBoolean();
+    }
+
+    record Startup(long relayReadyNanos, boolean coldRetryUsed) {}
+
+    Startup startup() {
+        synchronized (lock) {
+            return new Startup(relayReadyNanos, coldRetryUsed);
         }
     }
 
@@ -415,6 +445,11 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 final HostRoute next;
                 synchronized (lock) {
                     while (!closed && attemptCount >= START_ATTEMPTS && Objects.equals(attemptedRoute, route)) {
+                        if (canRetryColdStart()) {
+                            coldRetryUsed = true;
+                            shellOwner = null;
+                            break;
+                        }
                         lock.wait();
                     }
                     if (closed) return;
@@ -506,6 +541,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             synchronized (lock) {
                 if (!closed && Objects.equals(next, route) && status != Status.GUEST_SETUP_UNAVAILABLE) {
                     setStatus(Status.HELPER_EXITED);
+                    lock.notifyAll();
                 }
             }
         } finally {
@@ -662,6 +698,8 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                             if (candidate.cancelled) return;
                             candidate.ready = true;
                             candidate.authenticationEpoch = ++authenticationEpoch;
+                            if (relayReadyNanos < 0) relayReadyNanos = clock.getAsLong();
+                            shellOwner = null;
                             setStatus(candidate.route.status());
                             readyListener = loopbackReadyListener;
                             lock.notifyAll();
