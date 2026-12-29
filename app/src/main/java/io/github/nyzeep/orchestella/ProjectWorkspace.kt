@@ -133,13 +133,13 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
         if (link != null) actions.add("比较与同步" to { compare(target, link) })
         actions.add(phoneFolder.label() to { phoneFolder.show(target) })
-        if (!blocked) {
+        if (!blocked && recovery == null) {
             actions.add("关联手机项目目录" to { pick(target, null) })
             actions.add("只读关联手机目录" to { pick(target, null, readOnly = true) })
         }
-        actions.add("从开发模板新建" to { templates(target) })
+        if (!blocked && recovery == null) actions.add("从开发模板新建" to { templates(target) })
         actions.add("另存 Linux 项目到手机" to { exportName(target, store.last(target) ?: link?.name.orEmpty()) })
-        if (link != null) actions.add("解除目录关联" to { forget(target, link) })
+        if (link != null && recovery == null) actions.add("解除目录关联" to { forget(target, link) })
         val label = link?.let {
             val mode = when {
                 it.legacy -> "旧版关联只读，重新关联后可写回"
@@ -189,7 +189,7 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
 
     private fun connect(target: ProjectTarget, uri: Uri, flags: Int, expected: ProjectLink?) {
         work(target, "读取手机项目") {
-            if (store.blocked(target)) throw ProjectProblem("关联或恢复记录异常，未切换关联。")
+            if (store.blocked(target) || store.pending(target) != null) throw ProjectProblem("请先核对原关联和恢复记录。")
             if (store.get(target) != expected) throw ProjectProblem("当前关联已变化。")
             val phone = tree(target, uri)
             val files = phone.snapshot()
@@ -455,9 +455,12 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         val name = unique(starter.name)
         confirm(starter.title, starter.help + "\n\n${target.basePath}/$name", "创建项目") {
             work(target, "正在创建项目") {
-                ProjectRules.check(starter.files)
+                if (store.blocked(target) || store.pending(target) != null) throw ProjectProblem("请先核对原关联和恢复记录。")
+                val expected = ProjectRules.digest(starter.files)
                 target.publish(name, starter.files)
-                store.remember(target, name)
+                val saved = target.snapshot(name)
+                if (ProjectRules.digest(saved) != expected) throw ProjectProblem("模板回读不一致，未切换项目。请检查 $name。")
+                store.remember(target, name, saved)
                 val done: () -> Unit = {
                     if (target is TerminalProjectTarget && target.server != null && starter === ProjectTemplates.notes) {
                         setup.created(target, name)
