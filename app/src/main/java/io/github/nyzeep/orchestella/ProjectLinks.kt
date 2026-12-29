@@ -2,20 +2,23 @@ package io.github.nyzeep.orchestella
 
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.net.Uri
 import org.json.JSONObject
 import java.io.IOException
 import java.security.MessageDigest
 
-internal data class ProjectLink(
+internal data class ProjectLink @JvmOverloads constructor(
     val uri: Uri, val name: String, val digest: String,
     val allowWrite: Boolean = false,
     val base: Map<String, String>? = null,
     val digestVersion: Int = ProjectRules.VERSION,
+    val volumeBound: Boolean = true,
+    val privateRoot: Boolean = false,
 ) {
-    val legacy get() = digestVersion == 1
+    val legacy get() = digestVersion == 1 || !volumeBound
     fun revision(files: ProjectFiles): ProjectLink {
-        if (digestVersion != ProjectRules.VERSION) throw ProjectProblem("旧版关联只读，请重新关联。")
+        if (legacy || digestVersion != ProjectRules.VERSION) throw ProjectProblem("旧版关联只读，请重新关联。")
         return copy(digest = ProjectRules.digest(files), base = ProjectDiff.index(files))
     }
 }
@@ -24,6 +27,7 @@ internal data class PendingWrite(val link: ProjectLink, val backup: String, val 
 
 /** Picker requests carry revisions, never a stale project-sized byte array. */
 internal data class ProjectExport(
+    val source: ProjectLocation,
     val name: String,
     val destination: String,
     val linuxDigest: String,
@@ -36,10 +40,31 @@ internal data class ProjectExport(
 /** Keep recovery metadata, never file contents. Do not revoke another instance's shared grant. */
 internal class ProjectLinks @JvmOverloads constructor(
     context: Context,
-    private val volumeOf: (String) -> String = ProjectVolumes(context)::id,
+    private val volumeOf: ((String) -> String)? = null,
 ) {
     private val prefs = context.getSharedPreferences("project_directories_v1", Context.MODE_PRIVATE)
     private val resolver = context.contentResolver
+    private val volumes = ProjectVolumes(context)
+    private val drafts = ProjectDraftStore(context)
+
+    // SharedPreferences mutates its in-memory map even when commit returns false.
+    // Restore just this instance's previous state while holding the process lock.
+    private fun persist(id: String, editor: SharedPreferences.Editor) {
+        val before = prefs.all
+        if (runCatching { editor.commit() }.getOrDefault(false)) return
+        val restored = runCatching {
+            val restore = prefs.edit()
+            for (prefix in listOf("link", "pending", "last", "template", "web", "notes")) {
+                val key = "$prefix.$id"
+                if (key !in before || before[key] is String) restore.putString(key, before[key] as String?)
+            }
+            restore.commit()
+        }.getOrDefault(false)
+        if (!restored) uncertain.getOrPut(prefs) { mutableSetOf() }.add(id)
+        throw ProjectProblem("未能保存项目记录。请检查剩余空间，重启应用后核对两端和恢复副本。")
+    }
+
+    private fun uncertain(id: String) = synchronized(lock) { uncertain[prefs]?.contains(id) == true }
 
     private fun encode(link: ProjectLink) = JSONObject().put("uri", link.uri.toString()).put("name", link.name)
         .put("digest", link.digest).put("digestVersion", link.digestVersion).put("allowWrite", link.allowWrite).apply {
@@ -64,36 +89,55 @@ internal class ProjectLinks @JvmOverloads constructor(
                 ProjectRules.checkVersion(values.keys, version)
                 values
             }
-            ProjectLink(Uri.parse(item.get("uri") as String), name, digest,
-                if (item.has("allowWrite")) item.get("allowWrite") as Boolean else false, base, version)
+            val uri = Uri.parse(item.get("uri") as String)
+            require(uri.scheme == "content" && !uri.authority.isNullOrBlank() && android.provider.DocumentsContract.isTreeUri(uri))
+            ProjectLink(uri, name, digest,
+                if (item.has("allowWrite")) item.get("allowWrite") as Boolean else false, base, version,
+                item.has("schema"), item.optString("root") == ProjectRoots.PRIVATE)
         }
     } catch (_: Exception) { null }
 
-    private fun volume(id: String): String = try {
-        volumeOf(id).also { require(hash.matches(it)) }
+    private fun volume(id: String, create: Boolean = false): String = try {
+        (volumeOf?.invoke(id) ?: volumes.id(id, create)).also { require(hash.matches(it)) }
     } catch (_: Exception) {
         throw ProjectProblem("无法核对实例卷，请确认原实例和存储位置。")
     }
 
-    private fun bind(id: String, volume: String, item: JSONObject): String =
-        item.put("schema", 1).put("instance", id).put("volume", volume)
-            .put("revision", java.util.UUID.randomUUID().toString()).toString()
-
-    private fun binding(id: String, item: JSONObject): String? {
-        if (!item.has("schema") && !item.has("instance") && !item.has("volume") && !item.has("revision")) return null
-        require(item.get("schema") == 1 && item.get("instance") == id)
-        require(java.util.UUID.fromString(item.get("revision") as String).toString() == item.get("revision"))
-        return (item.get("volume") as String).also { require(hash.matches(it)) }
+    fun location(target: ProjectTarget): ProjectLocation {
+        if (!target.current()) throw ProjectProblem("项目会话已变化。")
+        val id = target.bindingKey
+        return ProjectLocation(id, ProjectRoots.checked(id, target.basePath), volume(id, create = true))
     }
 
-    private fun storedVolume(id: String, prefix: String): String? =
+    fun checkLocation(target: ProjectTarget, expected: ProjectLocation) {
+        if (!target.current() || target.bindingKey != expected.instanceId || target.basePath != expected.root ||
+            volume(target.bindingKey) != expected.volume) throw ProjectProblem("实例卷或项目位置已变化，请重新选择。")
+    }
+
+    private fun bind(source: ProjectLocation, item: JSONObject): String =
+        item.put("schema", 1).put("instance", source.instanceId).put("volume", source.volume).put("root", source.root)
+            .put("revision", java.util.UUID.randomUUID().toString()).toString()
+
+    private fun binding(id: String, item: JSONObject): ProjectLocation? {
+        if (!item.has("schema") && !item.has("instance") && !item.has("volume") &&
+            !item.has("revision") && !item.has("root")) return null
+        require(item.get("schema") == 1 && item.get("instance") == id)
+        require(java.util.UUID.fromString(item.get("revision") as String).toString() == item.get("revision"))
+        val root = if (item.has("root")) item.get("root") as String else ProjectRoots.original(id)
+        val volume = (item.get("volume") as String).also { require(hash.matches(it)) }
+        return ProjectLocation(id, ProjectRoots.checked(id, root), volume)
+    }
+
+    private fun storedLocation(id: String, prefix: String): ProjectLocation? =
         prefs.getString("$prefix.$id", null)?.let { binding(id, JSONObject(it)) }
 
-    private fun checkVolume(id: String, prefix: String, write: Boolean = false) {
-        val recorded = storedVolume(id, prefix)
+    private fun checkVolume(target: ProjectTarget, prefix: String, write: Boolean = false) {
+        val recorded = storedLocation(target.bindingKey, prefix)
         if (recorded == null) {
-            if (write) throw ProjectProblem("旧关联未核验实例卷，请重新关联后再写回。")
-        } else if (recorded != volume(id)) throw ProjectProblem("实例卷已变化。请回到原卷核对项目。")
+            if (write || target.basePath != ProjectRoots.original(target.bindingKey)) {
+                throw ProjectProblem("旧关联未核验实例卷，请使用原目录，重新关联后再写回。")
+            }
+        } else checkLocation(target, recorded)
     }
 
     private data class Selection(val summary: ProjectSummary, val identity: ProjectIdentity? = null)
@@ -102,6 +146,7 @@ internal class ProjectLinks @JvmOverloads constructor(
         val saved = prefs.all
         val pending = "pending.$id" in saved
         fun invalid() = Selection(ProjectSummary(id, "", "", "legacy", "invalid", false, pending))
+        if (uncertain(id)) return invalid()
         return try {
             val useTemplate = !pending && "template.$id" in saved
             val key = when {
@@ -116,7 +161,8 @@ internal class ProjectLinks @JvmOverloads constructor(
             val link = if (useTemplate) null else requireNotNull(decode(raw))
             if (pending) {
                 decodePending(raw)
-                require(decode(saved["link.$id"] as? String) == link && storedVolume(id, "link") == recorded)
+                if ("link.$id" in saved) require(decode(saved["link.$id"] as? String) == link &&
+                    storedLocation(id, "link") == recorded)
             }
             val name = item.get("name") as String
             val digest = item.get("digest") as String
@@ -133,7 +179,7 @@ internal class ProjectLinks @JvmOverloads constructor(
             }
             val state = when {
                 recorded == null -> if (pending) "pending" else "invalid"
-                runCatching { volume(id) }.getOrNull() != recorded -> "volumeChanged"
+                volume(id) != recorded.volume -> "volumeChanged"
                 pending -> "pending"
                 link != null && resolver.persistedUriPermissions.none {
                     it.uri == link.uri && it.isReadPermission && (!link.allowWrite || it.isWritePermission)
@@ -143,12 +189,47 @@ internal class ProjectLinks @JvmOverloads constructor(
             val token = if (state == "ready") projectFingerprint(id, raw) else ""
             val summary = ProjectSummary(id, name, token, mode, state, entry != null, pending)
             Selection(summary, if (state == "ready") {
-                ProjectIdentity(id, requireNotNull(recorded), name, digest, mode, entry, token)
+                ProjectIdentity(id, requireNotNull(recorded).volume, name, digest, mode, entry, token, recorded.root)
             } else null)
         } catch (_: Exception) { invalid() }
     }
 
     fun recent(instanceId: String): ProjectSummary? = synchronized(lock) { selection(instanceId)?.summary }
+
+    fun saveDraft(identity: ProjectIdentity, entry: String, original: ByteArray, text: String): ProjectDraft =
+        synchronized(lock) {
+            if (resolve(identity.instanceId, identity.token) != identity || identity.previewEntry != entry) {
+                throw ProjectProblem("项目或预览入口已变化，未替换原草稿。")
+            }
+            ProjectDraft(ProjectLocation(identity.instanceId, identity.root, identity.volumeId), identity.name,
+                entry, identity.token, ProjectDraft.digest(original), text).also(drafts::save)
+        }
+
+    fun loadDraft(identity: ProjectIdentity): ProjectDraft? = synchronized(lock) {
+        if (resolve(identity.instanceId, identity.token) != identity) throw ProjectProblem("项目已变化。")
+        drafts.load(identity.instanceId)?.takeIf { it.belongsTo(identity) }
+    }
+
+    fun clearDraft(identity: ProjectIdentity, draft: ProjectDraft) = synchronized(lock) {
+        if (!draft.belongsTo(identity) || resolve(identity.instanceId, identity.token) != identity) {
+            throw ProjectProblem("项目已变化，已保留草稿。")
+        }
+        drafts.clear(draft)
+    }
+
+    // Manual rescue only. No grant, automatic replay or dependency on the current selection.
+    fun rescueDraft(target: ProjectTarget): ProjectDraft? = synchronized(lock) {
+        val draft = drafts.load(target.bindingKey) ?: return@synchronized null
+        if (!target.current() || draft.source.volume != volume(target.bindingKey)) {
+            throw ProjectProblem("请回到原实例卷查看草稿。")
+        }
+        draft
+    }
+
+    fun discardDraft(target: ProjectTarget, draft: ProjectDraft) = synchronized(lock) {
+        if (rescueDraft(target)?.revision != draft.revision) throw ProjectProblem("草稿已变化。")
+        drafts.clear(draft)
+    }
 
     fun resolve(instanceId: String, expectedToken: String? = null): ProjectIdentity? = synchronized(lock) {
         val selected = selection(instanceId)
@@ -175,14 +256,20 @@ internal class ProjectLinks @JvmOverloads constructor(
 
     fun get(target: ProjectTarget) = decode(prefs.all["link." + target.bindingKey] as? String)
     fun blocked(target: ProjectTarget): Boolean =
-        (prefs.contains("link." + target.bindingKey) && get(target) == null) ||
-            runCatching { storedVolume(target.bindingKey, "link"); pending(target) }.isFailure
+        uncertain(target.bindingKey) || (prefs.contains("link." + target.bindingKey) && get(target) == null) ||
+            runCatching {
+                storedLocation(target.bindingKey, "link")
+                storedLocation(target.bindingKey, "pending")
+                pending(target)
+            }.isFailure
 
     fun last(target: ProjectTarget): String? {
         val id = target.bindingKey
         return runCatching {
-            prefs.getString("template.$id", null)?.let { JSONObject(it).get("name") as String }
-                ?: prefs.getString("last.$id", null) ?: get(target)?.name
+            val prefix = if (prefs.contains("template.$id")) "template" else "link"
+            val bound = storedLocation(id, prefix) ?: return null
+            checkLocation(target, bound)
+            JSONObject(requireNotNull(prefs.getString("$prefix.$id", null))).get("name") as String
         }.getOrNull()?.takeIf { runCatching { ProjectRules.checkRoot(it) }.isSuccess }
     }
 
@@ -215,9 +302,9 @@ internal class ProjectLinks @JvmOverloads constructor(
             else -> throw ProjectProblem("不属于本次恢复记录。")
         }
         if (!target.current() || pending(target) != record) throw ProjectProblem("恢复记录已变化，请重新打开。")
-        checkVolume(target.bindingKey, "pending")
+        checkVolume(target, "pending")
         val files = target.snapshot(name)
-        checkVolume(target.bindingKey, "pending")
+        checkVolume(target, "pending")
         if (!target.current() || pending(target) != record || !ProjectRules.matches(files, digest, record.link.digestVersion)) {
             throw ProjectProblem("恢复副本已变化，已停止另存。请检查 Linux 目录。")
         }
@@ -227,17 +314,18 @@ internal class ProjectLinks @JvmOverloads constructor(
     fun checkAccess(target: ProjectTarget, link: ProjectLink, write: Boolean = false) {
         if (blocked(target)) throw ProjectProblem("无法识别关联或恢复记录，已暂停同步。")
         if (!target.current() || get(target) != link) throw ProjectProblem("会话或关联已变化，请重新打开。")
-        checkVolume(target.bindingKey, "link", write)
+        checkVolume(target, "link", write)
         val grant = resolver.persistedUriPermissions.firstOrNull { it.uri == link.uri }
         if (grant?.isReadPermission != true) throw PhoneDocuments.AccessDenied()
-        if (write && (link.digestVersion != ProjectRules.VERSION || !link.allowWrite || !grant.isWritePermission)) {
+        if (write && (link.legacy || link.digestVersion != ProjectRules.VERSION || !link.allowWrite || !grant.isWritePermission)) {
             throw ProjectProblem("此实例没有写回权限。可另存到新目录，或重新关联并允许写回。")
         }
     }
 
     fun exportFiles(target: ProjectTarget, plan: ProjectExport, readPhone: (Uri) -> ProjectFiles): ProjectFiles {
-        if (!target.current()) throw ProjectProblem("会话已切换，请重新选择。")
+        checkLocation(target, plan.source)
         val linux = plan.recovery?.let { recoveryFiles(target, it, plan.name) } ?: target.snapshot(plan.name)
+        checkLocation(target, plan.source)
         if (ProjectRules.digest(linux) != plan.linuxDigest || !target.current()) {
             throw ProjectProblem("选择期间 Linux 副本已变化，请重新比较或另存。")
         }
@@ -281,9 +369,9 @@ internal class ProjectLinks @JvmOverloads constructor(
     }
 
     fun acknowledge(target: ProjectTarget, record: PendingWrite) = synchronized(lock) {
-        checkVolume(target.bindingKey, "pending")
-        if (!target.current() || pending(target) != record ||
-            !prefs.edit().remove("pending." + target.bindingKey).commit()) throw IOException()
+        checkVolume(target, "pending")
+        if (!target.current() || pending(target) != record || uncertain(target.bindingKey)) throw IOException()
+        persist(target.bindingKey, prefs.edit().remove("pending." + target.bindingKey))
         releaseUnused(record.link.uri)
     }
 
@@ -310,8 +398,8 @@ internal class ProjectLinks @JvmOverloads constructor(
         target.publish(staged, files)
         if (ProjectRules.digest(target.snapshot(staged)) != expected) throw ProjectProblem("待写副本校验失败，未写回。")
         val id = target.bindingKey
-        val bound = requireNotNull(storedVolume(id, "link"))
-        val data = bind(id, bound, encode(link).put("backup", backup).put("expected", expected).put("staged", staged))
+        val bound = requireNotNull(storedLocation(id, "link"))
+        val data = bind(bound, encode(link).put("backup", backup).put("expected", expected).put("staged", staged))
         phone.update(link.digest, files, beforeFile = { checkAccess(target, link, write = true) }) {
             if (ProjectRules.digest(target.snapshot(backup)) != link.digest ||
                 ProjectRules.digest(target.snapshot(staged)) != expected) {
@@ -319,16 +407,16 @@ internal class ProjectLinks @JvmOverloads constructor(
             }
             verify()
             synchronized(lock) {
-                if (pending(target) != null || !target.current() || get(target) != link ||
-                    !prefs.edit().putString("pending." + target.bindingKey, data).commit()) throw IOException()
+                if (pending(target) != null || !target.current() || get(target) != link) throw IOException()
+                persist(id, prefs.edit().putString("pending.$id", data))
             }
         }
         verify()
         synchronized(lock) {
             if (!target.current() || pending(target) != record || get(target) != link) throw IOException()
-            if (!prefs.edit().putString("link.$id", bind(id, bound, encode(link.revision(files))))
+            persist(id, prefs.edit().putString("link.$id", bind(bound, encode(link.revision(files))))
                     .remove("template.$id")
-                    .remove("pending." + target.bindingKey).commit()) throw IOException()
+                    .remove("pending.$id"))
         }
         return record
     }
@@ -339,15 +427,16 @@ internal class ProjectLinks @JvmOverloads constructor(
         if (!target.current() || blocked(target) || pending(target) != null) throw ProjectProblem("请先核对原项目和恢复记录。")
         val editor = prefs.edit().remove("last.$id").remove("web.$id")
         val link = get(target)
-        if (link?.name == name) {
+        if (link?.name == name && link.privateRoot == (target.basePath == ProjectRoots.PRIVATE)) {
             checkAccess(target, link)
             editor.remove("template.$id")
         } else {
             val item = JSONObject().put("name", name).put("digest", ProjectRules.digest(files))
                 .put("preview", entries.firstOrNull { files[it] != null })
-            editor.putString("template.$id", bind(id, volume(id), item))
+            editor.putString("template.$id", bind(location(target), item))
         }
-        if (!target.current() || !editor.commit()) throw IOException()
+        if (!target.current()) throw IOException()
+        persist(id, editor)
     }
 
     // A suggestion, never launch authority. Keep it separate from ordinary file exchanges.
@@ -360,7 +449,7 @@ internal class ProjectLinks @JvmOverloads constructor(
         }
     }
 
-    fun writable(link: ProjectLink) = link.digestVersion == ProjectRules.VERSION && link.allowWrite &&
+    fun writable(link: ProjectLink) = !link.legacy && link.digestVersion == ProjectRules.VERSION && link.allowWrite &&
         resolver.persistedUriPermissions.any { it.uri == link.uri && it.isReadPermission && it.isWritePermission }
 
     fun deleted(instanceId: String) = synchronized(lock) {
@@ -371,6 +460,7 @@ internal class ProjectLinks @JvmOverloads constructor(
             .remove("notes." + instanceId).remove("web." + instanceId).remove("pending." + instanceId).apply()
         if (link != null) releaseUnused(link.uri)
         if (recovery != null && recovery.uri != link?.uri) releaseUnused(recovery.uri)
+        drafts.delete(instanceId)
     }
 
     fun set(target: ProjectTarget, value: ProjectLink?, expected: ProjectLink? = get(target)) = synchronized(lock) {
@@ -381,17 +471,19 @@ internal class ProjectLinks @JvmOverloads constructor(
         }
         if (old == null && value == null) return@synchronized
         if (old != expected) throw ProjectProblem("当前关联已变化。")
-        if (pending(target) != null) throw ProjectProblem("请先核对上次写回，原关联和恢复副本已保留。")
+        if (pending(target) != null && (value != null || resolver.persistedUriPermissions.any {
+                it.uri == old?.uri && it.isReadPermission
+            })) throw ProjectProblem("请先核对上次写回，原关联和恢复副本已保留。")
         val id = target.bindingKey
-        if (old != null && value?.name == old.name) checkVolume(id, "link", write = true)
-        val data = value?.let { bind(id, volume(id), encode(it)) }
+        if (old != null && value?.name == old.name) checkVolume(target, "link", write = true)
+        val data = value?.let { bind(location(target), encode(it)) }
         if (value != null && (value.digestVersion != ProjectRules.VERSION || decode(data) != value)) {
             throw ProjectProblem("不支持此版本的关联记录。")
         }
         val editor = prefs.edit().putString("link." + target.bindingKey, data)
         if (value != null) editor.remove("last.$id").remove("web.$id").remove("template.$id")
-        else if (old != null && last(target) == old.name) editor.remove("last." + target.bindingKey)
-        if (!editor.commit()) throw IOException()
+        else editor.remove("last.$id")
+        persist(id, editor)
         if (old != null) releaseUnused(old.uri)
     }
 
@@ -460,6 +552,7 @@ internal class ProjectLinks @JvmOverloads constructor(
         val entries = listOf("public/index.html", "index.html")
         val hash = Regex("[0-9a-f]{64}")
         val lock = Any()
+        val uncertain = java.util.WeakHashMap<SharedPreferences, MutableSet<String>>()
         class Grant(var count: Int = 0, var added: Int = 0)
         val inFlight = mutableMapOf<Uri, Grant>()
     }
