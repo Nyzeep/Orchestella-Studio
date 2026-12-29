@@ -44,17 +44,31 @@ class ProjectTasks extends StatefulWidget {
   const ProjectTasks({super.key, required this.vm});
   final WorkstationViewModel vm;
 
-  static bool visible(WorkstationViewModel vm) =>
-      vm.backups.value != null ||
-      vm.tasks.install != null ||
-      vm.tasks.projectIssue != null ||
-      vm.tasks.opening != null ||
-      (vm.snapshot?.instances.any(
-            (guest) =>
-                vm.tasks.status(guest.id)?.project != null ||
-                vm.tasks.maintenance(guest.id) != null,
-          ) ??
-          false);
+  static bool visible(WorkstationViewModel vm, {required bool compact}) {
+    // On short landscape screens, settled receipts remain in Tools and
+    // Ctrl+Shift+J without pushing the instance controls under the dock.
+    final backup = vm.backups.value;
+    if (backup != null) {
+      final result = backup.result;
+      if (!compact || result == null) return true;
+      if (result.status != CommandStatus.completed &&
+          !backupCancelled(result, isImport: backup.instanceId == null)) {
+        return true;
+      }
+    }
+    bool show(TaskReceipt? job) =>
+        job != null && (!compact || !job.historyOnly);
+    final tasks = vm.tasks;
+    return show(tasks.install) ||
+        tasks.projectIssue != null ||
+        tasks.opening != null ||
+        (vm.snapshot?.instances.any(
+              (guest) =>
+                  tasks.status(guest.id)?.project != null ||
+                  show(tasks.maintenance(guest.id)),
+            ) ??
+            false);
+  }
 
   @override
   State<ProjectTasks> createState() => _ProjectTasksState();

@@ -22,7 +22,8 @@ typedef WorkspaceStatus = ({
   String service,
 });
 
-typedef TaskReceipt = ({String text, bool busy});
+// An idle task may still need a decision or an explicit recovery.
+typedef TaskReceipt = ({String text, bool busy, bool historyOnly});
 
 typedef ComponentReview = ({
   String id,
@@ -41,7 +42,9 @@ class WorkstationTasks extends ChangeNotifier {
   final _maintenance = <String, TaskReceipt>{};
   TaskReceipt? maintenance(String id) {
     final phase = _states[id]?.maintenance;
-    return phase == null ? _maintenance[id] : (text: phase, busy: true);
+    return phase == null
+        ? _maintenance[id]
+        : (text: phase, busy: true, historyOnly: false);
   }
 
   TaskReceipt? install;
@@ -232,7 +235,7 @@ class WorkstationTasks extends ChangeNotifier {
       );
     }
     retryDistro = null;
-    install = (text: '$distro · 正在使用安装向导', busy: true);
+    install = (text: '$distro · 正在使用安装向导', busy: true, historyOnly: false);
     _changed();
     String? stage;
     _channel.setMethodCallHandler((call) async {
@@ -254,16 +257,20 @@ class WorkstationTasks extends ChangeNotifier {
           ? ' $value%'
           : '';
       stage = '$phase$percent';
-      install = (text: '$distro · $stage', busy: true);
+      install = (text: '$distro · $stage', busy: true, historyOnly: false);
       _changed();
     });
     String message = '结果待核对，请查看实例列表，勿重复提交。';
+    var historyOnly = false;
     try {
       final result = await begin();
       if (result.status == CommandStatus.completed) {
         message = '实例已创建';
-      } else if (result.errorCode == 'INSTALL_CANCELLED') {
+        historyOnly = true;
+      } else if (result.status == CommandStatus.rejected &&
+          result.errorCode == 'INSTALL_CANCELLED') {
         message = '已退出安装向导';
+        historyOnly = true;
       } else if (result.retryable && result.createdInstanceId == null) {
         message = '部署未完成，请回到向导核对镜像和配置。';
         retryDistro = distro;
@@ -272,7 +279,11 @@ class WorkstationTasks extends ChangeNotifier {
     } finally {
       if (!_disposed) _channel.setMethodCallHandler(null);
       final last = stage == null ? '' : '\n上次进度 · $stage';
-      install = (text: '$distro · $message$last', busy: false);
+      install = (
+        text: '$distro · $message$last',
+        busy: false,
+        historyOnly: historyOnly,
+      );
       _changed();
     }
   }
@@ -294,9 +305,11 @@ class WorkstationTasks extends ChangeNotifier {
     _maintenance[id] = (
       text: review == null ? '正在检查组件' : '正在更新并验证副本',
       busy: true,
+      historyOnly: false,
     );
     _changed();
     var message = '未确认结果，请重新检查组件，勿重复更新。';
+    var historyOnly = false;
     try {
       final result = await _channel.invokeMapMethod<String, Object?>(
         review == null ? 'inspect' : 'apply',
@@ -320,17 +333,21 @@ class WorkstationTasks extends ChangeNotifier {
       }
       if (state == 'CURRENT' && review == null) {
         message = '受管功能文件、权限和版本记录均与当前应用一致。';
+        historyOnly = true;
       } else if (state == 'APPLIED' && review != null ||
           const {'UNSUPPORTED', 'BLOCKED', 'FAILED'}.contains(state)) {
         final detail = result['message'] as String?;
-        if (detail != null && detail.trim().isNotEmpty) message = detail;
+        if (detail != null && detail.trim().isNotEmpty) {
+          message = detail;
+          historyOnly = state == 'APPLIED';
+        }
       }
     } on PlatformException {
       // Never include exception details, a token or a path in the receipt.
     } on MissingPluginException {
       _unavailable = true;
     } finally {
-      _maintenance[id] = (text: message, busy: false);
+      _maintenance[id] = (text: message, busy: false, historyOnly: historyOnly);
       _changed();
       await refresh();
     }

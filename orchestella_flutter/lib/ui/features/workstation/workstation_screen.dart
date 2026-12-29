@@ -1081,7 +1081,16 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           id,
     ];
     final bodyChildren = <Widget>[section(toolbar)];
-    if (ProjectTasks.visible(vm)) bodyChildren.add(section(ProjectTasks(vm: vm)));
+    if (ProjectTasks.visible(vm, compact: compact)) {
+      // Keep the deck's focus and semantics nodes when this optional row
+      // appears or disappears between the toolbar and the instance actions.
+      bodyChildren.add(
+        KeyedSubtree(
+          key: const ValueKey('workstation_task_section'),
+          child: section(ProjectTasks(vm: vm)),
+        ),
+      );
+    }
     if (!primaryVisible && errorBanner != null) {
       bodyChildren.add(section(errorBanner));
     }

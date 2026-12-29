@@ -9,6 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:orchestella_flutter/app.dart';
 import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/data/services/workstation_tasks.dart';
+import 'package:orchestella_flutter/ui/features/workstation/workstation_screen.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
 import '../helpers/test_font_loader.dart';
@@ -123,6 +124,228 @@ void main() {
     await ensureReadableTestFonts();
   });
 
+  for (final left in [true, false]) {
+    final edge = left ? 'left' : 'right';
+    testWidgets(
+      'cancelled import keeps the 2x landscape actions above the dock ($edge cutout)',
+      (t) async {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(800, 360);
+        t.view.padding = t.view.viewPadding = FakeViewPadding(
+          left: left ? 30 : 0,
+          right: left ? 0 : 30,
+          top: 30,
+          bottom: 4,
+        );
+        t.platformDispatcher.textScaleFactorTestValue = 2;
+        addTearDown(t.view.reset);
+        addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+        final snapshot = buildSampleSnapshot(
+          primaryStatus: InstanceStatus.stopped,
+        );
+        snapshot.instances.first
+          ..name = 'Debian 13'
+          ..hostname = 'orchestella'
+          ..distroId = 'debian'
+          ..engineId = 'software_virtualization'
+          ..engineLabel = 'QEMU 模拟';
+        snapshot.instances[1].name = 'Debian 13';
+        final bridge = FakeWorkspaceBridgeService(initialSnapshot: snapshot);
+        final key = GlobalKey();
+        await t.pumpWidget(
+          RepaintBoundary(
+            key: key,
+            child: OrchestellaFlutterApp(bridgeService: bridge),
+          ),
+        );
+        await t.pumpAndSettle();
+        final vm = t
+            .widget<WorkstationScreen>(find.byType(WorkstationScreen))
+            .viewModel;
+        final accepted = await vm.backups.start(Object(), snapshot.version);
+        await t.pumpAndSettle();
+        expect(workspaceTarget('workstation_projects'), findsOneWidget);
+        expect(
+          t.getTopLeft(workspaceTarget('workstation_projects')).dy,
+          lessThan(t.getTopLeft(workspaceTarget('primary_instance_name')).dy),
+        );
+        vm.backups.handle(
+          CommandResult(
+            requestId: accepted.requestId,
+            status: CommandStatus.rejected,
+            resultingVersion: snapshot.version,
+            errorCode: 'IMPORT_CANCELLED',
+            message: '已取消导入实例备份',
+            retryable: false,
+          ),
+        );
+        await t.pumpAndSettle();
+        await _capture(t, key, 'home-receipt-$edge');
+        expect(workspaceTarget('workstation_projects'), findsNothing);
+        for (final id in [
+          'workstation',
+          'instances',
+          'hardware',
+          'distros',
+          'config',
+        ]) {
+          expect(
+            workspaceTarget('dock_item_$id').hitTestable(),
+            findsOneWidget,
+          );
+        }
+        final dock = t.getRect(workspaceTarget('floating_glass_dock_pane'));
+        final start = workspaceTarget('primary_cta_btn');
+        final details = workspaceTarget('secondary_detail_btn');
+        for (final action in [start, details]) {
+          final bounds = t.getRect(action);
+          expect(bounds.bottom, lessThanOrEqualTo(dock.top));
+          expect(bounds.top, greaterThanOrEqualTo(30));
+          expect(bounds.shortestSide, greaterThanOrEqualTo(48));
+          expect(action.hitTestable(), findsOneWidget);
+        }
+        if (left) {
+          await t.tap(workspaceTarget('workstation_tools_btn'));
+          await t.pumpAndSettle();
+          await t.tap(find.text('任务中心'));
+        } else {
+          await _shortcut(t, LogicalKeyboardKey.keyJ);
+        }
+        await t.pumpAndSettle();
+        expect(find.text('已取消导入实例备份').hitTestable(), findsOneWidget);
+        await t.sendKeyEvent(LogicalKeyboardKey.escape);
+        await t.pumpAndSettle();
+        await t.tap(left ? details : start);
+        // The fake host keeps the launch in progress, with an active spinner.
+        await t.pump();
+        if (left) {
+          expect(vm.detailSheetOpen, isTrue);
+          expect(bridge.startInstanceCalls, isEmpty);
+        } else {
+          expect(bridge.startInstanceCalls, [snapshot.instances.first.id]);
+        }
+        expect(t.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'receipt updates retain instance focus and keep failures visible',
+    (t) async {
+      final key = await _show(t, size: const Size(860, 410));
+      final vm = t
+          .widget<WorkstationScreen>(find.byType(WorkstationScreen))
+          .viewModel;
+      final action = workspaceTarget('primary_cta_btn');
+      final panel = workspaceTarget('workstation_projects');
+      bool focused() => find
+          .descendant(
+            of: action,
+            matching: find.byElementPredicate(
+              (e) => e == FocusManager.instance.primaryFocus?.context,
+            ),
+          )
+          .evaluate()
+          .isNotEmpty;
+      for (var i = 0; i < 10 && !focused(); i++) {
+        await t.sendKeyEvent(LogicalKeyboardKey.tab);
+        await t.pumpAndSettle();
+      }
+      expect(focused(), isTrue);
+      final focus = FocusManager.instance.primaryFocus;
+      for (final (status, code, visible) in [
+        (CommandStatus.failed, 'IMPORT_CANCELLED', true),
+        (CommandStatus.rejected, 'EXPORT_CANCELLED', true),
+        (CommandStatus.rejected, 'ARCHIVE_UNKNOWN', true),
+        (CommandStatus.rejected, 'IMPORT_CANCELLED', false),
+        (CommandStatus.completed, null, false),
+      ]) {
+        final start = await vm.backups.start(Object(), vm.snapshot!.version);
+        await t.pumpAndSettle();
+        expect(panel, findsOneWidget);
+        vm.backups.handle(
+          CommandResult(
+            requestId: start.requestId,
+            status: status,
+            resultingVersion: vm.snapshot!.version,
+            errorCode: code,
+            message: '已取消导入实例备份',
+            retryable: false,
+          ),
+        );
+        await t.pumpAndSettle();
+        expect(panel, visible ? findsOneWidget : findsNothing);
+        expect(FocusManager.instance.primaryFocus, same(focus));
+      }
+      await _capture(t, key, 'receipt-focus');
+      // A taller split window can offer the direct shortcut again without
+      // discarding this session's receipt or changing the selected instance.
+      await t.binding.setSurfaceSize(const Size(860, 560));
+      await t.pumpAndSettle();
+      expect(workspaceTarget('workspace_tasks').hitTestable(), findsOneWidget);
+      expect(vm.backups.value!.result!.status, CommandStatus.completed);
+      expect(FocusManager.instance.primaryFocus, same(focus));
+    },
+  );
+
+  test(
+    'only confirmed installation and component outcomes move to history',
+    () async {
+      const id = 'inst-debian';
+      var state = 'CURRENT';
+      _host((call) async {
+        if (call.method == 'read') {
+          return [
+            {'instanceId': id, 'canInspect': true},
+          ];
+        }
+        if (state == 'AVAILABLE') {
+          return {
+            'instanceId': id,
+            'state': state,
+            'files': ['profilectl.py'],
+            'ticket': 'review',
+            'current': 'before',
+            'target': 'after',
+          };
+        }
+        return {'instanceId': id, 'state': state, 'message': '已完成'};
+      });
+      final tasks = WorkstationTasks();
+      addTearDown(tasks.dispose);
+      await tasks.refresh();
+      for (state in ['CURRENT', 'UNSUPPORTED', 'BLOCKED', 'FAILED', 'OTHER']) {
+        await tasks.components(id);
+        expect(tasks.maintenance(id)!.historyOnly, state == 'CURRENT');
+      }
+      state = 'AVAILABLE';
+      final review = await tasks.components(id);
+      expect(tasks.maintenance(id)!.historyOnly, isFalse);
+      state = 'APPLIED';
+      await tasks.components(id, review: review!);
+      expect(tasks.maintenance(id)!.historyOnly, isTrue);
+      for (final status in [
+        CommandStatus.rejected,
+        CommandStatus.failed,
+        CommandStatus.completed,
+      ]) {
+        await tasks.observeInstall(
+          'debian',
+          () async => CreateInstanceResultData(
+            requestId: id,
+            status: status,
+            errorCode: status == CommandStatus.completed
+                ? null
+                : 'INSTALL_CANCELLED',
+            message: '已退出安装向导',
+            retryable: false,
+          ),
+        );
+        expect(tasks.install!.historyOnly, status != CommandStatus.failed);
+      }
+    },
+  );
+
   test('a progress event never settles installation and no failed task retries itself', () async {
     final tasks = WorkstationTasks();
     addTearDown(tasks.dispose);
@@ -143,6 +366,7 @@ void main() {
     );
     expect(tasks.install!.text, contains('下载镜像 100%'));
     expect(tasks.install!.busy, isTrue);
+    expect(tasks.install!.historyOnly, isFalse);
     expect(tasks.retryDistro, isNull);
     pending.complete(
       CreateInstanceResultData(
@@ -154,6 +378,7 @@ void main() {
     );
     await receipt;
     expect(tasks.install!.busy, isFalse);
+    expect(tasks.install!.historyOnly, isFalse);
     expect(tasks.install!.text, contains('上次进度 · 下载镜像 100%'));
     expect(tasks.install!.text, isNot(contains('provider/private')));
     expect(tasks.retryDistro, 'debian');

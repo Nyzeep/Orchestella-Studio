@@ -57,6 +57,10 @@ class BackupBanner extends StatelessWidget {
   );
 }
 
+bool backupCancelled(CommandResult result, {required bool isImport}) =>
+    result.status == CommandStatus.rejected &&
+    result.errorCode == '${isImport ? 'IMPORT' : 'EXPORT'}_CANCELLED';
+
 ({bool failed, String text}) backupFeedback(
   CommandResult? result, {
   required bool isImport,
@@ -65,9 +69,7 @@ class BackupBanner extends StatelessWidget {
   if (result == null) {
     return (failed: false, text: '正在等待备份$action结果，请勿重复操作。');
   }
-  final cancelled =
-      result.status == CommandStatus.rejected &&
-      result.errorCode == '${isImport ? 'IMPORT' : 'EXPORT'}_CANCELLED';
+  final cancelled = backupCancelled(result, isImport: isImport);
   final failed = result.status != CommandStatus.completed && !cancelled;
   return (
     failed: failed,
