@@ -43,6 +43,13 @@ python3 -B tools/distro/preflight_uml.py --urls-only
   the pinned total size. A 200 response requires restarting from zero.
   Neither this check nor HEAD proves a complete download or a valid signature.
   TLS certificate failures and unexpected TLS EOF are separate results.
+* Source and range reports identify the host observation and a suggested
+  `next_step`. App and guest networks stay `untested` even on success.
+  Check DNS, TLS, clock and connectivity from the failing environment.
+  Host HTTP 404 calls for reviewing the dated snapshot. Retain the signed
+  local input. NixOS and openSUSE redirects must preserve the build path.
+  A new Leap build needs its own reviewed archive, detached checksum
+  signature, key, SBOM and derived rootfs pins.
 * The ordinary probe requests HEAD with identity encoding. An omitted length or
   unsupported HEAD allows a one-byte range request. Each request has a
   ten-second socket timeout. At most three redirects to reviewed HTTPS

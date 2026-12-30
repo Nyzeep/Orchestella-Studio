@@ -5,7 +5,7 @@ import re
 import socket
 import ssl
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 
 def checked_url(url, hosts):
@@ -55,7 +55,7 @@ def _inspect(response, method, expected_size, offset=None):
     return True
 
 
-def probe(url, hosts, size, *, offset=None, connect=HTTPSConnection, sleep=time.sleep):
+def probe(url, hosts, size, *, offset=None, preserve_path=False, connect=HTTPSConnection, sleep=time.sleep):
     """Return a bounded trace. A positive response never certifies a hash."""
     method = "GET" if offset is not None else "HEAD"
     log = []
@@ -70,6 +70,9 @@ def probe(url, hosts, size, *, offset=None, connect=HTTPSConnection, sleep=time.
             target = checked_url(url, hosts)
             if target.path.rsplit("/", 1)[1] != source.path.rsplit("/", 1)[1]:
                 raise ValueError("redirect_artifact_changed")
+            # Different dated builds can all be named rootfs.squashfs.
+            if preserve_path and unquote(target.path) != unquote(source.path):
+                raise ValueError("redirect_path_changed")
             step = dict(method=method, host=target.netloc)
             log.append(step)
             delay = 1 << retries
@@ -111,8 +114,10 @@ def probe(url, hosts, size, *, offset=None, connect=HTTPSConnection, sleep=time.
                         if not re.fullmatch("[0-5]", retry_after):
                             raise ValueError("retry_deferred")
                         delay = max(delay, int(retry_after))
-            except ssl.SSLCertVerificationError:
-                raise ValueError("tls_certificate") from None
+            except ssl.SSLCertVerificationError as error:
+                # OpenSSL X509_V_ERR_CERT_NOT_YET_VALID / CERT_HAS_EXPIRED.
+                codes = {9: "tls_certificate_future", 10: "tls_certificate_expired"}
+                raise ValueError(codes.get(getattr(error, "verify_code", None), "tls_certificate")) from None
             except ssl.SSLEOFError:
                 raise ValueError("tls_eof") from None
             except ssl.SSLError:
