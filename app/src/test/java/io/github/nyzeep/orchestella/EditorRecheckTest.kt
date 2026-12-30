@@ -191,7 +191,7 @@ class EditorRecheckTest {
     }
 
     @Test fun telemetryNeverLeaksUrlsQueriesPasswordsCookiesOrLongHex() {
-        val secretHex = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        val secretHex = "a1b2c3d4".repeat(4)
         val secretUrl = "http://127.0.0.1:41234/login?folder=/mnt/oe-projects/secret&token=$secretHex"
         val cookie = "code-server-session=supersecretvalue"
         val summary = EditorTelemetry.probeSummary(
