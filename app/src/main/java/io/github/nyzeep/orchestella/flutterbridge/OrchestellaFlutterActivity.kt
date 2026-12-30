@@ -8,10 +8,13 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.View
 import android.view.WindowManager
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.WindowCompat
+import io.flutter.embedding.android.FlutterFragment
 import io.flutter.embedding.android.FlutterFragmentActivity
+import io.flutter.embedding.android.FlutterView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineGroup
 import io.flutter.embedding.engine.dart.DartExecutor
@@ -52,6 +55,16 @@ import java.lang.ref.WeakReference
 import java.time.Clock
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CompletableDeferred
+
+// ViewRootImpl can spend the first navigation key leaving touch mode when
+// it has to restore the window's default focus. Give Flutter a native input
+// target up front; Dart still owns traversal and receives unmodified keys.
+internal fun ensureFlutterHostFocus(windowFocused: Boolean, host: View?) {
+    if (!windowFocused || host == null || !host.isAttachedToWindow || !host.isShown) return
+    if (host.isInTouchMode && host.isFocusableInTouchMode && !host.rootView.hasFocus()) {
+        host.requestFocus()
+    }
+}
 
 /**
  * Flutter Add-to-App host Activity for Orchestella's migrated Workstation UI.
@@ -737,6 +750,14 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     override fun onStart() {
         super.onStart()
         themeStore.addOnThemeChangeListener(themeChangeListener)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!isFinishing && !isDestroyed) {
+            val host = findViewById<View>(FlutterFragment.FLUTTER_VIEW_ID) as? FlutterView
+            ensureFlutterHostFocus(hasFocus, host)
+        }
     }
 
     override fun onResume() {

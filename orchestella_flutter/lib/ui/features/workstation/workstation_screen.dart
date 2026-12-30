@@ -7,6 +7,7 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../core/backdrop/workbench_backdrop.dart';
+import '../../core/debug_ui_signals.dart';
 import '../../core/glass/optical_glass_host.dart';
 import '../../core/glass/optical_glass_tier.dart';
 import '../../core/icons/orchestella_icon_assets.g.dart';
@@ -518,9 +519,6 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       final isWide =
           contentWidth - 16 >= 2 * TelemetryMeterStrip.minimumRowWidth(context);
       final inlineHistory = isShortLandscape && contentWidth >= 690 * textScale;
-      final overviewHeight = inlineHistory && !rail
-          ? availableHeight + safePadding.bottom
-          : 0.0;
       // Prism already resizes its body above the IME. Leave the remaining
       // height for the focused field, including when the window is very short.
       final hideDock =
@@ -532,13 +530,29 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           OrchestellaGlassHost.samplesBackdrop(
             OrchestellaGlassHost.resolve(context, null),
           );
-      final stationaryInset =
-          !hideDock && !rail && !underlap && (still || compactDock)
-          ? safePadding.bottom + (isShortLandscape ? 62.0 : 84.0)
+      // With stacked meters the first row of readings can fall behind the
+      // lens. Reserve Prism's bottom margin too: in narrow split windows the
+      // fitted dock retains it. Wide overviews still scroll behind the glass.
+      final stackedMeters =
+          vm.activeTab == 'workstation' && isShortLandscape && !isWide;
+      const shortDockGap = 6.0;
+      final shortReserve = !underlap
+          ? 72.0
+          : stackedMeters
+          ? prism.NavigationDock.insetOf(context) + shortDockGap
+          : prism.NavigationDock.heightOf(context) + 24;
+      final stationaryInset = switch ((rail || hideDock, underlap)) {
+        (true, _) => 0.0,
+        (false, true) when stackedMeters => safePadding.bottom + shortReserve,
+        (false, false) when still || compactDock =>
+          safePadding.bottom + (isShortLandscape ? 62.0 : 84.0),
+        _ => 0.0,
+      };
+      final overviewHeight = inlineHistory
+          ? availableHeight + safePadding.bottom
+          : stackedMeters
+          ? availableHeight + safePadding.bottom - stationaryInset
           : 0.0;
-      final shortReserve = underlap
-          ? prism.NavigationDock.heightOf(context) + 24
-          : 72.0;
       final dockHeightReserve =
           safePadding.bottom +
           (rail || hideDock
@@ -746,7 +760,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                           rail
                               ? 0
                               : isShortLandscape
-                              ? 6
+                              ? shortDockGap
                               : vm.reduceMotion || availableWidth < 334
                               ? 12
                               : 0,
@@ -1081,6 +1095,12 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           id,
     ];
     final bodyChildren = <Widget>[section(toolbar)];
+    Column overview(double spacing) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      spacing: spacing,
+      children: List.of(bodyChildren),
+    );
     if (ProjectTasks.visible(vm, compact: compact)) {
       // Keep the deck's focus and semantics nodes when this optional row
       // appears or disappears between the toolbar and the instance actions.
@@ -1125,6 +1145,23 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       var i = 0;
       while (i < visibleCards.length) {
         final id = visibleCards[i];
+        // A short instance name leaves just enough space to clip the meter
+        // heading in half. Start the next section at the fold instead.
+        if (!isWide &&
+            overviewHeight > 8 &&
+            i == 1 &&
+            visibleCards.first == 'Primary' &&
+            (id == 'Storage' || id == 'Metrics')) {
+          final session = overview(8);
+          bodyChildren
+            ..clear()
+            ..add(
+              ConstrainedBox(
+                constraints: BoxConstraints(minHeight: overviewHeight - 8),
+                child: session,
+              ),
+            );
+        }
         if (isWide &&
             id == 'Primary' &&
             i + 1 < visibleCards.length &&
@@ -1170,13 +1207,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         // A short overview can fit the session and both recent targets.
         // Start the chart controls below the fold at rest, while preserving
         // a single continuous scroll plane behind the glass.
-        if (overviewHeight > 8 && visibleCards.last == 'Recent') {
-          final overview = Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            spacing: 6,
-            children: List.of(bodyChildren),
-          );
+        if (inlineHistory &&
+            overviewHeight > 8 &&
+            visibleCards.last == 'Recent') {
+          final summary = overview(6);
           bodyChildren
             ..clear()
             ..add(
@@ -1188,7 +1222,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                   ),
                   child: child,
                 ),
-                child: overview,
+                child: summary,
               ),
             );
         }
@@ -1253,6 +1287,12 @@ class _ErrorBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    debugMarkBanner(
+      context,
+      key == const ValueKey('bridge_disconnected_banner')
+          ? DebugUiSignal.bridgeBanner
+          : DebugUiSignal.hostBanner,
+    );
     final theme = OpticalTheme.of(context);
     return Semantics(
       container: true,
