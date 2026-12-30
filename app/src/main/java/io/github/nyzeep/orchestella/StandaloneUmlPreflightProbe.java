@@ -39,6 +39,7 @@ public final class StandaloneUmlPreflightProbe {
     // Both standalone kernels and the two network helpers target NDK API 30.
     // This is deliberately separate from the app / QEMU minimum (API 26).
     static final int MIN_UML_SDK = 30;
+    private static final LongSupplier SYSTEM_PAGE_SIZE = () -> Os.sysconf(OsConstants._SC_PAGESIZE);
 
     @FunctionalInterface
     public interface Checks {
@@ -99,7 +100,7 @@ public final class StandaloneUmlPreflightProbe {
             timeoutMs = ARCH_SEED_PREFLIGHT_TIMEOUT_MS;
         }
         return new StandaloneUmlPreflightProbe(
-                () -> probeAndroid(appContext, profile, distroId, requireRootfsSeed, wizard),
+                () -> probeAndroid(appContext, profile, distroId, requireRootfsSeed, wizard, SYSTEM_PAGE_SIZE),
                 timeoutMs,
                 android.os.SystemClock::elapsedRealtimeNanos);
     }
@@ -169,7 +170,7 @@ public final class StandaloneUmlPreflightProbe {
      * when unavailable (fail-closed for public UML admission).
      */
     public static int detectHostPageSizeBytes() {
-        return detectHostPageSizeBytes(() -> Os.sysconf(OsConstants._SC_PAGESIZE));
+        return detectHostPageSizeBytes(SYSTEM_PAGE_SIZE);
     }
 
     static int detectHostPageSizeBytes(LongSupplier readPageSize) {
@@ -349,23 +350,15 @@ public final class StandaloneUmlPreflightProbe {
         };
     }
 
-    private static ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight probeAndroid(
+    static ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight probeAndroid(
             Context appContext,
             UmlDistroCapabilityCatalog.KernelProfile profile,
             String distroId,
             boolean requireRootfsSeed,
-            boolean wizard)
+            boolean wizard,
+            LongSupplier readPageSize)
             throws java.io.IOException {
-        int pageSize;
-        try {
-            pageSize = normalizePageSize(Os.sysconf(OsConstants._SC_PAGESIZE));
-        } catch (Throwable failure) {
-            return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
-                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.INCOMPLETE,
-                    -1,
-                    0L,
-                    "无法读取宿主页大小：" + failure.getClass().getSimpleName());
-        }
+        int pageSize = detectHostPageSizeBytes(readPageSize);
         if (pageSize <= 0) return unknownPageSize(pageSize);
         if (!allowsHostPageSize(pageSize, BuildConfig.IS_ISOLATED_QA_BUILD)) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
