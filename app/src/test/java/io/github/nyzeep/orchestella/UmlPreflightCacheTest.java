@@ -106,6 +106,23 @@ public final class UmlPreflightCacheTest {
     }
 
     @Test
+    public void unknownKernelDoesNotReuseTerminalOrGpuEvidence() {
+        var host = new Environment("qa", 1, "apk", "build", "unknown", 4096, FULL_SMP_ARM64, PINS);
+        var boot = new Boot(host, "debian", "13");
+        var gpu = new Gpu(host, "backend", "pin");
+        var tracker = new UmlReadinessTracker("fixture", "current");
+        tracker.markProcessStarted("current", 1, 1);
+        tracker.markBridgeReady("current", 2);
+        tracker.markShellReady("current", 3);
+        cache.observe(boot, tracker.snapshot());
+
+        var observed = cache.probe(gpu, () -> UmlGpuQuotaPolicy.ofVramMb(128), UmlPreflightCacheTest::ok);
+        assertTrue(observed.available());
+        assertNull(cache.peek(gpu));
+        assertSame(READY, cache.describe(boot, READY));
+    }
+
+    @Test
     public void unknownHostOrRejectedHardwareDoesNotSupplyCachedSuccess() {
         var missing = new Environment("qa", 1, "apk", "build", "host", -1, FULL_SMP_ARM64, PINS);
         var key = new Gpu(missing, "backend", "pin");

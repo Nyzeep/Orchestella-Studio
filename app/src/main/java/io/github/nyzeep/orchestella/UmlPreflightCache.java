@@ -21,9 +21,12 @@ final class UmlPreflightCache {
     record Environment(String applicationId, int versionCode, String apkPath, String hostBuild,
                        String hostKernel, int pageBytes, KernelProfile profile, Map<String, String> pins) {
         boolean known() {
-            return apkPath != null && !apkPath.isBlank() && hostBuild != null && !hostBuild.isBlank()
-                    && !"unknown".equals(hostBuild) && hostKernel != null && !hostKernel.isBlank()
+            return apkPath != null && !apkPath.isBlank() && identified(hostBuild) && identified(hostKernel)
                     && (pageBytes == 4096 || pageBytes == 16384) && !pins.isEmpty();
+        }
+
+        private static boolean identified(String version) {
+            return version != null && !version.isBlank() && !"unknown".equalsIgnoreCase(version.trim());
         }
     }
 
