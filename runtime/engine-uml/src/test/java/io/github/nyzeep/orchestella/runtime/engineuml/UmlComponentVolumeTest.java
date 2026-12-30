@@ -266,6 +266,28 @@ public class UmlComponentVolumeTest {
                         "void", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64), bundle));
     }
 
+    @Test public void explicitMaintenanceRecognizesOnlyTheManagedDebianForwarder() throws Exception {
+        var bundle = GuestInitTestFixture.loadFeatureBundle();
+        var components = new Components("instance", TARGET, UmlDistroCapabilityCatalog.resolveRuntimeProfile(
+                "debian", UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64), bundle);
+        Path stage = folder.newFolder("relay").toPath();
+        components.stage(stage, true);
+        String file = "forward-connection.sh";
+        String script = Files.readString(stage.resolve(file));
+        assertEquals(UmlPersistentGuestScripts.debianForwardConnectionScript(), script);
+        String current = file + ":0755:" + GuestFeatureBundleExtractor.sha256Hex(Files.readAllBytes(stage.resolve(file)));
+        var manifest = Files.readAllLines(stage.resolve("manifest"));
+        assertTrue(manifest.contains(current));
+        String console = TAG + String.join("\n" + TAG, manifest) + "\n" + TAG + "DONE\n";
+        String legacy = file + ":0755:15eed58e5a3e183da2301fa8123bb13adce146d96229acf4884b28071f2ba9ef";
+        assertEquals(List.of(file), components.read(console.replace(current, legacy), TAG).changedFiles());
+        assertEquals(List.of(), components.read(console, TAG).changedFiles());
+        for (String bad : List.of(file + ":missing", file + ":0755:" + "0".repeat(64),
+                                  legacy.replace("0755", "0777"))) {
+            assertThrows(IOException.class, () -> components.read(console.replace(current, bad), TAG));
+        }
+    }
+
     @Test public void interruptedSpawnKeepsTheStageAndOriginalLeaseUntilReaped() throws Exception {
         var registry = new UmlRootReservationRegistry();
         var lease = registry.acquire(root, "instance", "gen");

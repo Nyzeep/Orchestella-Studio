@@ -10,7 +10,7 @@
       "app/src/main/cpp/CMakeLists.txt": "1764c00bd0f637cd9f0fc2281263f9a4c97ea08e3c21b2bbe2dda0140246924e",
       "app/src/main/cpp/uml_pty_jni.cpp": "9c7f603bfa4e4ce0d61c7ea576a9d79f3ccaa5d1479a04a7648ca47c40c3429b",
       "guest-assets/agent/terminal-pty.c": "ee109041e2a91b675754bfb0cdc57d6732f82be942b29b8889fcb6a894a420aa",
-      "guest-assets/agent/udp-relay.c": "ec317d394e3d8cb20d24d0baa08c3e61139cab338d78d1a40de3d6e9a537f4ec",
+      "guest-assets/agent/udp-relay.c": "0205c5ae406c71ef1a743852f2e85e320a5cc3ec6d90c693276033b08cb844bb",
       "app/src/main/cpp/uml_shm_jni.cpp": "b6142762e0b68f82b589f05eb86baf4b0f17fd0dfd88bf90fe7a740d563bce1d"
     }
   },
@@ -278,7 +278,7 @@
       "lane": "standard",
       "sha256": "built-per-apk-see-udp_relay_guest.properties",
       "license": "GPL-3.0-or-later",
-      "upstream_source": "First-party guest UDP relay; static Android NDK libraries (notices/udp-relay/ in APK)",
+      "upstream_source": "First-party guest UDP and editor TCP relay with static Android NDK libraries (notices/udp-relay/ in APK)",
       "build_command": "./gradlew :app:buildGuestUdpRelay (app/build.gradle.kts, toolchain from gradle/libs.versions.toml)",
       "dt_needed": "none (static arm64, 16 KB PT_LOAD)",
       "repo_sources": [

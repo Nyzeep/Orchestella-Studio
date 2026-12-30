@@ -1,6 +1,7 @@
 """Host C unit tests for guest-assets/agent/udp-relay.c."""
 from __future__ import annotations
 
+import errno
 import os
 import select
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SOURCE = Path(__file__).with_name("udp-relay.c")
@@ -53,6 +55,89 @@ class UdpRelayTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
+
+    def editor(self, idle=4):
+        # Each F1 worker inherits one full-duplex socket as stdin and stdout.
+        server = socket.socket()
+        self.addCleanup(server.close)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            server.bind(("127.0.0.1", 8080))
+        except OSError as error:
+            if error.errno == errno.EADDRINUSE:
+                self.skipTest("editor fixture needs an unused loopback port 8080")
+            raise
+        server.listen(1)
+        server.settimeout(2)
+        browser, wire = socket.socketpair()
+        wire.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        self.addCleanup(browser.close)
+        browser.settimeout(3)
+        with wire:
+            child = subprocess.Popen(
+                [str(self.exe), "--tcp-editor", "127.0.0.1", "8080", str(idle)],
+                stdin=wire, stdout=wire,
+            )
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        backend, _ = server.accept()
+        self.addCleanup(backend.close)
+        backend.settimeout(3)
+        return browser, backend, child
+
+    def test_editor_backend_fin_reaches_browser_before_any_more_requests(self):
+        browser, backend, child = self.editor()
+        backend.sendall(b"response")
+        backend.shutdown(socket.SHUT_WR)
+        self.assertEqual(b"response", browser.recv(8, socket.MSG_WAITALL))
+        self.assertEqual(b"", browser.recv(1))
+        # The other half must stay available until *its* EOF.
+        browser.sendall(b"last")
+        browser.shutdown(socket.SHUT_WR)
+        self.assertEqual(b"last", backend.recv(4, socket.MSG_WAITALL))
+        self.assertEqual(b"", backend.recv(1))
+        self.assertEqual(0, child.wait(timeout=2))
+
+    def test_editor_drains_both_directions_and_preserves_half_close(self):
+        browser, backend, child = self.editor()
+        upload = b"request" * 85000
+        download = b"response" * 85000
+
+        def send(sock, data):
+            sock.sendall(data)
+            sock.shutdown(socket.SHUT_WR)
+
+        def receive(sock):
+            return b"".join(iter(lambda: sock.recv(8192), b""))
+
+        with ThreadPoolExecutor(4) as pool:
+            senders = [pool.submit(send, browser, upload), pool.submit(send, backend, download)]
+            reply = pool.submit(receive, browser)
+            self.assertEqual(upload, receive(backend))
+            self.assertEqual(download, reply.result())
+            for sender in senders:
+                sender.result()
+        self.assertEqual(0, child.wait(timeout=2))
+
+    def test_editor_stalled_write_does_not_report_clean_idle(self):
+        browser, backend, child = self.editor(idle=1)
+        backend.sendall(b"X" * 131072)
+        self.assertTrue(select.select([browser], [], [], 1)[0])
+        self.assertEqual(1, child.wait(timeout=3))
+
+    def test_editor_idle_budget_and_fixed_endpoint(self):
+        browser, backend, child = self.editor(idle=1)
+        for _ in range(2):
+            time.sleep(.55)
+            browser.sendall(b"X")
+            self.assertEqual(b"X", backend.recv(1))
+        self.assertEqual(0, child.wait(timeout=3))
+        self.assertEqual(b"", browser.recv(1))
+        for args in (("127.0.0.2", "8080", "10"), ("127.0.0.1", "8000", "10"),
+                     ("127.0.0.1", "08080", "10"), ("127.0.0.1", "8080", "0"),
+                     ("127.0.0.1", "8080", "3601"), ("127.0.0.1", "8080")):
+            result = subprocess.run([str(self.exe), "--tcp-editor", *args], input=b"", timeout=1)
+            self.assertNotEqual(0, result.returncode)
 
     def test_round_trip_datagrams_and_clean_eof(self) -> None:
         udp_srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

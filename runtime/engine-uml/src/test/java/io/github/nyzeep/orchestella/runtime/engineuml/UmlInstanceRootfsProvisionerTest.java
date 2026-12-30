@@ -740,6 +740,8 @@ public final class UmlInstanceRootfsProvisionerTest {
             try {
                 provisionScript.set(Files.readString(stageDir.resolve("um-command.sh")));
                 Path ga = stageDir.resolve("guest-assets");
+                assertTrue(Files.readString(ga.resolve("etc/orchestella/forward-connection.sh"))
+                        .contains("--tcp-editor"));
                 provStateContent.set(Files.readString(ga.resolve("var/lib/orchestella/provision/state")));
                 readyUnitContent.set(Files.readString(
                         ga.resolve("etc/systemd/system/orchestella-systemd-ready.service")));
@@ -846,6 +848,8 @@ public final class UmlInstanceRootfsProvisionerTest {
                 assertEquals(
                         "deb http://ports.ubuntu.com/ubuntu-ports/ noble main restricted universe multiverse\n",
                         Files.readString(stageDir.resolve("guest-assets/etc/apt/sources.list")));
+                assertFalse(Files.readString(stageDir.resolve("guest-assets/etc/orchestella/forward-connection.sh"))
+                        .contains("--tcp-editor"));
             } catch (IOException e) {
                 throw new RuntimeException(e);
             }

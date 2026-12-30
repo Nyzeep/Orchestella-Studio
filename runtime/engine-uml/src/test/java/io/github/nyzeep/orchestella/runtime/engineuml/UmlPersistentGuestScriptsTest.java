@@ -132,6 +132,18 @@ public final class UmlPersistentGuestScriptsTest {
     }
 
     @Test
+    public void editorRelayOnlyRunsAfterTheTcpProofAndRetainsTheSlotTrap() {
+        String guest = UmlPersistentGuestScripts.debianForwardConnectionScript();
+        int editor = guest.indexOf("/run/orchestella/udp-relay --tcp-editor 127.0.0.1 \"$port\" \"$idle_sec\"");
+        int proof = guest.indexOf("[ \"$proof\" = \"${expected%% *}\" ]");
+        int gate = guest.indexOf("if [ \"$port\" = 8080 ]; then");
+        assertTrue(proof > 0 && gate > proof && gate > guest.indexOf("if [ \"$request\" = U1 ]"));
+        assertTrue(editor > gate && guest.substring(gate, editor).contains("printf 'OK\\n'"));
+        assertFalse(guest.contains("exec /run/orchestella/udp-relay"));
+        assertFalse(UmlPersistentGuestScripts.forwardConnectionScript().contains("--tcp-editor"));
+    }
+
+    @Test
     public void credsScriptsCopyUdpRelayGuestWhenPresent() {
         for (String script : new String[] {
                 UmlPersistentGuestScripts.persistentUmCommandScript(),

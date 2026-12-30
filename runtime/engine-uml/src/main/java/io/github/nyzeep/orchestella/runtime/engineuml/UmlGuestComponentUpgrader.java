@@ -28,6 +28,10 @@ public final class UmlGuestComponentUpgrader {
     private static final String PROVISION_STATE_REL = "var/lib/orchestella/provision/state";
     private static final String GUEST_AGENT_REL = "usr/bin/orchestella-guest-agent";
     private static final String STAGE_PREFIX = "/guest-assets";
+    private static final String FORWARDER = "forward-connection.sh";
+    // Only the exact 0755 systemd template shipped before TCP half-close support.
+    private static final String LEGACY_FORWARDER =
+            "0755:15eed58e5a3e183da2301fa8123bb13adce146d96229acf4884b28071f2ba9ef";
 
     private UmlGuestComponentUpgrader() {}
 
@@ -78,10 +82,23 @@ public final class UmlGuestComponentUpgrader {
                     versionFile().getBytes(StandardCharsets.US_ASCII));
         }
 
+        // Separate from the feature bundle and its stable digest. Only the explicit
+        // stopped-volume transaction can replace a previously installed F1 worker.
+        private boolean managesForwarder() {
+            return UmlPersistentGuestScripts.usesEditorRelay(profile);
+        }
+
+        private byte[] forwarder() {
+            return UmlPersistentGuestScripts.agentForwardConnectionScript(profile).getBytes(StandardCharsets.UTF_8);
+        }
+
         private List<String> entries() {
             List<String> lines = new ArrayList<>();
             for (var file : ordered(bundle)) lines.add(entry(file));
             lines.add(versionEntry());
+            if (managesForwarder()) {
+                lines.add(FORWARDER + ":0755:" + GuestFeatureBundleExtractor.sha256Hex(forwarder()));
+            }
             return lines;
         }
 
@@ -94,6 +111,7 @@ public final class UmlGuestComponentUpgrader {
             if (writeCopy) {
                 for (var file : bundle.files()) Files.write(stage.resolve(file.fileName()), file.content());
                 Files.write(stage.resolve("feature-bundle-version"), versionFile().getBytes(StandardCharsets.US_ASCII));
+                if (managesForwarder()) Files.write(stage.resolve(FORWARDER), forwarder());
             }
         }
 
@@ -122,7 +140,12 @@ public final class UmlGuestComponentUpgrader {
                         || !line.substring(name.length() + 1).matches("missing|0[0-7]{3,4}:[a-f0-9]{64}")) {
                     throw new IOException("invalid component inventory");
                 }
-                if (!line.equals(expected.get(i))) changed.add(name);
+                if (!line.equals(expected.get(i))) {
+                    if (name.equals(FORWARDER) && !line.equals(FORWARDER + ":" + LEGACY_FORWARDER)) {
+                        throw new IOException("unrecognized guest forwarder");
+                    }
+                    changed.add(name);
+                }
                 if (i < bundle.files().size()) {
                     complete &= !line.endsWith(":missing");
                     actual.append(line).append('\n');
@@ -187,7 +210,7 @@ public final class UmlGuestComponentUpgrader {
                 }
                 select_target() {
                     case "$name" in
-                        feature-bundle-version) file="$r/etc/orchestella/$name" ;;
+                        feature-bundle-version|forward-connection.sh) file="$r/etc/orchestella/$name" ;;
                         *) file="$dir/$name" ;;
                     esac
                     [ ! -L "$file" ]
@@ -219,6 +242,7 @@ public final class UmlGuestComponentUpgrader {
                 trap - EXIT
                 "$b" poweroff -f
                 """.replace("@@UPDATE@@", writeCopy ? UPDATE_COPY : "")
+                .replace("@@LEGACY_FORWARDER@@", LEGACY_FORWARDER)
                 .replace("@@TAG@@", tag);
     }
 
@@ -231,6 +255,7 @@ public final class UmlGuestComponentUpgrader {
                 select_target
                 inspect
                 if [ "$seen" != "$mode:$pin" ]; then
+                    [ "$name" != forward-connection.sh ] || [ "$seen" = "@@LEGACY_FORWARDER@@" ] || exit 1
                     next="$file.next"
                     [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
                     "$b" cp "/$name" "$next"

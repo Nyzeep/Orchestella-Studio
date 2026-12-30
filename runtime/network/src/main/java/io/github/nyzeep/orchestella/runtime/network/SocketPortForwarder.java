@@ -241,6 +241,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         final DatagramSocket datagramSocket;
         final LanBinding binding;
         final Set<Socket> clients = ConcurrentHashMap.newKeySet();
+        final Set<Socket> upstreams = ConcurrentHashMap.newKeySet();
         final ConcurrentHashMap<InetSocketAddress, UdpNatEntry> udpSessions = new ConcurrentHashMap<>();
         // Guarded by this listener. Even switching A -> B -> A invalidates a pending handshake.
         long udpGeneration;
@@ -298,6 +299,9 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 datagramSocket.close();
             }
             for (Socket client : clients) closeQuietly(client);
+            // A client may already have sent FIN. Closing it again does not
+            // interrupt a thread blocked on the other half of its upstream.
+            for (Socket target : upstreams) closeQuietly(target);
             clearUdpSessions();
             Thread thread = acceptThread;
             if (thread != null && thread != Thread.currentThread()) {
@@ -915,11 +919,15 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     }
 
     private void handleClient(Socket clientSocket, ActiveListener listener, PortForwardingRule rule) {
+        Socket upstream = null;
         try (clientSocket) {
             InetAddress peer = clientSocket.getInetAddress();
             BooleanSupplier authorized = () -> listener.permits(peer);
             if (!authorized.getAsBoolean()) return;
             try (Socket targetSocket = connector.connect(rule)) {
+                upstream = targetSocket;
+                listener.upstreams.add(targetSocket);
+                // A concurrent revocation may have finished while connect was pending.
                 if (!authorized.getAsBoolean()) return;
                 clientSocket.setSoTimeout(idleTimeoutMillis);
                 targetSocket.setSoTimeout(idleTimeoutMillis);
@@ -947,6 +955,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
             }
             throw failure;
         } finally {
+            if (upstream != null) listener.upstreams.remove(upstream);
             releaseClient(listener, clientSocket);
         }
     }

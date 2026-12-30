@@ -42,7 +42,32 @@ public final class SocketPortForwarderDiagnosticsTest {
         suite.removeReplaceAndCloseReleaseHostPortForImmediateRebind();
         suite.concurrentRemoveAndSamePortReaddAndReentrantObserverDoNotRaceOrDeadlock();
         suite.closeEmitsOneSummaryPerRule();
+        suite.revocationClosesAQuietUpstreamEvenAfterClientHalfClose();
         System.out.println("SOCKET_FORWARDER_DIAGNOSTICS_TEST_OK");
+    }
+
+    @Test
+    public void revocationClosesAQuietUpstreamEvenAfterClientHalfClose() throws Exception {
+        var target = new AtomicReference<Socket>();
+        var loop = InetAddress.getByName("127.0.0.1");
+        try (var server = new ServerSocket(0, 1, loop);
+                var forward = new SocketPortForwarder(rule -> {
+                    var peer = new Socket(loop, server.getLocalPort());
+                    target.set(peer);
+                    return peer;
+                }, 1, 30000)) {
+            server.setSoTimeout(2000);
+            var rule = PortForwardingRule.defaultRule("quiet", Protocol.TCP, freePort(), server.getLocalPort());
+            forward.addRule(rule);
+            try (var client = new Socket(loop, rule.hostPort()); var backend = server.accept()) {
+                backend.setSoTimeout(2000);
+                client.shutdownOutput();
+                assertEquals(-1, backend.getInputStream().read(), "upstream must receive the half close");
+                assertTrue(!target.get().isClosed(), "a half close must allow a response");
+                forward.removeRule(rule);
+                assertTrue(target.get().isClosed(), "revocation must close both ends before the idle timeout");
+            }
+        }
     }
 
     @Test

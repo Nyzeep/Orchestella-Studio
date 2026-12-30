@@ -167,12 +167,13 @@ the separately embedded BusyBox r20 build.
   and binary hashes, and `notices/terminal-pty/NOTICE.txt` and
   `notices/terminal-pty/NOTICE.toolchain.txt` for NDK attribution.
 
-### 4a-udp. Guest-only UDP datagram relay executable (UML)
+### 4a-udp. UML guest relay for UDP and editor TCP
 
-- `udp_relay_guest` is the separately built static ARM64 executable, not a
-  host JNI library. Its project source is `guest-assets/agent/udp-relay.c`
-  (SHA-256 `ec317d394e3d8cb20d24d0baa08c3e61139cab338d78d1a40de3d6e9a537f4ec`,
-  GPL-3.0-or-later). Its host UDP tests are in `guest-assets/agent/test_udp_relay.py`.
+- `udp_relay_guest` is a separately built static ARM64 executable. It handles
+  UDP datagrams and the editor's loopback TCP stream in the guest.
+  The source is `guest-assets/agent/udp-relay.c`
+  (SHA-256 `0205c5ae406c71ef1a743852f2e85e320a5cc3ec6d90c693276033b08cb844bb`,
+  GPL-3.0-or-later). The host tests are in `guest-assets/agent/test_udp_relay.py`.
 - Build with `./gradlew :app:buildGuestUdpRelay` from the matching checkout.
   Consult the APK's `udp_relay_guest.properties` for the exact NDK revision,
   source and binary hashes, and `notices/udp-relay/NOTICE.txt` and

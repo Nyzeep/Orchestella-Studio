@@ -191,7 +191,20 @@ public final class UmlPersistentGuestScripts {
 
     public static String forwardConnectionScript(int maxForwardSlots, int tcpIdleSeconds) {
         return forwardConnectionScript(
-                "#!/bin/sh", "/bin/busybox", maxForwardSlots, tcpIdleSeconds);
+                "#!/bin/sh", "/bin/busybox", maxForwardSlots, tcpIdleSeconds, false);
+    }
+
+    static boolean usesEditorRelay(UmlDistroRuntimeProfile profile) {
+        return profile.usesNativeSystemdInit() && profile.distroId().equals("debian")
+                && profile.version().equals("13")
+                && profile.profileDescriptor().profile() == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64;
+    }
+
+    static String agentForwardConnectionScript(UmlDistroRuntimeProfile profile) {
+        return forwardConnectionScript(
+                "#!/usr/lib/orchestella/busybox sh", "/usr/lib/orchestella/busybox",
+                UmlNetworkProfile.DEFAULT_MAX_FORWARD_SLOTS, UmlNetworkProfile.DEFAULT_TCP_IDLE_SECONDS,
+                usesEditorRelay(profile));
     }
 
     static String debianForwardConnectionScript() {
@@ -205,11 +218,13 @@ public final class UmlPersistentGuestScripts {
                 "#!/usr/lib/orchestella/busybox sh",
                 "/usr/lib/orchestella/busybox",
                 maxForwardSlots,
-                tcpIdleSeconds);
+                tcpIdleSeconds,
+                true);
     }
 
     private static String forwardConnectionScript(
-            String shellShebang, String busyboxBin, int maxForwardSlots, int tcpIdleSeconds) {
+            String shellShebang, String busyboxBin, int maxForwardSlots, int tcpIdleSeconds,
+            boolean editorRelay) {
         int clampedSlots = Math.max(
                 UmlNetworkProfile.MIN_FORWARD_SLOTS,
                 Math.min(UmlNetworkProfile.MAX_FORWARD_SLOTS, maxForwardSlots));
@@ -305,7 +320,7 @@ public final class UmlPersistentGuestScripts {
                     /run/orchestella/udp-relay 127.0.0.1 "$port" "$idle_sec"
                     exit $?
                 fi
-                printf 'OK\\n'
+                @EDITOR_RELAY@printf 'OK\\n'
                 case "$port" in
                     @DISPLAY_RELAY_PORT@|@AUDIO_RELAY_PORT@)
                         @BUSYBOX@ nc 127.0.0.1 "$port"
@@ -320,6 +335,16 @@ public final class UmlPersistentGuestScripts {
                 esac
                 """
                 .replace("@SHELL@", shellShebang)
+                // The packaged nc does not propagate a backend FIN to the accepted socket.
+                // Keep the worker shell alive so its EXIT trap still returns the slot.
+                .replace("@EDITOR_RELAY@", editorRelay ? """
+                        if [ "$port" = 8080 ]; then
+                            [ -x /run/orchestella/udp-relay ] || exit 1
+                            printf 'OK\\n'
+                            /run/orchestella/udp-relay --tcp-editor 127.0.0.1 "$port" "$idle_sec"
+                            exit $?
+                        fi
+                        """ : "")
                 .replace("@BUSYBOX@", busyboxBin)
                 .replace("@MAX_FORWARD_SLOTS@", Integer.toString(clampedSlots))
                 .replace("@MIN_FORWARD_SLOTS@", Integer.toString(UmlNetworkProfile.MIN_FORWARD_SLOTS))

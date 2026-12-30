@@ -1258,7 +1258,7 @@ public final class UmlInstanceRootfsProvisioner {
             }
             writeUtf8(
                     etcOrch.resolve("forward-connection.sh"),
-                    UmlPersistentGuestScripts.debianForwardConnectionScript(),
+                    UmlPersistentGuestScripts.agentForwardConnectionScript(runtimeProfile),
                     0755,
                     true);
             // This runs only on new disks. Both console paths must use the same identity.
