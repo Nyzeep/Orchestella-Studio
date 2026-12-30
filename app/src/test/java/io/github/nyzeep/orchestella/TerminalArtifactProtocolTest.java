@@ -289,18 +289,18 @@ public class TerminalArtifactProtocolTest {
         for (String scenario : List.of("directory", "replace", "edit", "append", "link")) {
             try (Linux guest = new Linux()) {
                 Path folder = directory(guest.base.resolve("demo"));
-                Path file = Files.writeString(folder.resolve("data"), "abc");
+                Path file = Files.write(folder.resolve("data"), "abc".getBytes(US_ASCII));
                 try (var stream = guest.open("demo/data", false, null)) {
                     assertArrayEquals("abc".getBytes(US_ASCII), stream.readNBytes(3));
                     switch (scenario) {
                         case "directory" -> {
                             Files.move(folder, guest.base.resolve("prior"));
                             directory(folder);
-                            Files.writeString(file, "abc");
+                            Files.write(file, "abc".getBytes(US_ASCII));
                         }
                         case "replace" -> Files.move(file, folder.resolve("prior"));
-                        case "edit" -> Files.writeString(file, "xyz");
-                        case "append" -> Files.writeString(file, "abc-more");
+                        case "edit" -> Files.write(file, "xyz".getBytes(US_ASCII));
+                        case "append" -> Files.write(file, "abc-more".getBytes(US_ASCII));
                         case "link" -> Files.createLink(folder.resolve("more"), file);
                     }
                     assertThrows(IOException.class, stream::read);
@@ -313,14 +313,14 @@ public class TerminalArtifactProtocolTest {
         for (String scenario : List.of("symlink", "parent", "hardlink", "fifo", "directory", "private", "oversize")) {
             try (Linux guest = new Linux()) {
                 Path file = guest.base.resolve("input");
-                Path other = Files.writeString(guest.mount.resolve("other"), "abc");
+                Path other = Files.write(guest.mount.resolve("other"), "abc".getBytes(US_ASCII));
                 switch (scenario) {
                     case "symlink" -> Files.createSymbolicLink(file, other);
                     case "parent" -> Files.createSymbolicLink(file, guest.mount);
                     case "hardlink" -> Files.createLink(file, other);
                     case "fifo" -> assertEquals(0, new ProcessBuilder("mkfifo", file.toString()).start().waitFor());
                     case "directory" -> Files.createDirectory(file);
-                    case "private" -> Files.writeString(file, "never fall back to exchange");
+                    case "private" -> Files.write(file, "never fall back to exchange".getBytes(US_ASCII));
                     case "oversize" -> {
                         try (RandomAccessFile sparse = new RandomAccessFile(file.toFile(), "rw")) {
                             sparse.setLength(TerminalArtifactProtocol.LIMIT + 1);
