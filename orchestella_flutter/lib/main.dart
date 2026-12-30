@@ -4,10 +4,12 @@ import 'package:flutter/widgets.dart';
 
 import 'app.dart';
 import 'data/bridge/orchestella_bridge.g.dart';
+import 'ui/core/debug_ui_signals.dart';
 
 @pragma('vm:entry-point')
 Future<void> installMain() async {
   WidgetsFlutterBinding.ensureInitialized();
+  installDebugUiSignals();
   const appearance = BasicMessageChannel<Object?>(
     'orchestella/install/theme/v1',
     OrchestellaHostApi.pigeonChannelCodec,
@@ -28,6 +30,7 @@ Future<void> installMain() async {
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  installDebugUiSignals();
   // Flutter bundles prism_ui's GPL text in NOTICES.Z automatically.
   // Its separate NOTICE and third-party grants are loaded on demand.
   LicenseRegistry.addLicense(() async* {

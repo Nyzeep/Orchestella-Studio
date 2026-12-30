@@ -59,6 +59,7 @@ Future<GlobalKey> _show(
   bool poorContrast = false,
   bool sampled = true,
   bool reduceMotion = false,
+  String hostname = 'vm-uml-debian',
   double scale = 1,
   GlassTierValue tier = GlassTierValue.full,
   OrchestellaGlassHostController? controller,
@@ -97,7 +98,7 @@ Future<GlobalKey> _show(
   }
   snapshot.instances[0]
     ..name = 'Debian 13'
-    ..hostname = 'vm-uml-debian'
+    ..hostname = hostname
     ..distroId = 'debian'
     ..engineLabel = 'UML 独立内核';
   snapshot.instances[1]
@@ -196,6 +197,95 @@ void main() {
   });
 
   for (final left in [true, false]) {
+    testWidgets('first Tab lights a visible 2x action, left=$left', (t) async {
+      final boundary = await _show(t, left: left, scale: 2);
+      await _select(t, 'distros');
+      await _select(t, 'workstation');
+      await t.tap(_key('secondary_detail_btn'));
+      await t.pumpAndSettle();
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        t.binding.handleAppLifecycleStateChanged(state);
+      }
+      await t.pumpAndSettle();
+      await t.tap(_key('detail_sheet_close_btn'));
+      await t.pumpAndSettle();
+      t.view.padding = t.view.viewPadding = FakeViewPadding(
+        left: left ? 0 : 30,
+        right: left ? 30 : 0,
+        top: 30,
+        bottom: 4,
+      );
+      await t.pumpAndSettle();
+      final theme = _key('workstation_theme_studio_btn');
+      final surface = find.descendant(
+        of: theme,
+        matching: find.byType(prism.CardSurface),
+      );
+      final initial = t.widget<prism.CardSurface>(surface).side;
+      if (left) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        await t.pumpAndSettle();
+      }
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pumpAndSettle();
+      final focus = FocusManager.instance.primaryFocus;
+      await _capture(t, boundary, 'tab-$left');
+      expect(
+        find.descendant(
+          of: theme,
+          matching: find.byElementPredicate((e) => e == focus?.context),
+        ),
+        findsOneWidget,
+      );
+      expect(t.widget<prism.CardSurface>(surface).side, isNot(initial));
+      expect(theme.hitTestable(), findsOneWidget);
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pumpAndSettle();
+      expect(
+        find.descendant(
+          of: _key('workstation_refresh_btn'),
+          matching: find.byElementPredicate(
+            (e) => e == FocusManager.instance.primaryFocus?.context,
+          ),
+        ),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets('2x telemetry clears the floating dock, left=$left', (t) async {
+      final boundary = await _show(
+        t,
+        left: left,
+        scale: 2,
+        hostname: left ? 'vm' : 'vm-uml-debian',
+      );
+      final viewport = t.getRect(_key('workstation_scroll_view'));
+      final dock = t.getRect(_dock);
+      final ram = _key('telemetry_ram_slot');
+      final card = t.getRect(ram);
+      await _capture(t, boundary, 'meters-$left');
+      expect(card.intersect(viewport).overlaps(dock), isFalse);
+      final heading = find.text('系统遥测');
+      expect(t.getTopLeft(heading).dy, greaterThanOrEqualTo(viewport.bottom));
+      await Scrollable.ensureVisible(t.element(heading), alignment: .03);
+      await t.pumpAndSettle();
+      expect(ram.hitTestable(), findsOneWidget);
+      for (final kind in ['cpu', 'ram', 'storage']) {
+        final gauge = t.getRect(_key('telemetry_${kind}_slot'));
+        expect(gauge.top, greaterThanOrEqualTo(viewport.top));
+        expect(gauge.bottom, lessThanOrEqualTo(dock.top));
+      }
+      await _capture(t, boundary, 'meters-revealed-$left');
+      expect(t.takeException(), isNull);
+    });
+
     testWidgets('edge-to-edge backdrop, safe controls, left=$left', (t) async {
       await _show(t, left: left, dark: left);
       expect(
@@ -296,6 +386,20 @@ void main() {
         greaterThanOrEqualTo(48),
       );
       await _select(t, item.keyId);
+    }
+  });
+
+  testWidgets('2x split windows keep the meter scroll area above the lens', (
+    t,
+  ) async {
+    await _show(t, scale: 2);
+    for (final width in [486.0, 461.0, 442.0, 366.0]) {
+      t.view.physicalSize = Size(width, 320);
+      await t.pumpAndSettle();
+      final scroll = t.getRect(_key('workstation_scroll_view'));
+      final bar = t.getRect(find.byType(prism.FloatingNavigationBar));
+      expect(scroll.bottom, lessThanOrEqualTo(bar.top), reason: 'w=$width');
+      expect(t.takeException(), isNull);
     }
   });
 
