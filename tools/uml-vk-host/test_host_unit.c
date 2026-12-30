@@ -1715,9 +1715,27 @@ static void test_host_diag_push_desc_draw_cap_and_sha256(void) {
             CHECK(host_sha256_file_hex(tmp_path, sha, &sz));
             CHECK(sz == strlen(v112));
             CHECK(strcmp(sha, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1") == 0);
+            struct stat id = {0};
+            CHECK(!lstat(tmp_path, &id));
+            CHECK(qa_match_turnip(tmp_path, sha, &id));
+            CHECK(!qa_match_turnip(tmp_path, "wrong", &id));
+            id.st_mode |= S_IWGRP;
+            CHECK(!qa_match_turnip(tmp_path, sha, &id));
+            id.st_mode &= ~S_IWGRP;
+            id.st_nlink = 2;
+            CHECK(!qa_match_turnip(tmp_path, sha, &id));
             unlink(tmp_path);
         }
     }
+    const char *qa = "/data/app/~~abc/io.github.nyzeep.orchestella.qa.s2r06g1-xyz/lib/arm64/libuml_vk_host_turnip.so";
+    char sibling[256];
+    CHECK(qa_turnip_path(qa, sibling, sizeof(sibling)));
+    CHECK(!strcmp(sibling, "/data/app/~~abc/io.github.nyzeep.orchestella.qa.s2r06g1-xyz/lib/arm64/libvulkan_freedreno.so"));
+    CHECK(!qa_turnip_path(qa, sibling, strlen(sibling)));
+    CHECK(!qa_turnip_path("/data/app/unrelated-user/lib/arm64/libuml_vk_host_turnip.so", sibling, sizeof(sibling)));
+    CHECK(!qa_turnip_path("/data/local/tmp/libuml_vk_host_turnip.so", sibling, sizeof(sibling)));
+    CHECK(!qa_turnip_path("/data/app/io.github.nyzeep.orchestella.qa.s2r06g1-x/lib/arm64/libuml_vk_host.so",
+                          sibling, sizeof(sibling)));
     CHECK(host_sha256_self_exe(sha, &sz));
     CHECK(strlen(sha) == 64u && sz > 0u);
     for (int i = 0; i < 64; ++i) {

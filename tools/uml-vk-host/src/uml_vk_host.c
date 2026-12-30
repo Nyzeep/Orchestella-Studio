@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Orchestella Production Host Vulkan Remoting Daemon (libuml_vk_host.so)
  * Independent 16 KB-aligned PIE executable packaged in lib/arm64-v8a/libuml_vk_host.so.
- * Dynamically dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL) ONLY — zero DT_NEEDED libvulkan.so.
+ * Production opens only libvulkan.so. A separate QA executable can bind
+ * one build-pinned sibling ICD. Neither has a DT_NEEDED Vulkan dependency.
  * Strictly anonymized: NEVER exposes or logs raw deviceName, vendorID, deviceID,
  * driverName, driverInfo, pipelineCacheUUID, deviceUUID, or host personal paths. */
 #define _GNU_SOURCE
@@ -2035,7 +2036,17 @@ static void align_non_coherent_range(uint64_t off, uint64_t sz, uint64_t mem_siz
 /* -------------------------------------------------------------------------
  * Host Vulkan dynamic loader (dlopen ONLY)
  * ------------------------------------------------------------------------- */
+#if defined(ORCHESTELLA_QA_TURNIP_SHA256) || defined(UML_VK_HOST_TEST)
+#include "uml_vk_turnip_qa.inc"
+#endif
+
 static bool load_host_vulkan(void) {
+#ifdef ORCHESTELLA_QA_TURNIP_SHA256
+    if (!g_isolated_diagnostics || !qa_load_turnip()) {
+        fprintf(stderr, "uml_vk_host: isolated ICD unavailable\n");
+        return false;
+    }
+#else
     g_vk_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!g_vk_lib) {
         fprintf(stderr, "uml_vk_host: dlopen(libvulkan.so) failed\n");
@@ -2047,6 +2058,7 @@ static bool load_host_vulkan(void) {
         fprintf(stderr, "uml_vk_host: dlsym(vkGetInstanceProcAddr) failed\n");
         return false;
     }
+#endif
     g_vkEnumerateInstanceVersion =
         (PFN_vkEnumerateInstanceVersion)g_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
     g_vkCreateInstance =
@@ -6974,6 +6986,9 @@ int main(int argc, char **argv) {
         }
     }
 
+#ifdef ORCHESTELLA_QA_TURNIP_SHA256
+    if (!g_isolated_diagnostics) return 2;
+#endif
     if (g_isolated_diagnostics && (run_probe || composite_sock || g_hostfs_dir[0])) {
         fprintf(stderr, "isolated diagnostics require a standalone readback host\n");
         return 2;
