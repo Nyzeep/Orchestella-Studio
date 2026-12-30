@@ -15,6 +15,7 @@ typedef ProjectSummary = ({
 
 typedef WorkspaceStatus = ({
   ProjectSummary? project,
+  TaskReceipt? artifact,
   bool editorSupported,
   bool canInspect,
   String? maintenance,
@@ -24,6 +25,61 @@ typedef WorkspaceStatus = ({
 
 // An idle task may still need a decision or an explicit recovery.
 typedef TaskReceipt = ({String text, bool busy, bool historyOnly});
+
+// Never display provider errors, paths or unrecognized platform fields.
+const _unknownArtifact = (
+  text: '成果导出状态未确认，请检查目标文件夹。',
+  busy: false,
+  historyOnly: false,
+);
+
+TaskReceipt? _artifactReceipt(Object? raw) {
+  if (raw == null) return null;
+  if (raw is! Map) return _unknownArtifact;
+  final phase = raw['phase'];
+  final count = raw['bytes'];
+  final total = raw['total'];
+  final residue = raw['residue'];
+  if (count is! int ||
+      total is! int ||
+      count < 0 ||
+      count > total ||
+      total > 1 << 30 ||
+      !const {'NONE', 'CHECK', 'REMOVED'}.contains(residue)) {
+    return _unknownArtifact;
+  }
+  if (phase == 'FAILED' || phase == 'CANCELLED') {
+    final detail = switch (residue) {
+      'CHECK' => '请检查目标文件夹，可能留有未核验的副本。',
+      'REMOVED' => '已移除本次创建的未完成文件。',
+      _ => '未向目标新建文件。',
+    };
+    final cancelled = phase == 'CANCELLED';
+    return (
+      text: '${cancelled ? "已取消。" : "未完成。"}$detail',
+      busy: false,
+      historyOnly: cancelled && residue != 'CHECK',
+    );
+  }
+  if (residue != 'NONE') return _unknownArtifact;
+  if (phase == 'COMPLETE' && count == total) {
+    return (
+      text: '已完整回读 $count 字节，长度和 SHA-256 一致。',
+      busy: false,
+      historyOnly: true,
+    );
+  }
+  final text = switch (phase) {
+    'PREPARING' => '正在核对实例和文件。',
+    'WRITING' => '正在写入新文件，$count / $total 字节。',
+    'VERIFYING' => '正在从头回读，$count / $total 字节。',
+    'CLEANING' => '正在核对未完成的副本。',
+    _ => null,
+  };
+  return text == null
+      ? _unknownArtifact
+      : (text: text, busy: true, historyOnly: false);
+}
 
 typedef ComponentReview = ({
   String id,
@@ -87,6 +143,7 @@ class WorkstationTasks extends ChangeNotifier {
         if (item is! Map || item['instanceId'] is! String) continue;
         next[item['instanceId'] as String] = (
           project: _project(item['project']),
+          artifact: _artifactReceipt(item['artifact']),
           editorSupported: item['editorSupported'] == true,
           canInspect: item['canInspect'] == true,
           maintenance: item['maintenance'] as String?,
@@ -140,6 +197,13 @@ class WorkstationTasks extends ChangeNotifier {
         final service = row is Map ? row['service'] as String? : null;
         final next = (
           project: old.project,
+          // A missed sample must not erase a cleanup warning, nor leave
+          // running progress on screen indefinitely after losing the host.
+          artifact: row is Map && row.containsKey('artifact')
+              ? _artifactReceipt(row['artifact'])
+              : old.artifact?.busy == true
+              ? _unknownArtifact
+              : old.artifact,
           editorSupported: old.editorSupported,
           canInspect: false,
           maintenance: old.maintenance,

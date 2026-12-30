@@ -65,6 +65,7 @@ class ProjectTasks extends StatefulWidget {
         (vm.snapshot?.instances.any(
               (guest) =>
                   tasks.status(guest.id)?.project != null ||
+                  show(tasks.status(guest.id)?.artifact) ||
                   show(tasks.maintenance(guest.id)),
             ) ??
             false);
@@ -596,6 +597,8 @@ class TaskCenter extends StatelessWidget {
           row('项目待核对', issue.text, guest: guest),
         if (tasks.maintenance(guest.id) case final job?)
           row('来宾组件', job.text, guest: guest),
+        if (tasks.status(guest.id)?.artifact case final artifact?)
+          row('单个成果导出', artifact.text, guest: guest),
         if (guest.status == InstanceStatus.running &&
             const {
               'installing',
