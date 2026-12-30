@@ -124,6 +124,194 @@ void main() {
     await ensureReadableTestFonts();
   });
 
+  test(
+    'artifact receipts reject incomplete counters and never relay paths',
+    () async {
+      const id = 'inst-ubuntu';
+      var report = <String, Object?>{};
+      _host(
+        (call) async => [
+          {'instanceId': id, 'artifact': report},
+        ],
+      );
+      final tasks = WorkstationTasks();
+      addTearDown(tasks.dispose);
+      Future<TaskReceipt> receipt(
+        String phase, {
+        Object? bytes = 0,
+        int total = 10,
+        String residue = 'NONE',
+      }) async {
+        report = {
+          'phase': phase,
+          'bytes': bytes,
+          'total': total,
+          'residue': residue,
+          'message': '私有原文',
+        };
+        await tasks.refresh();
+        final value = tasks.status(id)!.artifact!;
+        expect(value.text, isNot(contains('私有原文')));
+        return value;
+      }
+
+      for (final phase in ['PREPARING', 'WRITING', 'VERIFYING', 'STOPPING']) {
+        expect((await receipt(phase)).busy, isTrue);
+      }
+      for (final invalid in [
+        await receipt('COMPLETE', bytes: 9),
+        await receipt('COMPLETE', bytes: 10, residue: 'CHECK'),
+        await receipt('WRITING', bytes: -1),
+        await receipt('WRITING', bytes: '10'),
+        await receipt('WRITING', total: (1 << 30) + 1),
+        await receipt('FAILED', residue: 'unknown'),
+        await receipt('CANCELLED', residue: 'REMOVED'),
+        await receipt('私有原文'),
+      ]) {
+        expect(invalid.text, contains('未确认'));
+        expect(invalid.historyOnly, isFalse);
+      }
+      final done = await receipt('COMPLETE', bytes: 1 << 30, total: 1 << 30);
+      expect(done.text, contains('1073741824 字节'));
+      expect(done.historyOnly, isTrue);
+      expect((await receipt('CANCELLED')).historyOnly, isTrue);
+      expect(
+        (await receipt('CANCELLED', residue: 'CHECK')).historyOnly,
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'polling continues after leaving an export and stopping its instance',
+    () async {
+      const id = 'inst-debian';
+      final tasks = WorkstationTasks();
+      addTearDown(tasks.dispose);
+      final guests = buildSampleSnapshot().instances;
+      guests.singleWhere((guest) => guest.id == id).status =
+          InstanceStatus.stopped;
+      var checks = 0;
+      _host((call) async {
+        if (call.method == 'sample') {
+          expect(call.arguments, contains(id));
+          if (++checks == 1) throw PlatformException(code: 'OFFLINE');
+          return {
+            id: {
+              'artifact': {
+                'phase': 'CANCELLED',
+                'bytes': 2048,
+                'total': 8192,
+                'residue': 'CHECK',
+              },
+            },
+          };
+        }
+        return [
+          {
+            'instanceId': id,
+            'canInspect': true,
+            'artifact': {
+              'phase': 'STOPPING',
+              'bytes': 2048,
+              'total': 8192,
+              'residue': 'NONE',
+            },
+          },
+        ];
+      });
+      await tasks.refresh();
+      expect(tasks.status(id)!.artifact!.text, contains('不能重复导出'));
+      await tasks.sample(guests);
+      expect(tasks.status(id)!.artifact!.text, contains('未确认'));
+      await tasks.sample(guests);
+      expect(tasks.status(id)!.artifact!.text, contains('不会自动删除'));
+      expect(tasks.status(id)!.artifact!.busy, isFalse);
+      expect(tasks.status(id)!.canInspect, isTrue);
+    },
+  );
+
+  test('a lost sample cannot clear cleanup advice or imply progress', () async {
+    const id = 'inst-ubuntu';
+    final guests = buildSampleSnapshot().instances;
+    final tasks = WorkstationTasks();
+    addTearDown(tasks.dispose);
+    var phase = 'WRITING';
+    _host((call) async {
+      if (call.method == 'sample') throw PlatformException(code: 'OFFLINE');
+      return [
+        {
+          'instanceId': id,
+          'artifact': {
+            'phase': phase,
+            'bytes': 1,
+            'total': 10,
+            'residue': phase == 'FAILED' ? 'CHECK' : 'NONE',
+          },
+        },
+      ];
+    });
+    await tasks.refresh();
+    expect(tasks.status(id)!.artifact!.busy, isTrue);
+    await tasks.sample(guests);
+    expect(tasks.status(id)!.artifact!.busy, isFalse);
+    expect(tasks.status(id)!.artifact!.text, contains('未确认'));
+    phase = 'FAILED';
+    await tasks.refresh();
+    await tasks.sample(guests);
+    expect(tasks.status(id)!.artifact!.text, contains('可能留有未核验的副本'));
+  });
+
+  for (final size in [const Size(800, 360), const Size(360, 800)]) {
+    testWidgets('2x artifact receipt can scroll and focus in $size', (t) async {
+      const id = 'inst-debian';
+      _host(
+        (call) async => call.method == 'read'
+            ? [
+                {
+                  'instanceId': id,
+                  'artifact': {
+                    'phase': 'CANCELLED',
+                    'bytes': 65536,
+                    'total': 1 << 30,
+                    'residue': 'CHECK',
+                  },
+                },
+              ]
+            : null,
+      );
+      final key = await _show(t, scale: 2, size: size);
+      await _shortcut(t, LogicalKeyboardKey.keyJ);
+      expect(find.text('单个成果导出'), findsOneWidget);
+      final text = find.textContaining('可能留有未核验的副本');
+      await Scrollable.ensureVisible(t.element(text), alignment: .1);
+      await t.pumpAndSettle();
+      expect(text.hitTestable(), findsOneWidget);
+      final open = workspaceTarget('task_detail_${id}_单个成果导出');
+      bool focused() => find
+          .descendant(
+            of: open,
+            matching: find.byElementPredicate(
+              (e) => e == FocusManager.instance.primaryFocus?.context,
+            ),
+          )
+          .evaluate()
+          .isNotEmpty;
+      for (var i = 0; i < 12 && !focused(); ++i) {
+        await t.sendKeyEvent(LogicalKeyboardKey.tab);
+        await t.pumpAndSettle();
+      }
+      expect(focused(), isTrue);
+      expect(open.hitTestable(), findsOneWidget);
+      expect(t.getSize(open).shortestSide, greaterThanOrEqualTo(48));
+      await _capture(t, key, 'artifact-${size.width.toInt()}');
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(find.text('单个成果导出'), findsNothing);
+      expect(t.takeException(), isNull);
+    });
+  }
+
   for (final left in [true, false]) {
     final edge = left ? 'left' : 'right';
     testWidgets(
@@ -473,20 +661,25 @@ void main() {
     },
   );
 
-  testWidgets('more than two project rows expand without shifting the active target', (t) async {
-    _host((call) async => [
-      _row('inst-alpine', editable: false),
-      _row('inst-debian'),
-      _row('inst-ubuntu'),
-    ]);
-    await _show(t);
-    expect(find.text('中文工作区'), findsNWidgets(2));
-    expect(workspaceTarget('project_open_inst-ubuntu'), findsOneWidget);
-    await _tap(t, 'project_expand');
-    expect(find.text('中文工作区'), findsNWidgets(3));
-    await _tap(t, 'project_expand');
-    expect(find.text('中文工作区'), findsNWidgets(2));
-  });
+  testWidgets(
+    'more than two project rows expand without shifting the active target',
+    (t) async {
+      _host(
+        (call) async => [
+          _row('inst-alpine', editable: false),
+          _row('inst-debian'),
+          _row('inst-ubuntu'),
+        ],
+      );
+      await _show(t);
+      expect(find.text('中文工作区'), findsNWidgets(2));
+      expect(workspaceTarget('project_open_inst-ubuntu'), findsOneWidget);
+      await _tap(t, 'project_expand');
+      expect(find.text('中文工作区'), findsNWidgets(3));
+      await _tap(t, 'project_expand');
+      expect(find.text('中文工作区'), findsNWidgets(2));
+    },
+  );
 
   testWidgets(
     'project shortcut is single flight and leaving invalidates foreground navigation',

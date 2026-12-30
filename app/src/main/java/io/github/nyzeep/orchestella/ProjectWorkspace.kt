@@ -65,14 +65,23 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
     }
 
+    private val artifacts = ArtifactWorkspace(activity, projectBusy, { store }) { target, name ->
+        target.projectAccount == null && setup.manages(target, name)
+    }
+
     fun usb(target: ProjectTarget) = peripherals.show(target)
 
     fun changedInstance() {
+        artifacts.leave()
         web.release()
         setup.release()
     }
 
     fun show(target: ProjectTarget) = selectTarget(target, ::showOptions)
+
+    fun exportFile(target: TerminalProjectTarget) = selectTarget(target) { active ->
+        if (active is TerminalProjectTarget) artifacts.show(active)
+    }
 
     private fun selectTarget(target: ProjectTarget, next: (ProjectTarget) -> Unit) {
         if (target !is TerminalProjectTarget || !target.bound.umlSerial) {
@@ -159,6 +168,10 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
         }
         if (!blocked && recovery == null) actions.add("从开发模板新建" to { templates(active) })
         actions.add("另存 Linux 项目到手机" to { chooseExport(active) })
+        val canExportFile = active is TerminalProjectTarget && active.bound.available() && !blocked && recovery == null
+        if (canExportFile) {
+            actions.add("导出单个成果文件" to { artifacts.show(active) })
+        }
         if (active !== original) actions.add("另存原交换目录中的项目" to { chooseExport(original) })
         actions.add("查看项目草稿" to { showDraft(active) })
         if (link != null && recovery == null) actions.add("解除目录关联" to { forget(target, link) })
@@ -180,7 +193,9 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 "写回前备份 ${target.basePath}/${it.backup} (${it.link.digest.take(12)})\n" +
                 it.staged?.let { name -> "待写版本 ${target.basePath}/$name\n" }.orEmpty() + "\n"
         }.orEmpty()
-        menu("项目目录", warning + label, actions)
+        val route = if (canExportFile) "\n仅导出 Linux 中的一个大文件，请选「导出单个成果文件」，最多 1 GiB。"
+            else ""
+        menu("项目目录", warning + label + route, actions)
     }
 
     private fun menu(title: String, detail: String, actions: List<Pair<String, () -> Unit>>) {
@@ -244,7 +259,8 @@ internal class ProjectWorkspace(private val activity: ComponentActivity) {
                 options.add("取消" to {})
                 val mode = if (flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION == 0) "只读关联" else "手动确认写回"
                 val filter = excluded.sorted().joinToString("、").ifEmpty { "无" }
-                menu("确认项目范围", report.describe() + "\n\n$mode。额外排除目录（各层同名）为$filter。" +
+                val tip = if (report.allowed) "" else "\n只想临时读手机文件，可返回选择「按需打开手机目录」。"
+                menu("确认项目范围", report.describe() + tip + "\n\n$mode。额外排除目录（各层同名）为$filter。" +
                     "\n${ProjectPreflight.LIMITS}\n${ProjectPreflight.PROTECTED}", options)
             }
             next

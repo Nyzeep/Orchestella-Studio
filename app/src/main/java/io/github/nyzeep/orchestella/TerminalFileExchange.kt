@@ -87,7 +87,7 @@ internal class TerminalFileTarget(private val owner: SessionHolder, private val 
 
 private class ChannelUnavailable : IOException()
 
-private const val DETAIL = "Linux 目录 $DIRECTORY，单个文件最多 ${LIMIT / 1024} KiB。导入不会覆盖同名文件。项目目录交换可用 python3 或 GNU 命令行工具。"
+private const val DETAIL = "普通文件交换使用 $DIRECTORY，每个文件最多 ${LIMIT / 1024} KiB。导入不覆盖同名文件。项目目录交换可用 python3 或 GNU 命令行工具。"
 private const val CHANNEL = "独立终端通道不可用。请等 UML 或 QEMU 启动完成，或关闭一个多余的终端标签后重试。"
 private const val CHANGED = "终端会话已切换或停止。请核对原会话中的文件，再重新选择。"
 private const val INTERRUPTED = "文件交换已中断。请先检查目标位置，再重新选择文件。"
@@ -114,6 +114,8 @@ internal class TerminalProjectTarget @JvmOverloads constructor(
     }
 
     override fun openGuestPort(): ExecutionSession = openPort(transfer = false)
+
+    internal fun openTransferPort(): ExecutionSession = openPort(transfer = true)
 
     private fun openPort(transfer: Boolean): ExecutionSession {
         checkCurrent()
@@ -148,7 +150,7 @@ internal class TerminalProjectTarget @JvmOverloads constructor(
     }
 
     private fun <T> transfer(action: (TerminalProjectProtocol) -> T): T {
-        val child = openPort(transfer = true)
+        val child = openTransferPort()
         try {
             val wire = TerminalProjectProtocol(child.terminalOutput(), child.terminalInput(), ::current, bound.umlSerial, projectAccount)
             // Limit silence independently of the overall project deadline. QEMU
@@ -371,6 +373,7 @@ internal class TerminalFileExchange(private val activity: ComponentActivity, res
             activity, DETAIL, { model.begin(bound, true) }, { model.begin(bound, false) },
             onProjects = guarded { projects.show(it) },
             onUsb = guarded { projects.usb(it) },
+            onArtifact = if (bound?.available() == true) guarded { projects.exportFile(it) } else null,
         )
     }
 

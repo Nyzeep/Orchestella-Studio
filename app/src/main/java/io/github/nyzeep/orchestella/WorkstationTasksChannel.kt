@@ -144,7 +144,10 @@ internal class WorkstationTasksChannel(
             ExecutionSessionRegistry.stopIntent(id, session) == StopIntent.NONE &&
             ExecutionSessionRegistry.getLiveSession(id)?.isAlive == true
 
-    private fun sample(id: String): Map<String, String> {
+    private fun sample(id: String): Map<String, Any?> =
+        serviceSample(id) + ("artifact" to ArtifactReceipts.status(id)?.publicFields())
+
+    private fun serviceSample(id: String): Map<String, String> {
         val live = ExecutionSessionRegistry.getLiveSession(id) ?: return emptyMap()
         val session = live.rawSession()
         val boot = live.holder().generation()
