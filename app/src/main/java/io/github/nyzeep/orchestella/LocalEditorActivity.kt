@@ -94,7 +94,7 @@ class LocalEditorActivity : AppCompatActivity() {
         private set
     @Volatile internal var editorAuthenticatedAt = -1L
         private set
-    private var receipt: String? = null
+    private var windowUi = EditorWindowUi.SIGN_IN
     private val backgroundTimeout = Runnable {
         if (!closed && !foreground && paused) disconnectPrivate()
     }
@@ -102,7 +102,8 @@ class LocalEditorActivity : AppCompatActivity() {
     private lateinit var header: LinearLayout
     @Volatile private var web: WebView? = null
     private lateinit var lanButton: MaterialButton
-    private lateinit var signOut: MaterialButton
+    private lateinit var help: MaterialButton
+    private lateinit var windowAction: MaterialButton
     private lateinit var stopService: MaterialButton
     private var id: String? = null
     @Volatile private var forward: ExecutionSession.ServiceForward? = null
@@ -233,13 +234,14 @@ class LocalEditorActivity : AppCompatActivity() {
                         }
                         EditorRecheck.Action.DISPLAY -> {
                             if (resuming) resumePage()
-                            status.text = when {
-                                lan?.binding() != null -> "局域网已显式开启：0.0.0.0:${lan?.binding()?.port()}，十分钟内自动关闭。"
-                                destination != null -> privateStatus()
-                                else -> "仅本机访问 · 使用 code-server 密码登录"
+                            if (session is QemuInstanceLauncher.Session) {
+                                val binding = lan?.binding()
+                                status.text = if (binding != null)
+                                    "局域网已显式开启：0.0.0.0:${binding.port()}，十分钟内自动关闭。"
+                                else "仅本机访问 · 使用 code-server 密码登录"
+                                lanButton.text = if (binding != null) "关闭局域网协作" else "开启局域网协作"
+                                lanButton.isEnabled = true
                             }
-                            lanButton.text = if (lan?.binding() != null) "关闭局域网协作" else "开启局域网协作"
-                            lanButton.isEnabled = session is QemuInstanceLauncher.Session
                             main.postDelayed(this, 2000)
                         }
                         EditorRecheck.Action.CLOSE -> {
@@ -280,15 +282,7 @@ class LocalEditorActivity : AppCompatActivity() {
         id = intent.getStringExtra("instanceId")
         requestedToken = projectToken(intent)
         if (id.isNullOrBlank()) { finish(); return }
-        onBackPressedDispatcher.addCallback(this) {
-            if (web == null || destination == null) finish()
-            else OeDialogHost.attach(this@LocalEditorActivity).show(OeDialogSpec(
-                title = "关闭编辑器窗口？",
-                message = "请先保存更改。关闭窗口会收回手机上的临时入口，实例中的服务仍会运行。",
-                positive = OeDialogAction("关闭窗口") { finish() },
-                negative = OeDialogAction("取消"),
-            ))
-        }
+        onBackPressedDispatcher.addCallback(this) { closeWindow() }
         status = TextView(this).apply {
             OeLegacyViewStyle.text(this, OeTypeRole.Caption)
         }
@@ -312,17 +306,25 @@ class LocalEditorActivity : AppCompatActivity() {
             }
         }
         val inset = resources.getDimensionPixelSize(R.dimen.oe_space_xl)
-        signOut = MaterialButton(this).apply {
-            text = "注销此登录"
+        help = MaterialButton(this).apply {
+            text = "帮助"
+            OeLegacyViewStyle.action(this)
+            ThemeApplier.setRole(this, ThemeApplier.Role.SECONDARY_ACTION)
+            setOnClickListener { showEditorHelp() }
+        }
+        windowAction = MaterialButton(this).apply {
             OeLegacyViewStyle.action(this)
             setOnClickListener {
+                if (!windowUi.canSignOut) {
+                    closeWindow()
+                    return@setOnClickListener
+                }
                 OeDialogHost.attach(this@LocalEditorActivity).show(OeDialogSpec(
-                    title = "已保存文件？",
-                    message = "注销此页面的登录，其他会话或已复制的凭据可能仍然有效。要结束当前访问，请停止 code-server。",
-                    positive = OeDialogAction("注销") {
-                        signOutPage()
-                    },
+                    title = "注销此窗口？",
+                    message = "请先保存文件。此窗口会返回密码页，服务继续运行。其他会话和已复制的凭据可能仍有效。",
+                    positive = OeDialogAction("注销本窗") { signOutPage() },
                     negative = OeDialogAction("取消"),
+                    modal = true,
                 ))
             }
         }
@@ -332,9 +334,10 @@ class LocalEditorActivity : AppCompatActivity() {
             setOnClickListener {
                 OeDialogHost.attach(this@LocalEditorActivity).show(OeDialogSpec(
                     title = "停止 code-server？",
-                    message = "请先保存文件。所有连接都会中断，临时入口将被收回。Linux 实例继续运行。",
-                    positive = OeDialogAction("确认停服", destructive = true) { stopEditor() },
+                    message = "请先保存文件。连接到此服务的所有窗口都会断开。Linux 实例继续运行，密码不变。",
+                    positive = OeDialogAction("停止服务", destructive = true) { stopEditor() },
                     negative = OeDialogAction("取消"),
+                    modal = true,
                 ))
             }
         }
@@ -344,7 +347,8 @@ class LocalEditorActivity : AppCompatActivity() {
             setPadding(inset, 0, inset, 0)
             addView(status, LinearLayout.LayoutParams(0, -2, 1f))
             addView(lanButton, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(signOut, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(help, LinearLayout.LayoutParams(-2, -2))
+            addView(windowAction, LinearLayout.LayoutParams(0, -2, 1f))
             addView(stopService, LinearLayout.LayoutParams(0, -2, 1f))
             visibility = View.GONE
         }
@@ -401,13 +405,43 @@ class LocalEditorActivity : AppCompatActivity() {
         ThemeApplier.bind(this)
     }
 
+    private fun closeWindow() {
+        if (web == null || destination == null) finish()
+        else OeDialogHost.attach(this).show(OeDialogSpec(
+            title = "关闭编辑器窗口？",
+            message = windowUi.closeMessage,
+            positive = OeDialogAction("关闭窗口") { finish() },
+            negative = OeDialogAction("取消"),
+            modal = true,
+        ))
+    }
+
+    private fun showEditorHelp() {
+        val login = if (windowUi.canSignOut) "" else
+            "登录密码见实例普通用户的 ~/.config/code-server/config.yaml。\n\n"
+        OeDialogHost.attach(this).show(OeDialogSpec(
+            title = "编辑器帮助",
+            message = login + "在编辑器菜单选择 View → Appearance → Secondary Side Bar，可收起或展开 Chat。\n\n" +
+                "要让新项目默认收起副侧栏，在用户设置中搜索下方设置名，选择 hidden。重置此项即可恢复。",
+            longText = "workbench.secondarySideBar.defaultVisibility",
+            positive = OeDialogAction("关闭帮助"),
+            modal = true,
+        ))
+    }
+
+    private fun renderPrivateHeader() {
+        status.text = windowUi.status(destination?.project?.name)
+        windowAction.text = if (windowUi.canSignOut) "注销本窗" else "关闭窗口"
+    }
+
     private fun postResult(operation: Long, update: () -> Unit) {
         main.post {
             if (!closed && owner === this) operations.applyIfCurrent(operation, update)
         }
     }
 
-    private fun showProblem(message: String, revoked: Boolean) {
+    private fun showResult(message: String, revoked: Boolean, detail: String = "未开放本机入口。无需开启局域网协作。") {
+        windowUi = EditorWindowUi.RESULT
         main.removeCallbacks(health)
         offer = null
         startButton.visibility = View.GONE
@@ -416,8 +450,7 @@ class LocalEditorActivity : AppCompatActivity() {
         lanButton.isEnabled = false
         guidance.visibility = View.VISIBLE
         summary.text = message
-        explanation.text = if (revoked) "未开放编辑器访问端口。无需开启局域网协作。"
-            else "未能确认端口已撤销，请先停止对应实例。"
+        explanation.text = if (revoked) detail else "未能确认本机入口已收回，请先停止对应实例。"
         manage.text = if (canManage) "管理 code-server" else "打开实例终端"
         manage.visibility = if (revoked && ExecutionSessionRegistry.get(id) != null) View.VISIBLE else View.GONE
         retry.isEnabled = revoked
@@ -431,7 +464,7 @@ class LocalEditorActivity : AppCompatActivity() {
         offer = null
         startButton.visibility = View.GONE
         val epoch = pauseEpoch
-        receipt = null
+        windowUi = EditorWindowUi.SIGN_IN
         lastLogout = null
         paused = false
         editorAuthenticatedAt = -1
@@ -591,7 +624,7 @@ class LocalEditorActivity : AppCompatActivity() {
                     else -> null
                 }
                 recordFirstClose(EditorTelemetry.CloseReason.CONNECT_FAIL, detail = EditorTelemetry.safeClassName(failure))
-                postResult(operation) { showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
+                postResult(operation) { showResult(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
             }
         }
     }
@@ -602,24 +635,23 @@ class LocalEditorActivity : AppCompatActivity() {
         fun current() = !closed && owner === this && policy === selected
         fun unavailable() {
             if (!current()) return
-            val operation = operations.begin()
-            recordFirstClose(EditorTelemetry.CloseReason.WEBVIEW_UNAVAILABLE)
-            cookiesReady = false
-            disposeWeb()
-            work.execute {
-                val revoked = cleanup()
-                postResult(operation) {
-                    showProblem("无法打开系统 WebView。请检查它是否已启用，再重新检查。", revoked)
-                }
-            }
+            disconnectPrivate("无法打开系统 WebView。请确认它已启用，再重新检查。",
+                closeReason = EditorTelemetry.CloseReason.WEBVIEW_UNAVAILABLE)
         }
         if (!current()) return
         val privateOnly = ownedSession is UmlInstanceLauncher.Session
         lanButton.visibility = if (privateOnly) View.GONE else View.VISIBLE
-        signOut.visibility = if (privateOnly) View.VISIBLE else View.GONE
-        stopService.visibility = signOut.visibility
-        signOut.isEnabled = logout == null
+        windowAction.visibility = if (privateOnly) View.VISIBLE else View.GONE
+        help.visibility = windowAction.visibility
+        stopService.visibility = windowAction.visibility
         stopService.isEnabled = true
+        if (privateOnly) {
+            val padding = resources.getDimensionPixelSize(R.dimen.oe_space_sm)
+            header.setPadding(padding, 0, padding, 0)
+            status.maxLines = 2
+            status.ellipsize = android.text.TextUtils.TruncateAt.END
+            status.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         if (privateOnly && !foreground) {
             disconnectPrivate(closeReason = EditorTelemetry.CloseReason.VISIBILITY_CHANGED)
             return
@@ -650,25 +682,26 @@ class LocalEditorActivity : AppCompatActivity() {
                     if (!privateOnly || !current() || web !== view) return
                     if (!allowed(url, false)) {
                         disconnectPrivate(
-                            "页面没有返回指定项目，已关闭本机入口。请重新核对项目。",
+                            "页面没有返回指定项目。请重新核对项目。",
                             closeReason = EditorTelemetry.CloseReason.PAGE_FINISHED_DENIED,
                         )
                         return
                     }
-                    val path = android.net.Uri.parse(url).path?.trimEnd('/')
-                    if (path.isNullOrEmpty()) {
-                        receipt = null
-                        status.text = privateStatus()
+                    if (view.url != url) return
+                    val path = android.net.Uri.parse(url).path
+                    val next = windowUi.pageFinished(path)
+                    if (next != windowUi) {
+                        windowUi = next
+                        renderPrivateHeader()
                     }
-                    if (path != "/login" || logout == null || logout !== lastLogout || logout.confirmedAt >= 0) return
+                    if (path?.trimEnd('/') != "/login" || logout == null || logout !== lastLogout || logout.confirmedAt >= 0) return
                     logout.loginLoaded(SystemClock.elapsedRealtimeNanos())
                     // Observe one boolean only. No credentials or document contents cross the WebView boundary.
                     view.evaluateJavascript("!!document.querySelector('input[type=password]')?.getClientRects().length") { visible ->
                         if (!current() || web !== view || logout !== lastLogout || view.url != url) return@evaluateJavascript
                         if (logout.confirm(SystemClock.elapsedRealtimeNanos(), forward?.isActive == true, visible == "true")) {
-                            receipt = "此窗口已注销 · 服务仍在运行"
-                            signOut.isEnabled = true
-                            status.text = privateStatus()
+                            windowUi = EditorWindowUi.SIGNED_OUT
+                            renderPrivateHeader()
                             view.clearHistory()
                             if (!paused && foreground) view.visibility = View.VISIBLE
                         }
@@ -712,7 +745,7 @@ class LocalEditorActivity : AppCompatActivity() {
                     column.addView(page, LinearLayout.LayoutParams(-1, 0, 1f))
                     guidance.visibility = View.GONE
                     header.visibility = View.VISIBLE
-                    if (privateOnly) status.text = privateStatus()
+                    if (privateOnly) renderPrivateHeader()
                     main.post(health)
                 } catch (_: RuntimeException) { unavailable() }
             }
@@ -738,26 +771,23 @@ class LocalEditorActivity : AppCompatActivity() {
         } catch (_: RuntimeException) { unavailable() }
     }
 
-    private fun privateStatus() = receipt ?: destination?.project?.let { "仅本机 · ${it.name.take(28)}" }
-        ?: "仅本机 · 空工作区"
-
     private fun logoutFailure(): String? {
         val pending = lastLogout?.takeIf { it.confirmedAt < 0 } ?: return null
         return when (pending.failure(forward?.isActive == true)) {
-            "port-released" -> "注销期间本机入口已失效，未确认注销。"
-            "not-sent" -> "未观察到注销请求，已关闭窗口连接。"
-            "response-unconfirmed" -> "未确认注销后的登录页面，请检查服务。"
-            else -> "登录页面未显示密码框，未确认注销。"
+            "port-released" -> "本机入口已失效。"
+            "not-sent" -> "未检测到注销请求。"
+            "response-unconfirmed" -> "未返回登录页。"
+            else -> "登录页未显示密码框。"
         }
     }
 
     private fun signOutPage() {
         val endpoint = policy ?: return
-        if (closed || stopping || paused || destination == null || !cookiesReady || !foreground) return
+        if (closed || stopping || paused || destination == null || !cookiesReady || !foreground || !windowUi.canSignOut) return
         operations.begin()
         val attempt = EditorLogout(SystemClock.elapsedRealtimeNanos())
         lastLogout = attempt
-        receipt = "正在注销此窗口…"
+        windowUi = EditorWindowUi.SIGNING_OUT
         cookiesReady = false
         main.removeCallbacks(health)
         // Separate the authenticated HTTP logout from the workbench's unload
@@ -775,26 +805,30 @@ class LocalEditorActivity : AppCompatActivity() {
     private fun stopEditor() {
         val session = ownedSession as? UmlInstanceLauncher.Session ?: return
         val generation = editorGeneration ?: return
-        if (closed || stopping || !foreground || paused) return
+        if (closed || stopping || !foreground || paused || !cookiesReady || web == null) return
         val operation = operations.begin()
         recordFirstClose(EditorTelemetry.CloseReason.USER_STOP)
+        windowUi = EditorWindowUi.RELEASING
         stopping = true
         cookiesReady = false
         main.removeCallbacks(health)
         disposeWeb()
         header.visibility = View.GONE
         guidance.visibility = View.VISIBLE
-        summary.text = "正在核对本次服务并停止…"
-        explanation.text = "等待来宾确认停服和本机端口释放。"
+        summary.text = "正在停止 code-server…"
+        explanation.text = "正在确认服务已停止、本机入口已收回。"
         work.execute {
             val stopped = try {
                 session.editorService()?.stop(generation) == true && forward?.isActive != true
             } catch (_: Exception) { false }
-            val revoked = cleanup()
+            val revoked = cleanup() && pendingRevocation == null
             postResult(operation) {
                 stopping = false
-                showProblem(if (stopped && revoked) "code-server 已停止，本机入口已收回。"
-                    else "未能确认停服。请在「功能」页核对服务状态。", revoked)
+                when {
+                    !revoked -> showResult("未能确认服务已完全停止。", false)
+                    stopped -> showResult("code-server 已停止，本机入口已收回。", true, "Linux 实例继续运行。")
+                    else -> showResult("本机入口已收回，服务是否停止尚未确认。", true, "请在「功能」页核对服务状态。")
+                }
             }
         }
     }
@@ -1157,6 +1191,10 @@ class LocalEditorActivity : AppCompatActivity() {
         detail: String = "none",
         recheckPending: Boolean = recheck.pending != null,
     ) {
+        // A subsequent onPause/onStop must not overwrite the original failure or stop receipt.
+        if (closed || stopping || !windowUi.canDisconnect) return
+        val signingOut = windowUi == EditorWindowUi.SIGNING_OUT
+        windowUi = EditorWindowUi.RELEASING
         recordFirstClose(closeReason, failMask, check, detail, recheckPending)
         val operation = operations.begin()
         pauseEpoch++
@@ -1166,9 +1204,18 @@ class LocalEditorActivity : AppCompatActivity() {
         main.removeCallbacks(health)
         cookiesReady = false
         disposeWeb()
+        OeDialogHost.attach(this).dismiss()
+        header.visibility = View.GONE
+        guidance.visibility = View.VISIBLE
+        summary.text = "正在断开编辑器连接…"
+        explanation.text = "正在收回本机入口。"
         work.execute {
-            val revoked = cleanup()
-            postResult(operation) { showProblem(reason, revoked) }
+            val revoked = cleanup() && pendingRevocation == null
+            postResult(operation) {
+                if (signingOut) {
+                    showResult("本窗注销未确认。$reason", revoked, "如需断开所有连接，请在「功能」页停止 code-server。")
+                } else showResult(reason, revoked, "本机入口已关闭。")
+            }
         }
     }
 
