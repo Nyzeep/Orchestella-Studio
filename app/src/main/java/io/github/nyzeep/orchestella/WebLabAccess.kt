@@ -1,5 +1,7 @@
 package io.github.nyzeep.orchestella
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.BooleanSupplier
@@ -7,6 +9,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -15,6 +18,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** Run on the UI thread. A partly covered activity can pause without ever stopping. */
+internal suspend fun Lifecycle.withForegroundPreview(preview: suspend () -> Unit) = coroutineScope {
+    if (currentState != Lifecycle.State.RESUMED) return@coroutineScope
+    val observer = LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_PAUSE) cancel()
+    }
+    addObserver(observer)
+    try {
+        preview()
+    } finally {
+        removeObserver(observer)
+    }
+}
 
 /** A cancelled HTTP read may fail with a socket error when the listener is withdrawn. */
 internal suspend fun monitorWebLabRead(read: () -> Unit) {

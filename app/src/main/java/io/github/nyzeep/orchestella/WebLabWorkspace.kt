@@ -265,7 +265,9 @@ internal class WebLabWorkspace(
         display(OeDialogSpec("在实例内启动只读预览？",
             "${page.name}/${page.entry}\n\n用 Python 3 在实例内监听 127.0.0.1:8000，不执行项目脚本。网页自检通过后，再决定是否允许手机访问。",
             positive = OeDialogAction("启动并自检") {
-                work(target, "启动并核对页面") { preview(target, page) }
+                work(target, "启动并核对页面") {
+                    activity.lifecycle.withForegroundPreview { preview(target, page) }
+                }
             },
             negative = OeDialogAction("取消") { project(target, page) }, modal = true))
     }

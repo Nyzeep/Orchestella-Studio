@@ -1,5 +1,8 @@
 package io.github.nyzeep.orchestella
 
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -25,6 +28,68 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WebLabAccessTest {
+    @Test(timeout = 5000)
+    fun pauseWithoutStopWithdrawsTheOfferAndTheActiveListener() = runBlocking {
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry.createUnsafe(this)
+        }
+        for (granted in listOf(false, true)) {
+            owner.lifecycle.currentState = Lifecycle.State.RESUMED
+            val ready = CompletableDeferred<Unit>()
+            val lateAnswer = CompletableDeferred<Boolean>()
+            val disconnected = AtomicInteger()
+            val exit = CountDownLatch(1)
+            var opened = 0
+            var active: BooleanSupplier? = null
+            val window = launch {
+                owner.lifecycle.withForegroundPreview {
+                    withWebLabAccess({ true }, exit::await, { disconnected.incrementAndGet() }, {
+                        if (!granted) ready.complete(Unit)
+                        granted || lateAnswer.await()
+                    }) { allowed ->
+                        ++opened
+                        active = allowed
+                        ready.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            }
+            try {
+                ready.await()
+                owner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+                assertEquals(Lifecycle.State.STARTED, owner.lifecycle.currentState)
+                assertFalse(active?.asBoolean == true)
+                owner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+                lateAnswer.complete(true)
+                window.join()
+                assertTrue(window.isCancelled)
+                assertEquals(if (granted) 1 else 0, opened)
+                assertFalse(active?.asBoolean == true)
+                assertEquals(1, disconnected.get())
+                assertEquals(0, owner.lifecycle.observerCount)
+            } finally {
+                window.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun previewOnlyStartsWhileResumedAndNeverAutoResumes() = runBlocking {
+        val owner = object : LifecycleOwner {
+            override val lifecycle = LifecycleRegistry.createUnsafe(this)
+        }
+        var starts = 0
+        owner.lifecycle.currentState = Lifecycle.State.STARTED
+        owner.lifecycle.withForegroundPreview { ++starts }
+        owner.lifecycle.currentState = Lifecycle.State.RESUMED
+        assertEquals(0, starts)
+        owner.lifecycle.withForegroundPreview { ++starts }
+        assertEquals(0, owner.lifecycle.observerCount)
+        owner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+        owner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        assertEquals(1, starts)
+    }
+
     @Test
     fun rendererLossRetiresOnlyItsWindowOnceEvenIfTheProviderFails() {
         val page = Any()
