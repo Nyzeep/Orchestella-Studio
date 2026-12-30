@@ -66,6 +66,7 @@ typedef struct MockHostState {
     char            hostfs_dir[512];
     bool            enable_hostfs;
     bool            enable_batch_rpc;
+    bool            depth_clip;
     bool            enable_host_composite;
     bool            auto_retire_on_present;
     bool            fail_next_composite_present;
@@ -496,6 +497,7 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         return VK_SUCCESS;
     }
     case OP_GET_PHYS_DEV_FEATURES2: {
+        assert(((req_flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP) != 0) == m->depth_clip);
         m->seen_get_phys_feat2++;
         (void)rr_u64(&r);
         uint32_t pcnt = rr_u32(&r);
@@ -508,6 +510,11 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         for (uint32_t i = 0; i < pcnt && i < 16u; ++i) {
             types[i] = (VkStructureType)rr_u32(&r);
             if (types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES) built++;
+            if (types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT ||
+                types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+                assert(m->depth_clip);
+                built++;
+            }
         }
         rb_u32(resp, built);
         for (uint32_t i = 0; i < pcnt && i < 16u; ++i) {
@@ -519,6 +526,12 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
                 rb_u32(resp, (uint32_t)dr.sType);
                 rb_u32(resp, (uint32_t)sizeof(dr));
                 rb_write(resp, &dr, sizeof(dr));
+            } else if (types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
+                VkPhysicalDeviceDepthClipControlFeaturesEXT v = { .sType = types[i], .depthClipControl = VK_TRUE };
+                rb_u32(resp, v.sType); rb_u32(resp, sizeof(v)); rb_write(resp, &v, sizeof(v));
+            } else if (types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+                VkPhysicalDeviceDepthClipEnableFeaturesEXT v = { .sType = types[i], .depthClipEnable = VK_TRUE };
+                rb_u32(resp, v.sType); rb_u32(resp, sizeof(v)); rb_write(resp, &v, sizeof(v));
             }
         }
         return VK_SUCCESS;
@@ -609,6 +622,7 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         return VK_SUCCESS;
     }
     case OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES: {
+        assert(((req_flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP) != 0) == m->depth_clip);
         VkExtensionProperties ep;
         memset(&ep, 0, sizeof(ep));
         /* An older peer can report host-only dynamic state. Mesa 25.0.7
@@ -632,6 +646,7 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         return VK_SUCCESS;
     }
     case OP_CREATE_DEVICE: {
+        assert(((req_flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP) != 0) == m->depth_clip);
         (void)rr_u64(&r);
         uint32_t qcnt = rr_u32(&r);
         for (uint32_t i = 0; i < qcnt; ++i) {
@@ -798,6 +813,13 @@ static VkResult mock_handle_rpc(MockHostState *m, int cfd, uint32_t opcode, uint
         (void)rr_u64(&r);
         assert(rr_u32(&r) == 1u);
         assert(req_flags & VKREM_FLAG_PIPELINE_RENDERING);
+        assert(((req_flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP) != 0) == m->depth_clip);
+        if (m->depth_clip) {
+            assert(rr_u32(&r) == (VKREM_CLIP_RASTER | VKREM_CLIP_VIEWPORT));
+            assert(rr_u32(&r) == 0u);
+            assert(rr_u32(&r) == VK_FALSE);
+            assert(rr_u32(&r) == VK_TRUE);
+        }
         assert(rr_u32(&r) == 1u);
         assert(rr_u32(&r) == 3u); /* view mask */
         assert(rr_u32(&r) == 2u);
@@ -990,7 +1012,7 @@ static void *mock_host_thread(void *arg) {
             .flags = (m->enable_hostfs ? VKREM_FLAG_HOSTFS : 0u) |
                      (m->enable_batch_rpc ? VKREM_FLAG_BATCH_RPC : 0u) |
                      (m->enable_host_composite ? (VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT) : 0u) |
-                     VKREM_FLAG_PIPELINE_RENDERING,
+                     (m->depth_clip ? VKREM_FLAG_PIPELINE_DEPTH_CLIP : 0u) | VKREM_FLAG_PIPELINE_RENDERING,
             .reserved = VKREM_PROTO_VERSION,
         };
         if (areq.magic == VKREM_MAGIC &&
@@ -1073,8 +1095,9 @@ static void *mock_host_thread(void *arg) {
     return NULL;
 }
 
-static void mock_host_start(MockHostState *m, bool enable_hostfs, const char *hostfs_dir) {
+static void mock_host_start(MockHostState *m, bool enable_hostfs, const char *hostfs_dir, bool depth_clip) {
     memset(m, 0, sizeof(*m));
+    m->depth_clip = depth_clip;
     m->next_handle = 100u;
     m->last_presented_slot = -1;
     m->enable_hostfs = enable_hostfs;
@@ -1208,9 +1231,9 @@ static void test_icd_loader_negotiation_and_extensions(void) {
     printf("PASS test_icd_loader_negotiation_and_extensions\n");
 }
 
-static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
+static void test_protocol_v2_opcodes_and_wsi_filtering(bool depth_clip) {
     MockHostState mock;
-    mock_host_start(&mock, false, NULL);
+    mock_host_start(&mock, false, NULL, depth_clip);
 
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", mock.port);
@@ -1275,13 +1298,18 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     VkPhysicalDeviceDynamicRenderingFeatures dr = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
     VkPhysicalDeviceDepthClipControlFeaturesEXT clip = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
-        .pNext = &dr, .depthClipControl = VK_TRUE,
+        .pNext = &dr, .depthClipControl = !depth_clip,
     };
-    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &clip };
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT enable = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+        .pNext = &clip, .depthClipEnable = !depth_clip,
+    };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &enable };
     fn_f2(pd, &f2);
     assert(mock.seen_get_phys_feat2 == 1u);
     assert(dr.dynamicRendering == VK_TRUE);
-    assert(clip.depthClipControl == VK_FALSE && clip.pNext == &dr);
+    assert(clip.depthClipControl == depth_clip && clip.pNext == &dr);
+    assert(enable.depthClipEnable == depth_clip && enable.pNext == &clip);
 
     PFN_vkGetPhysicalDeviceMemoryProperties2 fn_mp2 =
         (PFN_vkGetPhysicalDeviceMemoryProperties2)vk_icdGetInstanceProcAddr(inst, "vkGetPhysicalDeviceMemoryProperties2");
@@ -1322,20 +1350,20 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         (PFN_vkEnumerateDeviceExtensionProperties)vk_icdGetInstanceProcAddr(inst, "vkEnumerateDeviceExtensionProperties");
     uint32_t dec = 0u;
     assert(fn_dev_exts(pd, NULL, &dec, NULL) == VK_SUCCESS);
-    assert(dec == 3u);
+    assert(dec == (depth_clip ? 4u : 2u));
     VkExtensionProperties dexts[4];
     uint32_t one = 1u;
     assert(fn_dev_exts(pd, NULL, &one, dexts) == VK_INCOMPLETE);
     assert(one == 1u && strcmp(dexts[0].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) == 0);
     assert(fn_dev_exts(pd, NULL, &dec, dexts) == VK_SUCCESS);
-    bool has_swapchain = false, has_dyn_rend = false, has_clip_enable = false;
+    bool has_swapchain = false, has_dyn_rend = false, has_clip_enable = false, has_clip_control = false;
     for (uint32_t i = 0; i < dec; ++i) {
-        assert(strcmp(dexts[i].extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) != 0);
+        if (strcmp(dexts[i].extensionName, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) == 0) has_clip_control = true;
         if (strcmp(dexts[i].extensionName, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) == 0) has_clip_enable = true;
         if (strcmp(dexts[i].extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) has_swapchain = true;
         if (strcmp(dexts[i].extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) == 0) has_dyn_rend = true;
     }
-    assert(has_swapchain && has_dyn_rend && has_clip_enable);
+    assert(has_swapchain && has_dyn_rend && has_clip_enable == depth_clip && has_clip_control == depth_clip);
 
     /* CreateDevice MUST strip VK_KHR_swapchain before sending to host */
     PFN_vkCreateDevice fn_create_dev =
@@ -1345,11 +1373,12 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueFamilyIndex = 0u, .queueCount = 1u, .pQueuePriorities = &prio,
     };
-    const char *dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME };
+    const char *dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+                               VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .queueCreateInfoCount = 1u, .pQueueCreateInfos = &dqci,
-        .enabledExtensionCount = 2u, .ppEnabledExtensionNames = dev_exts,
+        .enabledExtensionCount = depth_clip ? 4u : 2u, .ppEnabledExtensionNames = dev_exts,
     };
     VkDevice dev = VK_NULL_HANDLE;
     const char *unsupported = VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME;
@@ -1360,21 +1389,27 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     assert(dev == VK_NULL_HANDLE);
     const char *unforwarded[] = {
         VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME,
+        VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME,
         "VK_EXT_inline_uniform_block",
         "VK_EXT_blend_operation_advanced",
         "VK_EXT_sample_locations",
     };
-    for (size_t i = 0; i < sizeof(unforwarded) / sizeof(unforwarded[0]); ++i) {
+    for (size_t i = depth_clip ? 2 : 0; i < sizeof(unforwarded) / sizeof(unforwarded[0]); ++i) {
         bad_dci.ppEnabledExtensionNames = &unforwarded[i];
         assert(fn_create_dev(pd, &bad_dci, NULL, &dev) == VK_ERROR_EXTENSION_NOT_PRESENT);
         assert(dev == VK_NULL_HANDLE);
     }
     clip.pNext = NULL;
-    clip.depthClipControl = VK_TRUE;
-    dci.pNext = &clip;
-    assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
-    assert(dev == VK_NULL_HANDLE);
-    clip.depthClipControl = VK_FALSE;
+    dci.pNext = &enable;
+    if (!depth_clip) {
+        clip.depthClipControl = VK_TRUE;
+        assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+        clip.depthClipControl = VK_FALSE;
+        enable.depthClipEnable = VK_TRUE;
+        assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_ERROR_FEATURE_NOT_PRESENT);
+        enable.depthClipEnable = VK_FALSE;
+        assert(dev == VK_NULL_HANDLE);
+    }
     assert(fn_create_dev(pd, &dci, NULL, &dev) == VK_SUCCESS);
     assert(valid_loader_magic_value(dev));
     assert(!mock.saw_wsi_dev_ext);
@@ -1397,6 +1432,29 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rendering,
     };
     VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipelineViewportDepthClipControlCreateInfoEXT vp_clip = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT, .negativeOneToOne = VK_TRUE,
+    };
+    VkPipelineRasterizationDepthClipStateCreateInfoEXT rs_clip = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT, .depthClipEnable = VK_FALSE,
+    };
+    VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                             .pNext = &vp_clip };
+    VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                  .pNext = &rs_clip };
+    gp.pRasterizationState = &rs;
+    gp.pViewportState = &vp;
+    rs_clip.pNext = &rs_clip;
+    assert(fn_gp(dev, VK_NULL_HANDLE, 1u, &gp, NULL, &pipe) == VK_ERROR_INITIALIZATION_FAILED);
+    rs_clip.pNext = NULL;
+    vp_clip.negativeOneToOne = 2;
+    assert(fn_gp(dev, VK_NULL_HANDLE, 1u, &gp, NULL, &pipe) == VK_ERROR_INITIALIZATION_FAILED);
+    vp_clip.negativeOneToOne = VK_TRUE;
+    if (!depth_clip) {
+        assert(fn_gp(dev, VK_NULL_HANDLE, 1u, &gp, NULL, &pipe) == VK_ERROR_FEATURE_NOT_PRESENT);
+        gp.pRasterizationState = NULL;
+        gp.pViewportState = NULL;
+    }
     assert(fn_gp(dev, VK_NULL_HANDLE, 1u, &gp, NULL, &pipe) == VK_SUCCESS);
     assert(pipe != VK_NULL_HANDLE);
     rendering.colorAttachmentCount = VKREM_MAX_ATTACHMENTS + 1u;
@@ -1715,7 +1773,7 @@ static void test_protocol_v2_opcodes_and_wsi_filtering(void) {
     fn_di(inst, NULL);
     mock_host_stop(&mock);
     clear_vk_env();
-    printf("PASS test_protocol_v2_opcodes_and_wsi_filtering\n");
+    printf("PASS test_protocol_v2_opcodes_and_wsi_filtering depth_clip=%u\n", (unsigned)depth_clip);
 }
 
 static void test_hostfs_bulk_transfer_and_device_lost(void) {
@@ -1723,7 +1781,7 @@ static void test_hostfs_bulk_transfer_and_device_lost(void) {
     assert(mkdtemp(hfs_dir) != NULL);
 
     MockHostState mock;
-    mock_host_start(&mock, true, hfs_dir);
+    mock_host_start(&mock, true, hfs_dir, false);
     mock.enable_batch_rpc = true;
 
     char port_s[16];
@@ -2042,7 +2100,7 @@ static void test_partial_remap(MockHostState *mock, VkDevice dev, VkFence fence,
 
 static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
     MockHostState mock;
-    mock_host_start(&mock, false, NULL);
+    mock_host_start(&mock, false, NULL, false);
     mock.enable_batch_rpc = true;
 
     char port_s[16];
@@ -2173,7 +2231,7 @@ static void test_batch_rpc_coalescing_and_dirty_page_skip(void) {
 
 static void test_host_composite_zero_readback_and_wl_shm_fallback(void) {
     MockHostState mock;
-    mock_host_start(&mock, false, NULL);
+    mock_host_start(&mock, false, NULL, false);
     mock.enable_batch_rpc = true;
     mock.enable_host_composite = true;
     mock.auto_retire_on_present = true;
@@ -2315,7 +2373,7 @@ static void test_host_composite_zero_readback_and_wl_shm_fallback(void) {
 
 static void test_host_composite_4img_slot_mapping_and_transient_not_ready(void) {
     MockHostState mock;
-    mock_host_start(&mock, false, NULL);
+    mock_host_start(&mock, false, NULL, false);
     mock.enable_batch_rpc = true;
     mock.enable_host_composite = true;
     mock.auto_retire_on_present = false;
@@ -2544,7 +2602,8 @@ int main(void) {
     test_wsi_ten_bit_channels();
     test_config_auto_discovery();
     test_icd_loader_negotiation_and_extensions();
-    test_protocol_v2_opcodes_and_wsi_filtering();
+    test_protocol_v2_opcodes_and_wsi_filtering(false);
+    test_protocol_v2_opcodes_and_wsi_filtering(true);
     test_hostfs_bulk_transfer_and_device_lost();
     test_batch_rpc_coalescing_and_dirty_page_skip();
     test_host_composite_zero_readback_and_wl_shm_fallback();

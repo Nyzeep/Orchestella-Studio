@@ -425,6 +425,20 @@ def render_pnext_header(registry: ParsedVkRegistry, lock: dict) -> str:
     emit_table("VKREM_PROPERTY_STRUCTS", props)
     emit_table("VKREM_MEMORY_PROP_STRUCTS", mem_props)
 
+    # These belong to different pipeline sub-chains. They are NOT raw feature
+    # structs: the wire carries only the presence bits and scalar fields.
+    for suffix, node, parent in (
+        ("enable", "VkPipelineRasterizationDepthClipStateCreateInfoEXT", "VkPipelineRasterizationStateCreateInfo"),
+        ("control", "VkPipelineViewportDepthClipControlCreateInfoEXT", "VkPipelineViewportStateCreateInfo"),
+    ):
+        if f"VK_EXT_depth_clip_{suffix}" not in registry.device_extensions:
+            continue
+        entry = registry.structs.get(node)
+        if entry is None or not entry.is_pod or entry.extends != (parent,):
+            raise ValueError(f"Unexpected pipeline depth clip chain for {node}")
+        lines.append(f"#define VKREM_DEPTH_CLIP_{suffix.upper()}_STYPE {entry.stype}")
+    lines.append("")
+
     lines.extend([
         "static inline size_t vkrem_find_struct_size(const VkRemStructInfo *tbl, size_t n, VkStructureType st) {",
         "    for (size_t i = 0; i < n; ++i) {",

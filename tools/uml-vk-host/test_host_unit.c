@@ -2595,12 +2595,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL legacy_zink_extensions(VkPhysicalDevice pd
         { VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME, 1 },
         { VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME, 3 },
         { VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, 1 },
+        { VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, 1 },
+        { VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, 1 },
     };
     if (out) {
-        CHECK(*count == 3);
+        CHECK(*count == 5);
         memcpy(out, advertised, sizeof(advertised));
     }
-    *count = 3;
+    *count = 5;
     return VK_SUCCESS;
 }
 
@@ -2611,6 +2613,87 @@ static VKAPI_ATTR VkResult VKAPI_CALL legacy_zink_create(VkPhysicalDevice pd,
     CHECK(!strcmp(ci->ppEnabledExtensionNames[0], VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME));
     CHECK(!strcmp(ci->ppEnabledExtensionNames[1], VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME));
     return VK_ERROR_INITIALIZATION_FAILED; /* Sentinel: reached driver unchanged. */
+}
+
+static unsigned clip_calls;
+static VKAPI_ATTR VkResult VKAPI_CALL check_depth_pipelines(VkDevice dev, VkPipelineCache cache,
+        uint32_t count, const VkGraphicsPipelineCreateInfo *g, const VkAllocationCallbacks *alloc,
+        VkPipeline *pipelines) {
+    (void)dev; (void)cache; (void)alloc; (void)pipelines;
+    ++clip_calls;
+    CHECK(count == 3u);
+    for (uint32_t i = 0; i < count; ++i) {
+        CHECK(!g[i].pNext && g[i].pViewportState && g[i].pRasterizationState);
+        const VkPipelineViewportDepthClipControlCreateInfoEXT *vp = g[i].pViewportState->pNext;
+        const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *pv = g[i].pRasterizationState->pNext;
+        CHECK(pv && pv->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT);
+        const VkPipelineRasterizationLineStateCreateInfoEXT *line = pv->pNext;
+        CHECK(line && line->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT);
+        const VkPipelineRasterizationDepthClipStateCreateInfoEXT *rs = line->pNext;
+        if (i == 2) {
+            CHECK(!vp && !rs);
+            continue;
+        }
+        CHECK(vp && !vp->pNext && vp->sType == VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT);
+        CHECK(rs && !rs->pNext && rs->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT);
+        CHECK(vp->negativeOneToOne == (i == 0) && !rs->flags && rs->depthClipEnable == (i == 1));
+    }
+    return VK_ERROR_UNKNOWN; /* Reached the mock driver with the full batch. */
+}
+
+static void test_depth_clip_wire(HostSession *s, HostDevice *hd) {
+    RemBuf req, resp;
+    rb_init(&req, 1024); rb_init(&resp, 32);
+    rb_u64(&req, hd->id); rb_u64(&req, 0); rb_u32(&req, 3);
+    size_t prefix = req.len;
+    for (uint32_t i = 0; i < 3; ++i) {
+        rb_u32(&req, i == 2 ? 0u : VKREM_CLIP_RASTER | VKREM_CLIP_VIEWPORT);
+        if (i != 2) {
+            rb_u32(&req, 0); rb_u32(&req, i == 1); rb_u32(&req, i == 0);
+        }
+        /* flags, stages, vertex input, assembly and tessellation */
+        for (int k = 0; k < 5; k++) rb_u32(&req, 0u);
+        rb_u32(&req, 1u); /* viewport present */
+        for (int k = 0; k < 5; k++) rb_u32(&req, 0u);
+        VkPipelineRasterizationStateCreateInfo rs = { .pNext = &req };
+        VkPipelineRasterizationLineStateCreateInfoEXT line = { .pNext = &req };
+        rb_u32(&req, 1u); rb_write(&req, &rs, sizeof(rs));
+        rb_u32(&req, 1u); rb_u32(&req, VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+        rb_u32(&req, 1u); rb_write(&req, &line, sizeof(line));
+        for (int k = 0; k < 4; k++) rb_u32(&req, 0u); /* multisample through dynamic */
+        rb_u64(&req, 0); rb_u64(&req, 0); rb_u32(&req, 0); rb_u64(&req, 0); rb_i32(&req, -1);
+    }
+    uint32_t flags = 0;
+    hd->fn.vkCreateGraphicsPipelines = check_depth_pipelines;
+    clip_calls = 0;
+#define SEND_CLIP(n) handle_rpc(s, OP_CREATE_GRAPHICS_PIPELINES, VKREM_FLAG_PIPELINE_DEPTH_CLIP, \
+                                 req.data, (n), &resp, &flags)
+    CHECK(SEND_CLIP(req.len) == VK_ERROR_FEATURE_NOT_PRESENT);
+    s->supports_depth_clip = true;
+    CHECK(SEND_CLIP(req.len) != VK_ERROR_UNKNOWN); /* no device extensions */
+    hd->depth_clip_extensions = VKREM_CLIP_RASTER | VKREM_CLIP_VIEWPORT;
+    CHECK(SEND_CLIP(req.len) != VK_ERROR_UNKNOWN); /* negativeOneToOne needs the feature */
+    hd->depth_clip_control = true;
+    for (size_t i = 0; i < 4; ++i) {
+        size_t offset = prefix + 4 * i;
+        uint8_t saved = req.data[offset];
+        req.data[offset] = 4u; /* unknown mask, reserved flags, invalid booleans */
+        CHECK(SEND_CLIP(req.len) != VK_ERROR_UNKNOWN);
+        req.data[offset] = saved;
+    }
+    for (size_t n = prefix; n < prefix + 16; ++n) CHECK(SEND_CLIP(n) != VK_ERROR_UNKNOWN);
+    CHECK(SEND_CLIP(req.len - 1) != VK_ERROR_UNKNOWN);
+    CHECK(clip_calls == 0);
+    CHECK(SEND_CLIP(req.len) == VK_ERROR_UNKNOWN);
+    rb_u32(&req, 0u);
+    CHECK(SEND_CLIP(req.len) != VK_ERROR_UNKNOWN);
+    CHECK(clip_calls == 1);
+#undef SEND_CLIP
+    hd->fn.vkCreateGraphicsPipelines = NULL;
+    hd->depth_clip_extensions = 0;
+    hd->depth_clip_control = s->supports_depth_clip = false;
+    rb_free(&req); rb_free(&resp);
+    printf("PASS test_depth_clip_wire\n");
 }
 
 static void test_legacy_zink_negotiation(void) {
@@ -2655,6 +2738,18 @@ static void test_legacy_zink_negotiation(void) {
             CHECK(!strcmp(exts[count - 1].extensionName, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME));
             if (count == 3) CHECK(!strcmp(exts[1].extensionName, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME));
         }
+        /* An older v2 guest cannot echo the capability. Both directions
+         * must agree before either depth extension becomes visible. */
+        for (unsigned side = 0; side < 3; ++side) {
+            s.supports_depth_clip = side != 0;
+            uint32_t ask = side == 1 ? 0u : VKREM_FLAG_PIPELINE_DEPTH_CLIP;
+            resp.len = 0;
+            CHECK(handle_rpc(&s, OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES, ask,
+                             req.data, req.len, &resp, &flags) == VK_SUCCESS);
+            rr_init(&rr, resp.data, resp.len);
+            CHECK(rr_u32(&rr) == count + (side == 2 ? 2u : 0u));
+        }
+        s.supports_depth_clip = false;
         rb_u32(&req, 0); rb_u32(&req, 2);
         rb_str(&req, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME);
         rb_str(&req, VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME);
@@ -2692,6 +2787,60 @@ static VKAPI_ATTR VkResult VKAPI_CALL qa_unexpected_create(VkPhysicalDevice pd,
         const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *alloc, VkDevice *dev) {
     (void)pd; (void)ci; (void)alloc; (void)dev;
     return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VKAPI_ATTR void VKAPI_CALL mock_clip_features(VkPhysicalDevice pd, VkPhysicalDeviceFeatures2 *f) {
+    (void)pd;
+    VkPhysicalDeviceDepthClipEnableFeaturesEXT *rs = f->pNext;
+    CHECK(rs && rs->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT);
+    VkPhysicalDeviceDepthClipControlFeaturesEXT *vp = rs->pNext;
+    CHECK(vp && vp->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT && !vp->pNext);
+    rs->depthClipEnable = vp->depthClipControl = VK_TRUE;
+    f->features.shaderTessellationAndGeometryPointSize = VK_TRUE;
+}
+
+static void test_depth_clip_features(void) {
+    HostSession s = { .supports_depth_clip = true };
+    CHECK(uml_vk_ht_init(&s.ht, 8));
+    uint64_t id = uml_vk_ht_insert(&s.ht, UML_VK_HT_PHYSICAL_DEVICE, 0, 1, NULL);
+    s.ifn.vkGetPhysicalDeviceFeatures = qa_legacy_features;
+    s.ifn.vkGetPhysicalDeviceFeatures2 = mock_clip_features;
+    s.ifn.vkCreateDevice = qa_unexpected_create;
+    RemBuf req, resp;
+    rb_init(&req, 256); rb_init(&resp, 1024);
+    for (unsigned i = 0; i < 2; ++i) {
+        uint32_t ask = i ? VKREM_FLAG_PIPELINE_DEPTH_CLIP : 0, flags = 0;
+        req.len = resp.len = 0;
+        rb_u64(&req, id); rb_u32(&req, 2);
+        rb_u32(&req, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT);
+        rb_u32(&req, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT);
+        CHECK(handle_rpc(&s, OP_GET_PHYS_DEV_FEATURES2, ask, req.data, req.len, &resp, &flags) == VK_SUCCESS);
+        RemReader rr;
+        rr_init(&rr, resp.data, resp.len);
+        VkPhysicalDeviceFeatures core = {0};
+        VkPhysicalDeviceDepthClipEnableFeaturesEXT rs = {0};
+        VkPhysicalDeviceDepthClipControlFeaturesEXT vp = {0};
+        rr_read(&rr, &core, sizeof(core));
+        CHECK(core.shaderTessellationAndGeometryPointSize && rr_u32(&rr) == 2);
+        CHECK(rr_u32(&rr) == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT);
+        CHECK(rr_u32(&rr) == sizeof(rs)); rr_read(&rr, &rs, sizeof(rs));
+        CHECK(rr_u32(&rr) == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT);
+        CHECK(rr_u32(&rr) == sizeof(vp)); rr_read(&rr, &vp, sizeof(vp));
+        CHECK(!rr.err && rr.pos == rr.len && !rs.pNext && !vp.pNext);
+        CHECK(rs.depthClipEnable == i && vp.depthClipControl == i);
+        req.len = resp.len = 0;
+        rb_u64(&req, id); rb_u32(&req, 0); rb_u32(&req, 2);
+        rb_str(&req, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+        rb_str(&req, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
+        rb_u32(&req, 0); rb_u32(&req, 2);
+        rb_u32(&req, rs.sType); rb_u32(&req, sizeof(rs)); rb_write(&req, &rs, sizeof(rs));
+        rb_u32(&req, vp.sType); rb_u32(&req, sizeof(vp)); rb_write(&req, &vp, sizeof(vp));
+        CHECK(handle_rpc(&s, OP_CREATE_DEVICE, ask, req.data, req.len, &resp, &flags) ==
+              (i ? VK_ERROR_INITIALIZATION_FAILED : VK_ERROR_EXTENSION_NOT_PRESENT));
+    }
+    rb_free(&req); rb_free(&resp);
+    uml_vk_ht_destroy(&s.ht);
+    printf("PASS test_depth_clip_features\n");
 }
 
 static void test_legacy_zink_dynamic_state(void) {
@@ -2812,6 +2961,8 @@ static void test_host_r16_diag_switches_and_unforwarded_exts(void) {
     hd->id = session_ht_insert(&s, UML_VK_HT_DEVICE, 0u, (uint64_t)(uintptr_t)hd->dev, hd);
     hd->next = s.devs;
     s.devs = hd;
+
+    test_depth_clip_wire(&s, hd);
 
     /* 2a. FORCE_LINEAR_IMAGES overrides OPTIMAL when supported, leaves OPTIMAL when unsupported. */
     RemBuf req, resp;
@@ -2939,6 +3090,7 @@ int main(void) {
     test_host_b2_diagnostics_aggregate_barriers_and_switches();
     test_uniform_window();
     test_legacy_zink_negotiation();
+    test_depth_clip_features();
     test_legacy_zink_dynamic_state();
     test_host_r16_diag_switches_and_unforwarded_exts();
     atomic_store(&g_quarantine_seen, false);

@@ -98,6 +98,7 @@ struct IcdInstance {
     bool            lost;
     bool            host_supports_hostfs;
     bool            host_supports_pipeline_rendering;
+    bool            host_supports_depth_clip;
     bool            host_supports_host_composite;
     bool            host_supports_batch_rpc;
     bool            host_supports_async_present;
@@ -245,13 +246,14 @@ static bool dev_is_timeline_sem_locked(IcdDevice *dev, VkSemaphore sem) {
     return false;
 }
 
-static bool is_supported_device_ext(const char *name) {
+static bool is_supported_device_ext(const IcdInstance *inst, const char *name) {
     if (!name) return false;
-    /* v2 does not carry VkPipelineViewportDepthClipControlCreateInfoEXT.
-     * Advertising it makes Zink leave clip-space Z in [-w, w] while the
-     * host still clips to [0, w]. Let Zink perform its own conversion. */
+    /* Old hosts drop both pipeline chains. Zink must keep doing its own
+     * clip-space conversion unless the peer can preserve them. */
+    if (!inst->host_supports_depth_clip &&
+        (!strcmp(name, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) ||
+         !strcmp(name, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME))) return false;
     return vkrem_is_device_ext_allowed(name) &&
-           strcmp(name, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) != 0 &&
            strcmp(name, "VK_EXT_inline_uniform_block") != 0 &&
            strcmp(name, "VK_EXT_blend_operation_advanced") != 0 &&
            strcmp(name, "VK_EXT_sample_locations") != 0;
@@ -343,6 +345,8 @@ static bool icd_connect(IcdInstance *inst) {
     }
     inst->host_supports_hostfs = (aresp.flags & VKREM_FLAG_HOSTFS) != 0u;
     inst->host_supports_pipeline_rendering = (aresp.flags & VKREM_FLAG_PIPELINE_RENDERING) != 0u;
+    inst->host_supports_depth_clip = aresp.reserved == 2u &&
+        (aresp.flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP) != 0u;
     inst->host_supports_host_composite = (aresp.flags & VKREM_FLAG_HOST_COMPOSITE) != 0u;
     inst->host_supports_batch_rpc = (aresp.flags & VKREM_FLAG_BATCH_RPC) != 0u;
     inst->host_supports_async_present = (aresp.flags & VKREM_FLAG_ASYNC_PRESENT) != 0u;
@@ -1257,7 +1261,13 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceFeatures2(
     uint32_t cnt = 0u;
     for (VkBaseOutStructure *p = (VkBaseOutStructure *)pFeatures->pNext;
          p && cnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
-        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
+        if (!pd->inst->host_supports_depth_clip &&
+            p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+            ((VkPhysicalDeviceDepthClipEnableFeaturesEXT *)p)->depthClipEnable = VK_FALSE;
+            continue;
+        }
+        if (!pd->inst->host_supports_depth_clip &&
+            p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
             ((VkPhysicalDeviceDepthClipControlFeaturesEXT *)p)->depthClipControl = VK_FALSE;
             continue;
         }
@@ -1274,7 +1284,8 @@ static VKAPI_ATTR void VKAPI_CALL icd_GetPhysicalDeviceFeatures2(
     for (uint32_t i = 0u; i < cnt; ++i) rb_u32(&req, (uint32_t)types[i]);
     RemBuf resp;
     rb_init(&resp, 4096u);
-    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_FEATURES2, 0u, &req, &resp, NULL) == VK_SUCCESS) {
+    uint32_t flags = pd->inst->host_supports_depth_clip ? VKREM_FLAG_PIPELINE_DEPTH_CLIP : 0u;
+    if (icd_rpc(pd->inst, OP_GET_PHYS_DEV_FEATURES2, flags, &req, &resp, NULL) == VK_SUCCESS) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
         rr_read(&rr, &pFeatures->features, sizeof(pFeatures->features));
@@ -1433,7 +1444,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumerateDeviceExtensionProperties(
     rb_u64(&req, pd->remote_id);
     RemBuf resp;
     rb_init(&resp, 32768u);
-    VkResult vr = icd_rpc(pd->inst, OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES, 0u, &req, &resp, NULL);
+    uint32_t flags = pd->inst->host_supports_depth_clip ? VKREM_FLAG_PIPELINE_DEPTH_CLIP : 0u;
+    VkResult vr = icd_rpc(pd->inst, OP_ENUMERATE_DEVICE_EXTENSION_PROPERTIES, flags, &req, &resp, NULL);
     if (vr == VK_SUCCESS || vr == VK_INCOMPLETE) {
         RemReader rr;
         rr_init(&rr, resp.data, resp.len);
@@ -1461,7 +1473,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_EnumerateDeviceExtensionProperties(
         for (uint32_t i = 0u; i < host_cnt; ++i) {
             const char *name = all[i].extensionName;
             if (memchr(name, '\0', sizeof(all[i].extensionName)) &&
-                is_supported_device_ext(name)) {
+                is_supported_device_ext(pd->inst, name)) {
                 all[total++] = all[i];
             }
         }
@@ -1743,7 +1755,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
         const char *en = pCreateInfo->ppEnabledExtensionNames[i];
         if (!en) return VK_ERROR_EXTENSION_NOT_PRESENT;
         if (is_guest_wsi_device_ext(en)) continue;
-        if (!is_supported_device_ext(en)) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        if (!is_supported_device_ext(pd->inst, en)) return VK_ERROR_EXTENSION_NOT_PRESENT;
         fwd_exts[fwd_cnt++] = en;
     }
 
@@ -1774,7 +1786,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     uint32_t pcnt = 0u;
     for (const VkBaseInStructure *p = (const VkBaseInStructure *)pCreateInfo->pNext;
          p && pcnt < VKREM_MAX_PNEXT_NODES; p = p->pNext) {
-        if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
+        if (!pd->inst->host_supports_depth_clip &&
+            p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT) {
+            if (((const VkPhysicalDeviceDepthClipEnableFeaturesEXT *)p)->depthClipEnable) {
+                rb_free(&req);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            continue;
+        }
+        if (!pd->inst->host_supports_depth_clip &&
+            p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT) {
             if (((const VkPhysicalDeviceDepthClipControlFeaturesEXT *)p)->depthClipControl) {
                 rb_free(&req);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1800,6 +1821,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateDevice(
     RemBuf resp;
     rb_init(&resp, 64u);
     uint32_t want = 0u;
+    if (pd->inst->host_supports_depth_clip) want |= VKREM_FLAG_PIPELINE_DEPTH_CLIP;
     if (pd->inst->host_supports_host_composite && pd->inst->enable_host_composite) {
         want |= VKREM_FLAG_HOST_COMPOSITE;
     }
@@ -3875,6 +3897,42 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_MergePipelineCaches(
     return vr;
 }
 
+/* Optional prefix per create info, independent of dynamic rendering. A
+ * missing node differs from explicitly disabling clipping or depth remap. */
+static VkResult icd_pack_depth_clip(RemBuf *req, const VkGraphicsPipelineCreateInfo *g,
+                                    bool supported) {
+    const VkPipelineRasterizationDepthClipStateCreateInfoEXT *raster = NULL;
+    const VkPipelineViewportDepthClipControlCreateInfoEXT *viewport = NULL;
+    uint32_t count = 0;
+    for (const VkBaseInStructure *p = g->pRasterizationState ? g->pRasterizationState->pNext : NULL;
+         p; p = p->pNext) {
+        if (++count > VKREM_MAX_PNEXT_NODES || p->sType == VKREM_DEPTH_CLIP_CONTROL_STYPE)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (p->sType != VKREM_DEPTH_CLIP_ENABLE_STYPE) continue;
+        if (raster) return VK_ERROR_INITIALIZATION_FAILED;
+        raster = (const VkPipelineRasterizationDepthClipStateCreateInfoEXT *)p;
+        if (raster->flags || raster->depthClipEnable > VK_TRUE) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    count = 0;
+    for (const VkBaseInStructure *p = g->pViewportState ? g->pViewportState->pNext : NULL;
+         p; p = p->pNext) {
+        if (++count > VKREM_MAX_PNEXT_NODES || p->sType == VKREM_DEPTH_CLIP_ENABLE_STYPE)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (p->sType != VKREM_DEPTH_CLIP_CONTROL_STYPE) continue;
+        if (viewport) return VK_ERROR_INITIALIZATION_FAILED;
+        viewport = (const VkPipelineViewportDepthClipControlCreateInfoEXT *)p;
+        if (viewport->negativeOneToOne > VK_TRUE) return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!supported) return (raster || viewport) ? VK_ERROR_FEATURE_NOT_PRESENT : VK_SUCCESS;
+    rb_u32(req, (raster ? VKREM_CLIP_RASTER : 0u) | (viewport ? VKREM_CLIP_VIEWPORT : 0u));
+    if (raster) {
+        rb_u32(req, raster->flags);
+        rb_u32(req, raster->depthClipEnable);
+    }
+    if (viewport) rb_u32(req, viewport->negativeOneToOne);
+    return VK_SUCCESS;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
         VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
         const VkGraphicsPipelineCreateInfo *pCreateInfos, const VkAllocationCallbacks *pAllocator,
@@ -3886,10 +3944,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
     rb_u64(&req, dev->remote_id);
     rb_u64(&req, (uint64_t)pipelineCache);
     rb_u32(&req, createInfoCount);
-    const uint32_t flags = dev->inst->host_supports_pipeline_rendering
-                               ? VKREM_FLAG_PIPELINE_RENDERING : 0u;
+    const uint32_t flags = (dev->inst->host_supports_pipeline_rendering ? VKREM_FLAG_PIPELINE_RENDERING : 0u) |
+                           (dev->inst->host_supports_depth_clip ? VKREM_FLAG_PIPELINE_DEPTH_CLIP : 0u);
     for (uint32_t i = 0u; i < createInfoCount; ++i) {
         const VkGraphicsPipelineCreateInfo *g = &pCreateInfos[i];
+        VkResult clip = icd_pack_depth_clip(&req, g, dev->inst->host_supports_depth_clip);
+        if (clip != VK_SUCCESS) {
+            rb_free(&req);
+            return clip;
+        }
         /* Dynamic rendering has no render pass from which the driver can
          * recover formats. Preserve each slot, including VK_FORMAT_UNDEFINED. */
         const VkPipelineRenderingCreateInfo *rendering = NULL;
@@ -3901,9 +3964,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
                 }
             }
         }
-        if (flags) rb_u32(&req, rendering ? 1u : 0u);
+        if (flags & VKREM_FLAG_PIPELINE_RENDERING) rb_u32(&req, rendering ? 1u : 0u);
         if (rendering) {
-            if (!flags) {
+            if (!(flags & VKREM_FLAG_PIPELINE_RENDERING)) {
                 rb_free(&req);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
@@ -3987,7 +4050,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
         }
         rb_u32(&req, g->pRasterizationState ? 1u : 0u);
         if (g->pRasterizationState) {
-            rb_write(&req, g->pRasterizationState, sizeof(*g->pRasterizationState));
+            VkPipelineRasterizationStateCreateInfo base = *g->pRasterizationState;
+            base.pNext = NULL;
+            rb_write(&req, &base, sizeof(base));
             const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT *pv = NULL;
             const VkPipelineRasterizationLineStateCreateInfoEXT *lr = NULL;
             for (const VkBaseInStructure *p = (const VkBaseInStructure *)g->pRasterizationState->pNext; p; p = p->pNext) {
@@ -3999,7 +4064,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL icd_CreateGraphicsPipelines(
             rb_u32(&req, pv ? 1u : 0u);
             if (pv) rb_u32(&req, (uint32_t)pv->provokingVertexMode);
             rb_u32(&req, lr ? 1u : 0u);
-            if (lr) rb_write(&req, lr, sizeof(*lr));
+            if (lr) {
+                VkPipelineRasterizationLineStateCreateInfoEXT line = *lr;
+                line.pNext = NULL;
+                rb_write(&req, &line, sizeof(line));
+            }
         }
         rb_u32(&req, g->pMultisampleState ? 1u : 0u);
         if (g->pMultisampleState) {
