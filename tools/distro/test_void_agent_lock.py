@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import build_void_agent as agent_builder
 import verify_void_agent_lock as lock_check
@@ -29,6 +30,19 @@ def _sample_checklist():
 
 
 class VoidAgentLockTest(unittest.TestCase):
+    def test_void_reconstruction_rejects_drift_in_both_input_and_output(self):
+        self.assertNotEqual(agent_builder.CURRENT_SOURCE_SHA256, agent_builder.SOURCE_SHA256)
+        with tempfile.TemporaryDirectory() as d:
+            edited = Path(d) / "guest-agent.c"
+            # Even a change entirely inside a discarded hunk must invalidate the input.
+            edited.write_bytes(agent_builder.SOURCE.read_bytes().replace(
+                b"Keep a single monotonic budget", b"Unverified change"))
+            with self.assertRaisesRegex(ValueError, "delta input"):
+                agent_builder.pinned_source(edited)
+        with patch.object(agent_builder, "SOURCE_SHA256", "0" * 64), \
+                self.assertRaisesRegex(ValueError, "Reconstructed"):
+            agent_builder.pinned_source()
+
     def test_repo_void_agent_locks_match(self):
         result = lock_check.verify_void_agent_lock()
         self.assertEqual(result["scope"], "void-musl-qa-only")
@@ -103,6 +117,9 @@ class VoidAgentLockTest(unittest.TestCase):
             bad_json = root / "bad-build.json"
             bad_json.write_text(json.dumps(dict(good_receipt, object_sha256="f" * 64)), encoding="utf8")
             with self.assertRaises(ValueError):
+                lock_check.verify_void_agent_lock(build_json=bad_json)
+            bad_json.write_text(json.dumps(dict(good_receipt, delta_input_sha256="f" * 64)), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "delta_input_sha256"):
                 lock_check.verify_void_agent_lock(build_json=bad_json)
 
             link = root / "link.md"

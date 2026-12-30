@@ -29,7 +29,7 @@ DEFAULT_FILES = {
     "wizard_dart": ROOT / "orchestella_flutter/lib/ui/features/distros/install_wizard_screen.dart",
 }
 PINNED_SIZE = 663560
-PINNED_OBJECT_SHA256 = "46be76cfbca0d733d76d7df22a96e641ce15fb6e50bba3ae6fbf409a709c0406"
+PINNED_OBJECT_SHA256 = agent_builder.OBJECT_SHA256
 PINNED_AGENT_NAME = "void-runit-agent"
 
 
@@ -87,6 +87,9 @@ def verify_build_json(build_json_path, *, source_sha256, agent_sha256,
                       object_sha256=PINNED_OBJECT_SHA256, size=PINNED_SIZE,
                       packages=None):
     data = json.loads(_read_regular_bytes(build_json_path).decode("utf8"))
+    # Original receipts predate the in-memory delta and omit this field.
+    if "delta_input_sha256" in data and data["delta_input_sha256"] != agent_builder.CURRENT_SOURCE_SHA256:
+        raise ValueError("build.json delta_input_sha256 differs")
     expected_pkgs = agent_builder.PACKAGES if packages is None else packages
     expected = {
         "source": "guest-assets/agent/guest-agent.c",
@@ -112,7 +115,7 @@ def verify_void_agent_lock(*, files=None, checklist=None, build_json=None,
     if files:
         paths.update(files)
 
-    actual_source_sha = hashlib.sha256(_read_regular_bytes(paths["source"])).hexdigest()
+    actual_source_sha = hashlib.sha256(agent_builder.pinned_source(paths["source"])).hexdigest()
     if actual_source_sha != source_sha256:
         raise ValueError(
             f"guest-agent.c SHA-256 mismatch: expected {source_sha256}, found {actual_source_sha}"

@@ -11,12 +11,16 @@ import io.github.nyzeep.orchestella.runtime.contract.FullLinuxContract;
 import io.github.nyzeep.orchestella.runtime.contract.StorageContract;
 import io.github.nyzeep.orchestella.runtime.contract.VmHardwareConfig;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceBudget;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlInstanceRootfsProvisioner;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlProcessFactory;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlRootReservationRegistry;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFactProvider;
 import io.github.nyzeep.orchestella.runtime.fastlane.capability.accelerator.AcceleratorFacts;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceUserConfig;
 import io.github.nyzeep.orchestella.runtime.instance.duallane.LaneClock;
 import io.github.nyzeep.orchestella.runtime.instance.duallane.LaneEventSink;
+import io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -63,6 +67,56 @@ public final class UmlAtomicFallbackContractTest {
             LaunchDiagnosticStore.clear(id);
         }
         registeredIds.clear();
+    }
+
+    @Test
+    public void failedPageReadCannotSwitchAnUnwrittenAlpineVolumeToQemu() throws Exception {
+        File files = tmp.newFolder("page-read");
+        var store = new InstanceLifecycle.FileStore(files.toPath().resolve("instances"));
+        var clock = Clock.systemUTC();
+        Path disk = Files.createFile(files.toPath().resolve("unwritten.raw"));
+        var instance = createExplicitUmlInstance(new InstanceLifecycle.Controller(store, clock), disk, "alpine");
+        registeredIds.add(instance.id());
+        var reads = new AtomicInteger();
+        var umlStarts = new AtomicInteger();
+        var qemuStarts = new AtomicInteger();
+        var fallbackChecks = new AtomicInteger();
+        var reservations = new UmlRootReservationRegistry();
+        UmlProcessFactory processes = (spec, cols, rows) -> {
+            umlStarts.incrementAndGet();
+            throw new AssertionError("UML must not start");
+        };
+        var launcher = new UmlInstanceLauncher(tmp.newFolder("native"), files, processes, reservations,
+                new UmlInstanceBudget(() -> new UmlInstanceBudget.HostMemorySnapshot(8192, 4096, false),
+                        () -> 0, UmlInstanceBudget.BudgetPolicy.defaults()),
+                new LoopbackEndpointRegistry(),
+                new UmlInstanceRootfsProvisioner(processes, reservations, dir -> {}, path -> Long.MAX_VALUE, clock),
+                (params, distro) -> { throw new AssertionError("seed must not be requested"); },
+                store.stateMonitor(), store, clock, System::nanoTime, 200, 200, 200, () -> true,
+                (profile, distro, seed) -> new StandaloneUmlPreflightProbe(
+                        () -> StandaloneUmlPreflightProbe.probeAndroid(null, profile, distro, seed, false, () -> {
+                            reads.incrementAndGet();
+                            throw new IllegalStateException("sysconf failure");
+                        }), 1500, System::nanoTime).probe());
+        var coordinator = buildCoordinator(store, files, UmlInstanceLauncher::takeLastCleanupResult, launcher,
+                params -> {
+                    qemuStarts.incrementAndGet();
+                    throw new IOException("unexpected QEMU start");
+                }, diagnostic -> {}, true, true, (id, path) -> {
+                    fallbackChecks.incrementAndGet();
+                    return true;
+                }, distro -> true);
+        var outcome = coordinator.launch(instance);
+        assertEquals(1, reads.get());
+        assertEquals("QEMU must not be selected", 0, qemuStarts.get());
+        assertEquals(0, fallbackChecks.get());
+        assertEquals(0, umlStarts.get());
+        assertTrue(outcome instanceof InstanceLaunchCoordinator.LaunchOutcome.Failed);
+        var failure = ((InstanceLaunchCoordinator.LaunchOutcome.Failed) outcome).getFailure();
+        assertTrue(failure instanceof UmlInstanceLauncher.UmlLaunchAdmissionException);
+        assertTrue(failure.getMessage().contains("重试"));
+        assertEquals(0L, Files.size(disk));
+        assertEquals(instance.executionIdentity(), store.load(instance.id()).executionIdentity());
     }
 
     @Test

@@ -3128,6 +3128,7 @@ public final class UmlInstanceLauncherContractTest {
         UmlRootReservationRegistry registry = new UmlRootReservationRegistry();
         AtomicBoolean umlSpawned = new AtomicBoolean(false);
         AtomicBoolean qemuSpawned = new AtomicBoolean(false);
+        AtomicInteger pageSize = new AtomicInteger(-1);
         AtomicLong mono = new AtomicLong(1_000_000L);
         UmlInstanceLauncher launcher = new UmlInstanceLauncher(
                 nativeDir,
@@ -3161,7 +3162,7 @@ public final class UmlInstanceLauncherContractTest {
                 () -> true,
                 (profile, distroId, requireRootfsSeed) ->
                         StandaloneUmlPreflightProbe.evaluateDistroProfilePreflight(
-                                profile, distroId, 16384, nativeDir, manifestDigests, expectedFullPins,
+                                profile, distroId, pageSize.get(), nativeDir, manifestDigests, expectedFullPins,
                                 false, requireRootfsSeed, true));
 
         InstanceLaunchCoordinator coordinatorWithFallback = new InstanceLaunchCoordinator(
@@ -3201,11 +3202,21 @@ public final class UmlInstanceLauncherContractTest {
                 () -> true,
                 () -> true);
 
+        // Missing sysconf evidence must stay retryable without triggering an engine switch.
+        var unknownPage = coordinatorWithFallback.launch(provisioned);
+        assertTrue(unknownPage instanceof InstanceLaunchCoordinator.LaunchOutcome.Failed);
+        var pageFailure = ((InstanceLaunchCoordinator.LaunchOutcome.Failed) unknownPage).getFailure();
+        assertTrue("unexpected failure: " + pageFailure,
+                pageFailure instanceof UmlInstanceLauncher.UmlLaunchAdmissionException);
+        assertTrue(pageFailure.getMessage().contains("重试"));
+        assertFalse(umlSpawned.get() || qemuSpawned.get());
+        pageSize.set(16384);
+
         // 1. Delete libuml_kernel_full.so -> UmlPayloadVerificationException(MISSING_PAYLOAD/PROFILE_MISMATCH).
         Path fullKernelPath = nativeDir.toPath().resolve("libuml_kernel_full.so");
         byte[] savedKernel = Files.readAllBytes(fullKernelPath);
         Files.delete(fullKernelPath);
-        InstanceLaunchCoordinator.LaunchOutcome missingKernel = coordinatorWithFallback.launch(provisioned);
+        InstanceLaunchCoordinator.LaunchOutcome missingKernel = coordinatorWithFallback.launch(store.load(debian.id()));
         assertTrue(missingKernel instanceof InstanceLaunchCoordinator.LaunchOutcome.Failed);
         Throwable missingKernelFailure = ((InstanceLaunchCoordinator.LaunchOutcome.Failed) missingKernel).getFailure();
         assertTrue(missingKernelFailure instanceof UmlInstanceLauncher.UmlPayloadVerificationException);

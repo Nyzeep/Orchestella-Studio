@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
 import tarfile
 import tempfile
@@ -34,13 +35,13 @@ class Reply(io.BytesIO):
 
 
 class SourceTest(unittest.TestCase):
-    def probe(self, *replies, offset=None):
+    def probe(self, *replies, offset=None, **options):
         self.connect = Mock()
         self.sleep = Mock()
         self.conn = self.connect.return_value
         self.conn.getresponse.side_effect = replies
         result = http.probe("https://source.example/releases/os.tar.xz", ("source.example", "mirror.example"),
-                            123, connect=self.connect, sleep=self.sleep, offset=offset)
+                            123, connect=self.connect, sleep=self.sleep, offset=offset, **options)
         self.assertFalse(result["sha256_verified"])
         self.assertEqual(self.conn.close.call_count, len(result["requests"]))
         return result
@@ -114,6 +115,49 @@ class SourceTest(unittest.TestCase):
         result = self.probe(Reply(502), Reply(503), Reply(504))
         self.assertEqual((self.sleep.call_count, result["error"]), (2, "http_504"))
 
+    def test_host_observations_do_not_diagnose_app_or_guest(self):
+        expired = ssl.SSLCertVerificationError()
+        expired.verify_code = 10
+        for responses, status, action in (
+            ([Reply(404)], "http_404", "review_signed_snapshot"),
+            ([socket.gaierror()] * 3, "dns_error", "check_host_dns"),
+            ([expired], "tls_certificate_expired", "check_host_clock_and_certificate"),
+            ([Reply(200, Content_Length="123")], "metadata_ok", "verify_signed_input"),
+        ):
+            with self.subTest(status=status):
+                probe = Mock(return_value=self.probe(*responses))
+                with patch.object(cli, "probe", probe), redirect_stdout(io.StringIO()) as output:
+                    result = cli.main(["--profile", "nixos", "--urls-only"])
+                self.assertEqual(result, 0 if status == "metadata_ok" else 1)
+                self.assertTrue(probe.call_args.kwargs["preserve_path"])
+                report = json.loads(output.getvalue())
+                self.assertEqual(report["observations"], dict(host=status, app="untested", guest="untested"))
+                self.assertEqual(report["next_step"], action)
+                self.assertFalse(report["sha256_verified"])
+
+    def test_dated_source_cannot_change_build_on_reviewed_host(self):
+        reply = Reply(302, Location="https://mirror.example/another/os.tar.xz")
+        self.assertEqual(self.probe(reply, preserve_path=True)["error"], "redirect_path_changed")
+        self.assertEqual(self.connect.call_count, 1)
+        reply = Reply(302, Location="https://mirror.example/releases/os.tar.xz")
+        self.assertTrue(self.probe(reply, Reply(200, Content_Length="123"), preserve_path=True)["ok"])
+
+    def test_opensuse_requires_one_reviewed_build_and_signer(self):
+        spec = cli.trial.profiles()["opensuse"]
+        lock = registry.read_lock(registry.HERE / spec["lock"])
+        for field in ("archive_url", "checksum_url", "signature_url", "sbom_url", "release_key_url"):
+            changed = {**lock["source"], field: "https://download.opensuse.org/latest/file"}
+            with patch.object(registry, "read_lock", return_value={**lock, "source": changed}):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    list(cli.sources("opensuse", spec))
+        for field, value in (("primary_fingerprint", "A" * 40), ("format", "clearsigned"),
+                             ("signature_sha256", None), ("checksum_sha256", "")):
+            signing = {**lock["source"]["release_signing"], field: value}
+            changed = {**lock["source"], "release_signing": signing}
+            with patch.object(registry, "read_lock", return_value={**lock, "source": changed}):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    list(cli.sources("opensuse", spec))
+
     def test_offline_default_and_skips_are_not_successes(self):
         with patch.object(cli, "probe", side_effect=AssertionError("offline")), redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main([]), 0)
@@ -134,7 +178,7 @@ class SourceTest(unittest.TestCase):
         self.assertEqual(digest, "9a25779562113c10ce8f480857217d52f6a386cee2301752d2a34a320e8fd35c")
         with patch.object(cli, "probe", return_value={"ok": True}) as probe, redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["--profile", "fedora", "--range-only"]), 0)
-            probe.assert_called_once_with(url, ("dl.fedoraproject.org",), length, offset=32768)
+            probe.assert_called_once_with(url, ("dl.fedoraproject.org",), length, offset=32768, preserve_path=False)
         for field in ("archive_url", "checksum_url"):
             source = {**lock["source"], field: lock["source"][field].replace("/45/", "/latest/")}
             with patch.object(registry, "read_lock", return_value={**lock, "source": source}):

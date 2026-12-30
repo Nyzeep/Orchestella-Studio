@@ -51,6 +51,24 @@ def sources(name, spec):
                     or source.get("checksum_url") != base + "Fedora-Container-45-1.4-aarch64-CHECKSUM"
                     or source["release_signing"]["primary_fingerprint"] != "4F50A6114CD5C6976A7F1179655A4B02F577861E"):
                 raise ValueError("Unexpected Fedora release or signing authority")
+        if name == "opensuse":
+            base = "https://download.opensuse.org/distribution/leap/16.1/"
+            stem = "opensuse-leap-image.aarch64-1.0.0-networkd-Build3.29"
+            build = base + "appliances/" + stem
+            signing = source["release_signing"]
+            if (source.get("reference") != stem + ".tar.xz"
+                    or source.get("archive_url") != build + ".tar.xz"
+                    or source.get("checksum_url") != build + ".tar.xz.sha256"
+                    or source.get("signature_url") != build + ".tar.xz.sha256.asc"
+                    or source.get("sbom_url") != build + ".cdx.json"
+                    or source.get("release_key_url") != base + "repo/oss/repodata/repomd.xml.key"
+                    or signing.get("format") != "detached"
+                    or signing.get("primary_fingerprint") != "AD485664E901B867051AB15F35A2F86E29B700A4"):
+                raise ValueError("Unexpected openSUSE release or signing authority")
+            for digest in (source.get("sbom_sha256"), signing.get("checksum_sha256"),
+                           signing.get("signature_sha256"), signing.get("release_key_sha256")):
+                if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest) or digest == "0" * 64:
+                    raise ValueError("Missing openSUSE provenance digest")
         if "archive_url" in source:
             yield ("derivation_input", source["archive_url"], source["archive_size_bytes"],
                    source["release_signing"]["archive_sha256"])

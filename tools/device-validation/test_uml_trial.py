@@ -141,7 +141,8 @@ class TrialTest(unittest.TestCase):
         import build_void_agent
         inputs = prepare.recovery_inputs()
         self.assertEqual(build_void_agent.AGENT_SHA256, inputs.get("agent"))
-        self.assertEqual(runner.digest(build_void_agent.SOURCE), inputs.get("agent_source"))
+        self.assertEqual(hashlib.sha256(build_void_agent.pinned_source()).hexdigest(),
+                         inputs.get("agent_source"))
         disk = self.path / "root.ext4.gz"
         disk.write_bytes(b"fixture")
         record = dict(profile="void", input=prepare.profiles()["void"]["sha256"], size=42,

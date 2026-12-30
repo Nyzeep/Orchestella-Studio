@@ -43,6 +43,13 @@ python3 -B tools/distro/preflight_uml.py --urls-only
   the pinned total size. A 200 response requires restarting from zero.
   Neither this check nor HEAD proves a complete download or a valid signature.
   TLS certificate failures and unexpected TLS EOF are separate results.
+* Source and range reports identify the host observation and a suggested
+  `next_step`. App and guest networks stay `untested` even on success.
+  Check DNS, TLS, clock and connectivity from the failing environment.
+  Host HTTP 404 calls for reviewing the dated snapshot. Retain the signed
+  local input. NixOS and openSUSE redirects must preserve the build path.
+  A new Leap build needs its own reviewed archive, detached checksum
+  signature, key, SBOM and derived rootfs pins.
 * The ordinary probe requests HEAD with identity encoding. An omitted length or
   unsupported HEAD allows a one-byte range request. Each request has a
   ten-second socket timeout. At most three redirects to reviewed HTTPS
@@ -60,6 +67,30 @@ python3 -B tools/distro/preflight_uml.py --urls-only
 
 Design references include the [LinuxOnAndroid URL check](https://github.com/devwithzachary/LinuxOnAndroid/blob/main/scripts/test_distro_installations.sh)
 and the [Droidspaces offline metadata lint](https://github.com/Droidspaces/Droidspaces-rootfs-builder/blob/main/scripts/generate_rootfs_json.py).
+
+## Debian 13 offline dependency cache
+
+Run the read-only checker immediately before using the reviewed QA cache.
+It requires the pinned Debian seed, its archive keyring and the original
+cache identified by `REFERENCE` in [the verifier](verify_debian_cache.py).
+It does not install packages, access a device, download files or change pins.
+
+```sh
+python3 -B tools/distro/verify_debian_cache.py --seed "$SEED" --reference "$CACHE"
+python3 -B tools/distro/verify_debian_cache.py --seed "$SEED" --reference "$CACHE" --candidate "$NEW"
+```
+
+The earliest [signed expiry](https://manpages.debian.org/trixie/apt/sources.list.5.en.html)
+controls the result. `expiring` is a warning within 72 hours, adjustable with
+`--warn-hours`. Future timestamps, missing dynamic expiries or reaching
+the deadline fail the check. Only the stable trixie suite may omit expiry.
+For a refresh, obtain signed InRelease and matching main/binary-arm64/Packages
+for trixie, trixie-updates and trixie-security from Debian in a separate
+bundle. Preserve all 25 paths and the exact 23 package contents. Recheck
+the candidate against the original, which can still provide the rollback
+floor after expiry. Review the `renewed` suites and new deadline before use.
+An unchanged cache cannot extend a deadline. Keep the original and recheck
+the chosen bundle each time.
 
 ## NixOS 26.11
 

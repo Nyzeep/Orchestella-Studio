@@ -3,9 +3,15 @@ package io.github.nyzeep.orchestella.qa.s2r04window;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
@@ -28,6 +34,13 @@ public final class WindowLinkTest {
         byte[] two = new byte[WindowLink.TILE_BYTES * 2];
         two[WindowLink.TILE_BYTES] = (byte)(WindowLink.TILES - 1);
         WindowLink.validateTiles(2, two, false);
+        WindowLink.validateTiles(1, two, WindowLink.TILE_BYTES, false);
+        for (int size : new int[]{-1, 0, WindowLink.TILE_BYTES - 1, two.length}) {
+            try {
+                WindowLink.validateTiles(1, two, size, false);
+                throw new AssertionError("stale or incomplete authenticated range");
+            } catch (IOException expected) {}
+        }
         for (int id : new int[]{0, WindowLink.TILES, 255}) {
             two[WindowLink.TILE_BYTES] = (byte)id;
             try {
@@ -64,8 +77,9 @@ public final class WindowLinkTest {
         reject(base, 0, 1, row, hash);
     }
 
-    private static String reassemble(byte[] rgb, byte[] tiles) {
-        for (int pos = 0; pos < tiles.length;) {
+    private static String reassemble(byte[] rgb, WindowLink.Frame frame) {
+        byte[] tiles = frame.payload;
+        for (int pos = 0; pos < frame.payloadBytes;) {
             int tile = tiles[pos++] & 255, columns = WindowLink.WIDTH / WindowLink.TW;
             int x = (tile % columns) * WindowLink.TW, y = (tile / columns) * WindowLink.TH;
             for (int row = y; row < y + WindowLink.TH; row++) {
@@ -79,6 +93,7 @@ public final class WindowLinkTest {
     public static void main(String[] args) throws Exception {
         checkDecode();
         checkCommands();
+        checkIdle();
         if (args.length == 0) return;
         if (!Arrays.asList("live", "direct", "check").contains(args[0])) throw new IllegalArgumentException();
         boolean direct = !"live".equals(args[0]);
@@ -99,6 +114,7 @@ public final class WindowLinkTest {
             for (int phase = 0; phase < 3; phase++) {
                 try (Socket client = server.accept()) {
                     WindowLink link = new WindowLink(client, key, floor);
+                    byte[] firstBuffer = null;
                     String[][] commands = {{"focus", "type Linux", "save", "type !", "open", "zoom"},
                             {"focus", "zoom", "right", "left", "type a", "back", "open"},
                             {"focus", "open", "type  notes", "save", "open", "quit"}};
@@ -119,7 +135,12 @@ public final class WindowLinkTest {
                         }
                         if (f.gen != ++floor) throw new AssertionError("sequence");
                         if (!direct) Files.write(Paths.get("frame-" + f.gen + ".z"), f.payload, StandardOpenOption.CREATE_NEW);
-                        String image = reference != null ? reassemble(reference, f.payload) : "-";
+                        if (direct) {
+                            if (firstBuffer == null) firstBuffer = f.payload;
+                            if (f.payload != firstBuffer || f.payloadBytes != f.rows * WindowLink.TILE_BYTES)
+                                throw new AssertionError("tile buffer changed");
+                        }
+                        String image = reference != null ? reassemble(reference, f) : "-";
                         receipts.append(f.receipt(link.id, command, sent, image)).append("\n");
                         decoded.append(f.gen).append(" ").append(f.decoded).append("\n");
                     }
@@ -128,6 +149,41 @@ public final class WindowLinkTest {
             throw new AssertionError("missing quit");
         } finally {
             if (created) Files.deleteIfExists(Paths.get("endpoint"));
+        }
+    }
+
+    private static void checkIdle() throws Exception {
+        WindowLink.Commands commands = new WindowLink.Commands();
+        try (ServerSocketChannel server = ServerSocketChannel.open(); Selector idle = Selector.open()) {
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (Socket client = new Socket("127.0.0.1", server.socket().getLocalPort());
+                 SocketChannel channel = server.accept()) {
+                for (String action : new String[]{"left", "save", "cancel"}) {
+                    FutureTask<String> task = new FutureTask<>(() -> commands.await(channel, idle));
+                    Thread reader = new Thread(task);
+                    reader.setDaemon(true);
+                    reader.start();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (channel.isBlocking() && System.nanoTime() < deadline) Thread.sleep(1);
+                    if (channel.isBlocking()) throw new AssertionError("idle selector not registered");
+                    if ("cancel".equals(action)) commands.cancel();
+                    else commands.offer(action);
+                    if (!action.equals(task.get(2, TimeUnit.SECONDS)) || !channel.isBlocking())
+                        throw new AssertionError("idle wakeup");
+                    client.getOutputStream().write(42);
+                    channel.socket().setSoTimeout(2000);
+                    if (channel.socket().getInputStream().read() != 42) throw new AssertionError("blocking read");
+                    if (!"cancel".equals(action)) commands.confirmed();
+                }
+                client.shutdownOutput();
+                try {
+                    commands.await(channel, idle);
+                    throw new AssertionError("undetected idle disconnect");
+                } catch (IOException expected) {
+                    if (!"idle disconnect".equals(expected.getMessage())) throw expected;
+                }
+                if (commands.cancel()) throw new AssertionError("invented unsent edit");
+            }
         }
     }
 

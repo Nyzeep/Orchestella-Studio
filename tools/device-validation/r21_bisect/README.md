@@ -76,3 +76,16 @@ python3 -B ../r21_precision.py --software "$REF" --actual "$VERIFY" --cpu "$CPU"
 `source8` 和 `source32` 关闭预乘混合，以 BGRA8 和 RGBA32F 读取黑色阴影的源 alpha。8 位混合用 38 级背景，10 位附件以 0.15 清屏。指针的 `linear` 和 `nearest` 只改变采样器，后缀 8 表示读取未混合纹素，后缀 10 表示改用 A2R10G10B10 和 0.25 背景。两路 10 位读回均取 RGB 高 8 位，不允许对结果择优取整。
 
 工具逐点对照四条带、指针、初始与恢复帧，把量化模型预测值、独立硬件试验和完整 Niri 的验收分开。对照模型按 10 位目的色归一化，在浮点预乘混合后向下取高位。模型吻合不证明历史软件运行时的所有 EGL 状态。任何模拟或局部回放都不能拼回概览图替代原始证据。最终退出码只取决于原始两张概览图的严格判据。
+
+## 输出指针分层对照
+
+每个着色器变体使用独立空目录。记录所有输入摘要，按实际启用的 Vulkan 1.1 和标量块布局验证模块。以原始指针片元作对照，另测改变采样精度的单一变体，保留未改动的原始桌面截图。
+
+```sh
+for mode in scene8 scene32nearest scene32base; do
+    ./shadow_replay vertex.spv shadow.spv draws.bin 15 "$OUT/$mode" static "$mode" pointer.bgra cursor.spv
+done
+python3 -B ../r21_scene.py --software "$REF" --actual "$VERIFY" --directory "$OUT" --cursor pointer.bgra
+```
+
+前两组将内外指针画到同一目标。工具另用半精度和单精度归一化模型预测两处 32F 值，逐位比对原始读回。第三组独立渲染全幅 32F 底图和内指针，全图统一投影后，在 (96,72) 对固定纹理做一次 8 位预乘合成。合成仅读取本次底图和指针源，不从参考图或其他回放取色。位置来自已知测试场景。该组仅检验分层假说，无法替代任意透明度、动态状态或真实桌面的完整验证。

@@ -588,7 +588,7 @@ public final class StandaloneUmlPreflightProbeTest {
                 ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.ASSETS_MISSING,
                 arch16k.status());
 
-        // Non-standard page sizes (8192, -1, 0) fail closed with UNSUPPORTED_HOST_PAGE_SIZE.
+        // Unknown values also fail closed, but a failed sysconf is not a known incompatibility.
         for (int badPageSize : new int[] {8192, -1, 0}) {
             ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight unsupported =
                     StandaloneUmlPreflightProbe.evaluateProfilePreflight(
@@ -599,10 +599,12 @@ public final class StandaloneUmlPreflightProbeTest {
                             pins,
                             true);
             assertEquals(
-                    ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus
-                            .UNSUPPORTED_HOST_PAGE_SIZE,
+                    badPageSize > 0
+                            ? ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE
+                            : ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
                     unsupported.status());
             assertEquals(badPageSize, unsupported.hostPageSizeBytes());
+            if (badPageSize <= 0) assertTrue(unsupported.detail().contains("重试"));
         }
 
         // Repository release evidence keeps 16 KB sign-off false until real physical 16 KB validation.

@@ -228,6 +228,21 @@ static int feature_action_allowed(const char *action) {
         || strcmp(action, "unexpose") == 0 || strcmp(action, "confirm-frame") == 0;
 }
 
+#if !defined(_WIN32)
+/* Keep a single monotonic budget for stdout and exit. Round only the poll interval up,
+ * then check the exact deadline again before accepting completion. */
+static int feature_wait_ms(struct timespec started, int limit_ms) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+    time_t seconds = now.tv_sec - started.tv_sec;
+    if (seconds > 3) return 0;
+    long long remaining_ns = (3LL - seconds) * 1000000000LL + started.tv_nsec - now.tv_nsec;
+    if (remaining_ns <= 0) return 0;
+    int ms = (int)((remaining_ns + 999999) / 1000000);
+    return ms < limit_ms ? ms : limit_ms;
+}
+#endif
+
 /* The helper only dispatches short jobs; package installation runs outside the control reader. */
 static int run_feature_helper(const char *action, const char *profile,
                               const char *width, const char *height, const char *scale,
@@ -238,7 +253,7 @@ static int run_feature_helper(const char *action, const char *profile,
     size_t length = 0U;
     int valid = 1;
     int child_status = 0;
-    struct timespec started, now;
+    struct timespec started;
     if (!feature_action_allowed(action) || !feature_profile_allowed(profile)
         || pipe(descriptors) != 0) return 0;
     child = fork();
@@ -271,9 +286,9 @@ static int run_feature_helper(const char *action, const char *profile,
     if (clock_gettime(CLOCK_MONOTONIC, &started) != 0) valid = 0;
     while (valid) {
         struct pollfd pending = { descriptors[0], POLLIN, 0 };
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0
-            || now.tv_sec - started.tv_sec >= 3) { valid = 0; break; }
-        int polled = poll(&pending, 1, 100);
+        int wait_ms = feature_wait_ms(started, 100);
+        if (wait_ms == 0) { valid = 0; break; }
+        int polled = poll(&pending, 1, wait_ms);
         if (polled < 0 && errno == EINTR) continue;
         if (polled < 0) { valid = 0; break; }
         if (polled == 0) continue;
@@ -287,12 +302,18 @@ static int run_feature_helper(const char *action, const char *profile,
     }
     close(descriptors[0]);
     while (valid) {
+        int wait_ms = feature_wait_ms(started, 10);
+        if (wait_ms == 0) { valid = 0; break; }
         pid_t completed = waitpid(child, &child_status, WNOHANG);
-        if (completed == child) break;
-        if (completed < 0 && errno != EINTR) { valid = 0; break; }
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0
-            || now.tv_sec - started.tv_sec >= 3) { valid = 0; break; }
-        poll(NULL, 0, 10);
+        if (completed == child) {
+            /* This PID may be reused once reaped. Reject late results without signalling it. */
+            if (feature_wait_ms(started, 10) == 0) return 0;
+            break;
+        }
+        if (completed < 0 && errno == EINTR) continue;
+        if (completed < 0 && errno == ECHILD) return 0;
+        if (completed < 0) { valid = 0; break; }
+        poll(NULL, 0, wait_ms);
     }
     if (!valid) {
         kill(child, SIGKILL);

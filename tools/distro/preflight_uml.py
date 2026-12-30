@@ -16,6 +16,25 @@ from uml_rootfs_lint import LAYOUTS, inspect_directory
 from uml_source_probe import probe
 
 
+def host_diagnosis(status):
+    if status == "metadata_ok":
+        action = "verify_signed_input"
+    elif status == "dns_error":
+        action = "check_host_dns"
+    elif status.startswith("tls_certificate"):
+        action = "check_host_clock_and_certificate"
+    elif status.startswith("tls_"):
+        action = "check_host_tls"
+    elif status in ("timeout", "transport_error", "retry_deferred", "http_408", "http_429",
+                    "http_500", "http_502", "http_503", "http_504"):
+        action = "retry_host_later"
+    elif status == "range_ignored":
+        action = "restart_and_verify_full_input"
+    else:
+        action = "review_signed_snapshot"
+    return dict(observations=dict(host=status, app="untested", guest="untested"), next_step=action)
+
+
 def run(args):
     profiles = trial.profiles()
     selected = [args.profile] if args.profile else list(profiles)
@@ -27,13 +46,16 @@ def run(args):
             if not entries:
                 status = "oci_digest_only" if name == "almalinux" else "no_pinned_url"
                 print(json.dumps(dict(profile=name, stage="source", status=status,
-                                      ok=False, sha256_verified=False, requests=[])))
+                                      ok=False, sha256_verified=False, requests=[], **host_diagnosis("untested"))))
                 if args.profile:
                     return 1
             for tier, url, size, _ in entries:
-                report = probe(url, HOSTS[name], size, offset=32768 if args.range_only else None)
+                report = probe(url, HOSTS[name], size, offset=32768 if args.range_only else None,
+                               preserve_path=name in ("nixos", "opensuse"))
                 stage = "range" if args.range_only else "source"
-                print(json.dumps(dict(profile=name, stage=stage, tier=tier, **report)), flush=True)
+                status = "metadata_ok" if report["ok"] else report["error"]
+                print(json.dumps(dict(profile=name, stage=stage, tier=tier, **report, **host_diagnosis(status))),
+                      flush=True)
                 ok &= report["ok"]
         elif args.archive:
             details = trial.check_archive(args.archive, name, spec)
