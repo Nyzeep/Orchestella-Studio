@@ -21,9 +21,25 @@
 #include "../generated/vk_remoting_proto_limits_gen.h"
 
 static void add_missing(UmlVkProbeClassification *out, const char *cap) {
-    if (out->missing_count < 24u) {
+    if (out->missing_count < sizeof(out->missing) / sizeof(out->missing[0])) {
         out->missing[out->missing_count++] = cap;
     }
+}
+
+static UmlVkProbeFeature feature_support(VkBool32 bit) {
+    return bit == VK_TRUE ? UML_VK_FEATURE_SUPPORTED : UML_VK_FEATURE_UNSUPPORTED;
+}
+
+/* No query result is different from an absent extension or a false feature bit. */
+static const char *feature_json(UmlVkProbeFeature state) {
+    if (state == UML_VK_FEATURE_UNQUERIED) return "null";
+    return state == UML_VK_FEATURE_SUPPORTED ? "true" : "false";
+}
+
+static void report_depth(UmlVkProbeClassification *out, UmlVkProbeFeature state,
+                         const char *extension, const char *feature) {
+    if (state == UML_VK_FEATURE_NO_EXTENSION) add_missing(out, extension);
+    if (state == UML_VK_FEATURE_UNSUPPORTED) add_missing(out, feature);
 }
 
 void uml_vk_probe_classify(const UmlVkProbeCaps *caps, UmlVkProbeClassification *out) {
@@ -74,6 +90,10 @@ void uml_vk_probe_classify(const UmlVkProbeCaps *caps, UmlVkProbeClassification 
     if (!caps->has_extended_dynamic_state) add_missing(out, "VK_EXT_extended_dynamic_state");
     if (!caps->has_independent_blend) add_missing(out, "independentBlend");
     if (!caps->has_fragment_stores_and_atomics) add_missing(out, "fragmentStoresAndAtomics");
+    report_depth(out, caps->depth_clip_enable, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME, "depthClipEnable");
+    report_depth(out, caps->depth_clip_control, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, "depthClipControl");
+    if (caps->shader_tessellation_and_geometry_point_size == UML_VK_FEATURE_UNSUPPORTED)
+        add_missing(out, "shaderTessellationAndGeometryPointSize");
 
     if (!caps->has_graphics_queue || !caps->map_memory_smoke_ok) {
         out->available = false;
@@ -373,16 +393,30 @@ int uml_vk_run_probe(const char *probe_out_path, uint64_t quota_bytes) {
                                 bool ext_xfb = false;
                                 bool ext_cbc = false;
                                 bool ext_eds = false;
+                                bool ext_depth_enable = false;
+                                bool ext_depth_control = false;
+                                bool extensions_complete = false;
 
                                 if (fnEnumDevExt) {
                                     uint32_t ext_cnt = 0u;
-                                    if (fnEnumDevExt(chosen, NULL, &ext_cnt, NULL) == VK_SUCCESS && ext_cnt > 0u) {
+                                    VkResult count_res = fnEnumDevExt(chosen, NULL, &ext_cnt, NULL);
+                                    extensions_complete = count_res == VK_SUCCESS && ext_cnt == 0u;
+                                    if (count_res == VK_SUCCESS && ext_cnt > 0u) {
                                         if (ext_cnt > 1024u) ext_cnt = 1024u;
                                         VkExtensionProperties *exts =
                                             (VkExtensionProperties *)calloc(ext_cnt, sizeof(*exts));
                                         if (exts) {
                                             VkResult ext_res = fnEnumDevExt(chosen, NULL, &ext_cnt, exts);
+                                            extensions_complete = ext_res == VK_SUCCESS;
                                             if ((ext_res == VK_SUCCESS || ext_res == VK_INCOMPLETE) && ext_cnt > 0u) {
+                                                /* Read the driver inventory independently of guest forwarding policy. */
+                                                for (uint32_t j = 0u; j < ext_cnt; ++j) {
+                                                    const char *name = exts[j].extensionName;
+                                                    if (!strcmp(name, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME))
+                                                        ext_depth_enable = true;
+                                                    if (!strcmp(name, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME))
+                                                        ext_depth_control = true;
+                                                }
                                                 for (uint32_t i = 0u; i < VKREM_ALLOWED_DEVICE_EXTS_COUNT; ++i) {
                                                     const char *allowed = VKREM_ALLOWED_DEVICE_EXTS[i];
                                                     for (uint32_t j = 0u; j < ext_cnt; ++j) {
@@ -416,6 +450,10 @@ int uml_vk_run_probe(const char *probe_out_path, uint64_t quota_bytes) {
                                     }
                                 }
 
+                                if (extensions_complete) {
+                                    if (!ext_depth_enable) caps.depth_clip_enable = UML_VK_FEATURE_NO_EXTENSION;
+                                    if (!ext_depth_control) caps.depth_clip_control = UML_VK_FEATURE_NO_EXTENSION;
+                                }
                                 /* Query actual feature bits via vkGetPhysicalDeviceFeatures2 (never rely on ext string alone!) */
                                 if (fnGetFeat2 && chosen_props.apiVersion >= VK_API_VERSION_1_1) {
                                     VkPhysicalDeviceFeatures2 f2 = {
@@ -454,6 +492,12 @@ int uml_vk_run_probe(const char *probe_out_path, uint64_t quota_bytes) {
                                     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f_eds = {
                                         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT,
                                     };
+                                    VkPhysicalDeviceDepthClipEnableFeaturesEXT f_depth_enable = {
+                                        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT,
+                                    };
+                                    VkPhysicalDeviceDepthClipControlFeaturesEXT f_depth_control = {
+                                        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT,
+                                    };
 
                                     VkBaseOutStructure *tail = (VkBaseOutStructure *)&f2;
 #define CHAIN_NODE(n) do { tail->pNext = (VkBaseOutStructure *)&(n); tail = (VkBaseOutStructure *)&(n); } while (0)
@@ -476,9 +520,17 @@ int uml_vk_run_probe(const char *probe_out_path, uint64_t quota_bytes) {
                                     if (ext_xfb) CHAIN_NODE(f_xfb);
                                     if (ext_cbc) CHAIN_NODE(f_cbc);
                                     if (ext_eds) CHAIN_NODE(f_eds);
+                                    if (ext_depth_enable) CHAIN_NODE(f_depth_enable);
+                                    if (ext_depth_control) CHAIN_NODE(f_depth_control);
 #undef CHAIN_NODE
 
                                     fnGetFeat2(chosen, &f2);
+                                    if (ext_depth_enable)
+                                        caps.depth_clip_enable = feature_support(f_depth_enable.depthClipEnable);
+                                    if (ext_depth_control)
+                                        caps.depth_clip_control = feature_support(f_depth_control.depthClipControl);
+                                    caps.shader_tessellation_and_geometry_point_size =
+                                        feature_support(f2.features.shaderTessellationAndGeometryPointSize);
                                     caps.has_geometry_shader = (f2.features.geometryShader == VK_TRUE);
                                     caps.has_tessellation_shader = (f2.features.tessellationShader == VK_TRUE);
                                     caps.has_multi_viewport = (f2.features.multiViewport == VK_TRUE);
@@ -511,6 +563,8 @@ int uml_vk_run_probe(const char *probe_out_path, uint64_t quota_bytes) {
                                     VkPhysicalDeviceFeatures f;
                                     memset(&f, 0, sizeof(f));
                                     fnGetFeat(chosen, &f);
+                                    caps.shader_tessellation_and_geometry_point_size =
+                                        feature_support(f.shaderTessellationAndGeometryPointSize);
                                     caps.has_geometry_shader = (f.geometryShader == VK_TRUE);
                                     caps.has_tessellation_shader = (f.tessellationShader == VK_TRUE);
                                     caps.has_multi_viewport = (f.multiViewport == VK_TRUE);
@@ -590,6 +644,10 @@ int uml_vk_run_probe(const char *probe_out_path, uint64_t quota_bytes) {
     JAPPEND("  \"computeQueue\": %s,\n", caps.has_compute_queue ? "true" : "false");
     JAPPEND("  \"graphicsComputeSameFamily\": %s,\n", caps.has_graphics_compute_same_family ? "true" : "false");
     JAPPEND("  \"multiViewport\": %s,\n", caps.has_multi_viewport ? "true" : "false");
+    JAPPEND("  \"depthClipEnable\": %s,\n", feature_json(caps.depth_clip_enable));
+    JAPPEND("  \"depthClipControl\": %s,\n", feature_json(caps.depth_clip_control));
+    JAPPEND("  \"shaderTessellationAndGeometryPointSize\": %s,\n",
+            feature_json(caps.shader_tessellation_and_geometry_point_size));
     JAPPEND("  \"maxViewports\": %u,\n", caps.max_viewports);
     JAPPEND("  \"mapMemorySmokeOk\": %s,\n", caps.map_memory_smoke_ok ? "true" : "false");
     JAPPEND("  \"allowedExtensionCount\": %u,\n", allowed_ext_count);
