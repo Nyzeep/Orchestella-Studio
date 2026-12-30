@@ -7,6 +7,9 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.Selector;
+import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
@@ -37,6 +40,7 @@ final class WindowLink {
         private final ArrayBlockingQueue<String> queue = new ArrayBlockingQueue<>(64);
         private boolean transition;
         private int pending;
+        private Selector waiting;
 
         static boolean reconnect(String command) {
             return "reconnect".equals(command) || "mode".equals(command);
@@ -46,10 +50,33 @@ final class WindowLink {
             if (transition || !queue.offer(command)) return false;
             transition = reconnect(command) || "quit".equals(command);
             if (!transition) pending++;
+            if (waiting != null) waiting.wakeup();
             return true;
         }
 
         String take() throws InterruptedException { return queue.take(); }
+
+        /** No request is outstanding here. Readability means EOF or an unsolicited reply. */
+        String await(SocketChannel peer, Selector idle) throws InterruptedException, IOException {
+            String command = queue.poll();
+            if (command != null) return command;
+            peer.configureBlocking(false);
+            SelectionKey key = peer.register(idle, SelectionKey.OP_READ);
+            try {
+                synchronized (this) { waiting = idle; }
+                while ((command = queue.poll()) == null) {
+                    if (idle.select() != 0 || !key.isValid()) throw new IOException("idle disconnect");
+                    if (Thread.interrupted()) throw new InterruptedException();
+                }
+                return command;
+            } finally {
+                synchronized (this) { waiting = null; }
+                key.cancel();
+                idle.selectNow(); // process deregistration before restoring the blocking socket streams
+                idle.selectedKeys().clear();
+                if (peer.isOpen()) peer.configureBlocking(true);
+            }
+        }
 
         synchronized void confirmed() {
             if (pending == 0) throw new IllegalStateException("unexpected confirmation");
@@ -62,6 +89,7 @@ final class WindowLink {
             transition = false;
             queue.clear();
             queue.offer("cancel");
+            if (waiting != null) waiting.wakeup();
             return uncertain;
         }
 

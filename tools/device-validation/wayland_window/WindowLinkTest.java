@@ -3,9 +3,15 @@ package io.github.nyzeep.orchestella.qa.s2r04window;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
@@ -87,6 +93,7 @@ public final class WindowLinkTest {
     public static void main(String[] args) throws Exception {
         checkDecode();
         checkCommands();
+        checkIdle();
         if (args.length == 0) return;
         if (!Arrays.asList("live", "direct", "check").contains(args[0])) throw new IllegalArgumentException();
         boolean direct = !"live".equals(args[0]);
@@ -142,6 +149,41 @@ public final class WindowLinkTest {
             throw new AssertionError("missing quit");
         } finally {
             if (created) Files.deleteIfExists(Paths.get("endpoint"));
+        }
+    }
+
+    private static void checkIdle() throws Exception {
+        WindowLink.Commands commands = new WindowLink.Commands();
+        try (ServerSocketChannel server = ServerSocketChannel.open(); Selector idle = Selector.open()) {
+            server.bind(new InetSocketAddress("127.0.0.1", 0));
+            try (Socket client = new Socket("127.0.0.1", server.socket().getLocalPort());
+                 SocketChannel channel = server.accept()) {
+                for (String action : new String[]{"left", "save", "cancel"}) {
+                    FutureTask<String> task = new FutureTask<>(() -> commands.await(channel, idle));
+                    Thread reader = new Thread(task);
+                    reader.setDaemon(true);
+                    reader.start();
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (channel.isBlocking() && System.nanoTime() < deadline) Thread.sleep(1);
+                    if (channel.isBlocking()) throw new AssertionError("idle selector not registered");
+                    if ("cancel".equals(action)) commands.cancel();
+                    else commands.offer(action);
+                    if (!action.equals(task.get(2, TimeUnit.SECONDS)) || !channel.isBlocking())
+                        throw new AssertionError("idle wakeup");
+                    client.getOutputStream().write(42);
+                    channel.socket().setSoTimeout(2000);
+                    if (channel.socket().getInputStream().read() != 42) throw new AssertionError("blocking read");
+                    if (!"cancel".equals(action)) commands.confirmed();
+                }
+                client.shutdownOutput();
+                try {
+                    commands.await(channel, idle);
+                    throw new AssertionError("undetected idle disconnect");
+                } catch (IOException expected) {
+                    if (!"idle disconnect".equals(expected.getMessage())) throw expected;
+                }
+                if (commands.cancel()) throw new AssertionError("invented unsent edit");
+            }
         }
     }
 

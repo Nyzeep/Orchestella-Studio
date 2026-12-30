@@ -38,11 +38,15 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.Selector;
+import java.nio.channels.ServerSocketChannel;
+import java.nio.channels.SocketChannel;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
@@ -385,7 +389,9 @@ public final class WindowActivity extends Activity {
         byte[] key = new byte[32];
         new SecureRandom().nextBytes(key);
         File endpoint = new File(getFilesDir(), "endpoint");
-        try (ServerSocket listener = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+        try (ServerSocketChannel incoming = ServerSocketChannel.open()) {
+            ServerSocket listener = incoming.socket();
+            listener.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 1);
             server = listener;
             File pending = new File(getFilesDir(), "pending");
             try (FileOutputStream stream = new FileOutputStream(pending)) {
@@ -401,7 +407,8 @@ public final class WindowActivity extends Activity {
                 }
                 if (closed) return;
                 int ticket = epoch;
-                try (Socket client = listener.accept()) {
+                try (SocketChannel channel = incoming.accept(); Selector idle = Selector.open()) {
+                    Socket client = channel.socket();
                     synchronized (state) {
                         if (!active || closed) continue;
                         peer = client;
@@ -429,7 +436,7 @@ public final class WindowActivity extends Activity {
                             if (burst == 0 && !command.startsWith("focus")) commands.confirmed();
                             ready = true;
                         }
-                        if (burst == 0) command = commands.take();
+                        if (burst == 0) command = commands.await(channel, idle);
                         if ("cancel".equals(command)) break;
                         if (WindowLink.Commands.reconnect(command)) {
                             reconnect(ticket, "mode".equals(command));
