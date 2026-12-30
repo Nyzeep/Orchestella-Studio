@@ -16,11 +16,12 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -261,9 +262,9 @@ internal class WebLabWorkspace(
     }
 
     private fun confirmPreview(target: TerminalProjectTarget, page: SavedPage) {
-        display(OeDialogSpec("启动只读预览？",
-            "${page.name}/${page.entry}\n\n用 Python 3 在实例内监听 127.0.0.1:8000。仅在这台手机临时分配端口，不开放到局域网，不执行项目脚本。退出预览或离开应用后停止。",
-            positive = OeDialogAction("启动并预览") {
+        display(OeDialogSpec("在实例内启动只读预览？",
+            "${page.name}/${page.entry}\n\n用 Python 3 在实例内监听 127.0.0.1:8000，不执行项目脚本。网页自检通过后，再决定是否允许手机访问。",
+            positive = OeDialogAction("启动并自检") {
                 work(target, "启动并核对页面") { preview(target, page) }
             },
             negative = OeDialogAction("取消") { project(target, page) }, modal = true))
@@ -272,18 +273,66 @@ internal class WebLabWorkspace(
     private fun wire(child: ExecutionSession, target: TerminalProjectTarget) =
         WebLabGuest(child.terminalOutput(), child.terminalInput(), target::current)
 
+    private suspend fun requestPreview(page: SavedPage): Boolean {
+        val answer = CompletableDeferred<Boolean>()
+        val prompt = display(OeDialogSpec("网页已就绪，允许本次预览？",
+            "${page.name}/${page.entry}\n实例内 127.0.0.1:8000 已通过自检。\n\n" +
+                "允许后才会在手机 127.0.0.1 分配临时端口，不开放到局域网。退出预览或离开应用后关闭。20 秒内未选择将停止服务。",
+            positive = OeDialogAction("仅允许这一次") { answer.complete(true) },
+            negative = OeDialogAction("停止服务") { answer.complete(false) },
+            modal = true,
+            onDismissed = { user ->
+                // The dialog dismisses before dispatching its button. Let that click win;
+                // Back and outside taps must withdraw the offer as well.
+                if (user) activity.window.decorView.post { answer.complete(false) } else answer.cancel()
+            }))
+        return try { prompt.isShowing() && answer.await() } finally { prompt.dismiss() }
+    }
+
+    private fun checkProject(target: TerminalProjectTarget, selected: SavedPage) {
+        if (store.resolve(target.bindingKey, selected.identity.token) != selected.identity)
+            throw ProjectProblem("项目已变化，请重新打开。")
+    }
+
+    private suspend fun CoroutineScope.showPreview(
+        target: TerminalProjectTarget, selected: SavedPage, ticket: WebLabGuest.Ticket,
+        forward: ExecutionSession.ServiceForward, page: ByteArray,
+    ) {
+        val done = CompletableDeferred<WebLabExit>()
+        val window = WebLabPreview(activity, "${selected.name}/${selected.entry}", forward.hostPort(), page) {
+            done.complete(it)
+        }
+        // Keep dismissal independent of any in-flight HTTP read. The enclosing
+        // service scope disconnects before waiting for this worker to unwind.
+        val monitor = launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(2500)
+                runInterruptible {
+                    if (!forward.isActive) throw ProjectProblem("本机连接已断开，请重新启动预览。")
+                    checkProject(target, selected)
+                    ticket.read(forward.hostPort(), selected.content)
+                }
+            }
+        }
+        try {
+            window.show()
+            if (done.await() == WebLabExit.RENDERER_GONE)
+                throw ProjectProblem("网页显示进程已退出。请重新启动预览。")
+        } finally {
+            monitor.cancel()
+            window.close()
+        }
+    }
+
     private suspend fun preview(target: TerminalProjectTarget, selected: SavedPage) {
         val expected = selected.content
         var guard: UmlPasstNetwork.PrivateService? = null
         var port: ExecutionSession? = null
         var guest: WebLabGuest? = null
-        var window: WebLabPreview? = null
-        val done = CompletableDeferred<Unit>()
-        val owner = currentCoroutineContext()
-        try {
-            val (ticket, forward, page) = transaction(target) { running ->
+        val allowed = try {
+            val (ticket, current) = transaction(target) { running ->
                 val checked = store.verify(target, selected.identity.token)
-                if (!expected.contentEquals(checked.files[selected.entry]))
+                if (checked.identity != selected.identity || !expected.contentEquals(checked.files[selected.entry]))
                     throw ProjectProblem("网页已变化，请重读已保存的文件。")
                 val network = running.portForwardingEngine() as? UmlPasstNetwork
                     ?: throw ProjectProblem("转发通道尚未就绪，请稍后重试。")
@@ -292,47 +341,55 @@ internal class WebLabWorkspace(
                     try { wire(probe, target).verifyStopped(pid) } finally { probe.close() }
                 }
                 val lease = try { network.reserveService(WebLabGuest.PORT) }
-                    catch (_: IOException) { throw ProjectProblem("请检查实例 8000 的局域网规则或已有预览。未修改转发规则。") }
+                    catch (_: IOException) { throw ProjectProblem("实例 8000 暂不可用。请检查已有预览或局域网规则，若有本机转发可先暂停。未修改转发规则。") }
                 guard = lease
                 val child = target.openGuestPort().also { port = it }
                 val wire = wire(child, target)
                 guest = wire
                 val ticket = wire.start(selected.source(target), expected)
-                store.resolve(target.bindingKey, selected.identity.token)
-                val forward = lease.open { owner.isActive && target.current() && running.privateServicesAvailable() }
-                Triple(ticket, forward, ticket.read(forward.hostPort(), expected))
+                checkProject(target, selected)
+                val epoch = network.loopbackEpoch()
+                if (epoch == 0L) throw ProjectProblem("转发通道尚未就绪，请稍后重试。")
+                ticket to { session(target) === running && network.loopbackEpoch() == epoch }
             }
-            dialog?.dismiss()
-            window = WebLabPreview(activity, "${selected.name}/${selected.entry}", forward.hostPort(), page) { done.complete(Unit) }
-            window.show()
-            while (withTimeoutOrNull(2500) { done.await() } == null) {
-                runInterruptible(Dispatchers.IO) {
-                    if (!forward.isActive) throw ProjectProblem("本机连接已断开，请重新绑定预览。")
-                    store.resolve(target.bindingKey, selected.identity.token)
-                    ticket.read(forward.hostPort(), expected)
-                }
+            val lease = requireNotNull(guard)
+            val child = requireNotNull(port)
+            val wire = requireNotNull(guest)
+            withWebLabAccess(current, { child.waitFor() }, lease::disconnect, { requestPreview(selected) }) { live ->
+                val waiting = display(OeDialogSpec("正在核对本次预览", "正在确认原进程、项目和网页内容。",
+                    positive = OeDialogAction("停止预览") { job?.cancel() }, modal = true, cancelable = false))
+                val (forward, page) = try {
+                    transaction(target, 12_000L) {
+                        checkProject(target, selected)
+                        wire.confirm(ticket)
+                        checkProject(target, selected)
+                        val forward = lease.open(live)
+                        if (!forward.isActive) throw ProjectProblem("预览授权已失效，请重新启动。")
+                        val verified = ticket.read(forward.hostPort(), expected)
+                        if (!forward.isActive) throw ProjectProblem("本机连接已断开，请重新启动预览。")
+                        checkProject(target, selected)
+                        forward to verified
+                    }
+                } finally { waiting.dismiss() }
+                showPreview(target, selected, ticket, forward, page)
             }
         } finally {
-            try {
-                window?.close()
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    try {
-                        guard?.disconnect()
-                        guest?.let { wire ->
-                            val confirmed = try {
-                                withTimeoutOrNull(5000) { runInterruptible { wire.stop() } }
-                            } catch (_: IOException) { null }
-                            if (confirmed == null) throw ProjectProblem(
-                                "已关闭手机入口，来宾停服待核实。再次预览会复查原进程和端口，确认前继续禁止局域网转发。")
-                        }
-                    } finally {
-                        try { port?.close() } finally { guard?.endWeb(guest?.pendingPid() ?: 0) }
+            withContext(NonCancellable + Dispatchers.IO) {
+                try {
+                    guard?.disconnect()
+                    guest?.let { wire ->
+                        val confirmed = try {
+                            withTimeoutOrNull(5000) { runInterruptible { wire.stop() } }
+                        } catch (_: IOException) { null }
+                        if (confirmed == null) throw ProjectProblem(
+                            "手机入口已关闭，实例内停服待核实。再次预览会复查原进程和端口，确认前继续阻止其他转发。")
                     }
+                } finally {
+                    try { port?.close() } finally { guard?.endWeb(guest?.pendingPid() ?: 0) }
                 }
             }
         }
-        project(target, selected, "预览已停止")
+        if (supports(target)) project(target, selected, if (allowed) "预览已停止" else "未开启手机访问，预览服务已停止")
     }
 
     private suspend fun <T> transaction(target: TerminalProjectTarget, timeout: Long = 60_000,

@@ -47,6 +47,7 @@ public class WebLabPtyTest {
         final Process proc;
         final WebLabGuest web;
         boolean dropStart;
+        boolean dropVerify;
         boolean dropStop;
         boolean disconnected;
         Guest() throws Exception {
@@ -77,7 +78,8 @@ public class WebLabPtyTest {
                     proc.getOutputStream().write(bytes);
                     proc.getOutputStream().flush();
                     String command = new String(bytes, UTF_8);
-                    if ((dropStart && command.startsWith("START ")) || (dropStop && command.equals("STOP\n"))) {
+                    if ((dropStart && command.startsWith("START ")) || (dropVerify && command.equals("VERIFY\n"))
+                            || (dropStop && command.equals("STOP\n"))) {
                         disconnected = true;
                     }
                 }
@@ -98,6 +100,18 @@ public class WebLabPtyTest {
             try (Guest check = new Guest()) {
                 assertThrows(IOException.class, () -> check.web.verifyStopped(pid));
             }
+            guest.disconnected = false;
+            guest.web.stop();
+            assertEquals(0, guest.web.pendingPid());
+        }
+    }
+
+    @Test(timeout = 10000) public void interruptedVerificationCanStillDrainItsProofAndStop() throws Exception {
+        try (Guest guest = new Guest()) {
+            var ticket = guest.web.start(NAME, PAGE);
+            guest.dropVerify = true;
+            assertThrows(IOException.class, () -> guest.web.confirm(ticket));
+            assertTrue(guest.web.pendingPid() > 1);
             guest.disconnected = false;
             guest.web.stop();
             assertEquals(0, guest.web.pendingPid());
@@ -134,6 +148,8 @@ public class WebLabPtyTest {
         for (int pass = 0; pass < 2; pass++) {
             try (Guest guest = new Guest()) {
                 var ticket = guest.web.start(NAME, changed);
+                guest.web.confirm(ticket);
+                assertThrows(IOException.class, () -> guest.web.confirm(ticket));
                 assertArrayEquals(changed, ticket.read(8000, changed));
                 assertThrows(IOException.class, () -> ticket.read(8000, new byte[changed.length]));
                 var noAuth = (HttpURLConnection) new URL("http://127.0.0.1:8000/").openConnection(Proxy.NO_PROXY);
@@ -145,6 +161,24 @@ public class WebLabPtyTest {
             }
         }
         assertFalse(Files.exists(index.getParent().getParent().resolve("should-not-run")));
+    }
+
+    @Test(timeout = 15000) public void consentCannotFollowAnEditedOrReplacedPage() throws Exception {
+        try (Guest guest = new Guest()) {
+            var ticket = guest.web.start(NAME, PAGE);
+            Files.write(index, "<p>updated</p>".getBytes(UTF_8));
+            assertThrows(WebLabGuest.Problem.class, () -> guest.web.confirm(ticket));
+            assertTrue(guest.web.pendingPid() > 1);
+            guest.web.stop();
+        }
+        Files.write(index, PAGE);
+        try (Guest guest = new Guest()) {
+            var ticket = guest.web.start(NAME, PAGE);
+            Files.move(index, index.resolveSibling("old.html"));
+            Files.write(index, PAGE);
+            assertThrows(WebLabGuest.Problem.class, () -> guest.web.confirm(ticket));
+            guest.web.stop();
+        }
     }
 
     @Test(timeout = 15000) public void busyPortIsNeverTakenOverAndStaleSaveDoesNotOverwrite() throws Exception {

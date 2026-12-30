@@ -153,10 +153,14 @@ final class WebLabGuest {
                     os.setgid(gid)
                     os.setuid(uid)
                 need(os.getresuid() == (uid,uid,uid) and os.getresgid() == (gid,gid,gid) and 0 not in os.getgroups())
-            def here():
+            def located():
                 for parent, part, child in chain:
                     info = os.fstat(child)
-                    need(safe(info) and os.path.samestat(info, os.lstat(part,dir_fd=parent)), "CHANGED")
+                    if not safe(info) or not os.path.samestat(info, os.lstat(part,dir_fd=parent)):
+                        return False
+                return True
+            def here():
+                need(located(), "CHANGED")
             def read_file(fd):
                 info = os.fstat(fd)
                 need(stat.S_ISREG(info.st_mode) and safe(info) and info.st_uid == os.geteuid() and info.st_nlink == 1)
@@ -241,11 +245,25 @@ final class WebLabGuest {
                     signal.alarm(0)
                     reply("READY " + auth + " " + marker)
                     last = time.monotonic()
+                    checked = False
                     while time.monotonic() - last < 25:
                         ready = select.select([server, sys.stdin], [], [], 1)[0]
                         if sys.stdin in ready:
-                            need(sys.stdin.buffer.readline(8) == b"STOP\\n")
-                            break
+                            # An interrupted VERIFY may be followed immediately by STOP.
+                            # Do not buffer the second command behind select().
+                            command = sys.stdin.buffer.raw.readline(8)
+                            if command == b"STOP\\n":
+                                break
+                            need(command == b"VERIFY\\n" and not checked)
+                            checked = True
+                            try:
+                                valid = (located() and os.path.samestat(original, os.lstat("index.html", dir_fd=directory))
+                                         and read_file(fd) == page)
+                            except OSError:
+                                valid = False
+                            reply("VERIFIED " + marker if valid else "STALE")
+                            if valid:
+                                last = time.monotonic()
                         if server in ready:
                             signal.alarm(5)
                             server.handle_request()
@@ -343,6 +361,8 @@ final class WebLabGuest {
     private final BooleanSupplier current;
     // Set before writing START. EOF and a local PTY close are not stop receipts.
     private int pendingPid;
+    private Ticket started;
+    private String pendingProof;
 
     WebLabGuest(InputStream input, OutputStream output, BooleanSupplier current) {
         this.input = new BufferedInputStream(input);
@@ -381,10 +401,25 @@ final class WebLabGuest {
         String request = validate(target, expected);
         pendingPid = begin();
         send(("START " + request + " " + digest(expected) + " 0 -\n").getBytes(US_ASCII));
-        String receipt = reply();
-        if (!ready(receipt)) throw invalid();
+        String receipt = reply(true);
+        if (!ready(receipt) || !current.getAsBoolean() || Thread.currentThread().isInterrupted()) throw invalid();
         String[] fields = receipt.split(" ");
-        return new Ticket(fields[1], fields[2]);
+        started = new Ticket(fields[1], fields[2]);
+        return started;
+    }
+
+    // The user may have spent time deciding. Ask the exact helper on its private PTY
+    // to recheck its pinned file before allocating a phone listener. Never replay VERIFY.
+    void confirm(Ticket ticket) throws IOException {
+        if (ticket == null || ticket != started || pendingPid == 0) throw invalid();
+        started = null;
+        String expected = "VERIFIED " + ticket.marker;
+        pendingProof = expected;
+        send("VERIFY\n".getBytes(US_ASCII));
+        String receipt = reply();
+        pendingProof = null;
+        if ("STALE".equals(receipt)) throw new Problem("网页已变化，请重新打开项目。");
+        if (!expected.equals(receipt) || !current.getAsBoolean() || Thread.currentThread().isInterrupted()) throw invalid();
     }
 
     void save(Target target, byte[] expected, byte[] next) throws IOException {
@@ -402,10 +437,14 @@ final class WebLabGuest {
         output.write("STOP\n".getBytes(US_ASCII));
         output.flush();
         String result = reply();
-        // Cancelling the wait can leave READY in the private channel ahead of STOPPED.
-        if (ready(result)) result = reply();
+        // Cancelling the wait can leave one matching reply in the PTY ahead of STOPPED.
+        if (pendingProof != null) {
+            if (pendingProof.equals(result) || "STALE".equals(result)) result = reply();
+        } else if (ready(result)) result = reply();
         if (!result.equals("STOPPED")) throw invalid();
         pendingPid = 0;
+        pendingProof = null;
+        started = null;
     }
 
     int pendingPid() { return pendingPid; }
@@ -480,14 +519,16 @@ final class WebLabGuest {
         throw invalid();
     }
 
-    private String reply() throws IOException {
+    private String reply() throws IOException { return reply(false); }
+
+    private String reply(boolean awaitingStart) throws IOException {
         String line = line(160);
         if (!line.startsWith("WEB:")) throw invalid();
         return switch (line.substring(4)) {
             case "PENDING" -> throw new Problem("上一次预览尚未确认停止。请稍后再试或正常关闭实例。");
             case "BUSY", "CHANGED" -> {
-                // Bind refusal or revision mismatch precedes serving any page.
-                pendingPid = 0;
+                // Only a refusal of START precedes serving any page.
+                if (awaitingStart) pendingPid = 0;
                 throw new Problem(line.equals("WEB:BUSY") ? "实例内的 8000 端口已占用。请先停止原服务。"
                         : "网页已更改，请重新读取后再操作。");
             }

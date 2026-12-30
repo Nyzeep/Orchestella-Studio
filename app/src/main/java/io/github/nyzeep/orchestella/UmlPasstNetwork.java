@@ -131,7 +131,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
     // Guarded by lock. Only persisted user rules have an entry, never transient SSH leases.
     // Pause follows the saved rule ID through edits, not the previous port or description.
     private final Map<String, InactiveReason> inactive = new LinkedHashMap<>();
-    private final Map<String, Integer> lanPorts = new LinkedHashMap<>();
+    private final Map<String, Integer> conflictingTcpTargets = new LinkedHashMap<>();
     private final Map<Integer, PrivateService> services = new LinkedHashMap<>();
     private final SecureRandom random = new SecureRandom();
     private final NetworkLimitPolicy limitPolicy;
@@ -739,12 +739,12 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         }
     }
 
-    // Keep the LAN exclusion for the guest process lifetime. A browser may come and go,
+    // Keep the exclusion for the guest process lifetime. A browser may come and go,
     // and the passt authentication epoch can change without the service stopping.
     PrivateService reserveService(int port) throws IOException {
         synchronized (lock) {
             requireListeners();
-            if (port != 8000 && port != 8080) throw new IOException("unsupported private service");
+            if (port != WebLabGuest.PORT && port != 8080) throw new IOException("unsupported private service");
             if (services.containsKey(port)) throw new IOException("private service already reserved");
             requirePrivate(port);
             PrivateService service = new PrivateService(port);
@@ -753,8 +753,14 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         }
     }
 
+    // The page starts inside the guest before the user grants temporary phone access.
+    // An already listening manual TCP rule would bypass that decision, even on loopback.
+    private static boolean conflictsWithPrivateService(PortForwardingRule rule) {
+        return rule.protocol() == Protocol.TCP && (rule.isLanExposed() || rule.guestPort() == WebLabGuest.PORT);
+    }
+
     private void requirePrivate(int port) throws IOException {
-        if (lanPorts.containsValue(port)) throw new IOException("guest service already shared");
+        if (conflictingTcpTargets.containsValue(port)) throw new IOException("guest service already shared");
         for (PortForwardingRule rule : store.loadRules(instanceId)) {
             if (rule.protocol() == Protocol.TCP && rule.isLanExposed() && rule.guestPort() == port) {
                 throw new IOException("saved LAN rule targets private service");
@@ -910,10 +916,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
         Socket socket = connectAuthenticatedGuest("F1", rule.guestPort(), false);
         synchronized (lock) {
             // A hot retarget can race an accepted connection's F1 handshake.
-            if (rule.isLanExposed() && (services.containsKey(rule.guestPort())
-                    || !Objects.equals(lanPorts.get(rule.id()), rule.guestPort()))) {
+            if (conflictsWithPrivateService(rule) && (services.containsKey(rule.guestPort())
+                    || !Objects.equals(conflictingTcpTargets.get(rule.id()), rule.guestPort()))) {
                 closeQuietly(socket);
-                throw new IOException("LAN forwarding target changed");
+                throw new IOException("forwarding target changed");
             }
         }
         return socket;
@@ -1061,7 +1067,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
             loopbackReadyListener = null;
             disconnectServices();
             services.clear();
-            lanPorts.clear();
+            conflictingTcpTargets.clear();
             if (listenersStarted) {
                 lan.close();
                 forwarding.close();
@@ -1146,7 +1152,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
 
     private void applyRuleWithLeaseLocked(PortForwardingRule target, PortForwardingRule previous)
             throws IOException {
-        if (target.isLanExposed() && target.protocol() == Protocol.TCP && services.containsKey(target.guestPort())) {
+        if (conflictsWithPrivateService(target) && services.containsKey(target.guestPort())) {
+            if (target.guestPort() == WebLabGuest.PORT) {
+                throw new IOException("网页预览占用此端口。请先确认预览服务已停止。");
+            }
             throw new IOException("此端口正在用于仅本机可访问的服务。请先停止服务。");
         }
         if (target.isLanExposed() && readyAttempt() == null) {
@@ -1167,10 +1176,10 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 throw failure;
             }
             ownedEndpoints.put(target.id(), acquired);
-            if (target.isLanExposed() && target.protocol() == Protocol.TCP) {
-                lanPorts.put(target.id(), target.guestPort());
+            if (conflictsWithPrivateService(target)) {
+                conflictingTcpTargets.put(target.id(), target.guestPort());
             } else {
-                lanPorts.remove(target.id());
+                conflictingTcpTargets.remove(target.id());
             }
             if (existing != null && existing != acquired) endpointRegistry.release(existing);
         });
@@ -1216,7 +1225,7 @@ final class UmlPasstNetwork implements PortForwardingEngine.Live {
                 && lease.hostPort() == rule.hostPort()
                 && Objects.equals(lease.bindAddress(), rule.bindAddress())) {
             ownedEndpoints.remove(rule.id());
-            lanPorts.remove(rule.id());
+            conflictingTcpTargets.remove(rule.id());
             endpointRegistry.release(lease);
         }
     }

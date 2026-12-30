@@ -1003,6 +1003,56 @@ public final class UmlPasstNetworkTest {
     }
 
     @Test(timeout = 15000)
+    public void pendingPreviewCannotBeBypassedWithManualLoopbackOrHotRetarget() throws Exception {
+        var directory = tmp.newFolder("preview-rules").toPath();
+        var store = new FilePortForwardingStore(directory);
+        var manual = rule("manual", Protocol.TCP, freePort(), WebLabGuest.PORT, false);
+        store.saveRules("preview", List.of(manual));
+        var registry = new LoopbackEndpointRegistry();
+        try (FakeRelayServer relay = new FakeRelayServer(TOKEN, true)) {
+            var network = new UmlPasstNetwork(tmp.newFolder("preview-runtime").toPath(),
+                    directory, "preview", "boot", TOKEN, () -> "/fake/libuml_passt.so", 10, () -> {},
+                    createFakeRelayLauncher(relay, new AtomicInteger(), false, () -> false),
+                    new FakeRouteMonitor("test-link", null), registry);
+            try {
+                network.restoreBeforePublish();
+                network.start();
+                assertTrue(network.awaitReady(5000));
+                assertThrows(IOException.class, () -> network.reserveService(8001));
+                assertThrows(IOException.class, () -> network.reserveService(WebLabGuest.PORT));
+                assertTrue(network.isApplied(manual));
+                network.pauseRule(manual);
+                var unrelated = rule("other", Protocol.TCP, freePort(), 8001, false);
+                network.addRule(unrelated);
+                int baseline = registry.activeEndpointCount();
+                var service = network.reserveService(WebLabGuest.PORT);
+                assertEquals(baseline, registry.activeEndpointCount());
+                assertThrows(IOException.class, () -> network.addRule(manual));
+                var retarget = PortForwardingRule.builder(unrelated).guestPort(WebLabGuest.PORT).build();
+                assertThrows(IOException.class, () -> network.replaceRule(unrelated, retarget));
+                assertTrue(network.isApplied(unrelated));
+                assertEquals("guest:8001", echoRoundTrip(unrelated.hostPort(), "other"));
+                var temporary = service.open(() -> true);
+                assertEquals(baseline + 1, registry.activeEndpointCount());
+                assertEquals("guest:8000", echoRoundTrip(temporary.hostPort(), "page"));
+                service.endWeb(732);
+                assertFalse(temporary.isActive());
+                assertEquals(baseline, registry.activeEndpointCount());
+                assertThrows(IOException.class, () -> network.addRule(manual));
+                network.verifyWebExit(pid -> assertEquals(732, pid));
+                assertFalse(network.isApplied(manual));
+                assertEquals(InactiveReason.PAUSED, network.inactiveReason(manual));
+                assertEquals(List.of(manual), store.loadRules("preview"));
+                network.addRule(manual);
+                assertEquals("guest:8000", echoRoundTrip(manual.hostPort(), "restored"));
+            } finally {
+                network.closeAfterGuestExit();
+                assertEquals(0, registry.activeEndpointCount());
+            }
+        }
+    }
+
+    @Test(timeout = 15000)
     public void stalledF1WithdrawalAndGuestExitReleaseEveryPrivateSocket() throws Exception {
         var registry = new LoopbackEndpointRegistry();
         var permission = new AtomicBoolean(true);
