@@ -40,8 +40,16 @@ import check_w04_instrumentation as instr_gate  # noqa: E402
 import verify_apk as apk_gate  # noqa: E402
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
+VERSION_CODE_ATTRS = {0x0101021B: "versionCode", 0x01010576: "versionCodeMajor"}
+# An instrumentation APK also defines helpers, nested classes and D8
+# synthetics. Some independent test helpers have no round or probe prefix.
 QA_DEX_PROBE_RE = re.compile(
-    r"^Lio/github/nyzeep/orchestella/(?:W04[A-Za-z0-9_]+|W05[A-Za-z0-9_]*Probe);$"
+    r"^Lio/github/nyzeep/orchestella/(?:"
+    r"(?:[^/;]+/)*(?:W[0-9]{2}|R0[45])[^/;]+|(?:preview/)?test/[^;]+|"
+    r"(?:preview/)?(?:AvfQaProbeInstrumentation|FastLaneDv01Probe|PvmProbeInstrumentation|"
+    r"WarmupBaselineGate|Cand7Binding|FormalBinding|PageWatch|"
+    r"ColdInspect|InspectEvidence|InspectTree|ProjectButton|TwinDisks|TwinHome|TwinPlan|TwinSession|"
+    r"runtime/instance/TwinModel)(?:[$-][^/;]*)?);$"
 )
 REQUIRED_QA_TEST_DEX_PROBES = frozenset({
     f"Lio/github/nyzeep/orchestella/{name};" for name in instr_gate.PROBE_NAMES
@@ -120,7 +128,16 @@ def parse_axml_manifest(axml_bytes: bytes) -> tuple[ET.Element, bool | None]:
                 ans = strings[ans_idx] if 0 <= ans_idx < len(strings) else ""
                 key = f"{{{ans}}}{attr_name}" if ans else attr_name
 
-                if data_type == 0x03:  # TYPE_STRING
+                if elem_name == "manifest" and (attr_res in VERSION_CODE_ATTRS or (
+                    ans == ANDROID_NS and attr_name in VERSION_CODE_ATTRS.values()
+                )):
+                    # aapt2 generally omits rawValue. Always read the integer
+                    # consumed by Android, even when a raw spelling is present.
+                    key = f"{{{ANDROID_NS}}}{VERSION_CODE_ATTRS.get(attr_res, attr_name)}"
+                    if key in elem.attrib or data_type not in (0x10, 0x11):  # TYPE_INT_DEC / TYPE_INT_HEX
+                        raise ValueError("Invalid or duplicate manifest version code")
+                    elem.set(key, str(data_val))
+                elif data_type == 0x03:  # TYPE_STRING
                     s_idx = data_val if 0 <= data_val < len(strings) else raw_idx
                     val = strings[s_idx] if 0 <= s_idx < len(strings) else ""
                     elem.set(key, val)

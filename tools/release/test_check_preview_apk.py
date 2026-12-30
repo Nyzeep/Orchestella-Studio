@@ -5,12 +5,14 @@ from xml.etree import ElementTree as et
 import zipfile
 
 import check_preview_apk as gate
-from test_verify_three_apk_isolation import _build_dex
+from test_verify_three_apk_isolation import _build_axml, _build_dex
 
 
 def manifest():
     a = gate.A
-    root = et.Element("manifest", {"package": gate.PACKAGE, a + "versionName": "0.7.1-preview.g1234567"})
+    root = et.Element("manifest", {
+        "package": gate.PACKAGE, a + "versionName": "0.7.1-preview.g1234567", a + "versionCode": "701",
+    })
     app = et.SubElement(root, "application", {a + "allowBackup": "false"})
     entry = et.SubElement(app, "activity", {a + "name": gate.LAUNCHER, a + "exported": "true"})
     filt = et.SubElement(entry, "intent-filter")
@@ -22,7 +24,7 @@ def manifest():
 
 
 class PreviewTest(unittest.TestCase):
-    def check(self, root=None, extra=None):
+    def check(self, root=None, extra=None, expected_version_name=None):
         entries = {gate.ABI + name: b"content" for name in gate.REQUIRED}
         entries[gate.ABI + "liborchestella_compat.so"] = b"seccomp-v1 broker interpreter lua wc"
         entries[gate.ABI + "liborchestella_sql.so"] = (
@@ -54,10 +56,69 @@ class PreviewTest(unittest.TestCase):
                 z.writestr(key, value)
         with zipfile.ZipFile(blob) as z, patch.object(gate, "parse_axml_manifest", return_value=(
                 root if root is not None else manifest(), True)):
-            gate.check(z)
+            gate.check(z, expected_version_name)
 
     def test_standalone_preview(self):
         self.check()
+
+    def test_compiled_version_code_is_required_and_bound_to_the_numeric_base(self):
+        for code in (702, 1, 701, -1, None):
+            with self.subTest(code=code):
+                doc, _ = gate.parse_axml_manifest(_build_axml(
+                    package=gate.PACKAGE, version_name="0.7.2-preview.g1234567", version_code=code,
+                ))
+                doc.remove(doc.find("application"))
+                doc.append(manifest().find("application"))
+                if code == 702:
+                    self.check(doc)
+                else:
+                    with self.assertRaisesRegex(gate.InvalidPreview, "^VERSION_CODE$"):
+                        self.check(doc)
+
+    def test_rejects_stacked_suffixes_non_decimal_codes_and_high_version_bits(self):
+        for version in ("0.7.1-rc.1-preview.g1234567", "0.7.1-preview.2-preview.g1234567",
+                        "0.7.1-beta.3-preview.g1234567", "0.7.1-rc.1", "0.6.101-preview.g1234567"):
+            doc = manifest()
+            doc.set(gate.A + "versionName", version)
+            with self.subTest(version=version), self.assertRaisesRegex(gate.InvalidPreview, "^VERSION$"):
+                gate.check_manifest(doc)
+        for code in ("", "0701", "+701", "701 ", "７０１", "0x2bd"):
+            doc = manifest()
+            doc.set(gate.A + "versionCode", code)
+            with self.subTest(code=code), self.assertRaisesRegex(gate.InvalidPreview, "^VERSION_CODE$"):
+                gate.check_manifest(doc)
+        doc = manifest()
+        doc.set(gate.A + "versionCodeMajor", "1")
+        with self.assertRaisesRegex(gate.InvalidPreview, "^VERSION_CODE$"):
+            gate.check_manifest(doc)
+
+    def test_preview_from_a_different_build_is_rejected_even_if_internally_consistent(self):
+        doc = manifest()
+        self.check(doc, expected_version_name="0.7.1-preview.g1234567")
+        for expected in ("0.7.2-preview.g1234567", "0.7.1-preview.g2345678"):
+            with self.subTest(expected=expected), self.assertRaisesRegex(gate.InvalidPreview, "^VERSION$"):
+                self.check(doc, expected_version_name=expected)
+
+    def test_test_helpers_in_secondary_dex_or_private_alias_cannot_ship(self):
+        for name in ("R04SelectionGuard", "R04SelectionGuard$Pins", "R05ExportFixture", "W04GuestShell$One",
+                     "W05Helper", "TwinHome-IA", "runtime/instance/TwinModel$1", "qa/r04e/Probe",
+                     "preview/R04TwinProbe", "bench/Private", "FastLaneDv01Probe", "runtime/instance/R04TwinRecords",
+                     "test/R", "FormalBinding"):
+            with self.subTest(name=name), self.assertRaisesRegex(gate.InvalidPreview, "^INTERNAL_CLASS$"):
+                self.check(extra={"classes2.dex": _build_dex([f"Lio/github/nyzeep/orchestella/{name};"])})
+        with self.assertRaisesRegex(gate.InvalidPreview, "^LAYOUT$"):
+            self.check(extra={"assets/probe.dex": _build_dex(["Lio/github/nyzeep/orchestella/R04SelectionGuard;"])})
+        for prefix in ("", ".", gate.BASE + ".", gate.PACKAGE + "."):
+            doc = manifest()
+            et.SubElement(doc.find("application"), "activity-alias", {
+                gate.A + "name": ".Private", gate.A + "exported": "false",
+                gate.A + "targetActivity": prefix + "R04SelectionGuard",
+            })
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(gate.InvalidPreview, "^INTERNAL_COMPONENT$"):
+                self.check(doc)
+        self.check(extra={"classes2.dex": _build_dex([
+            "Lio/github/nyzeep/orchestella/AvfHostFactsProbe;", "Lorg/example/R04SelectionGuard;",
+        ])})
 
     def test_missing_arm64_gateway_fails_even_with_the_qemu_engine(self):
         with self.assertRaisesRegex(gate.InvalidPreview, "MISSING_LIBRARY"):

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Lightweight PR gate for release identity fields.
 
-This does not build an APK. It rejects a defaultConfig that carries an internal
-channel suffix, a release versionName, a mismatched versionCode, or a release
-workflow that could run on push instead of an explicit dispatch.
+This does not build an APK. It checks the shared release/preview version base,
+the matching versionCode and the dispatch-only release workflow.
 """
 
 from __future__ import annotations
@@ -14,7 +13,10 @@ import sys
 from pathlib import Path
 
 RELEASE_APPLICATION_ID = "io.github.nyzeep.orchestella"
-RELEASE_VERSION_PATTERN = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:preview|beta|rc)\.[0-9]+)?$")
+# Preview appends its own suffix. An RC number belongs in the external
+# candidate record, even though verify_apk accepts standalone release RCs.
+# The versionCode mapping allocates exactly two digits each to minor and patch.
+BASE_VERSION_PATTERN = re.compile(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]?)){2}")
 
 
 def block_at(text: str, marker: str) -> str:
@@ -34,9 +36,11 @@ def block_at(text: str, marker: str) -> str:
 
 
 def field(block: str, name: str) -> str:
-    match = re.search(r"^\s*" + re.escape(name) + r"\s*=\s*\"([^\"]*)\"", block, re.MULTILINE)
-    if not match:
-        raise ValueError("missing " + name)
+    values = re.findall(r"^\s*" + re.escape(name) + r"\s*=\s*(.*)$", block, re.MULTILINE)
+    literal = r"([0-9]{1,10})" if name == "versionCode" else r'"([^"]*)"'
+    match = re.fullmatch(literal + r"\s*(?://.*)?", values[0]) if len(values) == 1 else None
+    if match is None:
+        raise ValueError("expected one literal defaultConfig " + name)
     return match.group(1)
 
 
@@ -47,32 +51,33 @@ def check(root: Path) -> list[str]:
         default_config = block_at(build, "defaultConfig")
         application_id = field(default_config, "applicationId")
         version_name = field(default_config, "versionName")
-        version_code_match = re.search(r"^\s*versionCode\s*=\s*([0-9]+)", default_config, re.MULTILINE)
-        if not version_code_match:
-            raise ValueError("missing versionCode")
-        version_code = int(version_code_match.group(1))
+        version_code = int(field(default_config, "versionCode"))
     except ValueError as failure:
         return [str(failure)]
 
     if application_id != RELEASE_APPLICATION_ID:
         errors.append("defaultConfig applicationId is '%s', expected '%s'" % (application_id, RELEASE_APPLICATION_ID))
-    if not RELEASE_VERSION_PATTERN.match(version_name):
-        errors.append("defaultConfig versionName '%s' is not a release version" % version_name)
+    if not BASE_VERSION_PATTERN.fullmatch(version_name):
+        errors.append("shared release/preview defaultConfig versionName must be MAJOR.MINOR.PATCH without a suffix")
+    else:
+        major, minor, patch = map(int, version_name.split("."))
+        expected_code = major * 10000 + minor * 100 + patch
+        if version_code != expected_code:
+            errors.append(
+                "versionCode %d does not equal MAJOR*10000+MINOR*100+PATCH (%d)" % (version_code, expected_code)
+            )
+    if not 0 < version_code <= 0x7FFFFFFF:
+        errors.append("versionCode must be a positive signed 32-bit integer")
     lowered = version_name.lower()
     for marker in ("dev", "qa", "dirty"):
         if marker in lowered:
             errors.append("defaultConfig versionName '%s' contains internal marker '%s'" % (version_name, marker))
     if re.search(r"(?:^|[.-])[0-9a-f]{7,40}(?:[.-]|$)", lowered):
         errors.append("defaultConfig versionName '%s' contains a commit SHA" % version_name)
-    parts = re.match(r"^(\d+)\.(\d+)\.(\d+)", version_name)
-    if parts:
-        expected_code = int(parts.group(1)) * 10000 + int(parts.group(2)) * 100 + int(parts.group(3))
-        if version_code != expected_code:
-            errors.append(
-                "versionCode %d does not equal MAJOR*10000+MINOR*100+PATCH (%d)" % (version_code, expected_code)
-            )
     if "applicationIdSuffix" in default_config:
         errors.append("defaultConfig must not carry an applicationIdSuffix; use the build channel")
+    if re.search(r"^\s*versionNameSuffix\s*=", default_config, re.MULTILINE):
+        errors.append("defaultConfig must not carry a shared versionNameSuffix")
     if '?: "release"' not in build or "orchestella.buildChannel" not in build:
         errors.append("orchestella.buildChannel must default to release")
     if "orchestella2026" in build:
@@ -84,6 +89,8 @@ def check(root: Path) -> list[str]:
     except ValueError as failure:
         errors.append(str(failure))
     else:
+        if re.search(r"^\s*versionNameSuffix\s*=", release_block, re.MULTILINE):
+            errors.append("release must not add a versionNameSuffix to the shared version")
         if not re.search(
             r'buildConfigField\(\s*"boolean"\s*,\s*"DEVELOPMENT_PREVIEW"\s*,\s*"false"\s*\)',
             release_block,

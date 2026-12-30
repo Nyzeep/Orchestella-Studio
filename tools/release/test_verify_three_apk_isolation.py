@@ -32,6 +32,7 @@ def _build_axml(
     *,
     package: str,
     version_name: str,
+    version_code: int | None = None,
     extract_native_libs: bool | None = True,
     instrumentations: list[tuple[str, str]] = (),
 ) -> bytes:
@@ -41,6 +42,7 @@ def _build_axml(
         "manifest",
         "package",
         "versionName",
+        "versionCode",
         "application",
         "extractNativeLibs",
         "instrumentation",
@@ -58,6 +60,7 @@ def _build_axml(
     # Resource IDs parallel to string pool (0 for non-attr names).
     res_map = {
         "versionName": 0x0101021C,
+        "versionCode": 0x0101021B,
         "extractNativeLibs": 0x010104EA,
         "name": 0x01010003,
         "targetPackage": 0x01010021,
@@ -101,15 +104,14 @@ def _build_axml(
         return struct.pack("<HHIIiii", 0x0103, 16, 24, 1, -1, -1, idx[name_s])
 
     ns_android = idx["http://schemas.android.com/apk/res/android"]
-    chunks: list[bytes] = [
-        start_elem(
-            "manifest",
-            [
-                attr_str(-1, "package", package),
-                attr_str(ns_android, "versionName", version_name),
-            ],
-        )
+    attrs = [
+        attr_str(-1, "package", package),
+        attr_str(ns_android, "versionName", version_name),
     ]
+    if version_code is not None:
+        # Compiled versionCode is a typed integer without a raw string.
+        attrs.append(struct.pack("<iiiHBBi", ns_android, idx["versionCode"], -1, 8, 0, 0x10, version_code))
+    chunks: list[bytes] = [start_elem("manifest", attrs)]
     app_attrs = [attr_bool(ns_android, "extractNativeLibs", extract_native_libs)] if extract_native_libs is not None else []
     chunks.append(start_elem("application", app_attrs))
     chunks.append(end_elem("application"))
@@ -338,6 +340,19 @@ class VerifyThreeApkIsolationTest(unittest.TestCase):
         payload = json.loads(out_json.read_text(encoding="utf-8"))
         self.assertEqual("ok", payload["status"])
         self.assertEqual(_sha(qa.read_bytes()), payload["qa_app_apk"]["sha256"])
+
+    def test_standalone_helpers_belong_only_in_the_test_apk(self) -> None:
+        import verify_three_apk_isolation as gate
+
+        helper = _build_dex(["Lio/github/nyzeep/orchestella/R04SelectionGuard$Proof;"])
+        standard = _write_apk(self.root / "std.apk", {**self._standard_entries(), "classes2.dex": helper})
+        qa = _write_apk(self.root / "qa.apk", {**self._qa_app_entries(), "classes2.dex": helper})
+        test_entries = self._qa_test_entries(_sha(qa.read_bytes()))
+        test = _write_apk(self.root / "test.apk", {**test_entries, "classes2.dex": helper})
+        with mock.patch.object(gate, "_discover_tool", return_value=None):
+            result = gate.verify_trio(standard, qa, test)
+        leaks = [p["entry"].split(":")[0] for p in result["problems"] if p["code"] == "QA_DEX_PROBE_LEAK"]
+        self.assertEqual(["standard", "qa-app"], leaks)
 
     def test_neg_qa_probe_or_binary_leaked_into_standard_apk_rejected(self) -> None:
         std_entries = self._standard_entries()
