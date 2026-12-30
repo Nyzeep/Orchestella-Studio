@@ -17,7 +17,7 @@ internal object ArtifactDocuments {
         }
     }
 
-    data class Child(val id: String, val name: String, val bytes: Long?, val writable: Boolean, val removable: Boolean)
+    data class Child(val id: String, val name: String, val bytes: Long?, val writable: Boolean)
 
     data class Version(
         val device: Long, val inode: Long, val owner: Int, val group: Int, val mode: Int, val bytes: Long,
@@ -25,10 +25,6 @@ internal object ArtifactDocuments {
     ) {
         fun sameFile(other: Version): Boolean = device == other.device && inode == other.inode &&
             owner == other.owner && group == other.group && mode == other.mode
-
-        // Second-resolution timestamps are not sufficient to authorize cleanup.
-        fun ownsPrefix(other: Version): Boolean = modifiedNanos != null && changedNanos != null &&
-            (modifiedNanos != 0L || changedNanos != 0L) && this == other
     }
 
     class Snapshot(private val parent: String, private val wanted: String, before: List<Child>) {
@@ -47,11 +43,6 @@ internal object ArtifactDocuments {
             require(direct.id == id && direct.name == wanted && direct.bytes == size && direct.writable)
             require(now[id] == direct && now.values.count { alias(it.name) } == 1)
             return direct
-        }
-
-        fun removed(listed: List<Child>): Boolean {
-            val now = index(listed)
-            return now.size == prior.size && prior.all { (key, old) -> now[key]?.name == old.name }
         }
 
         private fun alias(name: String) = ProjectRules.alias(name) == ProjectRules.alias(wanted)

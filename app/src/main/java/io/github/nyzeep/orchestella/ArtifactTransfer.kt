@@ -11,11 +11,10 @@ internal interface ArtifactDestination {
     fun create(): OutputStream
     fun reopen(size: Long): InputStream
     fun checkComplete(size: Long)
-    fun removeOwnPrefix(size: Long, sha256: ByteArray): Boolean
 }
 
-internal enum class ArtifactPhase { PREPARING, WRITING, VERIFYING, CLEANING, COMPLETE, CANCELLED, FAILED }
-internal enum class ArtifactResidue { NONE, REMOVED, CHECK }
+internal enum class ArtifactPhase { PREPARING, WRITING, VERIFYING, STOPPING, COMPLETE, CANCELLED, FAILED }
+internal enum class ArtifactResidue { NONE, CHECK }
 internal data class ArtifactStatus(
     val phase: ArtifactPhase,
     val bytes: Long = 0,
@@ -36,7 +35,6 @@ internal class ArtifactFailure(
 /** No full-size buffer or local staging file. The source attests its snapshot at EOF. */
 internal object ArtifactTransfer {
     private const val BLOCK = 64 * 1024
-    private const val CLEANUP_LIMIT = 8L * 1024 * 1024
 
     fun export(
         input: InputStream,
@@ -44,27 +42,23 @@ internal object ArtifactTransfer {
         destination: ArtifactDestination,
         checkActive: () -> Unit,
         report: (ArtifactStatus) -> Unit,
+        handles: ArtifactHandles = ArtifactHandles(),
     ) {
         require(size in 0..TerminalArtifactProtocol.LIMIT)
         val digest = MessageDigest.getInstance("SHA-256")
         var written = 0L
-        var confirmedPrefix = -1L
         val block = ByteArray(BLOCK)
         try {
             checkActive()
             report(ArtifactStatus(ArtifactPhase.WRITING, 0, size))
-            destination.create().use { output ->
-                confirmedPrefix = 0L
+            handles.track(destination.create()) { output ->
                 while (written < size) {
                     checkActive()
-                    val count = readBlock(input, block, size - written)
+                    val count = readBlock(input, block, size - written, checkActive)
                     checkActive()
-                    // Even one partially acknowledged write makes automatic removal unsafe.
-                    confirmedPrefix = -1
                     output.write(block, 0, count)
                     digest.update(block, 0, count)
                     written += count
-                    confirmedPrefix = written
                     report(ArtifactStatus(ArtifactPhase.WRITING, written, size))
                 }
                 checkActive()
@@ -75,7 +69,7 @@ internal object ArtifactTransfer {
             val expected = digest.digest()
             checkActive()
             report(ArtifactStatus(ArtifactPhase.VERIFYING, 0, size))
-            destination.reopen(size).use {
+            handles.track(destination.reopen(size)) {
                 verify(it, size, expected, checkActive) { bytes ->
                     report(ArtifactStatus(ArtifactPhase.VERIFYING, bytes, size))
                 }
@@ -84,21 +78,9 @@ internal object ArtifactTransfer {
             destination.checkComplete(size)
             checkActive()
         } catch (failure: Exception) {
-            val cleanup = when {
-                !destination.attempted -> ArtifactResidue.NONE
-                // Never re-open a possibly complete file for deletion. Nor a torn
-                // write, a failed close, a revoked grant or a long cleanup.
-                written == size || written > CLEANUP_LIMIT || confirmedPrefix != written ||
-                    failure is SecurityException || failure.suppressed.isNotEmpty() -> ArtifactResidue.CHECK
-                else -> try {
-                    report(ArtifactStatus(ArtifactPhase.CLEANING, written, size))
-                    if (destination.removeOwnPrefix(written, digest.digest())) {
-                        ArtifactResidue.REMOVED
-                    } else ArtifactResidue.CHECK
-                } catch (_: Exception) {
-                    ArtifactResidue.CHECK
-                }
-            }
+            // The provider may resolve a URI by path. No check on an open
+            // descriptor can make a later deletion conditional on its version.
+            val cleanup = if (destination.attempted) ArtifactResidue.CHECK else ArtifactResidue.NONE
             throw ArtifactFailure(cleanup, failure)
         }
     }
@@ -115,7 +97,7 @@ internal object ArtifactTransfer {
         var read = 0L
         while (read < size) {
             checkActive()
-            val count = readBlock(stream, block, size - read)
+            val count = readBlock(stream, block, size - read, checkActive)
             hash.update(block, 0, count)
             read += count
             progress(read)
@@ -127,10 +109,11 @@ internal object ArtifactTransfer {
         checkActive()
     }
 
-    private fun readBlock(stream: InputStream, bytes: ByteArray, remaining: Long): Int {
+    private fun readBlock(stream: InputStream, bytes: ByteArray, remaining: Long, checkActive: () -> Unit): Int {
         val length = minOf(remaining, bytes.size.toLong()).toInt()
         var filled = 0
         while (filled < length) {
+            if (filled != 0) checkActive()
             val count = stream.read(bytes, filled, length - filled)
             if (count !in 1..(length - filled)) throw IOException("文件读取提前结束")
             filled += count

@@ -22,7 +22,7 @@ import java.io.OutputStream
 /**
  * A picker result grants a directory, not ownership of any existing file. Require
  * a new, unambiguous direct child and a real seekable descriptor. No persisted grant,
- * file-system path conversion, replacement, truncate mode or folder deletion.
+ * file-system path conversion, replacement, truncate mode or deletion.
  */
 internal class AndroidArtifactDestination(
     private val context: Context,
@@ -32,7 +32,6 @@ internal class AndroidArtifactDestination(
     private val signal: CancellationSignal,
     private val current: () -> Boolean,
     private val checkLocation: () -> Unit,
-    private val cleanupSignal: CancellationSignal = CancellationSignal(),
     private val active: () -> Boolean = current,
 ) : ArtifactDestination {
     private val resolver = context.contentResolver
@@ -44,8 +43,6 @@ internal class AndroidArtifactDestination(
     private lateinit var document: Uri
     private lateinit var written: Version
     private lateinit var readVersion: Version
-    private var cleaning = false
-    private val cancellation get() = if (cleaning) cleanupSignal else signal
 
     override var attempted = false
         private set
@@ -58,10 +55,12 @@ internal class AndroidArtifactDestination(
     }
 
     private fun authorize(uri: Uri) {
-        cancellation.throwIfCanceled()
-        if (!(if (cleaning) current() else active()) ||
+        signal.throwIfCanceled()
+        if (!active() ||
             context.checkUriPermission(uri, Process.myPid(), Process.myUid(), access) !=
             PackageManager.PERMISSION_GRANTED) throw SecurityException()
+        signal.throwIfCanceled()
+        if (!current() || !active()) throw SecurityException()
     }
 
     fun checkAccess() = authorize(if (::document.isInitialized) document else root)
@@ -71,10 +70,10 @@ internal class AndroidArtifactDestination(
         val columns = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME,
             Document.COLUMN_SIZE, Document.COLUMN_FLAGS, Document.COLUMN_MIME_TYPE)
         val rows = mutableListOf<Child>()
-        requireNotNull(resolver.query(uri, columns, null, null, null, cancellation)).use { cursor ->
+        requireNotNull(resolver.query(uri, columns, null, null, null, signal)).use { cursor ->
             val indices = columns.map(cursor::getColumnIndexOrThrow)
             while (cursor.moveToNext()) {
-                cancellation.throwIfCanceled()
+                signal.throwIfCanceled()
                 require(rows.size < ArtifactDocuments.MAX_CHILDREN)
                 val id = requireNotNull(cursor.getString(indices[0]))
                 val label = requireNotNull(cursor.getString(indices[1]))
@@ -88,8 +87,7 @@ internal class AndroidArtifactDestination(
                     flags and Document.FLAG_DIR_SUPPORTS_CREATE != 0)
                 rows += Child(id, label, size,
                     complete && type.isNotBlank() && type != Document.MIME_TYPE_DIR &&
-                        flags and Document.FLAG_SUPPORTS_WRITE != 0,
-                    flags and Document.FLAG_SUPPORTS_DELETE != 0)
+                        flags and Document.FLAG_SUPPORTS_WRITE != 0)
             }
             require(!cursor.extras.getBoolean(DocumentsContract.EXTRA_LOADING) &&
                 !cursor.extras.containsKey(DocumentsContract.EXTRA_ERROR))
@@ -115,11 +113,9 @@ internal class AndroidArtifactDestination(
             stat.st_mtime, stat.st_ctime,
             if (Build.VERSION.SDK_INT >= 27) stat.st_mtim.tv_nsec else null,
             if (Build.VERSION.SDK_INT >= 27) stat.st_ctim.tv_nsec else null)
-        // Some providers expose a read-only media view. Pin both sides separately;
-        // deletion additionally requires the original writable inode.
+        // Some providers expose a read-only media view. Pin both sides separately.
         if (reading) {
             if (::readVersion.isInitialized) require(readVersion == observed) else readVersion = observed
-            if (cleaning) require(written.ownsPrefix(observed))
         } else {
             if (::written.isInitialized) require(if (afterWrite) written.sameFile(observed) else written == observed)
             written = observed
@@ -128,7 +124,7 @@ internal class AndroidArtifactDestination(
 
     private fun open(mode: String, size: Long): ParcelFileDescriptor {
         authorize(document)
-        val pfd = requireNotNull(resolver.openFileDescriptor(document, mode, cancellation))
+        val pfd = requireNotNull(resolver.openFileDescriptor(document, mode, signal))
         try {
             authorize(document)
             regular(pfd.fileDescriptor, size, 0, reading = mode == "r")
@@ -183,7 +179,7 @@ internal class AndroidArtifactDestination(
         return object : ParcelFileDescriptor.AutoCloseInputStream(open("r", size)) {
             override fun close() {
                 try {
-                    regular(fd, size, size, reading = true)
+                    if (active()) regular(fd, size, size, reading = true)
                 } finally {
                     super.close()
                 }
@@ -195,23 +191,5 @@ internal class AndroidArtifactDestination(
         inspect(size)
         open("r", size).close()
         authorize(document)
-    }
-
-    /** Best effort for a short, still-owned prefix. Any ambiguity leaves it in place. */
-    override fun removeOwnPrefix(size: Long, sha256: ByteArray): Boolean {
-        if (!::written.isInitialized || Build.VERSION.SDK_INT < 27 || !current()) return false
-        cleaning = true
-        if (!inspect(size).removable) return false
-        open("r", size).use { descriptor ->
-            val input = ParcelFileDescriptor.AutoCloseInputStream(descriptor)
-            ArtifactTransfer.verify(input, size, sha256, { authorize(document) })
-            regular(descriptor.fileDescriptor, size, size, reading = true)
-            if (!inspect(size).removable) return false
-            // The name must still resolve to the very same file we read back.
-            open("r", size).close()
-            authorize(document)
-            if (!DocumentsContract.deleteDocument(resolver, document)) return false
-        }
-        return snapshot.removed(list(children))
     }
 }

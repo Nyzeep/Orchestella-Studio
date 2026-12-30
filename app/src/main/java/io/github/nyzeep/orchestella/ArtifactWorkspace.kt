@@ -74,6 +74,7 @@ internal class ArtifactWorkspace(
     }
 
     fun show(target: TerminalProjectTarget) {
+        if (ArtifactReceipts.lane.occupied()) return stillRunning()
         if (!target.current() || !target.bound.available() || waitingForPicker || projectBusy.get()) {
             return message("暂不能导出", "请确认原会话仍在运行，且没有其他目录操作。")
         }
@@ -114,7 +115,7 @@ internal class ArtifactWorkspace(
                 }
                 present(OeDialogSpec("选择项目以外的文件夹",
                     "将新建 $name，不覆盖同名文件。请选择不含隐私的独立目录，本次导出不持久保存目录授权。\n\n" +
-                        "请保持终端在前台，导出后会重新打开副本并核对全文。取消或中断时，只尝试清退能确认归属的小段残件，其他文件请手动核对。",
+                        "请保持终端在前台，导出后会重新打开副本并核对全文。取消或中断可能留下未完成的副本，请核对后手动处理。",
                     positive = OeDialogAction("选择文件夹") {
                         if (selection != epoch || !target.current() || waitingForPicker) {
                             return@OeDialogAction message("选择已失效", "请回到原会话重新选择。")
@@ -136,15 +137,16 @@ internal class ArtifactWorkspace(
     }
 
     private fun start(request: ArtifactRequest, tree: Uri, flags: Int) {
-        if (!projectBusy.compareAndSet(false, true)) return message("暂不能导出", "请先完成其他目录操作。")
+        if (projectBusy.get()) return message("暂不能导出", "请先完成其他目录操作。")
         val task = ArtifactExport(request)
+        val result = task.start(activity.applicationContext, links(), tree, flags) ?: return stillRunning()
         running = task
         val epoch = selection
         var stopping: OeDialogHost.Handle? = null
         val progress = OeDialogSpec("正在导出成果", "核对实例、文件和读写授权…",
             negative = OeDialogAction("取消导出") {
                 task.cancel()
-                val notice = OeDialogSpec("正在停止导出", "正在核对已写入的内容。停止等待后请检查目标文件夹或任务中心。",
+                val notice = OeDialogSpec("正在停止导出", "正在等文件服务关闭。停止等待后仍可到任务中心查看结果。再次导出前请检查目标文件夹。",
                     negative = OeDialogAction("停止等待") { task.leave() }, cancelable = false, modal = true)
                 present(notice)
                 stopping = dialog
@@ -162,18 +164,17 @@ internal class ArtifactWorkspace(
                     progress.progressMessage = when (state.phase) {
                         ArtifactPhase.WRITING -> "正在写入新文件\n$amount"
                         ArtifactPhase.VERIFYING -> "正在从头回读并核对摘要\n$amount"
-                        ArtifactPhase.CLEANING -> "正在核对未完成的副本…"
+                        ArtifactPhase.STOPPING -> "正在等待文件服务关闭。可以退出等待，稍后到任务中心核对结果。"
                         else -> null
                     }
                     delay(250)
                 }
             }
             val detail = try {
-                task.run(activity.applicationContext, links(), tree, flags)
+                result.await()
             } finally {
                 updates.cancel()
-                running = null
-                projectBusy.set(false)
+                if (running === task) running = null
             }
             activity.lifecycle.withResumed {
                 if (selection != epoch || !request.target.current()) {
@@ -190,4 +191,7 @@ internal class ArtifactWorkspace(
     private fun message(title: String, text: String) {
         present(OeDialogSpec(title, text, positive = OeDialogAction("知道了"), modal = true))
     }
+
+    private fun stillRunning() =
+        message("上次导出尚未结束", "请在任务中心核对进度。文件服务关闭前不能重复导出。")
 }

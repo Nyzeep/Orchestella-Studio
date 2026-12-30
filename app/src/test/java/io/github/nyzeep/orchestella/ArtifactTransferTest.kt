@@ -5,7 +5,6 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.security.MessageDigest
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -17,7 +16,6 @@ class ArtifactTransferTest {
         var closed = false
         var reopened = false
         var complete = false
-        var cleanup = 0
         var torn = false
         var failClose = false
         var failCreate = false
@@ -60,15 +58,6 @@ class ArtifactTransferTest {
             if (changed) throw IOException()
             complete = true
         }
-
-        override fun removeOwnPrefix(size: Long, sha256: ByteArray): Boolean {
-            cleanup++
-            if (changed || !closed) return false
-            assertEquals(size, bytes.size().toLong())
-            assertArrayEquals(sha256, MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()))
-            bytes.reset()
-            return true
-        }
     }
 
     @Test fun requiresVerifiedSourceEofAndReopensEveryByteAfterClose() {
@@ -84,7 +73,6 @@ class ArtifactTransferTest {
             }
             ArtifactTransfer.export(source, data.size.toLong(), dest, {}, statuses::add)
             assertTrue(dest.complete)
-            assertEquals(0, dest.cleanup)
             assertArrayEquals(data, dest.bytes.toByteArray())
             assertEquals(ArtifactPhase.WRITING, statuses.first().phase)
             assertEquals(ArtifactPhase.VERIFYING, statuses.last().phase)
@@ -93,17 +81,26 @@ class ArtifactTransferTest {
         }
     }
 
-    @Test fun cancellationOnlyRemovesAnExactOwnedShortPrefix() {
-        for (changed in listOf(false, true)) {
-            val dest = Destination().also { it.changed = changed }
+    @Test fun cancellationPreservesTheOriginalPrefixAndAnySameNameReplacement() {
+        for (replaced in listOf(false, true)) {
+            val dest = Destination()
+            val prefix = body.copyOf(65536)
+            val replacement = ByteArray(65536) { 7 }
             val failure = assertThrows(ArtifactFailure::class.java) {
                 ArtifactTransfer.export(body.inputStream(), body.size.toLong(), dest, {
-                    if (dest.bytes.size() > 0) throw IOException()
+                    if (dest.bytes.size() > 0) {
+                        if (replaced) {
+                            dest.bytes.reset()
+                            dest.bytes.write(replacement)
+                        }
+                        throw IOException()
+                    }
                 }, {})
             }
-            assertEquals(1, dest.cleanup)
-            assertEquals(if (changed) ArtifactResidue.CHECK else ArtifactResidue.REMOVED, failure.cleanup)
-            assertEquals(if (changed) 65536 else 0, dest.bytes.size())
+            assertTrue(dest.closed)
+            assertFalse(dest.reopened)
+            assertEquals(ArtifactResidue.CHECK, failure.cleanup)
+            assertArrayEquals(if (replaced) replacement else prefix, dest.bytes.toByteArray())
         }
     }
 
@@ -134,7 +131,6 @@ class ArtifactTransferTest {
             }
             assertEquals(ArtifactResidue.CHECK, failure.cleanup)
             assertFalse(dest.complete)
-            assertEquals(0, dest.cleanup)
         }
     }
 
@@ -156,7 +152,6 @@ class ArtifactTransferTest {
             }
             assertEquals(ArtifactResidue.CHECK, failure.cleanup)
             assertFalse(dest.complete)
-            assertEquals(0, dest.cleanup)
         }
     }
 
@@ -198,34 +193,25 @@ class ArtifactTransferTest {
             }
             override fun reopen(size: Long) = generated().also { assertEquals(size, written) }
             override fun checkComplete(size: Long) { finalSize = size }
-            override fun removeOwnPrefix(size: Long, sha256: ByteArray) = error("no cleanup")
         }
         ArtifactTransfer.export(generated(), total, dest, {}, {})
         assertEquals(1L shl 30, finalSize)
     }
 
-    @Test fun sameLengthSameInodeEditAfterReadingAPrefixCannotConfirmOrDeleteIt() {
+    @Test fun sameLengthSameInodeEditAfterReadingAPrefixCannotBeConfirmed() {
         val original = ArtifactDocuments.Version(3, 5, 7, 8, 384, 4096, 11, 12, 900, 901)
-        assertTrue(original.ownsPrefix(original))
         for (changed in listOf(original.copy(modifiedNanos = 902), original.copy(changedNanos = 902),
             original.copy(changed = 19), original.copy(group = 10), original.copy(inode = 15))) {
             assertNotEquals(original, changed)
-            assertFalse(original.ownsPrefix(changed))
         }
-        val secondsOnly = original.copy(modifiedNanos = null, changedNanos = null)
-        assertFalse(secondsOnly.ownsPrefix(secondsOnly))
-        val rounded = original.copy(modifiedNanos = 0, changedNanos = 0)
-        assertFalse(rounded.ownsPrefix(rounded))
     }
 
     @Test fun directorySnapshotRequiresNewDirectUnambiguousIdAndStableListing() {
-        val old = ArtifactDocuments.Child("kept", "original", 0, true, true)
+        val old = ArtifactDocuments.Child("kept", "original", 0, true)
         val doc = old.copy(id = "new", name = "résultat")
         val before = listOf(old)
         val snapshot = ArtifactDocuments.Snapshot("root", doc.name, before)
         assertEquals(doc, snapshot.fresh(doc.id, before + doc, doc, 0))
-        assertTrue(snapshot.removed(before))
-        assertFalse(snapshot.removed(before + doc))
         for (bad in listOf(doc.copy(id = old.id), doc.copy(id = "root"), doc.copy(name = "re\u0301sultat"),
             doc.copy(bytes = null), doc.copy(bytes = 1), doc.copy(writable = false))) {
             assertThrows(IllegalArgumentException::class.java) { snapshot.fresh(bad.id, before + bad, bad, 0) }

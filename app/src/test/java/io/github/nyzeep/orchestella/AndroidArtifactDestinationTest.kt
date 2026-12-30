@@ -21,6 +21,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
 import java.io.FileDescriptor
+import java.nio.file.Files
 import java.security.MessageDigest
 import org.junit.Assert.*
 import org.junit.Before
@@ -62,6 +63,8 @@ class AndroidArtifactDestinationTest {
     private var fileFlags = Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_DELETE
     private var creates = 0
     private var deletes = 0
+    private var beforeQueryReturns: (Uri) -> Unit = {}
+    private var beforeGrantReturns: (Uri) -> Unit = {}
     private var beforeOpen: () -> Unit = {}
     private var afterOpen: () -> Unit = {}
 
@@ -69,6 +72,7 @@ class AndroidArtifactDestinationTest {
         override fun checkUriPermission(uri: Uri, pid: Int, uid: Int, modeFlags: Int): Int {
             val valid = granted && pid == Process.myPid() && uid == Process.myUid() &&
                 modeFlags == access && (uri == root || uri == children || uri == fresh || uri == previous)
+            beforeGrantReturns(uri)
             return if (valid) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
         }
     }
@@ -111,11 +115,12 @@ class AndroidArtifactDestinationTest {
                         row("added", name, created.length(), fileFlags, "application/octet-stream")
                     }
                 }
+                beforeQueryReturns(uri)
                 return cursor
             }
 
             override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
-                if (method == "android:deleteDocument") {
+                if (method == "android:deleteDocument" || method == "android:removeDocument") {
                     deletes++
                     return Bundle()
                 }
@@ -143,10 +148,9 @@ class AndroidArtifactDestinationTest {
         ShadowContentResolver.registerProviderInternal(authority, provider)
     }
 
-    private fun failedExport(): ArtifactFailure {
-        val target = destination()
+    private fun failedExport(target: AndroidArtifactDestination = destination()): ArtifactFailure {
         return assertThrows(ArtifactFailure::class.java) {
-            ArtifactTransfer.export(byteArrayOf(1, 2, 3).inputStream(), 3L, target, target::checkAccess) {}
+            ArtifactTransfer.export(byteArrayOf(1, 2, 3).inputStream(), 3L, target, target::checkAccess, {})
         }.also {
             assertEquals(0, deletes)
             assertEquals("original", original.readText())
@@ -198,6 +202,66 @@ class AndroidArtifactDestinationTest {
         assertEquals(2, creates)
         assertFalse(created.exists())
         assertTrue(opens.isEmpty())
+    }
+
+    @Test fun replacementAtTheSameNameAndUriSurvivesAStaleEmptyListing() {
+        val displaced = File(temporary.root, "initial-empty")
+        val incoming = temporary.newFile("incoming")
+        val replacement = byteArrayOf(9, 8, 7)
+        incoming.writeBytes(replacement)
+        beforeQueryReturns = { uri ->
+            // The cursor already contains the empty child. Replace the file before the
+            // direct query without changing its provider ID, name or permissions.
+            if (uri == children && created.exists() && incoming.exists()) {
+                Files.move(created.toPath(), displaced.toPath())
+                Files.move(incoming.toPath(), created.toPath())
+            }
+        }
+        val failure = failedExport()
+        assertEquals(ArtifactResidue.CHECK, failure.cleanup)
+        assertTrue(failure.cause is IllegalArgumentException)
+        assertEquals(1, creates)
+        assertEquals(listOf(root, children, root, children, fresh), queries)
+        assertTrue(opens.isEmpty())
+        assertEquals(0, deletes)
+        assertTrue(displaced.isFile)
+        assertEquals(0L, displaced.length())
+        assertFalse(Files.isSameFile(displaced.toPath(), created.toPath()))
+        assertArrayEquals(replacement, created.readBytes())
+    }
+
+    @Test fun cancellationWhileTheLastListingIsPendingPreventsCreation() {
+        var cancelled = false
+        beforeQueryReturns = { uri ->
+            // The user cancelled while query() was in flight. Deliver the provider result
+            // before the asynchronous CancellationSignal reaches the provider.
+            if (uri == children) cancelled = true
+        }
+        assertCancelledBeforeCreation { cancelled }
+    }
+
+    @Test fun cancellationDuringTheFinalGrantCheckStillPreventsCreation() {
+        var cancelled = false
+        beforeGrantReturns = { uri ->
+            // The permission check itself can block after the last successful listing.
+            if (uri == root && queries.lastOrNull() == children) cancelled = true
+        }
+        assertCancelledBeforeCreation { cancelled }
+    }
+
+    private fun assertCancelledBeforeCreation(cancelled: () -> Boolean) {
+        val target = AndroidArtifactDestination(context, tree, flags, name, signal, { current }, {},
+            active = { current && !cancelled() })
+        val failure = failedExport(target)
+        assertTrue(cancelled())
+        assertTrue(current)
+        assertFalse(signal.isCanceled)
+        assertEquals(listOf(root, children), queries)
+        assertFalse(target.attempted)
+        assertEquals(ArtifactResidue.NONE, failure.cleanup)
+        assertEquals(0, creates)
+        assertTrue(opens.isEmpty())
+        assertFalse(created.exists())
     }
 
     @Test fun partialChildNeverOpensEvenWhenItIsEmptyAndWritable() {

@@ -155,7 +155,7 @@ void main() {
         return value;
       }
 
-      for (final phase in ['PREPARING', 'WRITING', 'VERIFYING', 'CLEANING']) {
+      for (final phase in ['PREPARING', 'WRITING', 'VERIFYING', 'STOPPING']) {
         expect((await receipt(phase)).busy, isTrue);
       }
       for (final invalid in [
@@ -165,6 +165,7 @@ void main() {
         await receipt('WRITING', bytes: '10'),
         await receipt('WRITING', total: (1 << 30) + 1),
         await receipt('FAILED', residue: 'unknown'),
+        await receipt('CANCELLED', residue: 'REMOVED'),
         await receipt('私有原文'),
       ]) {
         expect(invalid.text, contains('未确认'));
@@ -173,14 +174,60 @@ void main() {
       final done = await receipt('COMPLETE', bytes: 1 << 30, total: 1 << 30);
       expect(done.text, contains('1073741824 字节'));
       expect(done.historyOnly, isTrue);
-      expect(
-        (await receipt('CANCELLED', residue: 'REMOVED')).historyOnly,
-        isTrue,
-      );
+      expect((await receipt('CANCELLED')).historyOnly, isTrue);
       expect(
         (await receipt('CANCELLED', residue: 'CHECK')).historyOnly,
         isFalse,
       );
+    },
+  );
+
+  test(
+    'polling continues after leaving an export and stopping its instance',
+    () async {
+      const id = 'inst-debian';
+      final tasks = WorkstationTasks();
+      addTearDown(tasks.dispose);
+      final guests = buildSampleSnapshot().instances;
+      guests.singleWhere((guest) => guest.id == id).status =
+          InstanceStatus.stopped;
+      var checks = 0;
+      _host((call) async {
+        if (call.method == 'sample') {
+          expect(call.arguments, contains(id));
+          if (++checks == 1) throw PlatformException(code: 'OFFLINE');
+          return {
+            id: {
+              'artifact': {
+                'phase': 'CANCELLED',
+                'bytes': 2048,
+                'total': 8192,
+                'residue': 'CHECK',
+              },
+            },
+          };
+        }
+        return [
+          {
+            'instanceId': id,
+            'canInspect': true,
+            'artifact': {
+              'phase': 'STOPPING',
+              'bytes': 2048,
+              'total': 8192,
+              'residue': 'NONE',
+            },
+          },
+        ];
+      });
+      await tasks.refresh();
+      expect(tasks.status(id)!.artifact!.text, contains('不能重复导出'));
+      await tasks.sample(guests);
+      expect(tasks.status(id)!.artifact!.text, contains('未确认'));
+      await tasks.sample(guests);
+      expect(tasks.status(id)!.artifact!.text, contains('不会自动删除'));
+      expect(tasks.status(id)!.artifact!.busy, isFalse);
+      expect(tasks.status(id)!.canInspect, isTrue);
     },
   );
 

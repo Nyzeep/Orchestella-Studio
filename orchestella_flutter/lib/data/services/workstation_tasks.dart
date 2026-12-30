@@ -45,13 +45,12 @@ TaskReceipt? _artifactReceipt(Object? raw) {
       count < 0 ||
       count > total ||
       total > 1 << 30 ||
-      !const {'NONE', 'CHECK', 'REMOVED'}.contains(residue)) {
+      !const {'NONE', 'CHECK'}.contains(residue)) {
     return _unknownArtifact;
   }
   if (phase == 'FAILED' || phase == 'CANCELLED') {
     final detail = switch (residue) {
-      'CHECK' => '请检查目标文件夹，可能留有未核验的副本。',
-      'REMOVED' => '已移除本次创建的未完成文件。',
+      'CHECK' => '请检查目标文件夹，可能留有未核验的副本。应用不会自动删除。',
       _ => '未向目标新建文件。',
     };
     final cancelled = phase == 'CANCELLED';
@@ -73,7 +72,7 @@ TaskReceipt? _artifactReceipt(Object? raw) {
     'PREPARING' => '正在核对实例和文件。',
     'WRITING' => '正在写入新文件，$count / $total 字节。',
     'VERIFYING' => '正在从头回读，$count / $total 字节。',
-    'CLEANING' => '正在核对未完成的副本。',
+    'STOPPING' => '正在等待文件服务关闭。可能留有未完成的副本，结束前不能重复导出。',
     _ => null,
   };
   return text == null
@@ -169,10 +168,14 @@ class WorkstationTasks extends ChangeNotifier {
     if (_disposed || _unavailable || _reading || _sampling || _states.isEmpty) {
       return;
     }
+    final running = {
+      for (final guest in instances)
+        if (guest.status == InstanceStatus.running) guest.id,
+    };
     final ids = [
       for (final guest in instances)
-        if (guest.status == InstanceStatus.running &&
-            _states.containsKey(guest.id))
+        if (_states.containsKey(guest.id) &&
+            (running.contains(guest.id) || _states[guest.id]?.artifact != null))
           guest.id,
     ];
     if (ids.isEmpty) return;
@@ -205,7 +208,7 @@ class WorkstationTasks extends ChangeNotifier {
               ? _unknownArtifact
               : old.artifact,
           editorSupported: old.editorSupported,
-          canInspect: false,
+          canInspect: !running.contains(id) && old.canInspect,
           maintenance: old.maintenance,
           relay: relay ?? 'unknown',
           service: service ?? 'unknown',

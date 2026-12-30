@@ -6,11 +6,7 @@ import android.os.CancellationSignal
 import android.os.SystemClock
 import java.io.InterruptedIOException
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Deferred
 
 internal data class ArtifactRequest(
     val target: TerminalProjectTarget,
@@ -21,6 +17,7 @@ internal data class ArtifactRequest(
 
 /** One process-local receipt. Never persist source names, picker grants or paths. */
 internal object ArtifactReceipts {
+    val lane = ArtifactLane()
     @Volatile private var latest: Pair<String, ArtifactStatus>? = null
 
     fun status(id: String) = latest?.takeIf { it.first == id }?.second
@@ -31,116 +28,86 @@ internal object ArtifactReceipts {
 internal class ArtifactExport(private val request: ArtifactRequest) {
     private val target = request.target
     private val signal = CancellationSignal()
-    private val cleanupSignal = CancellationSignal()
     private val port = AtomicReference<ExecutionSession?>()
-    @Volatile private var left = false
-    @Volatile private var cancelled = false
-    @Volatile private var stalled = false
-    @Volatile private var lastProgress = SystemClock.elapsedRealtime()
-    @Volatile var status = ArtifactStatus(ArtifactPhase.PREPARING)
-        private set
+    private val control = ArtifactControl(SystemClock::elapsedRealtime) {
+        ArtifactReceipts.publish(target.bindingKey, it)
+    }
+    val status get() = control.status
+    private val started = java.util.concurrent.atomic.AtomicBoolean()
 
-    fun cancel() { cancelled = true }
-    fun leave() { left = true }
+    fun cancel() { control.stop(ArtifactStop.CANCELLED) }
+    fun leave() { control.stop(ArtifactStop.LEFT) }
+
+    private fun active() = control.halt == null && target.current()
 
     private fun releasePort() {
-        // Never discard a document receipt or hide the original failure if
-        // the terminal transport also goes away during teardown.
+        // The PTY is retired even if the terminal transport also went away.
         try {
             port.getAndSet(null)?.close()
         } catch (_: RuntimeException) {
-            // The channel was retired. Its handle cannot be reused.
+            // Its handle cannot be reused.
         }
     }
 
-    private fun current() = !left && !stalled && target.current()
-    private fun active() = !cancelled && current()
-
-    private fun report(value: ArtifactStatus) {
-        lastProgress = SystemClock.elapsedRealtime()
-        status = value
-        ArtifactReceipts.publish(target.bindingKey, value)
-    }
-
-    suspend fun run(context: Context, links: ProjectLinks, tree: Uri, flags: Int): String =
-        withContext(Dispatchers.IO) {
-            coroutineScope {
-                val timer = launch {
-                    try {
-                        while (current()) {
-                            delay(250)
-                            if (cancelled && !signal.isCanceled) {
-                                releasePort()
-                                signal.cancel()
-                            }
-                            val deadline = if (status.phase == ArtifactPhase.CLEANING) 15_000L else 90_000L
-                            if (SystemClock.elapsedRealtime() - lastProgress > deadline) stalled = true
-                        }
-                    } finally {
-                        // Wakes a stalled PTY read as well as a cancellable provider query.
-                        releasePort()
-                        signal.cancel()
-                        cleanupSignal.cancel()
-                    }
-                }
+    fun start(context: Context, links: ProjectLinks, tree: Uri, flags: Int): Deferred<String>? {
+        if (!started.compareAndSet(false, true)) return null
+        return ArtifactReceipts.lane.start {
+            var failure: Exception? = null
+            var sink: AndroidArtifactDestination? = null
+            var verified = false
+            control.run(target::current, signal::cancel, ::releasePort) {
                 try {
-                    transfer(context, links, tree, flags)
+                    val destination = AndroidArtifactDestination(
+                        context, tree, flags, request.name, signal, target::current,
+                        { links.checkArtifactDestination(target, request.location, tree) }, ::active,
+                    )
+                    sink = destination
+                    links.checkArtifactDestination(target, request.location, tree)
+                    export(destination)
+                    verified = true
+                } catch (e: Exception) {
+                    failure = e
                 } finally {
-                    timer.cancel()
+                    releasePort()
                 }
             }
+            val result = control.finish(verified, sink?.attempted == true)
+            detail(result, failure)
         }
+    }
 
-    private fun transfer(context: Context, links: ProjectLinks, tree: Uri, flags: Int): String {
-        report(status)
-        try {
-            fun check() {
-                if (!active()) throw InterruptedIOException()
-            }
-            check()
-            val destination = AndroidArtifactDestination(
-                context, tree, flags, request.name, signal, ::current,
-                { links.checkArtifactDestination(target, request.location, tree) }, cleanupSignal, ::active,
-            )
-            links.checkArtifactDestination(target, request.location, tree)
+    private fun export(destination: AndroidArtifactDestination) {
+        fun check() {
+            if (!active()) throw InterruptedIOException()
             destination.checkAccess()
-            check()
-            val child = target.openTransferPort()
-            port.set(child)
-            try {
-                check()
-                val protocol = TerminalArtifactProtocol(child.terminalOutput(), child.terminalInput(),
-                    ::active, target.bound.umlSerial, target.projectAccount)
-                protocol.open(request.path).use { input ->
-                    ArtifactTransfer.export(input, input.size(), destination, {
-                        check()
-                        destination.checkAccess()
-                    }, ::report)
-                    report(ArtifactStatus(ArtifactPhase.COMPLETE, input.size(), input.size()))
-                }
-            } finally {
-                releasePort()
-            }
+        }
+        check()
+        val child = target.openTransferPort()
+        port.set(child)
+        check()
+        val protocol = TerminalArtifactProtocol(child.terminalOutput(), child.terminalInput(),
+            ::active, target.bound.umlSerial, target.projectAccount)
+        protocol.open(request.path).use { input ->
+            ArtifactTransfer.export(input, input.size(), destination, ::check, control::progress, control.handles)
+        }
+    }
+
+    private fun detail(result: ArtifactStatus, failure: Exception?): String {
+        if (result.phase == ArtifactPhase.COMPLETE) {
             return "已完整回读，长度和 SHA-256 一致。\n${request.name}"
-        } catch (failure: Exception) {
-            val cause = (failure as? ArtifactFailure)?.cause ?: failure
-            val residue = (failure as? ArtifactFailure)?.cleanup ?: ArtifactResidue.NONE
-            val interrupted = cancelled || left
-            val detail = when {
-                stalled -> "通道长时间没有进展。请核对实例和存储位置。"
-                interrupted -> "导出已取消。"
-                !target.current() -> "会话已更换或停止。请在原实例重试。"
-                cause is ProjectProblem -> cause.message.orEmpty()
-                cause is SecurityException -> "读写授权不可用。请重新选择文件夹。"
-                else -> "未能核验文件。请检查空间，或选择支持新建和完整回读的本地文件夹。"
-            }
-            report(status.copy(phase = if (interrupted) ArtifactPhase.CANCELLED else ArtifactPhase.FAILED,
-                residue = residue))
-            return detail + when (residue) {
-                ArtifactResidue.NONE -> " 未向目标新建文件。"
-                ArtifactResidue.REMOVED -> " 已移除本次创建的未完成文件。"
-                ArtifactResidue.CHECK -> "\n请检查目标文件夹，可能留有未核验的副本。\n${request.name}"
-            }
+        }
+        val cause = (failure as? ArtifactFailure)?.cause ?: failure
+        val detail = when {
+            control.halt == ArtifactStop.TIMEOUT -> "通道长时间没有进展。请核对实例和存储位置。"
+            result.phase == ArtifactPhase.CANCELLED -> "导出已取消。"
+            control.halt == ArtifactStop.SESSION || !target.current() -> "会话已更换或停止。请在原实例重试。"
+            cause is ProjectProblem -> cause.message.orEmpty()
+            cause is SecurityException -> "读写授权不可用。请重新选择文件夹。"
+            else -> "未能核验文件。请检查空间，或选择支持新建和完整回读的本地文件夹。"
+        }
+        return detail + when (result.residue) {
+            ArtifactResidue.NONE -> " 未向目标新建文件。"
+            ArtifactResidue.CHECK -> "\n请检查目标文件夹。可能留有未核验的副本，应用不会自动删除。\n${request.name}"
         }
     }
 }

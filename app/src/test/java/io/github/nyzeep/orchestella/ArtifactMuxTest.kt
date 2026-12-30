@@ -59,7 +59,6 @@ class ArtifactMuxTest {
                 check(size == Files.size(source) && size == Files.size(target))
                 complete = true
             }
-            override fun removeOwnPrefix(size: Long, sha256: ByteArray) = error("unexpected failure")
         }
         val binary = root.resolve("mux")
         assertEquals(0, ProcessBuilder("/usr/bin/cc", "-DPTY_TEST", agent.toString(), "-o",
