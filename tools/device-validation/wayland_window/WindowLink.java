@@ -30,6 +30,7 @@ final class WindowLink {
     private int last;
     private byte[] base;
     private byte[] next;
+    private byte[] tileBuffer;
 
     /** Manual transitions wait for earlier edits. Focus loss never replays input. */
     static final class Commands {
@@ -114,8 +115,9 @@ final class WindowLink {
         id = hex(digest(nonce)).substring(0, 16);
     }
 
+    /** Borrowed until the next request. Only payloadBytes bytes belong to this authenticated frame. */
     static final class Frame {
-        final int gen, seq, top, rows;
+        final int gen, seq, top, rows, payloadBytes;
         final byte[] rgb, payload;
         final String imageHash, wireTag;
         final long received, decoded;
@@ -133,6 +135,7 @@ final class WindowLink {
             this.wireTag = wireTag;
             this.received = received;
             this.direct = wireTag != null;
+            this.payloadBytes = direct ? rows * TILE_BYTES : payload.length;
             this.decoded = System.nanoTime();
         }
 
@@ -171,10 +174,15 @@ final class WindowLink {
     }
 
     static void validateTiles(int count, byte[] tiles, boolean first) throws IOException {
-        if (count < 1 || count > TILES || (first && count != TILES) || tiles.length != count * TILE_BYTES)
+        validateTiles(count, tiles, tiles.length, first);
+    }
+
+    static void validateTiles(int count, byte[] tiles, int length, boolean first) throws IOException {
+        if (count < 1 || count > TILES || (first && count != TILES)
+                || length != count * TILE_BYTES || length > tiles.length)
             throw new IOException("invalid tile count");
         int last = -1;
-        for (int i = 0; i < tiles.length; i += TILE_BYTES) {
+        for (int i = 0; i < length; i += TILE_BYTES) {
             int index = tiles[i] & 255;
             if (index <= last || index >= TILES) throw new IOException("invalid tile order");
             last = index;
@@ -209,18 +217,21 @@ final class WindowLink {
             if (direct && (top != 0 || rows < 1 || rows > TILES || size != rows * TILE_BYTES))
                 throw new IOException("invalid tiles");
         }
-        byte[] hash = new byte[direct || quit ? 0 : 32], encoded = new byte[size], tag = new byte[32];
+        byte[] hash = new byte[direct || quit ? 0 : 32], tag = new byte[32];
+        if (direct && tileBuffer == null) tileBuffer = new byte[TILES * TILE_BYTES];
+        byte[] encoded = direct ? tileBuffer : new byte[size];
         in.readFully(hash);
-        in.readFully(encoded);
+        in.readFully(encoded, 0, size);
         in.readFully(tag);
         long received = System.nanoTime();
         mac.update((byte)'R');
         mac.update(header);
         mac.update(hash);
-        if (!MessageDigest.isEqual(tag, mac.doFinal(encoded))) throw new IOException("invalid reply tag");
+        mac.update(encoded, 0, size);
+        if (!MessageDigest.isEqual(tag, mac.doFinal())) throw new IOException("invalid reply tag");
         if (quit) return null;
         if (direct) {
-            validateTiles(rows, encoded, seq == 1);
+            validateTiles(rows, encoded, size, seq == 1);
             last = gen;
             return new Frame(gen, seq, 0, rows, null, encoded, null, hex(tag), received);
         }

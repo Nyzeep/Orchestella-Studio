@@ -44,6 +44,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -56,9 +57,6 @@ public final class WindowActivity extends Activity {
     private volatile int epoch;
     private volatile boolean active, closed, ready, direct;
     private final StringBuilder records = new StringBuilder(), timings = new StringBuilder();
-    private final Bitmap[][] tileSlots = new Bitmap[WindowLink.TILES][2];
-    private final Bitmap[] visible = new Bitmap[WindowLink.TILES];
-    private final int[] tileSlot = new int[WindowLink.TILES];
     private volatile ServerSocket server;
     private volatile Socket peer;
     private Screen screen;
@@ -66,17 +64,21 @@ public final class WindowActivity extends Activity {
     private Thread worker;
     private Thread probe;
     private volatile boolean uncertainInput;
-    private final Bitmap[] slots = new Bitmap[2];
-    private final byte[] rgba = new byte[W * H * 4];
-    private final ByteBuffer upload = ByteBuffer.wrap(rgba);
     private ByteBuffer displayP3;
-    private int slot;
 
     private final class Screen extends View {
         final Paint paint = new Paint();
         final Rect target = new Rect();
+        final Bitmap[] visible = new Bitmap[WindowLink.TILES];
         Bitmap bitmap;
         boolean tiled;
+        void clearFrame() {
+            bitmap = null;
+            tiled = false;
+            Arrays.fill(visible, null);
+            target.setEmpty();
+            invalidate();
+        }
         Screen(Context context) {
             super(context);
             setFocusableInTouchMode(true);
@@ -362,11 +364,9 @@ public final class WindowActivity extends Activity {
             try { if (peer != null) peer.close(); } catch (IOException ignored) {}
             state.notifyAll();
         }
-        screen.bitmap = null;
-        screen.tiled = false;
+        screen.clearFrame();
         preview.setText("");
         if (focused) getSystemService(InputMethodManager.class).restartInput(screen);
-        screen.invalidate();
         status.setText(focused ? "连接 Linux 窗口…" : "已暂停输入");
         Log.i(TAG, "focus=" + focused + " epoch=" + epoch);
     }
@@ -409,7 +409,8 @@ public final class WindowActivity extends Activity {
                         commands.begin();
                     }
                     WindowLink link = new WindowLink(client, key, floor);
-                    String command = direct ? "focus direct" : "focus";
+                    Uploads uploads = new Uploads(direct);
+                    String command = uploads.tiled ? "focus direct" : "focus";
                     int burst = 0;
                     while (active && epoch == ticket && !closed) {
                         long sent = System.nanoTime();
@@ -422,7 +423,7 @@ public final class WindowActivity extends Activity {
                             return;
                         }
                         floor = frame.gen;
-                        present(ticket, link.id, command, sent, frame, burst == 0);
+                        present(ticket, link.id, command, sent, frame, burst == 0, uploads);
                         synchronized (state) {
                             if (ticket != epoch || !active || closed) break;
                             if (burst == 0 && !command.startsWith("focus")) commands.confirmed();
@@ -454,9 +455,7 @@ public final class WindowActivity extends Activity {
                             preview.setText("");
                             getSystemService(InputMethodManager.class).restartInput(screen);
                             if (!ready) {
-                                screen.bitmap = null;
-                                screen.tiled = false;
-                                screen.invalidate();
+                                screen.clearFrame();
                                 status.setText("连接中断，等待 Linux 窗口重新连接");
                             }
                         }
@@ -484,7 +483,8 @@ public final class WindowActivity extends Activity {
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888, false, ColorSpace.get(space));
     }
 
-    private void convert(byte[] rgb, int start, int pixels) {
+    private void convert(byte[] rgb, int start, byte[] rgba) {
+        int pixels = rgba.length / 4;
         for (int i = 0, j = start; i < pixels*4; i += 4, j += 3) {
             if (displayP3 != null) {
                 int offset = 3 * (((rgb[j] & 255) << 16) | ((rgb[j+1] & 255) << 8) | (rgb[j+2] & 255));
@@ -500,31 +500,47 @@ public final class WindowActivity extends Activity {
         }
     }
 
-    private void present(int ticket, String session, String command, long sent, WindowLink.Frame f, boolean notify)
-            throws IOException, InterruptedException {
-        // Writes to a visible bitmap are forbidden. Prepare the other slot,
-        // then atomically publish all changes on the UI thread.
-        final Bitmap[] updates = new Bitmap[f.direct ? f.rows : 1];
-        if (f.direct) {
-            for (int k = 0; k < f.rows; k++) {
-                int off = k * WindowLink.TILE_BYTES;
-                int tile = f.payload[off] & 255;
-                int index = tileSlot[tile];
-                if (tileSlots[tile][index] == null)
-                    tileSlots[tile][index] = bitmap(WindowLink.TW, WindowLink.TH);
-                convert(f.payload, off + 1, WindowLink.TW * WindowLink.TH);
-                upload.rewind();
-                updates[k] = tileSlots[tile][index];
-                updates[k].copyPixelsFromBuffer(upload);
-                tileSlot[tile] ^= 1;
+    // A connection owns exactly one pool. Dropping references on disconnect is
+    // safe even if Android still references the last frame on its render thread.
+    private final class Uploads {
+        final boolean tiled;
+        final int width, height;
+        final Bitmap[][] slots;
+        final int[] next;
+        final ByteBuffer upload;
+        int allocated;
+
+        Uploads(boolean tiled) {
+            this.tiled = tiled;
+            width = tiled ? WindowLink.TW : W;
+            height = tiled ? WindowLink.TH : H;
+            slots = new Bitmap[tiled ? WindowLink.TILES : 1][2];
+            next = new int[slots.length];
+            upload = ByteBuffer.allocate(width * height * 4);
+        }
+
+        Bitmap prepare(int id, byte[] pixels, int start) {
+            int slot = next[id];
+            next[id] ^= 1;
+            if (slots[id][slot] == null) {
+                slots[id][slot] = bitmap(width, height);
+                allocated++;
             }
-        } else {
-            if (slots[slot] == null) slots[slot] = bitmap(W, H);
-            updates[0] = slots[slot];
-            slot ^= 1;
-            convert(f.rgb, 0, W*H);
+            convert(pixels, start, upload.array());
             upload.rewind();
-            updates[0].copyPixelsFromBuffer(upload);
+            slots[id][slot].copyPixelsFromBuffer(upload);
+            return slots[id][slot];
+        }
+    }
+
+    private void present(int ticket, String session, String command, long sent, WindowLink.Frame f,
+                         boolean notify, Uploads uploads) throws IOException, InterruptedException {
+        // The next request can reuse the receive buffer only after this fence.
+        final Bitmap[] updates = new Bitmap[f.direct ? f.rows : 1];
+        for (int k = 0; k < updates.length; k++) {
+            int off = k * WindowLink.TILE_BYTES;
+            updates[k] = f.direct ? uploads.prepare(f.payload[off] & 255, f.payload, off + 1)
+                    : uploads.prepare(0, f.rgb, 0);
         }
         long uploaded = System.nanoTime();
         CountDownLatch fence = new CountDownLatch(1);
@@ -538,7 +554,7 @@ public final class WindowActivity extends Activity {
             }
             screen.tiled = f.direct;
             if (f.direct) {
-                for (int k = 0; k < f.rows; k++) visible[f.payload[k * WindowLink.TILE_BYTES] & 255] = updates[k];
+                for (int k = 0; k < f.rows; k++) screen.visible[f.payload[k * WindowLink.TILE_BYTES] & 255] = updates[k];
             } else screen.bitmap = updates[0];
             screen.getLocationOnScreen(pos);
             pos[0] += (screen.getWidth() - W) / 2;
@@ -567,7 +583,12 @@ public final class WindowActivity extends Activity {
         records.append(record).append("\n");
         timings.append(f.gen).append(" ").append(f.decoded).append(" ").append(uploaded)
                 .append(" ").append(persisted).append("\n");
-        if (notify) Log.i(TAG, "submitted " + record);
+        if (notify) {
+            Log.i(TAG, "submitted " + record);
+            Runtime vm = Runtime.getRuntime();
+            Log.i(TAG, "memory gen=" + f.gen + " slots=" + uploads.allocated + " upload=" + uploads.upload.capacity()
+                    + " java=" + (vm.totalMemory() - vm.freeMemory()) + " native=" + Debug.getNativeHeapAllocatedSize());
+        }
         runOnUiThread(() -> {
             if (ticket == epoch && active) {
                 if ("open".equals(command)) uncertainInput = false;

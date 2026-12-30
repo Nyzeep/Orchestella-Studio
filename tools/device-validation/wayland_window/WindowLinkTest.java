@@ -28,6 +28,13 @@ public final class WindowLinkTest {
         byte[] two = new byte[WindowLink.TILE_BYTES * 2];
         two[WindowLink.TILE_BYTES] = (byte)(WindowLink.TILES - 1);
         WindowLink.validateTiles(2, two, false);
+        WindowLink.validateTiles(1, two, WindowLink.TILE_BYTES, false);
+        for (int size : new int[]{-1, 0, WindowLink.TILE_BYTES - 1, two.length}) {
+            try {
+                WindowLink.validateTiles(1, two, size, false);
+                throw new AssertionError("stale or incomplete authenticated range");
+            } catch (IOException expected) {}
+        }
         for (int id : new int[]{0, WindowLink.TILES, 255}) {
             two[WindowLink.TILE_BYTES] = (byte)id;
             try {
@@ -64,8 +71,9 @@ public final class WindowLinkTest {
         reject(base, 0, 1, row, hash);
     }
 
-    private static String reassemble(byte[] rgb, byte[] tiles) {
-        for (int pos = 0; pos < tiles.length;) {
+    private static String reassemble(byte[] rgb, WindowLink.Frame frame) {
+        byte[] tiles = frame.payload;
+        for (int pos = 0; pos < frame.payloadBytes;) {
             int tile = tiles[pos++] & 255, columns = WindowLink.WIDTH / WindowLink.TW;
             int x = (tile % columns) * WindowLink.TW, y = (tile / columns) * WindowLink.TH;
             for (int row = y; row < y + WindowLink.TH; row++) {
@@ -99,6 +107,7 @@ public final class WindowLinkTest {
             for (int phase = 0; phase < 3; phase++) {
                 try (Socket client = server.accept()) {
                     WindowLink link = new WindowLink(client, key, floor);
+                    byte[] firstBuffer = null;
                     String[][] commands = {{"focus", "type Linux", "save", "type !", "open", "zoom"},
                             {"focus", "zoom", "right", "left", "type a", "back", "open"},
                             {"focus", "open", "type  notes", "save", "open", "quit"}};
@@ -119,7 +128,12 @@ public final class WindowLinkTest {
                         }
                         if (f.gen != ++floor) throw new AssertionError("sequence");
                         if (!direct) Files.write(Paths.get("frame-" + f.gen + ".z"), f.payload, StandardOpenOption.CREATE_NEW);
-                        String image = reference != null ? reassemble(reference, f.payload) : "-";
+                        if (direct) {
+                            if (firstBuffer == null) firstBuffer = f.payload;
+                            if (f.payload != firstBuffer || f.payloadBytes != f.rows * WindowLink.TILE_BYTES)
+                                throw new AssertionError("tile buffer changed");
+                        }
+                        String image = reference != null ? reassemble(reference, f) : "-";
                         receipts.append(f.receipt(link.id, command, sent, image)).append("\n");
                         decoded.append(f.gen).append(" ").append(f.decoded).append("\n");
                     }
