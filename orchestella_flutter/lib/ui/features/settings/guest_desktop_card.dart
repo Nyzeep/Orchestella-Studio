@@ -38,10 +38,12 @@ class GuestDesktopCard extends StatefulWidget {
     super.key,
     required this.instanceId,
     required this.instanceName,
+    this.showEditorFirst = false,
   });
 
   final String instanceId;
   final String instanceName;
+  final bool showEditorFirst;
 
   @override
   State<GuestDesktopCard> createState() => _GuestDesktopCardState();
@@ -53,7 +55,7 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
   static const _pollDelay = Duration(milliseconds: 2500);
   int? _page;
   String? _observedBoot;
-  String _profile = _desktop;
+  late String _profile = widget.showEditorFirst ? 'code-server' : _desktop;
   String? _pending;
   _Status? _status;
   Timer? _timer;
@@ -93,9 +95,10 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
   @override
   void didUpdateWidget(GuestDesktopCard oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.instanceId != widget.instanceId) {
+    if (oldWidget.instanceId != widget.instanceId ||
+        oldWidget.showEditorFirst != widget.showEditorFirst) {
       _retire();
-      _profile = _desktop;
+      _profile = widget.showEditorFirst ? 'code-server' : _desktop;
       _observedBoot = null;
       _status = null;
       _refresh();
@@ -195,6 +198,10 @@ class _GuestDesktopCardState extends State<GuestDesktopCard>
     final feature = _names[_profile];
     final limited = _profile == _desktop && _status?.entryLimited == true;
     final message = switch (action) {
+      'INSTALL' when _profile == 'code-server' &&
+          _status?.reason == 'editor-upgrade-required' =>
+        '将检查 $name 中的旧版 code-server 服务配置。请先保存文件并停止服务。'
+        '核对通过后仅更新受管服务单元，保留现有凭据。完成后请手动启动。',
       'INSTALL' =>
         '将在 $name 中联网安装 $feature，使用实例配置的普通 Linux 用户。请保留足够的磁盘空间。'
             '${limited ? '\n安装后仍无法在手机上打开桌面。' : ''}',
@@ -458,7 +465,9 @@ class _Status {
             ? '验证客户端'
             : '启动',
       if (actions.contains('INSTALL'))
-        'INSTALL': recovery
+        'INSTALL': profile == 'code-server' && reason == 'editor-upgrade-required'
+            ? '修复编辑器服务'
+            : recovery
             ? '清理并重试安装'
             : desktop
             ? '安装 labwc'
@@ -513,6 +522,7 @@ class _Status {
       'profile-identity-action-required' =>
         '请在终端配置实例的普通 Linux 用户并确认身份。不会改用 root 或重置密码。',
       'interrupted' => '上次安装中断，可清理残留任务并重试。',
+      'editor-upgrade-required' => '旧版编辑器服务需要修复。请先停止服务，确认修复后再启动。',
       'busy' => '已有任务运行中，请稍后刷新。',
       'disk-full' => '请先清理实例的磁盘空间。',
       'package-index-failed' || 'package-install-failed' => '请检查实例网络和软件源。',

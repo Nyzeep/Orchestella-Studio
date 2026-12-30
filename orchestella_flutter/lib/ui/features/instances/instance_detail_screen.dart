@@ -18,6 +18,7 @@ import '../../core/icons/orchestella_icons.dart';
 import '../../core/overlays/optical_overlays.dart';
 import '../../core/surfaces/catalog_view.dart';
 import '../shared/backup_banner.dart';
+import '../workstation/widgets/project_tasks.dart';
 import '../shared/capacity_row.dart';
 import '../shared/lan_port_forward.dart';
 import '../shared/server_access.dart';
@@ -29,6 +30,7 @@ import '../../core/theme/optical_tokens.dart';
 import '../hardware/lan_ssh_card.dart';
 import '../settings/docker_engine_card.dart';
 import '../workstation/workstation_view_model.dart';
+import 'instance_catalog.dart';
 import 'arch_recovery_card.dart';
 import 'guest_login_dialog.dart';
 
@@ -338,6 +340,9 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     }
   }
 
+  bool get _maintaining =>
+      widget.viewModel.tasks.maintenance(widget.instanceId)?.busy == true;
+
   Future<void> _confirmDelete() async {
     final detail = _detail;
     if (detail == null) return;
@@ -355,12 +360,13 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
       context,
       title: '永久删除实例',
       message:
-          '将永久清除「${detail.summary.name}」的元数据与磁盘镜像（${detail.rootVolumePath}），此操作不可恢复。',
+          '将永久删除「${disambiguatedInstanceLabel(detail.summary, vm.snapshot?.instances ?? const [])}」'
+          '（ID：$id）的实例记录、系统盘、盘内个人文件及组件更新回退卷，无法撤销。请先核对独立备份。',
       confirmLabel: '确认删除',
       destructive: true,
       requiredPhrase: '确认删除',
     );
-    if (phrase == null || !_isViewing(vm, id)) return;
+    if (phrase == null || !_isViewing(vm, id) || _maintaining) return;
     final res = await vm.deleteInstanceById(id, confirmPhrase: phrase);
     if (!_isViewing(vm, id)) return;
     if (res.status != CommandStatus.completed) {
@@ -463,6 +469,10 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     vm: widget.viewModel,
                     owner: _backupOwner,
                     instanceId: widget.instanceId,
+                  ),
+                  InstanceTasks(
+                    vm: widget.viewModel,
+                    guest: _workspaceLifecycle.$1 ?? detail.summary,
                   ),
                   switch (_section) {
                     _DetailSection.overview => _buildOverviewSection(
@@ -577,7 +587,8 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
     final isRunning =
         summary.status == InstanceStatus.running && summary.canOpenTerminal;
     final reset = detail.canResetState && !isRunning && !summary.canLaunch;
-    final pending = vm.snapshot?.pendingCommand?.instanceId == summary.id;
+    final maintaining = vm.tasks.maintenance(summary.id)?.busy == true;
+    final pending = vm.snapshot?.pendingCommand?.instanceId == summary.id || maintaining;
     final canAct = !pending && (isRunning || summary.canLaunch || reset);
     final statusColor = theme.statusColor(summary.status);
     final primary = prism.FilledButton.icon(
@@ -753,7 +764,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                   constraints: const BoxConstraints(minHeight: 48),
                   child: TextButton.icon(
                     key: const ValueKey('detail_backup_btn'),
-                    onPressed: vm.backups.busy
+                    onPressed: vm.backups.busy || maintaining
                         ? null
                         : () async {
                             if (!detail.canExportBackup) {
@@ -785,7 +796,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     constraints: const BoxConstraints(minHeight: 48),
                     child: TextButton.icon(
                       key: const ValueKey('detail_local_editor_btn'),
-                      onPressed: () async {
+                      onPressed: maintaining ? null : () async {
                         final res = await widget.viewModel.openLocalEditor(
                           summary.id,
                         );
@@ -964,7 +975,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     constraints: const BoxConstraints(minHeight: 48),
                     child: OutlinedButton.icon(
                       key: const ValueKey('detail_clone_btn'),
-                      onPressed: detail.canClone
+                      onPressed: detail.canClone && !_maintaining
                           ? () async {
                               final res = await widget.viewModel
                                   .cloneInstanceById(widget.instanceId);
@@ -1005,7 +1016,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
                     constraints: const BoxConstraints(minHeight: 48),
                     child: FilledButton.icon(
                       key: const ValueKey('detail_delete_btn'),
-                      onPressed: _confirmDelete,
+                      onPressed: _maintaining ? null : _confirmDelete,
                       style: FilledButton.styleFrom(
                         backgroundColor: theme.statusError.withValues(
                           alpha: 0.16,
@@ -1146,7 +1157,7 @@ class _InstanceDetailScreenState extends State<InstanceDetailScreen>
             child: FilledButton(
               key: const ValueKey('detail_hw_save_btn'),
               onPressed:
-                  detail.canModifyHardware && withinLimits && !_savingHardware
+                  detail.canModifyHardware && withinLimits && !_savingHardware && !_maintaining
                   ? _saveHardware
                   : null,
               style: FilledButton.styleFrom(

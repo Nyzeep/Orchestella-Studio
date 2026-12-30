@@ -3,6 +3,8 @@
  * Usage: shadow_replay vertex.spv fragment.spv draws.bin mask output [static|stride|topology|both] [source8|source32|packed10]
  * Cursor trial: replace fragment with the captured texture FS, mask=1, static,
  * then linear|nearest (suffix 8 for unblended, 10 for native RGB10) and the external 24x24 premultiplied BGRA.
+ * Single-target scene: vs shadow_fs draws 15 output static scene8|scene16|scene32 cursor.bgra texture_fs
+ * Append "nearest" to the scene name for nearest sampling. No region is read back separately.
  * 1/2/4/8 select the four strips, 15 reproduces all four in order. */
 #include <stdint.h>
 #include <stdio.h>
@@ -106,7 +108,7 @@ static void cursor_upload(Cursor *c, VkCommandBuffer cmd, VkBuffer buffer) {
         .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          0, 0, NULL, 0, NULL, 1, &barrier);
-    VkBufferImageCopy copy = {.bufferOffset=5120, .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+    VkBufferImageCopy copy = {.bufferOffset=6656, .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
                                .imageExtent={24,24,1}};
     vkCmdCopyBufferToImage(cmd, buffer, c->image, barrier.newLayout, 1, &copy);
     barrier.oldLayout = barrier.newLayout;
@@ -118,34 +120,43 @@ static void cursor_upload(Cursor *c, VkCommandBuffer cmd, VkBuffer buffer) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc >= 6 && argc <= 9);
+    CHECK(argc >= 6 && argc <= 10);
     const char *mode = argc >= 7 ? argv[6] : "static";
-    int cursor = argc == 9;
+    int scene = argc == 10;
+    int cursor = argc >= 9;
+    int scene8 = scene && (!strcmp(argv[7], "scene8") || !strcmp(argv[7], "scene8nearest"));
+    int scene16 = scene && (!strcmp(argv[7], "scene16") || !strcmp(argv[7], "scene16nearest"));
+    int scene32 = scene && (!strcmp(argv[7], "scene32") || !strcmp(argv[7], "scene32nearest"));
+    CHECK(!scene || scene8 || scene16 || scene32);
     int packed = cursor ? (!strcmp(argv[7], "linear10") || !strcmp(argv[7], "nearest10"))
                         : (argc == 8 && !strcmp(argv[7], "packed10"));
     int source = (argc == 8 && !packed) || (cursor && (!strcmp(argv[7], "linear8") || !strcmp(argv[7], "nearest8")));
     int linear = cursor && (!strcmp(argv[7], "linear") || !strcmp(argv[7], "linear8") || !strcmp(argv[7], "linear10"));
-    CHECK(!cursor || packed || source || linear || !strcmp(argv[7], "nearest"));
-    int fp32 = source && !strcmp(argv[7], "source32");
+    if (scene) linear = !strstr(argv[7], "nearest");
+    CHECK(!cursor || scene || packed || source || linear || !strcmp(argv[7], "nearest"));
+    int fp32 = scene32 || (source && !strcmp(argv[7], "source32"));
     CHECK(!source || cursor || fp32 || !strcmp(argv[7], "source8"));
-    const size_t image_bytes = fp32 ? IMAGE_BYTES * sizeof(float) : IMAGE_BYTES;
+    const size_t image_bytes = IMAGE_BYTES * (fp32 ? sizeof(float) : scene16 ? 2u : 1u);
     int stride = !strcmp(mode, "stride") || !strcmp(mode, "both");
     int topology = !strcmp(mode, "topology") || !strcmp(mode, "both");
     CHECK(stride || topology || !strcmp(mode, "static"));
     char *end;
     unsigned long mask = strtoul(argv[4], &end, 10);
     CHECK(!*end && mask && mask <= 15);
-    CHECK(!cursor || (mask == 1 && !strcmp(mode, "static")));
-    Draw draws[4];
+    CHECK(!cursor || (mask == (scene ? 15u : 1u) && !strcmp(mode, "static")));
+    Draw draws[6];
     FILE *in = fopen(argv[3], "rb");
-    CHECK(in && fread(draws, sizeof(draws), 1, in) == 1 && fgetc(in) == EOF && !ferror(in) && fclose(in) == 0);
-    if (cursor) {
-        const float vs[18] = {2.f/WIDTH,0,0, 0,-2.f/HEIGHT,0, 2.f*637/WIDTH-1,1-2.f*399/HEIGHT,1,
+    CHECK(in && fread(draws, sizeof(Draw), 4, in) == 4 && fgetc(in) == EOF && !ferror(in) && fclose(in) == 0);
+    for (unsigned j = 0; cursor && j < (scene ? 2u : 1u); ++j) {
+        unsigned idx = scene ? 4+j : 0;
+        float x = j ? 96 : 637, y = j ? 72 : 399;
+        const float vs[18] = {2.f/WIDTH,0,0, 0,-2.f/HEIGHT,0, 2.f*x/WIDTH-1,1-2.f*y/HEIGHT,1,
                               1.f/24,0,0, 0,1.f/24,0, 0,0,1};
         const float rect[4] = {0,0,24,24}, alpha = 1;
-        memcpy(draws[0].vs, vs, sizeof(vs));
-        memcpy(draws[0].fs, &alpha, sizeof(alpha));
-        memcpy(draws[0].rectangle, rect, sizeof(rect));
+        if (scene) draws[idx] = draws[0];
+        memcpy(draws[idx].vs, vs, sizeof(vs));
+        memcpy(draws[idx].fs, &alpha, sizeof(alpha));
+        memcpy(draws[idx].rectangle, rect, sizeof(rect));
     }
     VkApplicationInfo app = {.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion=VK_API_VERSION_1_1};
     VkInstanceCreateInfo ici = {.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&app};
@@ -197,11 +208,18 @@ int main(int argc, char **argv) {
 
     VkImageCreateInfo image_info = {.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType=VK_IMAGE_TYPE_2D,
         .format=fp32 ? VK_FORMAT_R32G32B32A32_SFLOAT :
+                scene16 ? VK_FORMAT_R16G16B16A16_SFLOAT :
                 packed ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : VK_FORMAT_B8G8R8A8_UNORM,
         .extent={WIDTH, HEIGHT, 1}, .mipLevels=1, .arrayLayers=1,
         .samples=VK_SAMPLE_COUNT_1_BIT, .usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
     VkFormatProperties format;
     vkGetPhysicalDeviceFormatProperties(physical, image_info.format, &format);
+    if (scene && !(format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {
+        fprintf(stderr, "unsupported blend format %u\n", image_info.format);
+        vkDestroyDevice(device, NULL);
+        vkDestroyInstance(instance, NULL);
+        return 77;
+    }
     CHECK((format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
           (source || (format.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)));
     VkImage image;
@@ -221,7 +239,7 @@ int main(int argc, char **argv) {
     VkDeviceSize delta = align <= 64 ? 128 : 256;
     VkDeviceSize base = 768;
     CHECK(align && base % align == 0 && delta % align == 0);
-    const VkDeviceSize read_offset = 8192;
+    const VkDeviceSize read_offset = 9216;
     VkBufferCreateInfo bci = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size=read_offset+image_bytes,
         .usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
@@ -234,7 +252,7 @@ int main(int argc, char **argv) {
     VK(vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mapping));
     uint8_t *data = mapping;
     memset(data, 0, read_offset);
-    for (unsigned i = 0; i < 4; i++) {
+    for (unsigned i = 0; i < (scene ? 6u : 4u); i++) {
         memcpy(data+base+i*step, draws[i].vs, sizeof(draws[i].vs));
         memcpy(data+base+i*step+delta, draws[i].fs, sizeof(draws[i].fs));
         memcpy(data+i*64, draws[i].corners, sizeof(draws[i].corners));
@@ -243,7 +261,7 @@ int main(int argc, char **argv) {
     Cursor texture = {0};
     if (cursor) {
         FILE *input = fopen(argv[8], "rb");
-        CHECK(input && fread(data+5120, 24*24*4, 1, input) == 1 && fgetc(input) == EOF && !ferror(input));
+        CHECK(input && fread(data+6656, 24*24*4, 1, input) == 1 && fgetc(input) == EOF && !ferror(input));
         CHECK(fclose(input) == 0);
         cursor_init(&texture, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
@@ -320,6 +338,12 @@ int main(int argc, char **argv) {
         .pDynamicState=nstate ? &dynamics : NULL, .layout=pl, .renderPass=pass};
     VkPipeline pipeline;
     VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pi, NULL, &pipeline));
+    VkPipeline icon_pipeline = VK_NULL_HANDLE;
+    if (scene) {
+        vkDestroyShaderModule(device, stages[1].module, NULL);
+        stages[1].module = shader(argv[9]);
+        VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pi, NULL, &icon_pipeline));
+    }
     VkCommandPoolCreateInfo pool_info = {.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex=index};
     VkCommandPool pool;
     VK(vkCreateCommandPool(device, &pool_info, NULL, &pool));
@@ -330,7 +354,10 @@ int main(int argc, char **argv) {
     VkCommandBufferBeginInfo begin = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     VK(vkBeginCommandBuffer(cmd, &begin));
     if (cursor) cursor_upload(&texture, cmd, buffer);
-    const float gray = source ? 0.0f : packed ? (cursor ? 0.25f : 0.15f) : (cursor ? 64.0f : 38.0f) / 255.0f;
+    /* Reconstruct the opaque layers and both pointer placements. For floating
+     * point trials use the documented normalized 10-bit background hypothesis. */
+    const float gray = scene ? (scene8 ? 38.f/255 : 153.f/1023) :
+                       source ? 0.0f : packed ? (cursor ? 0.25f : 0.15f) : (cursor ? 64.0f : 38.0f) / 255.0f;
     VkClearValue clear = {.color={{gray,gray,gray,source ? 0.0f : 1.0f}}};
     VkRenderPassBeginInfo render = {.sType=VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass=pass,
         .framebuffer=fb, .renderArea=rect, .clearValueCount=1, .pClearValues=&clear};
@@ -338,8 +365,16 @@ int main(int argc, char **argv) {
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     if (cursor) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 2, 1, &texture.set, 0, NULL);
     if (topology) set_topology(cmd, ia.topology);
-    for (unsigned i = 0; i < 4; i++) {
-        if (!(mask & (1u << i))) continue;
+    for (unsigned i = 0; i < (scene ? 6u : 4u); i++) {
+        if (i < 4 && !(mask & (1u << i))) continue;
+        if (i == 4) {
+            const float g = scene8 ? 64.f/255 : 256.f/1023;
+            VkClearAttachment panel = {.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT,
+                .clearValue={.color={{g,g,g,1.f}}}};
+            VkClearRect bounds = {.rect={{320,173},{639,346}}, .layerCount=1};
+            vkCmdClearAttachments(cmd, 1, &panel, 1, &bounds);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, icon_pipeline);
+        }
         VkDeviceSize offsets[] = {i*64, i*64+32};
         VkBuffer buffers[] = {buffer, buffer};
         if (stride) {
@@ -372,6 +407,7 @@ int main(int argc, char **argv) {
     FILE *out = fopen(argv[5], "wb");
     CHECK(out && fwrite(data+read_offset, image_bytes, 1, out) == 1 && fclose(out) == 0);
     vkDestroyCommandPool(device, pool, NULL);
+    if (scene) vkDestroyPipeline(device, icon_pipeline, NULL);
     vkDestroyPipeline(device, pipeline, NULL);
     for (unsigned j = 0; j < 2; j++) vkDestroyShaderModule(device, stages[j].module, NULL);
     vkDestroyPipelineLayout(device, pl, NULL);

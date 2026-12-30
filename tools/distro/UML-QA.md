@@ -13,7 +13,7 @@ an isolated build environment to preserve the original ownership.
 The [registry](uml-trials-v1.json) supplies five direct sources. The Fedora,
 AlmaLinux, Rocky and openSUSE trials inherit their final artifact pins from
 the existing derivation locks. [Review the declared layouts](uml_rootfs_lint.py)
-alongside any pin change. All checks are read-only. Only `--urls-only` makes
+alongside any pin change. All checks are read-only. Only `--urls-only` and `--range-only` make
 network requests. None of these checks opens an Android transport.
 
 ```sh
@@ -23,6 +23,7 @@ python3 -B tools/distro/preflight_uml.py --profile void --directory "$UNPACKED_R
 python3 -B -m unittest discover -s tools/distro -p test_preflight_uml.py
 # Explicit, network-dependent diagnostics only
 python3 -B tools/distro/preflight_uml.py --urls-only --profile void
+python3 -B tools/distro/preflight_uml.py --range-only --profile void
 python3 -B tools/distro/preflight_uml.py --urls-only
 ```
 
@@ -30,13 +31,19 @@ python3 -B tools/distro/preflight_uml.py --urls-only
   platform, variant, init, signer metadata and source pins. Preparation uses
   the same gate before selecting the input.
 * `--urls-only` checks the registry URL, Ubuntu's dated pin and the recorded
-  upstream inputs of Rocky and openSUSE. Each uses its own expected size.
-  Fedora's filename and AlmaLinux's OCI reference have no pinned archive
-  URL. An explicit request for either exits 1. The all-source report lists
-  them as `no_pinned_url`. A failed probe exits 1 after reporting the rest.
+  upstream inputs of Rocky, Fedora and openSUSE. Each uses its own expected
+  size. Fedora's signed WSL input and the converted root filesystem have
+  separate hashes. AlmaLinux is pinned by OCI manifest and layer digests.
+  It has no single archive URL, so the report labels it `oci_digest_only`
+  and an explicit request for that archive exits 1 without any network
+  request. A failed probe exits 1 after reporting the rest.
   The [manual workflow](../../.github/workflows/uml-source-preflight.yml)
   is independent of offline CI and uses the same fixed choices.
-* The probe requests HEAD with identity encoding. An omitted length or
+* `--range-only` requires a 206 response and one byte at offset 32768 with
+  the pinned total size. A 200 response requires restarting from zero.
+  Neither this check nor HEAD proves a complete download or a valid signature.
+  TLS certificate failures and unexpected TLS EOF are separate results.
+* The ordinary probe requests HEAD with identity encoding. An omitted length or
   unsupported HEAD allows a one-byte range request. Each request has a
   ten-second socket timeout. At most three redirects to reviewed HTTPS
   hosts and two transient retries are allowed per URL. A missing snapshot,
@@ -130,6 +137,12 @@ Cache its named artifacts from the
 [Void ARM64 repository](https://repo-default.voidlinux.org/current/aarch64/).
 The index is mutable. A mismatch requires a matching snapshot or a separately
 reviewed lock update. Do not accept a new key or substitute an unsigned index.
+
+The guest captures both XBPS sync streams before printing an outcome. Failure
+or ambiguous output emits `XBPS_INDEX=unknown` with a reason and stops before
+planning. It checks a fresh in-memory listing from the fixed source against
+the only configured signed repository on disk. A matching package count is a
+consistency check. Package verification still belongs to XBPS.
 
 The optional recovery fixture serves only those files inside the guest on
 loopback. XBPS uses the ROOTFS keys. The first boot checks refusal without
@@ -273,7 +286,7 @@ audit after --expected-instances "$COUNT"
 ```
 
 Void requires the signed loopback recovery fixture. Its logs must show the
-actual cutoff, resumed range, update and shutdown stages. The NixOS audit
+two full index GETs per sync, actual cutoff, resumed range, update and shutdown stages. The NixOS audit
 requires e2fsck and debugfs on the host, plus room for the compressed backup
 and a full inspection copy. After the second shutdown it exports a cold disk,
 checks the raw digest, filesystem, store and user evidence, and boots the

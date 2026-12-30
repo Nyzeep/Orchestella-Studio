@@ -38,23 +38,8 @@ class BackupBanner extends StatelessWidget {
         }
         prefix = '「${disambiguatedInstanceLabel(guest, guests)}」';
       }
-      final action = id == null ? '导入' : '导出';
       final result = notice.result;
-      final cancelled =
-          result?.status == CommandStatus.rejected &&
-          result?.errorCode == '${id == null ? 'IMPORT' : 'EXPORT'}_CANCELLED';
-      final failed =
-          result != null &&
-          result.status != CommandStatus.completed &&
-          !cancelled;
-      final text = result == null
-          ? '正在等待备份$action结果，请勿重复操作。'
-          : sanitizeBackupBannerMessage(
-              result.message,
-              isImport: id == null,
-              cancelled: cancelled,
-              failed: failed,
-            );
+      final (:failed, :text) = backupFeedback(result, isImport: id == null);
       void dismiss() {
         if (identical(vm.backups.value, notice)) vm.backups.value = null;
       }
@@ -64,11 +49,36 @@ class BackupBanner extends StatelessWidget {
         child: failed
             ? OpticalErrorBanner(message: '$prefix$text', onDismiss: dismiss)
             : OpticalInfoBanner(
-                message: '$prefix$text',
+                message: '$prefix${notice.progress ?? text}',
                 onDismiss: result == null ? null : dismiss,
               ),
       );
     },
+  );
+}
+
+bool backupCancelled(CommandResult result, {required bool isImport}) =>
+    result.status == CommandStatus.rejected &&
+    result.errorCode == '${isImport ? 'IMPORT' : 'EXPORT'}_CANCELLED';
+
+({bool failed, String text}) backupFeedback(
+  CommandResult? result, {
+  required bool isImport,
+}) {
+  final action = isImport ? '导入' : '导出';
+  if (result == null) {
+    return (failed: false, text: '正在等待备份$action结果，请勿重复操作。');
+  }
+  final cancelled = backupCancelled(result, isImport: isImport);
+  final failed = result.status != CommandStatus.completed && !cancelled;
+  return (
+    failed: failed,
+    text: sanitizeBackupBannerMessage(
+      result.message,
+      isImport: isImport,
+      cancelled: cancelled,
+      failed: failed,
+    ),
   );
 }
 
@@ -77,10 +87,27 @@ final RegExp _rawUriPattern = RegExp(
   r'(?:content|file)://\S+',
   caseSensitive: false,
 );
+// Only the public archive codes from FlutterHostErrorCopy / PreflightCode.
+// A provider can put arbitrary identifiers into an exception suffix.
 final RegExp _hostCode = RegExp(
-  r'（错误码：(?:ARCHIVE|SAF|EXPORT|IMPORT|COLD_BACKUP)_[A-Z0-9_]{1,72}）$',
+  r'（错误码：(?:COLD_BACKUP_BLOCKED|(?:IMPORT|EXPORT)_(?:FAILED|TIMEOUT|INTERRUPTED)|'
+  r'EXPORT_(?:INSTANCE_(?:RUNNING|NOT_FOUND|PROVISIONING)|PERMISSION_DENIED|STATE_READ_FAILED|SPACE_FULL)|'
+  r'SAF_(?:TREE_UNSUPPORTED|CREATE_FAILED|(?:READ|WRITE)_(?:OPEN_FAILED|PERMISSION_DENIED)|NOT_FOUND|UNSUPPORTED)|'
+  r'ARCHIVE_(?:INSPECT_FAILED|ENTRY_UNSAFE|INSTANCE_NOT_FOUND|SPACE_FULL|TRUNCATED|NOT_ZIP|HEADER_CORRUPT|'
+  r'UNSUPPORTED_METHOD|EOF|CHECKSUM_MISMATCH|MISSING_ENTRY|DUPLICATE_ENTRY|ENTRY_TOO_LARGE|METADATA_INVALID|'
+  r'MIGRATION_(?:NO_QEMU|REJECTED)|TARGET_EXISTS|INSTANCE_EXISTS|INVALID_INSTANCE_ID|VOLUME_MISSING|'
+  r'CRYPTO_UNAVAILABLE|CORRUPT_ZIP|POLICY_(?:REFUSED|READY|LEGACY_DEFAULT_ROUTE|UNKNOWN_EXECUTION_STRATEGY|'
+  r'UNRECOGNIZED_VOLUME_FORMAT|VOLUME_FORMAT_CONFLICT|STRATEGY_NOT_AVAILABLE|DEVICE_FLOOR_UNSUPPORTED|'
+  r'UML_PREFLIGHT_INCOMPLETE|UML_PREFLIGHT_TIMEOUT|CAPABILITY_INTERSECTION_UNSATISFIED|PROMOTION_GATE_LOCKED)))）$',
 );
-final RegExp _hostTerm = RegExp(r'\b(?:ZIP|QEMU|UML|SHA-256|SAF|ID)\b');
+// Accept bounded quantities and versions, never free-form ASCII or bare IDs.
+final RegExp _hostTerm = RegExp(
+  r'\b(?:ZIP|QEMU|UML|SHA-256|SAF|ID|ext4|ARM64|UTF-8|Kali|Linux|'
+  r'(?:Debian|code-server)(?: [0-9]{1,3}(?:\.[0-9]{1,3}){0,2})?|'
+  r'[0-9]{1,6}(?:\.[0-9]{1,2})? *(?:KiB|MiB|GiB))\b|'
+  r'\b[0-9]{1,6}(?= *(?:字节|个|项|件|次|秒|分钟))',
+);
+final RegExp _privateField = RegExp(r'密码|口令|令牌|密钥|验证码|凭据|电话|身份证');
 final RegExp _hostBody = RegExp(r'^[\u4e00-\u9fff ，。：；、（）【】\[\]！]+$');
 final RegExp _importSuccess = RegExp(
   r'^已(?:成功导入实例|按 QEMU 策略导入副本)：[a-zA-Z0-9\u4e00-\u9fff-]{1,63}'
@@ -116,7 +143,8 @@ String sanitizeBackupBannerMessage(
   if (redacted.length <= 240 &&
       _cjkPattern.hasMatch(body) &&
       _hostBody.hasMatch(body) &&
-      !body.contains('已取消')) {
+      !body.contains('已取消') &&
+      !_privateField.hasMatch(body)) {
     return redacted;
   }
   if (!failed) return fallback;

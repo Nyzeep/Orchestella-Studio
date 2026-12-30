@@ -35,6 +35,10 @@ import io.github.nyzeep.orchestella.AvfHostFactsProbe
 import io.github.nyzeep.orchestella.ErrorCopy
 import io.github.nyzeep.orchestella.InstanceLaunchCoordinator
 import io.github.nyzeep.orchestella.TerminalActivity
+import io.github.nyzeep.orchestella.EditorChecks
+import io.github.nyzeep.orchestella.ProjectLinks
+import io.github.nyzeep.orchestella.ProjectOpenRequest
+import io.github.nyzeep.orchestella.WorkstationTasksChannel
 import io.github.nyzeep.orchestella.runtime.capability.AvfCapabilityEvaluator
 import io.github.nyzeep.orchestella.OrchestellaApplication
 import io.github.nyzeep.orchestella.PersistentTerminalSessionPool
@@ -47,6 +51,7 @@ import java.io.IOException
 import java.lang.ref.WeakReference
 import java.time.Clock
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
 
 /**
  * Flutter Add-to-App host Activity for Orchestella's migrated Workstation UI.
@@ -83,6 +88,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     private var archRecoveryChannel: ArchRecoveryChannel? = null
     private var aboutChannel: AboutChannel? = null
     private var guestDesktopChannel: GuestDesktopChannel? = null
+    private var taskChannel: WorkstationTasksChannel? = null
     // Accessed on the main thread. Keep the receipt with its original
     // target even if the workspace selection changes during the picker.
     private data class ArchivePicker(val requestId: String, val exportId: String?)
@@ -109,6 +115,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             pickerResult(request.requestId, "EXPORT_CANCELLED", "已取消导出实例备份")
             return@registerForActivityResult
         }
+        archiveProgress(request.requestId, "EXPORT_PREFLIGHT")
         backgroundExecutor.execute {
             val outcome = try {
                 val instance = ColdBackupGuard.requireExportable(
@@ -128,6 +135,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                     },
                     Clock.systemUTC(),
                 )
+                archiveProgress(request.requestId, "EXPORT_WRITING")
                 adapter.exportToDocumentUri(instance, uri)
                 CommandResult(
                     requestId = request.requestId,
@@ -194,6 +202,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             pickerResult(requestId, "IMPORT_CANCELLED", "已取消导入实例备份")
             return@registerForActivityResult
         }
+        archiveProgress(requestId, "IMPORT_INSPECT")
         checkArchiveForImport(requestId) {
             val adapter = io.github.nyzeep.orchestella.AndroidSafImportAdapter(this, Clock.systemUTC())
             val inspected = adapter.inspectMetadata(uri)
@@ -218,6 +227,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
                 mainHandler.post {
                     if (isFinishing || isDestroyed) return@post
                     try {
+                        archiveProgress(requestId, "IMPORT_CONFIRM")
                         promptSafImportConfirmation(uri, inspected, duplicate, blocker, canMigrateToQemu, requestId)
                     } catch (_: RuntimeException) {
                         pickerResult(requestId, "IMPORT_PROMPT_FAILED", "无法显示归档导入确认")
@@ -401,6 +411,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     private fun executeSafImport(uri: android.net.Uri, requestId: String, migrateUmlFullToQemu: Boolean) {
+        archiveProgress(requestId, "IMPORT_WRITING")
         val outcome = try {
             val previousSelection = settingsManager.lastActiveInstanceId
             val adapter = io.github.nyzeep.orchestella.AndroidSafImportAdapter(this, Clock.systemUTC())
@@ -460,6 +471,15 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         dispatchArchiveOutcome(
             CommandResult(requestId, CommandStatus.REJECTED, 0L, code, message, false),
         )
+    }
+
+    // Progress is deliberately not a terminal receipt. The picker exclusion
+    // and request ID stay live through any number of phase changes.
+    private fun archiveProgress(requestId: String, phase: String) {
+        mainHandler.post {
+            if (isFinishing || isDestroyed || activeArchiveId != requestId) return@post
+            flutterApi?.onCommandEvent(CommandResult(requestId, CommandStatus.ACCEPTED, 0L, null, phase, false)) { }
+        }
     }
 
     private fun dispatchArchiveOutcome(outcome: CommandResult) {
@@ -652,7 +672,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             onRestartRequested = ::delegateInstanceRestart,
             onImportArchiveRequested = ::launchArchiveImporter,
         )
-        guestDesktopChannel = GuestDesktopChannel(this, messenger, instanceStore) { id ->
+        val editorChecks = EditorChecks()
+        guestDesktopChannel = GuestDesktopChannel(this, messenger, instanceStore, editorChecks) { id ->
             port.readGuestFeatures(id).takeIf { page ->
                 page.instanceId == id && page.features.any { it.profileId == "dev-toolchain" && it.available }
             }?.toolchainCommand
@@ -672,6 +693,17 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             },
         )
         bridgeController = controller
+        taskChannel = WorkstationTasksChannel(
+            this, messenger, instanceStore, editorChecks,
+            pendingInstall = { installHandoff.pending }, selection = { settingsManager.lastActiveInstanceId },
+            selectIfUnchanged = { previous, target ->
+                settingsManager.replaceLastActiveInstanceIfUnchanged(previous, target)
+            },
+        ) { request ->
+            val project = ProjectBoot(request)
+            val admission = controller.startForProject(request.id) { enqueueLaunch(request.id, null, project) }
+            if (admission.status == CommandStatus.ACCEPTED) project.ready.await() else null
+        }
         OrchestellaHostApi.setUp(messenger, controller)
     }
 
@@ -693,6 +725,8 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         aboutChannel = null
         guestDesktopChannel?.detach()
         guestDesktopChannel = null
+        taskChannel?.detach()
+        taskChannel = null
         installHandoff.detachChannel()
         OrchestellaHostApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         bridgeController = null
@@ -716,6 +750,7 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
     }
 
     override fun onPause() {
+        taskChannel?.leave()
         mainHandler.removeCallbacks(periodicRefreshRunnable)
         super.onPause()
     }
@@ -854,9 +889,14 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
 
     private fun delegateInstanceStart(instanceId: String): HostActionOutcome = enqueueLaunch(instanceId, null)
 
+    private class ProjectBoot(val request: ProjectOpenRequest) {
+        val ready = CompletableDeferred<String?>()
+    }
+
     private fun enqueueLaunch(
         instanceId: String,
         restartFrom: ExecutionSessionRegistry.LiveSession?,
+        project: ProjectBoot? = null,
     ): HostActionOutcome {
         val controller = bridgeController
             ?: return HostActionOutcome(false, errorCode = "HOST_DETACHED", message = "请返回工作站后重试")
@@ -865,25 +905,33 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
         val app = applicationContext
         val store = instanceStore
         val settings = settingsManager
-        val feedback = TerminalLaunchUi(this, openTerminal = restartFrom == null)
+        val feedback = TerminalLaunchUi(this, openTerminal = restartFrom == null && project == null)
         launchExecutor.execute {
+            var boot: String? = null
             fun launch(instance: InstanceLifecycle.Instance): String? {
                 val bindings = AndroidLaunchBindings(app, store, settings) {
                     AvfCapabilityEvaluator.evaluate(AvfHostFactsProbe.probe(app))
                 }
                 return when (val outcome = bindings.coordinator(feedback, rememberSelection = false).launch(instance)) {
                     InstanceLaunchCoordinator.LaunchOutcome.Attached ->
-                        if (restartFrom == null) null else "运行会话已变化，已取消本次重启。"
+                        if (restartFrom == null && project == null) null else "运行会话已变化，请重新核对实例。"
                     is InstanceLaunchCoordinator.LaunchOutcome.Launched -> {
-                        if (restartFrom == null || HeadlessGuestControl.start(outcome)?.awaitReady() == true) null
-                        else "实例已重新引导，尚未确认控制通道就绪。请续接终端检查状态。"
+                        boot = outcome.sessionGeneration
+                        if (restartFrom == null && project == null ||
+                            HeadlessGuestControl.start(outcome)?.awaitReady() == true) null
+                        else "实例已引导，尚未确认控制通道就绪。请续接终端检查状态。"
                     }
                     InstanceLaunchCoordinator.LaunchOutcome.Busy -> "实例正在启动，请稍后再试"
                     is InstanceLaunchCoordinator.LaunchOutcome.Failed -> ErrorCopy.detailMessage(app, outcome.failure)
                 }
             }
             val failure = try {
-                if (restartFrom == null) {
+                if (project != null && (controller.startRequestId(instanceId) != request ||
+                        !project.request.verified(ProjectLinks(app)))) {
+                    // A different launch may have occupied the serial worker
+                    // since the tap. Never boot a replacement volume for it.
+                    "项目或实例卷已变化，请先核对原项目。"
+                } else if (restartFrom == null) {
                     launch(store.load(instanceId) ?: throw IOException("实例已不存在"))
                 } else {
                     FlutterRestartHandoff.run(
@@ -898,7 +946,9 @@ class OrchestellaFlutterActivity : FlutterFragmentActivity() {
             }
             mainHandler.post {
                 if (isFinishing || isDestroyed || bridgeController !== controller) return@post
-                controller.finishStart(instanceId, request, failure)?.let { result ->
+                val completion = controller.finishStart(instanceId, request, failure)
+                project?.ready?.complete(boot.takeIf { completion?.status == CommandStatus.COMPLETED })
+                completion?.let { result ->
                     flutterApi?.onCommandEvent(result) { }
                 }
                 scheduleBackgroundRefresh()

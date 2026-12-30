@@ -20,8 +20,29 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** The isolated wizard sends only measured phases. It cannot settle a
+ * deployment or supply arbitrary provider text to the parent engine. */
+internal data class InstallProgress(val request: String, val phase: String, val percent: Int?) {
+    companion object {
+        val changes = MutableSharedFlow<InstallProgress>(extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+        fun from(request: String?, snapshot: Map<String, Any?>): InstallProgress? {
+            if (request.isNullOrBlank()) return null
+            val phase = snapshot["phase"] as? String ?: return null
+            if (phase !in setOf("CheckingInput", "Fetching", "Provisioning", "Finalizing", "Stopping", "Failed", "KeptRunning")) {
+                return null
+            }
+            val percent = (snapshot["progress"] as? Int)?.takeIf { it in 0..100 }
+            return InstallProgress(request, phase, percent)
+        }
+    }
+}
 
 /** This engine has no workspace command API. Authorization and SAF remain user-initiated. */
 internal class InstallWizardChannel(
@@ -110,7 +131,10 @@ internal class InstallWizardChannel(
         }
     }
 
-    private fun snapshot() = controller.installationSnapshot(activity) + mapOf(
+    private fun snapshot() = controller.installationSnapshot(activity).also { data ->
+        InstallProgress.from(activity.intent.getStringExtra(NativeInstallActivity.REQUEST), data)
+            ?.let(InstallProgress.changes::tryEmit)
+    } + mapOf(
         "revision" to ++revision,
         "client" to session.showClient,
         "picker" to session.picker,

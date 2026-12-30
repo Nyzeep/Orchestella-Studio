@@ -6,7 +6,7 @@ internal enum class WorkspaceFailure(val copy: String, val retryable: Boolean = 
     START_EXCEPTION("启动请求未确认，请刷新实例状态后再试", true),
     RESTART_EXCEPTION("重启请求未确认，请刷新实例状态后再试", true),
     CLONE_FAILED("克隆实例失败，请确认已关机且存储空间充足", true),
-    DELETE_FAILED("删除实例失败，请先刷新列表并核对实例状态"),
+    DELETE_FAILED("未完成删除。请确认实例已停止、组件维护已结束，并核对磁盘和备份。"),
     HARDWARE_UPDATE_REJECTED("无法更新硬件配额，请确认实例已关机并检查可用资源"),
     EDITOR_LAUNCH_FAILED("无法打开本地编辑器，请返回工作站重试", true),
     SSH_SAVE_FAILED("保存 SSH 配置失败，请检查配置后重试"),

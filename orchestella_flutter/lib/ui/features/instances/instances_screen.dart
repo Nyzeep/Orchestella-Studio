@@ -300,7 +300,8 @@ class _InstancesScreenState extends State<InstancesScreen> {
       context,
       title: '永久删除实例',
       message:
-          '将永久删除「${item.name}」（${item.hostname}，ID：${item.id}）及其根文件系统卷，无法撤销。',
+          '将永久删除「${item.name}」（${item.hostname}，ID：${item.id}）的实例记录、系统盘、'
+          '盘内个人文件及组件更新回退卷，无法撤销。请先核对独立备份。',
       confirmLabel: '确认删除',
       destructive: true,
       requiredPhrase: '确认删除',
@@ -321,6 +322,7 @@ class _InstancesScreenState extends State<InstancesScreen> {
   }
 
   Future<void> _openActionMenu(InstanceSummary item) async {
+    final maintaining = widget.viewModel.tasks.maintenance(item.id)?.busy == true;
     final action = await OpticalActionMenu.show(
       context,
       title: item.name,
@@ -346,13 +348,14 @@ class _InstancesScreenState extends State<InstancesScreen> {
           id: 'clone',
           label: '克隆为新实例（需关机）',
           iconAsset: OrchestellaIconAssets.icSymContentCopy,
-          enabled: item.status == InstanceStatus.stopped,
+          enabled: !maintaining && item.status == InstanceStatus.stopped,
         ),
         OpticalMenuAction(
           id: 'backup',
           label: '导出冷备份归档（SAF）',
           iconAsset: OrchestellaIconAssets.icOeBackup,
           enabled:
+              !maintaining &&
               !widget.viewModel.backups.busy &&
               (item.status == InstanceStatus.stopped ||
                   item.status == InstanceStatus.error),
@@ -360,6 +363,7 @@ class _InstancesScreenState extends State<InstancesScreen> {
         OpticalMenuAction(
           id: 'delete',
           label: '永久删除实例',
+          enabled: !maintaining,
           iconAsset: OrchestellaIconAssets.icSymDelete,
           destructive: true,
         ),

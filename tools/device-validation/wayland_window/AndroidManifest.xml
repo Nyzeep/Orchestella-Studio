@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.github.nyzeep.orchestella.qa.s2r03window"
-    android:versionCode="2" android:versionName="0.2-qa.s2r03window">
+    package="io.github.nyzeep.orchestella.qa.s2r04window"
+    android:versionCode="3" android:versionName="0.3-qa.s2r04window">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:allowBackup="false" android:debuggable="true"

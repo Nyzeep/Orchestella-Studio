@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:orchestella_flutter/app.dart';
+import 'package:orchestella_flutter/data/bridge/orchestella_bridge.g.dart';
 import 'package:orchestella_flutter/ui/features/workstation/widgets/resource_activity.dart';
 
 import '../helpers/fake_workspace_bridge.dart';
@@ -416,6 +417,68 @@ void main() {
         workspaceTarget('primary_instance_name').hitTestable(),
         findsOneWidget,
       );
+    },
+  );
+
+  testWidgets(
+    'detail sheet pins close and manage button unclipped at 800x360 2.0x',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(800, 360);
+      const insets = FakeViewPadding(left: 30, top: 30);
+      tester.view.padding = insets;
+      tester.view.viewPadding = insets;
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewPadding);
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+
+      final snapshot = buildSampleSnapshot(
+        primaryStatus: InstanceStatus.stopped,
+        reduceMotion: true,
+      );
+      snapshot.instances.first.statusDetail =
+          '检查点记录：${List.filled(6, '环境诊断详情较长用于验证弹层中部可滚动且头尾固定').join(' ')}';
+      final bridge = FakeWorkspaceBridgeService(initialSnapshot: snapshot);
+      await tester.pumpWidget(OrchestellaFlutterApp(bridgeService: bridge));
+      await tester.pumpAndSettle();
+
+      final detailTrigger = workspaceTarget('secondary_detail_btn');
+      await tester.ensureVisible(detailTrigger);
+      await tester.pumpAndSettle();
+      await tester.tap(detailTrigger);
+      await tester.pumpAndSettle();
+
+      final closeBtn = workspaceTarget('detail_sheet_close_btn');
+      final manageBtn = workspaceTarget('detail_sheet_open_flutter_btn');
+      expect(closeBtn.hitTestable(), findsOneWidget);
+      expect(manageBtn.hitTestable(), findsOneWidget);
+
+      final sheet = find.ancestor(
+        of: closeBtn,
+        matching: find.byKey(const ValueKey('optical_solid')),
+      );
+      final sheetRect = tester.getRect(sheet);
+      final closeRect = tester.getRect(closeBtn);
+      final manageRect = tester.getRect(manageBtn);
+      expect(manageRect.top, greaterThanOrEqualTo(closeRect.bottom - 0.5));
+      expect(manageRect.bottom, lessThanOrEqualTo(sheetRect.bottom - 16 + 0.5));
+      expect(manageRect.height, greaterThanOrEqualTo(48));
+
+      final innerScroll = find.descendant(
+        of: sheet,
+        matching: find.byType(Scrollable),
+      );
+      final pos = tester.state<ScrollableState>(innerScroll).position;
+      expect(pos.maxScrollExtent, greaterThan(0));
+      await tester.drag(innerScroll, const Offset(0, -120));
+      await tester.pumpAndSettle();
+      expect(pos.pixels, greaterThan(0));
+      expect(tester.getRect(closeBtn), closeRect);
+      expect(tester.getRect(manageBtn), manageRect);
+      expect(tester.takeException(), isNull);
     },
   );
 }

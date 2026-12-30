@@ -7,6 +7,7 @@ import '../../../data/bridge/orchestella_bridge.g.dart';
 import '../../../data/repositories/backup_transfers.dart';
 import '../../../data/repositories/workspace_repository.dart';
 import '../../../data/services/recent_history_store.dart';
+import '../../../data/services/workstation_tasks.dart';
 import '../../core/backdrop/workbench_backdrop.dart';
 import '../../core/glass/optical_glass_frame_gate.dart';
 import '../../core/glass/optical_glass_tier.dart';
@@ -61,9 +62,11 @@ class WorkstationViewModel extends ChangeNotifier {
     _onRepositoryChanged();
     _repository.addListener(_onRepositoryChanged);
     backups.addListener(notifyListeners);
+    tasks.addListener(notifyListeners);
   }
 
   final WorkspaceRepository _repository;
+  final tasks = WorkstationTasks();
   final GlassDeviceCapPersistence _glassCapPersistence;
 
   bool get glassFrameBudgetDowngraded =>
@@ -383,10 +386,15 @@ class WorkstationViewModel extends ChangeNotifier {
     await Future.wait([_loadHistory(), _repository.initialize()]);
   }
 
-  Future<void> refresh() => _repository.refresh();
+  Future<void> refresh() async {
+    await _repository.refresh();
+    if (!_disposed && !bridgeDisconnected) await tasks.refresh();
+  }
 
-  Future<CommandResult> selectInstance(String instanceId) =>
-      _used(instanceId, _repository.selectActiveInstance(instanceId));
+  Future<CommandResult> selectInstance(String instanceId) {
+    unawaited(tasks.leaveProject());
+    return _used(instanceId, _repository.selectActiveInstance(instanceId));
+  }
 
   Future<CommandResult> triggerPrimaryAction() async {
     final instance = activeInstance;
@@ -533,6 +541,9 @@ class WorkstationViewModel extends ChangeNotifier {
 
   void closeSettingsSubpage() {
     if (_settingsSubpage != null) {
+      if (settingsSubpage == 'editor_services' || settingsSubpage == 'guest_features') {
+        unawaited(tasks.refresh());
+      }
       _settingsSubpage = null;
       notifyListeners();
     }
@@ -606,6 +617,7 @@ class WorkstationViewModel extends ChangeNotifier {
   ) => _repository.setInstanceCrashWatchdog(instanceId, enabled);
 
   void openWizard({String? distroId}) {
+    _settingsSubpage = null;
     _detailSheetOpen = false;
     _themeStudioOpen = false;
     _detailInstanceId = null;
@@ -625,7 +637,7 @@ class WorkstationViewModel extends ChangeNotifier {
       _repository.listDistroCatalog();
 
   Future<CreateInstanceResultData> openNativeInstaller(String distroId) =>
-      _repository.openNativeInstaller(distroId);
+      tasks.observeInstall(distroId, () => _repository.openNativeInstaller(distroId));
 
   BackupTransfers get backups => _repository.backups;
   Future<CommandResult> importInstanceArchive({Object? owner}) =>
@@ -637,6 +649,7 @@ class WorkstationViewModel extends ChangeNotifier {
 
   void openInstanceDetail(String instanceId, {bool services = false}) {
     _detailSheetOpen = false;
+    _settingsSubpage = null;
     _themeStudioOpen = false;
     _record(instanceId, notify: false);
     _openOnServices = services;
@@ -873,6 +886,15 @@ class WorkstationViewModel extends ChangeNotifier {
     _lastAppSettings = nextSettings;
     _dashboardLayout = nextLayout;
     _lastStatus = status;
+    if (next != null && !bridgeDisconnected) {
+      if (previous == null ||
+          previous.activeInstanceId != next.activeInstanceId ||
+          !listEquals(previous.instances, next.instances)) {
+        unawaited(tasks.refresh());
+      } else if (previous.telemetry != next.telemetry) {
+        unawaited(tasks.sample(next.instances));
+      }
+    }
     if (themeChanged) {
       _theme = next == null
           ? OpticalThemeData.darkDefault()
@@ -908,6 +930,7 @@ class WorkstationViewModel extends ChangeNotifier {
     _disposed = true;
     _repository.removeListener(_onRepositoryChanged);
     backups.removeListener(notifyListeners);
+    tasks.dispose();
     _telemetry.dispose();
     super.dispose();
   }

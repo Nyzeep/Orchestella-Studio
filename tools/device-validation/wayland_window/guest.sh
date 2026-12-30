@@ -15,6 +15,11 @@ if [ "$(id -u)" = 0 ]; then
     mkdir -p "$runtime"
     chmod 755 /run/user
     cp /run/oeqa/surface.py /run/oeqa/editor.py /run/oeqa/guest.sh /run/oeqa/endpoint "$runtime/"
+    if [ -f /run/oeqa/DroidSansFallbackFull.ttf ]; then
+        test ! -L /run/oeqa/DroidSansFallbackFull.ttf
+        cp /run/oeqa/DroidSansFallbackFull.ttf "$runtime/"
+        echo "acb6440a713d880a13a21b468ba7cd43f5a2b2934972e51be791c880730777b8  $runtime/DroidSansFallbackFull.ttf" | sha256sum -c -
+    fi
     chown oeqa:oeqa "$runtime" "$runtime"/*
     chmod 700 "$runtime"
     chmod 600 "$runtime"/*
@@ -49,6 +54,17 @@ export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1
 export XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-0
 unset DISPLAY XAUTHORITY
 cd "$runtime"
+if [ -f DroidSansFallbackFull.ttf ]; then
+    mkdir -m 700 fonts
+    mv DroidSansFallbackFull.ttf fonts/
+    cat >fonts.conf <<'EOF'
+<fontconfig>
+  <include>/etc/fonts/fonts.conf</include>
+  <dir>/run/user/1000/fonts</dir>
+</fontconfig>
+EOF
+    export FONTCONFIG_FILE="$runtime/fonts.conf"
+fi
 mkdir lab-config
 labwc -C "$runtime/lab-config" >compositor.log 2>&1 &
 pid=$!

@@ -32,10 +32,11 @@ def integer(value, minimum=1):
     return value
 
 
-def frames(events):
+def frames(events, paired=False):
     """Validate the ordered event stream before computing any timing statistics."""
     out, outstanding, sessions, callbacks = [], {}, set(), set()
     session = ""
+    mode = "audit"
     seq = last = 0
     quit_seen = unmapped = False
     for row in events:
@@ -53,6 +54,8 @@ def frames(events):
         elif quit_seen:
             raise ValueError("event after quit")
         elif kind == "connected":
+            mode = row["mode"] if paired else row.get("mode", "audit")
+            require(mode == "audit" or (paired and mode == "direct"), "invalid receiver mode")
             require(not session and re.fullmatch("[0-9a-f]{16}", row["session"]) and row["session"] not in sessions,
                     "duplicate or nested session")
             session = row["session"]
@@ -70,7 +73,7 @@ def frames(events):
                     and (not out or "sent" in out[-1]) and (seq > 1 or row["op"] == "focus")
                     and type(row["zoom"]) is bool and 0 <= integer(row["chars"], 0) <= 2048
                     and re.fullmatch("[a-f0-9]{64}", row["document"]), "input sequence")
-            out.append({kind: row})
+            out.append({kind: row, "mode": mode})
         else:
             require(out and session and integer(row["gen"]) == len(out), "unknown generation")
             current = out[-1]
@@ -85,12 +88,24 @@ def frames(events):
                 require("commit" in current and integer(row["callback"]) == current["commit"]["callback"],
                         "missing or unrelated callback")
             elif kind == "before_map":
-                require(len(out) == 1 and "callback" in current and "readback" not in current, "late background")
+                require(mode == "audit" and len(out) == 1 and "callback" in current
+                        and "readback" not in current and current.get("before", 0) < 12, "late background")
                 current["before"] = current.get("before", 0) + 1
                 continue
             elif kind == "readback":
-                require("callback" in current and row["reference"] == row["rgb"] and integer(row["fds"]),
+                require(mode == "audit" and "callback" in current and row["reference"] == row["rgb"] and integer(row["fds"]),
                         "software/compositor mismatch")
+            elif kind == "source":
+                ids = row["tiles"]
+                require(mode == "direct" and "callback" in current and integer(row["fds"])
+                        and isinstance(ids, list) and 1 <= len(ids) <= 140
+                        and all(integer(i, 0) < 140 for i in ids) and ids == sorted(set(ids))
+                        and (seq != 1 or len(ids) == 140), "invalid tile sequence")
+            elif kind == "sent" and mode == "direct":
+                require("source" in current and integer(row["top"], 0) == 0
+                        and integer(row["rows"]) == len(current["source"]["tiles"])
+                        and integer(row["size"]) == row["rows"]*7681
+                        and re.fullmatch("[0-9a-f]{64}", row["wire"]), "invalid tile record")
             elif kind == "sent":
                 require("readback" in current and integer(row["size"]) <= PITCH*HEIGHT+4096
                         and integer(row["top"], 0) + integer(row["rows"]) <= HEIGHT
@@ -164,12 +179,15 @@ def screen(data, host, rgb):
         description = ImageCms.getProfileDescription(native).strip()
         require(description in ("Display P3 Gamut with sRGB Transfer", "Display P3", "sRGB IEC61966-2.1", "sRGB"),
                 "unknown profile")
+        if rgb is None:
+            return dict(profile=description, icc=sha(profile), pixels=WIDTH*HEIGHT, sampled=sha(raw),
+                        iccMismatch=None)
         expected = ImageCms.profileToProfile(Image.frombytes("RGB", (WIDTH, HEIGHT), rgb),
                                              ImageCms.createProfile("sRGB"), native, renderingIntent=1,
                                              outputMode="RGB").tobytes()
     def differences(b):
         return 0 if b == raw else sum(raw[j:j+3] != b[j:j+3] for j in range(0, len(b), 3))
-    return dict(profile=description, icc=sha(profile), source=sha(rgb), pixels=WIDTH*HEIGHT,
+    return dict(profile=description, icc=sha(profile), source=sha(rgb), sampled=sha(raw), pixels=WIDTH*HEIGHT,
                 rawMismatch=differences(rgb), iccMismatch=differences(expected),
                 peak=max(abs(a-b) for a, b in zip(raw, expected)) if raw != expected else 0)
 

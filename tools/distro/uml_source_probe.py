@@ -27,7 +27,7 @@ def _header(response, name):
     return values[0] if values else None
 
 
-def _inspect(response, method, expected_size):
+def _inspect(response, method, expected_size, offset=None):
     if (_header(response, "Content-Encoding") or "identity").lower() != "identity":
         raise ValueError("encoded_response")
     length = _header(response, "Content-Length")
@@ -38,9 +38,12 @@ def _inspect(response, method, expected_size):
     if length is not None and not re.fullmatch(r"[0-9]{1,18}", length):
         raise ValueError("invalid_length")
     if method == "GET" and response.status == 206:
-        if span != f"bytes 0-0/{expected_size}" or length not in (None, "1"):
+        start = offset or 0
+        if span != f"bytes {start}-{start}/{expected_size}" or length not in (None, "1"):
             raise ValueError("range_mismatch")
     elif response.status == 200 and span is None:
+        if offset is not None:
+            raise ValueError("range_ignored")
         if length is None and method == "HEAD":
             return False  # some mirrors omit Content-Length for HEAD
         if length is None or int(length) != expected_size:
@@ -52,14 +55,16 @@ def _inspect(response, method, expected_size):
     return True
 
 
-def probe(url, hosts, size, *, connect=HTTPSConnection, sleep=time.sleep):
+def probe(url, hosts, size, *, offset=None, connect=HTTPSConnection, sleep=time.sleep):
     """Return a bounded trace. A positive response never certifies a hash."""
-    method = "HEAD"
+    method = "GET" if offset is not None else "HEAD"
     log = []
     seen = set()
     retries = redirects = 0
     result = dict(ok=False, sha256_verified=False, expected_bytes=size, requests=log)
     try:
+        if offset is not None and (type(offset) is not int or not 0 < offset < size):
+            raise ValueError("invalid_offset")
         source = checked_url(url, hosts)
         while True:
             target = checked_url(url, hosts)
@@ -72,7 +77,9 @@ def probe(url, hosts, size, *, connect=HTTPSConnection, sleep=time.sleep):
             try:
                 headers = {"Accept-Encoding": "identity", "User-Agent": "Orchestella-UML-QA/1"}
                 if method == "GET":
-                    headers["Range"] = "bytes=0-0"
+                    start = offset or 0
+                    headers["Range"] = f"bytes={start}-{start}"
+                    step["range_start"] = start
                 connection.request(method, target.path, headers=headers)
                 with connection.getresponse() as response:
                     status = step["status"] = response.status
@@ -88,8 +95,9 @@ def probe(url, hosts, size, *, connect=HTTPSConnection, sleep=time.sleep):
                         continue
                     if status in (200, 206):
                         step["length"] = _header(response, "Content-Length")
-                        if _inspect(response, method, size):
-                            return dict(result, ok=True, observed_bytes=size)
+                        if _inspect(response, method, size, offset):
+                            return dict(result, ok=True, observed_bytes=size, body_bytes_read=int(method == "GET"),
+                                        range_verified=status == 206)
                         method = "GET"
                         continue
                     if status in (405, 501) and method == "HEAD":
@@ -103,6 +111,10 @@ def probe(url, hosts, size, *, connect=HTTPSConnection, sleep=time.sleep):
                         if not re.fullmatch("[0-5]", retry_after):
                             raise ValueError("retry_deferred")
                         delay = max(delay, int(retry_after))
+            except ssl.SSLCertVerificationError:
+                raise ValueError("tls_certificate") from None
+            except ssl.SSLEOFError:
+                raise ValueError("tls_eof") from None
             except ssl.SSLError:
                 raise ValueError("tls_error") from None
             except (OSError, HTTPException) as error:

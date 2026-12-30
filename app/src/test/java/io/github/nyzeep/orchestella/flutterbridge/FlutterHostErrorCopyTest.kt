@@ -27,6 +27,43 @@ import java.util.zip.ZipOutputStream
 
 class FlutterHostErrorCopyTest {
 
+    @Test
+    fun importSpaceUsesTypedPreflightOnlyAndPreservesSubMibDifferences() {
+        fun render(usable: Long, minimum: Long) = FlutterHostErrorCopy.map(
+            Operation.IMPORT, IOException("provider", InstanceStorageManager.ImportSpaceException(usable, minimum)),
+        ).userMessage
+        assertTrue(render(0, 1).contains("当前可用0 字节，导入前至少需预留1 字节"))
+        assertTrue(render(1048576, 1048577).contains("当前可用1 MiB，导入前至少需预留1 MiB 1 字节"))
+        assertTrue(render(1048575, 67108864).contains("当前可用1023 KiB 1023 字节，导入前至少需预留64 MiB"))
+        for ((available, minimum) in listOf(-1L to 2L, 2L to 2L, 1L to Long.MAX_VALUE)) {
+            assertFalse(render(available, minimum).contains("当前可用"))
+        }
+        val forged = IOException("insufficient disk space for archive import: usable=7 bytes, required>=9 bytes")
+        assertFalse(FlutterHostErrorCopy.map(Operation.IMPORT, forged).userMessage.contains("当前可用"))
+    }
+
+    @Test
+    fun realPreflightFailsBeforeCreatingTheTargetAndRetainsIOExceptionCompatibility() {
+        val dir = java.nio.file.Files.createTempDirectory("archive-preflight")
+        val target = dir.resolve("root.raw")
+        try {
+            val failure = runCatching {
+                InstanceStorageManager.importFromArchiveWithOptions(
+                    byteArrayOf().inputStream(), target,
+                    InstanceStorageManager.ImportOptions.of(null, false, null, Long.MAX_VALUE),
+                    io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle.FileStore(dir),
+                    java.time.Clock.systemUTC(),
+                )
+            }.exceptionOrNull()
+            assertTrue(failure is IOException)
+            assertEquals(Long.MAX_VALUE, (failure as InstanceStorageManager.ImportSpaceException).minimumBytes())
+            assertEquals("ARCHIVE_SPACE_FULL", FlutterHostErrorCopy.map(Operation.IMPORT, failure).detailCode)
+            assertFalse(java.nio.file.Files.exists(target))
+        } finally {
+            java.nio.file.Files.deleteIfExists(dir)
+        }
+    }
+
     private fun hasCjk(text: String): Boolean = text.any { it in '\u4e00'..'\u9fff' }
 
     private fun assertCleanChinese(

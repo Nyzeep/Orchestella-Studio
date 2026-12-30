@@ -10,6 +10,9 @@ import subprocess
 import time
 
 WIDTH, HEIGHT = 800, 448
+TW, TH = 80, 32
+COLS, TILES = WIDTH // TW, (WIDTH // TW) * (HEIGHT // TH)
+FULL = tuple(range(TILES))
 LEFT, TOP = 240, 136
 OUTPUT = (1280, 720)
 STRIDE = OUTPUT[0] * 4
@@ -53,6 +56,8 @@ class Surface:
         self.log = log
         self.globals = {}
         self.busy = {}
+        # Each buffer may skip generations while the compositor owns it.
+        self.pending = {11: set(FULL), 12: set(FULL)}
         self.active = self.fullscreen = self.configured = self.mapped = False
         self.callback = self.synced = 0
         self.serial = 2
@@ -110,7 +115,7 @@ class Surface:
             self.fullscreen = (w, h) == OUTPUT and length == len(b) - 12 and 2 in states
             self.active = 4 in states
         elif obj == 9 and op == 1:
-            raise EOFError("compositor closed editor")
+            raise RuntimeError("compositor closed editor")
         elif obj == 8 and op == 0:
             if self.mapped and not self.fullscreen:
                 raise ValueError("expected a single fullscreen 1280x720 output")
@@ -136,30 +141,42 @@ class Surface:
         self.send(1, 0, words(self.serial))
         self.wait(lambda: self.synced == self.serial)
 
-    def present(self, gen, xrgb):
-        if len(xrgb) != WIDTH * HEIGHT * 4 or self.callback:
+    def present(self, gen, xrgb, changed=FULL):
+        if (len(xrgb) != WIDTH * HEIGHT * 4 or self.callback or not changed
+                or not 0 <= min(changed) <= max(changed) < TILES):
             raise ValueError("invalid editor frame")
         self.wait(lambda: len(self.busy) < 2)
         buf = 11 if 11 not in self.busy else 12
         base = (buf - 11) * SIZE + TOP * STRIDE + LEFT * 4
-        for y in range(HEIGHT):
-            start = base + y * STRIDE
-            self.shm[start:start+WIDTH*4] = xrgb[y*WIDTH*4:(y+1)*WIDTH*4]
+        for pending in self.pending.values():
+            pending.update(changed)
+        dirty = self.pending[buf]
+        copied = len(dirty)
+        for x, y, width, height in regions(sorted(dirty)):
+            for row in range(y, y + height):
+                start = base + row * STRIDE + x * 4
+                src = (row * WIDTH + x) * 4
+                self.shm[start:start+width*4] = xrgb[src:src+width*4]
+        dirty.clear()
         self.busy[buf] = self.generation = gen
         self.serial += 1
         self.callback = self.serial
         self.send(7, 1, words(buf, 0, 0))
-        self.send(7, 2, words(0, 0, *OUTPUT))
+        if not self.mapped:
+            self.send(7, 2, words(0, 0, *OUTPUT))
+        else:
+            for x, y, width, height in regions(changed):
+                self.send(7, 2, words(LEFT+x, TOP+y, width, height))
         self.send(7, 3, words(self.callback))
         self.send(7, 6)
-        self.log("commit", gen=gen, buffer=buf, callback=self.callback)
+        self.log("commit", gen=gen, buffer=buf, callback=self.callback,
+                 damaged=len(changed), copied=copied)
         self.wait(lambda: not self.callback and self.active and self.fullscreen)
         if not self.mapped:
             # Apply any activation/fullscreen ack received after the initial map.
             self.send(7, 6)
             self.sync()
         self.mapped = True
-        return self.capture()
 
     @staticmethod
     def capture():
@@ -183,3 +200,17 @@ class Surface:
         finally:
             self.shm.close()
             self.wl.close()
+
+
+def regions(tiles):
+    """Merge horizontal neighbors without unioning disjoint rows."""
+    if len(tiles) == TILES:
+        yield 0, 0, WIDTH, HEIGHT
+        return
+    first = last = tiles[0]
+    for tile in tiles[1:]:
+        if tile != last + 1 or tile // COLS != first // COLS:
+            yield first % COLS * TW, first // COLS * TH, (last-first+1) * TW, TH
+            first = tile
+        last = tile
+    yield first % COLS * TW, first // COLS * TH, (last-first+1) * TW, TH

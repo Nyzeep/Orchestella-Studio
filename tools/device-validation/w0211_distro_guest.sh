@@ -17,6 +17,53 @@ admin() {
     sudo -n "$@"
 }
 
+sync_void_index() {
+    # XBPS can print "up to date" after a reposync failure. Never forward that text or
+    # accept a signed but stale on-disk index as proof of this request.
+    repo=$1
+    case "$repo" in
+        https://repo-default.voidlinux.org/current/aarch64|http://127.0.0.1:19223) ;;
+        *) exit 38 ;;
+    esac
+    unknown() {
+        printf 'XBPS_INDEX=unknown reason=%s\n' "$1"
+        exit 38
+    }
+    check_sync() {
+        case "$1" in
+            *"certificate verify failed"*|*"certificate has expired"*) unknown certificate ;;
+            *"SSL_connect"*|*"TLS"*|*"SSL error"*) unknown tls ;;
+            *"Name or service not known"*|*"Temporary failure in name resolution"*) unknown dns ;;
+            *"timed out"*) unknown timeout ;;
+            *"signature"*|*"untrusted"*|*"unsigned"*) unknown signature ;;
+            *"ERROR:"*|*"failed to fetch"*|*"Transaction failed!"*) unknown sync ;;
+        esac
+        [ "$2" != 124 ] || unknown timeout
+        [ "$2" = 0 ] || unknown sync
+    }
+    signed_listing() {
+        printf '%s\n' "$1" | awk -v url="$repo" '
+            NR == 1 && $1 ~ /^[1-9][0-9]*$/ && $0 == $1 " " url " (RSA signed)" { ok = 1 }
+            END { exit !(NR == 1 && ok) }' || unknown signature
+    }
+    rc=0
+    sync_log=$(admin timeout 240 xbps-install -i -R "$repo" -S 2>&1) || rc=$?
+    check_sync "$sync_log" "$rc"
+    case "$sync_log" in
+        *"Updating repository "*"$repo/aarch64-musl-repodata"*) ;;
+        *) unknown missing_receipt ;;
+    esac
+    # -M ignores cached indexes. Require the exact fixed repository and a positive, signed
+    # in-memory result, then compare the sole configured disk repository before planning.
+    fresh=$(timeout 120 xbps-query -iML --repository="$repo" 2>&1) || rc=$?
+    check_sync "$fresh" "$rc"
+    signed_listing "$fresh"
+    cached=$(xbps-query -L 2>&1) || unknown cache
+    signed_listing "$cached"
+    [ "$fresh" = "$cached" ] || unknown stale
+    printf '%s\n' "$fresh"
+}
+
 install_void_tree() {
     if plan=$(admin timeout 60 xbps-install -n tree 2>&1); then
         echo XBPS_SELF_UPDATE=unneeded
@@ -124,9 +171,7 @@ if [ "$sample" = online ]; then
     case "$distro" in
         void)
             if xbps-query tree >/dev/null 2>&1; then exit 30; fi
-            admin timeout 240 xbps-install -S
-            repos=$(xbps-query -L)
-            printf '%s\n' "$repos" | grep -F 'https://repo-default.voidlinux.org/current/aarch64 (RSA signed)'
+            sync_void_index https://repo-default.voidlinux.org/current/aarch64
             install_void_tree
             xbps-query -p pkgver tree
             tree -a .w0211 | grep -q proof

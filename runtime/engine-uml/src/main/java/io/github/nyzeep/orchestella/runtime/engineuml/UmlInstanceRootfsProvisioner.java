@@ -55,6 +55,7 @@ public final class UmlInstanceRootfsProvisioner {
     public static final String REASON_EXISTING_VOLUME_REQUIRES_EXPLICIT_MIGRATION =
             "uml-provision-existing-volume-requires-explicit-migration";
     public static final String REASON_STALE_GENERATION = "uml-provision-stale-generation";
+    public static final String REASON_COMPONENT_IDENTITY = "uml-component-identity-mismatch";
     public static final String REASON_GUEST_FAILED = "uml-provision-guest-failed";
     public static final String REASON_GUEST_TIMEOUT = "uml-provision-guest-timeout";
     public static final String REASON_GUEST_STOP_UNCONFIRMED =
@@ -622,6 +623,69 @@ public final class UmlInstanceRootfsProvisioner {
             moveFileIntoPlace(pending, receipt);
         } finally {
             Files.deleteIfExists(pending);
+        }
+    }
+
+    /** Caller holds the original reservation. Only the independent candidate may be writable. */
+    UmlGuestComponentUpgrader.Inventory runComponentGuest(
+            UmlLaunchSpec boot, Path disk, boolean writeCopy,
+            UmlGuestComponentUpgrader.Components components,
+            UmlRootReservationRegistry.Reservation reservation,
+            GenerationGuard generationGuard) throws IOException {
+        if (!reservation.normalizedPath().equals(validateTargetPath(boot.ubd0Path()))
+                || !reservation.instanceId().equals(components.instanceId()) || reservation.isReleased()
+                || (writeCopy ? Files.isSameFile(disk, reservation.normalizedPath())
+                        : !disk.equals(reservation.normalizedPath()))
+                || !disk.isAbsolute() || !disk.getRoot().relativize(disk).toString().matches("[^,:\\s]+")) {
+            throw new IOException("invalid maintenance disk");
+        }
+        GuestGenerationCheck check = () -> validateCurrentGeneration(
+                reservation.instanceId(), reservation.generation(), generationGuard);
+        check.run();
+        Path stage = Files.createTempDirectory(boot.runtimeDir(), "guest-components-");
+        boolean retain = false;
+        try {
+            applyModeBestEffort(stage, 0755);
+            toolchainStager.stageInto(stage);
+            components.stage(stage, writeCopy);
+            String tag = "ORC_COMPONENT_" + UUID.randomUUID() + " ";
+            writeUtf8(stage.resolve("um-command.sh"),
+                    UmlGuestComponentUpgrader.maintenanceCommand(writeCopy, tag), 0755, true);
+            UmlLaunchSpec helper = UmlLaunchSpec.builder()
+                    .kernelPath(boot.kernelPath()).stubExePath(boot.stubExePath())
+                    .memMb(components.profile().provisionMemMb())
+                    .vcpus(boot.vcpus()).smpKernel(boot.smpKernel())
+                    .rootMode(UmlLaunchSpec.RootMode.HOSTFS).ephemeralRootDir(stage)
+                    .runtimeDir(boot.runtimeDir())
+                    // Raw disk, no COW header detection. The original is also read-only at UBD level.
+                    .extraArgs(List.of("console=tty0", (writeCopy ? "ubd0d=" : "ubd0rd=") + disk))
+                    .build();
+            check.run();
+            String console;
+            try {
+                console = runStagedGuest(helper, check,
+                        new GuestTiming(90_000L, 1_000L, UmlRuntimeSupervisor.DEFAULT_FORCE_WAIT_MS,
+                                UmlRuntimeSupervisor.DEFAULT_CHANNELS_CLOSE_TIMEOUT_MS),
+                        ignored -> {}, output -> output.contains(tag + "DONE")
+                                || output.contains(tag + "IDENTITY_MISMATCH"));
+            } catch (ProvisionException supervised) {
+                throw supervised;
+            } catch (IOException | RuntimeException unsupervised) {
+                // The native reaper can still receive a late child after an interrupted spawn.
+                // Without confirmed exit retain the stage, disk, memory and instance leases.
+                throw new ProvisionException(REASON_GUEST_STOP_UNCONFIRMED,
+                        "component process exit unconfirmed", unsupervised);
+            }
+            check.run();
+            if (console.contains(tag + "IDENTITY_MISMATCH")) {
+                throw new ProvisionException(REASON_COMPONENT_IDENTITY, "unverified instance or source");
+            }
+            return components.read(console, tag);
+        } catch (ProvisionException failure) {
+            retain = REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason());
+            throw failure;
+        } finally {
+            if (!retain) deleteQuietly(stage);
         }
     }
 

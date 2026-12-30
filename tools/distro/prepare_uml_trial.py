@@ -63,10 +63,11 @@ def recovery_inputs(write_fault=False):
                 agent=agent.AGENT_SHA256, agent_source=agent.SOURCE_SHA256)
 
 
-def void_transaction():
+def void_transaction(*, include_sync=False):
     check = VOID_CHECK.read_text("utf8")
-    start = check.index("install_void_tree() {")
-    return check[start:check.index("\n}", start) + 2]
+    install = check.index("install_void_tree() {")
+    start = check.index("sync_void_index() {") if include_sync else install
+    return check[start:check.index("\n}", install) + 2]
 
 
 def copy_checked(source, target, digest, size=None):
@@ -95,7 +96,12 @@ def prepare_void_recovery(root, repo, agent, write_fault=False):
             HERE / "void/loopback.c", "-o", dest / "server"], check=True)
     # Exercise the same self-update approval, download and install steps as W0211.
     install_file(root, "oe-void/transaction", 'set -eu\nallow_xbps=$1\nadmin() { "$@"; }\n'
-                 + void_transaction() + "\ninstall_void_tree\n")
+                 + void_transaction(include_sync=True)
+                 + '\ncase "$allow_xbps" in\n'
+                   '    sync) sync_void_index http://127.0.0.1:19223 ;;\n'
+                   '    yes|no) install_void_tree ;;\n'
+                   '    *) exit 64 ;;\n'
+                   'esac\n')
     install_file(root, "etc/xbps.d/00-repository-main.conf", "repository=http://127.0.0.1:19223\n")
     install_file(root, "etc/runit/shutdown.d/00-oe-trial.sh",
                  "cat /proc/sys/kernel/random/boot_id > /oe-void/stopped\n")

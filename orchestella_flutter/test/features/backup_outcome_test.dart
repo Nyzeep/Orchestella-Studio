@@ -138,6 +138,27 @@ void main() {
     expect(repo.commandFeedback.message, isNot(exported));
   });
 
+  testWidgets('task center resumes a cold export without opening a second picker', (t) async {
+    final bridge = await _show(t, 'instances');
+    await tap(t, 'instance_detail_btn_inst-debian');
+    await tap(t, 'detail_backup_btn');
+    final id = bridge.exportId!;
+    await tap(t, 'instance_detail_back_btn');
+    await tap(t, 'dock_item_workstation');
+    bridge.pushCommandEvent(result(id, CommandStatus.accepted, 'EXPORT_WRITING'));
+    await t.pumpAndSettle();
+    await tap(t, 'workspace_tasks');
+    expect(find.textContaining('正在导出冷备份'), findsOneWidget);
+    expect(find.text('Debian 12 Bookworm'), findsOneWidget);
+    await tap(t, 'tasks_back');
+    bridge.pushCommandEvent(result(id, CommandStatus.completed, exported));
+    await t.pumpAndSettle();
+    expect(find.text(exported), findsNothing);
+    await tap(t, 'workspace_tasks');
+    expect(find.text(exported), findsOneWidget);
+    expect(bridge.exportBackupCalls, ['inst-debian']);
+  });
+
   testWidgets('late result cannot attach to a new detail page or to home', (
     t,
   ) async {
@@ -378,6 +399,30 @@ void main() {
     );
   });
 
+  test('progress is nonterminal and cannot migrate between archive receipts', () async {
+    final bridge = _Bridge();
+    final repo = WorkspaceRepository(bridge: bridge);
+    addTearDown(repo.dispose);
+    await repo.initialize();
+    await repo.importInstanceArchive();
+    final id = bridge.importId;
+    void progress(String key, String step) =>
+        bridge.pushCommandEvent(result(key, CommandStatus.accepted, step));
+    progress('$id-old', 'IMPORT_INSPECT');
+    progress(id, 'EXPORT_WRITING');
+    expect(repo.backups.value!.progress, isNull);
+    progress(id, 'IMPORT_INSPECT');
+    expect(repo.backups.value!.progress, contains('核验备份'));
+    progress(id, 'IMPORT_WRITING');
+    progress(id, 'private/provider');
+    expect(repo.backups.value!.progress, contains('校验新实例'));
+    expect(repo.backups.busy, isTrue);
+    bridge.pushCommandEvent(result(id, CommandStatus.completed, '导入成功'));
+    progress(id, 'IMPORT_INSPECT');
+    expect(repo.backups.value!.progress, isNull);
+    expect(repo.backups.busy, isFalse);
+  });
+
   test('sanitizeBackupBannerMessage maps raw English exceptions and strips URIs', () {
     final samples = <String, String>{
       'Archive is truncated (too small to be a ZIP)': 'ARCHIVE_TRUNCATED',
@@ -526,8 +571,25 @@ void main() {
       '所选文件不是有效的 ZIP 备份归档，请重新选择（错误码：ARCHIVE_NOT_ZIP）',
       '请先核对 SHA-256（错误码：ARCHIVE_POLICY_VOLUME_FORMAT_CONFLICT）',
       '尚未确认备份结果，请先核对，勿重复操作。',
+      '需要 4 GiB 空间，可用 512 MiB，请清理后重试。',
+      '可用存储空间不足，当前可用1023 KiB 1023 字节，导入前至少需预留64 MiB，请清理手机存储空间后重新导入（错误码：ARCHIVE_SPACE_FULL）',
+      'Debian 13 的 ARM64 备份需要 ext4 卷（错误码：ARCHIVE_POLICY_REFUSED）',
+      'Kali 备份中的 code-server 配置不是 UTF-8，请重新导出。',
     ]) {
       expect(render(text), text);
+    }
+    for (final text in [
+      '读取失败，密码为 123456',
+      '读取失败，口令为测试文本',
+      '验证码为 6 个字符',
+      '校验失败，令牌：1234',
+      '导入失败，电话 12345678901',
+      '无法读取：/data/user/0/私密.txt',
+      '备份中包含 ext4.secret',
+      '请检查 192.0.2.1',
+      '请检查文件（错误码：ARCHIVE_MY_PRIVATE_KEY）',
+    ]) {
+      expect(render(text), contains('IMPORT_HOST_ERROR'), reason: text);
     }
   });
 }

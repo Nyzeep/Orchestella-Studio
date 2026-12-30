@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package io.github.nyzeep.orchestella.qa.s2r03window;
+package io.github.nyzeep.orchestella.qa.s2r04window;
 
 import android.app.Activity;
 import android.content.Context;
@@ -17,6 +17,9 @@ import android.text.InputType;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -40,7 +43,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.security.SecureRandom;
-import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -48,15 +50,20 @@ import java.util.concurrent.TimeUnit;
 public final class WindowActivity extends Activity {
     private static final int W = WindowLink.WIDTH, H = WindowLink.HEIGHT;
     private static final String TAG = "NotesWindowQA";
-    private final ArrayBlockingQueue<String> commands = new ArrayBlockingQueue<>(64);
+    private final WindowLink.Commands commands = new WindowLink.Commands();
     private final Object state = new Object();
     private volatile int epoch;
-    private volatile boolean active, closed, ready;
+    private volatile boolean active, closed, ready, direct;
+    private final StringBuilder records = new StringBuilder(), timings = new StringBuilder();
+    private final Bitmap[][] tileSlots = new Bitmap[WindowLink.TILES][2];
+    private final Bitmap[] visible = new Bitmap[WindowLink.TILES];
+    private final int[] tileSlot = new int[WindowLink.TILES];
     private volatile ServerSocket server;
     private volatile Socket peer;
     private Screen screen;
     private TextView status;
     private Thread worker;
+    private volatile boolean uncertainInput;
     private final Bitmap[] slots = new Bitmap[2];
     private final byte[] rgba = new byte[W * H * 4];
     private final ByteBuffer upload = ByteBuffer.wrap(rgba);
@@ -67,6 +74,7 @@ public final class WindowActivity extends Activity {
         final Paint paint = new Paint();
         final Rect target = new Rect();
         Bitmap bitmap;
+        boolean tiled;
         Screen(Context context) {
             super(context);
             setFocusableInTouchMode(true);
@@ -79,25 +87,90 @@ public final class WindowActivity extends Activity {
         }
         @Override protected void onDraw(Canvas c) {
             c.drawColor(Color.rgb(14, 17, 23));
-            if (bitmap == null) return;
+            if (bitmap == null && !tiled) return;
             int x = (getWidth() - W) / 2, y = (getHeight() - H) / 2;
             target.set(x, y, x + W, y + H);
-            c.drawBitmap(bitmap, null, target, paint);
+            if (!tiled) {
+                c.drawBitmap(bitmap, null, target, paint);
+                return;
+            }
+            int cols = W / WindowLink.TW;
+            for (int i = 0; i < visible.length; i++) {
+                c.drawBitmap(visible[i], x + (i % cols)*WindowLink.TW, y + (i / cols)*WindowLink.TH, paint);
+            }
+        }
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            boolean mouse = event.isFromSource(InputDevice.SOURCE_MOUSE);
+            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+                int x = (int)Math.floor(event.getX()) - target.left;
+                int y = (int)Math.floor(event.getY()) - target.top;
+                if (x >= 0 && y >= 0 && x < W && y < H) enqueue("point " + x + " " + y);
+                if (!mouse) performClick();
+            }
+            return true;
+        }
+        @Override public boolean onGenericMotionEvent(MotionEvent event) {
+            if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+                float offset = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                if (offset != 0) return enqueue(offset > 0 ? "wheel-up" : "wheel-down");
+            }
+            return super.onGenericMotionEvent(event);
         }
         @Override public boolean onCheckIsTextEditor() { return true; }
         @Override public InputConnection onCreateInputConnection(EditorInfo options) {
             options.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             options.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
-            return new BaseInputConnection(this, false) {
+            final int owner = epoch;
+            return new BaseInputConnection(this, true) {
+                private String composing = "";
+                private boolean valid() {
+                    return owner == epoch && active && ready && !closed;
+                }
+                @Override public boolean setComposingText(CharSequence s, int position) {
+                    if (!valid() || s == null || position != 1 || !safeText(s.toString())) return false;
+                    composing = s.toString();
+                    preview.setText(composing);
+                    return true;
+                }
+                @Override public boolean finishComposingText() {
+                    return composing.isEmpty() || commitText(composing, 1);
+                }
                 @Override public boolean commitText(CharSequence s, int position) {
-                    return s.length() > 0 && enqueue("type " + s);
+                    if (!valid() || position != 1 || s == null || !safeText(s.toString())) return false;
+                    if (s.length() > 0 && !enqueue("type " + s)) return false;
+                    composing = "";
+                    preview.setText("");
+                    return true;
                 }
                 @Override public boolean deleteSurroundingText(int before, int after) {
-                    return before == 1 && after == 0 && enqueue("back");
+                    if (!valid() || !composing.isEmpty()) return false;
+                    return before == 1 && after == 0 ? enqueue("back")
+                            : before == 0 && after == 1 && enqueue("delete");
+                }
+                @Override public boolean performContextMenuAction(int id) { return false; }
+                @Override public void closeConnection() {
+                    composing = "";
+                    if (owner == epoch) preview.setText("");
+                    super.closeConnection();
                 }
             };
         }
+    }
+
+    private TextView preview;
+
+    private static boolean safeText(String s) {
+        if (s.length() > 1019 || s.getBytes(StandardCharsets.UTF_8).length > 1019) return false;
+        for (int i = 0; i < s.length();) {
+            int cp = s.codePointAt(i);
+            int type = Character.getType(cp);
+            if (cp != '\n' && (Character.isISOControl(cp) || type == Character.FORMAT
+                    || type == Character.UNASSIGNED || type == Character.PRIVATE_USE
+                    || type == Character.SURROGATE || (Character.isSpaceChar(cp) && cp != ' '))) return false;
+            i += Character.charCount(cp);
+        }
+        return true;
     }
 
     @Override protected void onCreate(Bundle saved) {
@@ -125,11 +198,15 @@ public final class WindowActivity extends Activity {
         status.setGravity(Gravity.CENTER);
         status.setText("等待 Linux 窗口");
         root.addView(status);
+        preview = new TextView(this);
+        preview.setSingleLine();
+        preview.setGravity(Gravity.CENTER);
+        root.addView(preview);
         screen = new Screen(this);
         root.addView(screen, new LinearLayout.LayoutParams(-1, 0, 1));
         LinearLayout bar = new LinearLayout(this);
-        String[] labels = {"保存", "重开", "缩放", "重连", "连帧", "退出"};
-        String[] actions = {"save", "open", "zoom", "reconnect", "burst", "quit"};
+        String[] labels = {"保存", "重开", "缩放", "重连", "连帧", "切换模式", "退出"};
+        String[] actions = {"save", "open", "zoom", "reconnect", "burst", "mode", "quit"};
         for (int i = 0; i < labels.length; i++) {
             Button button = new Button(this);
             button.setText(labels[i]);
@@ -146,33 +223,102 @@ public final class WindowActivity extends Activity {
         screen.requestFocus();
         worker = new Thread(this::listen, "NotesWindow");
         worker.start();
+        screen.postDelayed(() -> {
+            if (!closed && active && !ready) status.setText("还没有 Linux 画面，请检查来宾是否已启动");
+        }, 15000);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
         String command = null;
-        if (key >= KeyEvent.KEYCODE_F1 && key <= KeyEvent.KEYCODE_F6) {
+        if (event.isCtrlPressed()) {
+            if (key == KeyEvent.KEYCODE_S) command = "save";
+            else if (key == KeyEvent.KEYCODE_O) command = "open";
+            else if (key == KeyEvent.KEYCODE_C) command = "copy";
+            else if (key == KeyEvent.KEYCODE_V) command = "paste";
+            else return super.dispatchKeyEvent(event);
+        } else if (key == KeyEvent.KEYCODE_F7) command = "mode";
+        else if (key == KeyEvent.KEYCODE_F8 || key == KeyEvent.KEYCODE_F9) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && active && ready)
+                exercise(key == KeyEvent.KEYCODE_F8);
+            return true;
+        } else if (key >= KeyEvent.KEYCODE_F1 && key <= KeyEvent.KEYCODE_F6) {
             command = new String[]{"save", "open", "zoom", "reconnect", "burst", "quit"}[key - KeyEvent.KEYCODE_F1];
         } else if (key == KeyEvent.KEYCODE_DEL) command = "back";
+        else if (key == KeyEvent.KEYCODE_FORWARD_DEL) command = "delete";
+        else if (key == KeyEvent.KEYCODE_DPAD_UP) command = "up";
+        else if (key == KeyEvent.KEYCODE_DPAD_DOWN) command = "down";
+        else if (key == KeyEvent.KEYCODE_MOVE_HOME) command = "home";
+        else if (key == KeyEvent.KEYCODE_MOVE_END) command = "end";
         else if (key == KeyEvent.KEYCODE_DPAD_LEFT) command = "left";
         else if (key == KeyEvent.KEYCODE_DPAD_RIGHT) command = "right";
         else if (key == KeyEvent.KEYCODE_ENTER) command = "type \n";
         else if (event.getUnicodeChar() >= 32 && Character.isValidCodePoint(event.getUnicodeChar()))
             command = "type " + new String(Character.toChars(event.getUnicodeChar()));
         if (command == null) return super.dispatchKeyEvent(event);
-        if (event.getAction() == KeyEvent.ACTION_DOWN) enqueue(command);
+        if (event.getAction() == KeyEvent.ACTION_DOWN && (event.getRepeatCount() == 0
+                || (!event.isCtrlPressed() && (key < KeyEvent.KEYCODE_F1 || key > KeyEvent.KEYCODE_F12))))
+            enqueue(command);
         return true;
     }
 
-    private boolean enqueue(String command) {
-        if (!active || !ready || closed || command.getBytes(StandardCharsets.UTF_8).length > 1024) return false;
-        if ("reconnect".equals(command)) {
-            reset(true);
-            return true;
+    // Explicit synthetic QA controls. Exercise the same callbacks as the view.
+    private void exercise(boolean ime) {
+        long t = SystemClock.uptimeMillis();
+        if (ime) {
+            InputConnection editor = screen.onCreateInputConnection(new EditorInfo());
+            boolean ok = editor.setComposingText("zhong", 1) && preview.getText().toString().equals("zhong")
+                    && editor.setComposingText("zhongwen", 1) && editor.commitText("中文", 1)
+                    && preview.length() == 0 && editor.finishComposingText();
+            editor.closeConnection();
+            if (ok) dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_S, 0,
+                    KeyEvent.META_CTRL_ON));
+            Log.i(TAG, "synthetic_composition=" + ok);
+            return;
         }
-        boolean ok = commands.offer(command);
-        if (!ok) status.setText("输入过快，请稍候重试");
+        for (int code : new int[]{KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_V})
+            dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0, KeyEvent.META_CTRL_ON));
+        MotionEvent mouse = MotionEvent.obtain(t, t, MotionEvent.ACTION_UP, screen.target.left + 82,
+                screen.target.top + 84, 0);
+        mouse.setSource(InputDevice.SOURCE_MOUSE);
+        try { screen.onTouchEvent(mouse); } finally { mouse.recycle(); }
+        enqueue("end");
+        enqueue("type \n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12");
+        MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords pointer = new MotionEvent.PointerCoords();
+        for (int direction : new int[]{1, -1}) {
+            pointer.setAxisValue(MotionEvent.AXIS_VSCROLL, direction);
+            MotionEvent wheel = MotionEvent.obtain(t, t, MotionEvent.ACTION_SCROLL, 1,
+                    new MotionEvent.PointerProperties[]{prop}, new MotionEvent.PointerCoords[]{pointer},
+                    0, 0, 1, 1, -1, 0, InputDevice.SOURCE_MOUSE, 0);
+            try { screen.onGenericMotionEvent(wheel); } finally { wheel.recycle(); }
+        }
+    }
+
+    private boolean enqueue(String command) {
+        if (command.startsWith("type ") && !safeText(command.substring(5))) return false;
+        boolean ok;
+        synchronized (state) {
+            if (!active || !ready || closed || command.getBytes(StandardCharsets.UTF_8).length > 1024)
+                return false;
+            ok = commands.offer(command);
+        }
+        if (!ok) status.setText("正在处理之前的操作，请稍候重试");
         return ok;
+    }
+
+    private void reconnect(int ticket, boolean changeMode) throws InterruptedException, IOException {
+        CountDownLatch resetDone = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            if (ticket == epoch && active && !closed) {
+                if (changeMode) direct = !direct;
+                reset(true);
+            }
+            resetDone.countDown();
+        });
+        if (!resetDone.await(4, TimeUnit.SECONDS)) throw new IOException("reconnect timeout");
     }
 
     private void reset(boolean focused) {
@@ -180,12 +326,14 @@ public final class WindowActivity extends Activity {
             active = focused;
             ready = false;
             epoch++;
-            commands.clear();
-            commands.offer("cancel");
+            uncertainInput |= commands.cancel();
             try { if (peer != null) peer.close(); } catch (IOException ignored) {}
             state.notifyAll();
         }
         screen.bitmap = null;
+        screen.tiled = false;
+        preview.setText("");
+        if (focused) getSystemService(InputMethodManager.class).restartInput(screen);
         screen.invalidate();
         status.setText(focused ? "连接 Linux 窗口…" : "已暂停输入");
         Log.i(TAG, "focus=" + focused + " epoch=" + epoch);
@@ -220,31 +368,40 @@ public final class WindowActivity extends Activity {
                     while (!closed && !active) state.wait();
                 }
                 if (closed) return;
+                int ticket = epoch;
                 try (Socket client = listener.accept()) {
-                    int ticket;
                     synchronized (state) {
                         if (!active || closed) continue;
                         peer = client;
                         ticket = epoch;
-                        commands.clear();
+                        commands.begin();
                     }
                     WindowLink link = new WindowLink(client, key, floor);
-                    String command = "focus";
+                    String command = direct ? "focus direct" : "focus";
                     int burst = 0;
                     while (active && epoch == ticket && !closed) {
                         long sent = System.nanoTime();
                         WindowLink.Frame frame = link.request(command);
                         if (frame == null) {
+                            writeReceipt("submitted.txt", records);
+                            writeReceipt("timings.txt", timings);
                             Log.i(TAG, "exit_ack");
                             runOnUiThread(this::finishAndRemoveTask);
                             return;
                         }
                         floor = frame.gen;
-                        present(ticket, link.id, command, sent, frame);
-                        if (ticket != epoch || !active) break;
-                        ready = true;
+                        present(ticket, link.id, command, sent, frame, burst == 0);
+                        synchronized (state) {
+                            if (ticket != epoch || !active || closed) break;
+                            if (burst == 0 && !command.startsWith("focus")) commands.confirmed();
+                            ready = true;
+                        }
                         if (burst == 0) command = commands.take();
                         if ("cancel".equals(command)) break;
+                        if (WindowLink.Commands.reconnect(command)) {
+                            reconnect(ticket, "mode".equals(command));
+                            break;
+                        }
                         if ("burst".equals(command)) burst = 48;
                         if (burst > 0) {
                             command = "type " + (char)('a' + ((48 - burst) % 26));
@@ -253,6 +410,25 @@ public final class WindowActivity extends Activity {
                     }
                 } catch (IOException e) {
                     Log.i(TAG, "link_closed");
+                    final int failed;
+                    synchronized (state) {
+                        if (ticket != epoch || closed) continue;
+                        ready = false;
+                        uncertainInput |= commands.cancel();
+                        failed = ++epoch;
+                    }
+                    runOnUiThread(() -> {
+                        if (failed == epoch && active && !closed) {
+                            preview.setText("");
+                            getSystemService(InputMethodManager.class).restartInput(screen);
+                            if (!ready) {
+                                screen.bitmap = null;
+                                screen.tiled = false;
+                                screen.invalidate();
+                                status.setText("连接中断，等待 Linux 窗口重新连接");
+                            }
+                        }
+                    });
                 } finally {
                     ready = false;
                     peer = null;
@@ -265,43 +441,73 @@ public final class WindowActivity extends Activity {
         }
     }
 
-    private void present(int ticket, String session, String command, long sent, WindowLink.Frame f)
-            throws IOException, InterruptedException {
-        // Only the display copy changes encoding. Preserve the verified sRGB delta base.
-        boolean p3 = displayP3 != null;
-        if (slots[slot] == null) {
-            ColorSpace.Named space = p3 ? ColorSpace.Named.DISPLAY_P3 : ColorSpace.Named.SRGB;
-            slots[slot] = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888, false, ColorSpace.get(space));
-            Log.i(TAG, "slot=" + slot + " space=" + space);
+    private void writeReceipt(String name, StringBuilder data) throws IOException {
+        try (FileOutputStream stream = openFileOutput(name, MODE_PRIVATE)) {
+            stream.write(data.toString().getBytes(StandardCharsets.US_ASCII));
         }
-        Bitmap bitmap = slots[slot];
-        slot ^= 1;
-        for (int i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
-            if (p3) {
-                int offset = 3 * (((f.rgb[j] & 255) << 16) | ((f.rgb[j+1] & 255) << 8) | (f.rgb[j+2] & 255));
+    }
+
+    private Bitmap bitmap(int w, int h) {
+        ColorSpace.Named space = displayP3 != null ? ColorSpace.Named.DISPLAY_P3 : ColorSpace.Named.SRGB;
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888, false, ColorSpace.get(space));
+    }
+
+    private void convert(byte[] rgb, int start, int pixels) {
+        for (int i = 0, j = start; i < pixels*4; i += 4, j += 3) {
+            if (displayP3 != null) {
+                int offset = 3 * (((rgb[j] & 255) << 16) | ((rgb[j+1] & 255) << 8) | (rgb[j+2] & 255));
                 rgba[i] = displayP3.get(offset);
                 rgba[i+1] = displayP3.get(offset+1);
                 rgba[i+2] = displayP3.get(offset+2);
             } else {
-                rgba[i] = f.rgb[j];
-                rgba[i+1] = f.rgb[j+1];
-                rgba[i+2] = f.rgb[j+2];
+                rgba[i] = rgb[j];
+                rgba[i+1] = rgb[j+1];
+                rgba[i+2] = rgb[j+2];
             }
             rgba[i+3] = (byte)255;
         }
+    }
+
+    private void present(int ticket, String session, String command, long sent, WindowLink.Frame f, boolean notify)
+            throws IOException, InterruptedException {
+        // Writes to a visible bitmap are forbidden. Prepare the other slot,
+        // then atomically publish all changes on the UI thread.
+        final Bitmap[] updates = new Bitmap[f.direct ? f.rows : 1];
+        if (f.direct) {
+            for (int k = 0; k < f.rows; k++) {
+                int off = k * WindowLink.TILE_BYTES;
+                int tile = f.payload[off] & 255;
+                int index = tileSlot[tile];
+                if (tileSlots[tile][index] == null)
+                    tileSlots[tile][index] = bitmap(WindowLink.TW, WindowLink.TH);
+                convert(f.payload, off + 1, WindowLink.TW * WindowLink.TH);
+                upload.rewind();
+                updates[k] = tileSlots[tile][index];
+                updates[k].copyPixelsFromBuffer(upload);
+                tileSlot[tile] ^= 1;
+            }
+        } else {
+            if (slots[slot] == null) slots[slot] = bitmap(W, H);
+            updates[0] = slots[slot];
+            slot ^= 1;
+            convert(f.rgb, 0, W*H);
+            upload.rewind();
+            updates[0].copyPixelsFromBuffer(upload);
+        }
+        long uploaded = System.nanoTime();
         CountDownLatch fence = new CountDownLatch(1);
         long[] stamp = new long[1];
         int[] pos = new int[3];
         runOnUiThread(() -> {
-            if (ticket != epoch || !active || !screen.isHardwareAccelerated()
+            if (ticket != epoch || !active || closed || !screen.isHardwareAccelerated()
                     || screen.getWidth() < W || screen.getHeight() < H) {
                 fence.countDown();
                 return;
             }
-            // Serialize pixel writes with onDraw. The previous submission used the other slot.
-            upload.rewind();
-            bitmap.copyPixelsFromBuffer(upload);
-            screen.bitmap = bitmap;
+            screen.tiled = f.direct;
+            if (f.direct) {
+                for (int k = 0; k < f.rows; k++) visible[f.payload[k * WindowLink.TILE_BYTES] & 255] = updates[k];
+            } else screen.bitmap = updates[0];
             screen.getLocationOnScreen(pos);
             pos[0] += (screen.getWidth() - W) / 2;
             pos[1] += (screen.getHeight() - H) / 2;
@@ -314,20 +520,28 @@ public final class WindowActivity extends Activity {
         });
         if (!fence.await(4, TimeUnit.SECONDS) || ticket != epoch || stamp[0] == 0 || !active)
             throw new IOException("commit not observed");
-        try (FileOutputStream file = openFileOutput("frame-" + f.gen + ".z", MODE_PRIVATE)) {
-            file.write(f.compressed);
+        long persisted = 0;
+        if (!f.direct) {
+            long start = System.nanoTime();
+            try (FileOutputStream file = openFileOutput("frame-" + f.gen + ".z", MODE_PRIVATE)) {
+                file.write(f.payload);
+            }
+            persisted = System.nanoTime() - start;
         }
         String[] fds = new File("/proc/self/fd").list();
-        String record = session + " " + f.seq + " " + f.gen + " " + command.split(" ")[0] + " "
-                + f.top + " " + f.rows + " " + f.hash + " " + WindowLink.hex(WindowLink.digest(f.compressed))
-                + " " + sent + " " + f.received + " " + stamp[0] + " " + pos[0] + " " + pos[1] + " "
-                + pos[2] + " " + (fds == null ? -1 : fds.length) + " " + Debug.getPss() + " " + ticket + "\n";
-        try (FileOutputStream trace = openFileOutput("submitted.txt", MODE_APPEND)) {
-            trace.write(record.getBytes(StandardCharsets.US_ASCII));
-        }
-        Log.i(TAG, "submitted gen=" + f.gen + " angle=" + pos[2]);
+        String record = f.receipt(session, command, sent, "-")
+                + " " + stamp[0] + " " + pos[0] + " " + pos[1] + " "
+                + pos[2] + " " + (fds == null ? -1 : fds.length) + " " + Debug.getPss() + " " + ticket;
+        records.append(record).append("\n");
+        timings.append(f.gen).append(" ").append(f.decoded).append(" ").append(uploaded)
+                .append(" ").append(persisted).append("\n");
+        if (notify) Log.i(TAG, "submitted " + record);
         runOnUiThread(() -> {
-            if (ticket == epoch && active) status.setText("Linux 笔记   ·   " + f.gen);
+            if (ticket == epoch && active) {
+                if ("open".equals(command)) uncertainInput = false;
+                status.setText("Linux 笔记   ·   " + (f.direct ? "低开销" : "审计") + "   ·   " + f.gen
+                        + (uncertainInput ? "   ·   连接中断前有操作未确认，请核对" : ""));
+            }
         });
     }
 

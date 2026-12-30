@@ -41,6 +41,8 @@
   "source": {
     "kind": "rootfs-tar",
     "reference": "Fedora-WSL-Base-45-1.4.aarch64.wsl",
+    "archive_url": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Container/aarch64/images/Fedora-WSL-Base-45-1.4.aarch64.wsl",
+    "checksum_url": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Container/aarch64/images/Fedora-Container-45-1.4-aarch64-CHECKSUM",
     "archive_sha256": "9a25779562113c10ce8f480857217d52f6a386cee2301752d2a34a320e8fd35c",
     "archive_size_bytes": 156364295,
     "rootfs_type": "archive",

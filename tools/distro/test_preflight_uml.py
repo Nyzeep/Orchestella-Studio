@@ -34,13 +34,13 @@ class Reply(io.BytesIO):
 
 
 class SourceTest(unittest.TestCase):
-    def probe(self, *replies):
+    def probe(self, *replies, offset=None):
         self.connect = Mock()
         self.sleep = Mock()
         self.conn = self.connect.return_value
         self.conn.getresponse.side_effect = replies
         result = http.probe("https://source.example/releases/os.tar.xz", ("source.example", "mirror.example"),
-                            123, connect=self.connect, sleep=self.sleep)
+                            123, connect=self.connect, sleep=self.sleep, offset=offset)
         self.assertFalse(result["sha256_verified"])
         self.assertEqual(self.conn.close.call_count, len(result["requests"]))
         return result
@@ -92,6 +92,21 @@ class SourceTest(unittest.TestCase):
             self.assertFalse(self.probe(reply)["ok"])
             self.sleep.assert_not_called()
 
+    def test_nonzero_range_and_tls_diagnostics(self):
+        result = self.probe(Reply(206, b"x", Content_Range="bytes 32-32/123", Content_Length="1"), offset=32)
+        self.assertTrue(result["ok"] and result["range_verified"])
+        self.assertEqual(result["body_bytes_read"], 1)
+        self.assertEqual(self.conn.request.call_args.kwargs["headers"]["Range"], "bytes=32-32")
+        for response, code in (
+            (Reply(206, b"x", Content_Range="bytes 0-0/123", Content_Length="1"), "range_mismatch"),
+            (Reply(200, b"x", Content_Length="123"), "range_ignored"),
+            (ssl.SSLCertVerificationError(), "tls_certificate"), (ssl.SSLEOFError(), "tls_eof"),
+            (ssl.SSLError(), "tls_error"),
+        ):
+            self.assertEqual(self.probe(response, offset=32)["error"], code)
+        for invalid in (0, True, -1, 123):
+            self.assertEqual(self.probe(offset=invalid)["error"], "invalid_offset")
+
     def test_bounded_retry_and_recovery(self):
         result = self.probe(TimeoutError(), Reply(429, Retry_After="3"), Reply(200, Content_Length="123"))
         self.assertTrue(result["ok"])
@@ -103,13 +118,28 @@ class SourceTest(unittest.TestCase):
         with patch.object(cli, "probe", side_effect=AssertionError("offline")), redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main([]), 0)
             self.assertEqual(cli.main(["--lint"]), 0)
-            self.assertEqual(cli.main(["--urls-only", "--profile", "fedora"]), 1)
+            self.assertEqual(cli.main(["--urls-only", "--profile", "almalinux"]), 1)
         profiles = cli.trial.profiles()
-        for key in ("rocky", "opensuse"):
+        for key in ("rocky", "opensuse", "fedora"):
             tier, _, size, digest = next(cli.sources(key, profiles[key]))
             self.assertEqual(tier, "derivation_input")
             self.assertNotEqual(digest, profiles[key]["sha256"])
             self.assertNotEqual(size, profiles[key]["size"])
+
+    def test_fedora_uses_signed_derivation_input_and_refuses_moving_release(self):
+        spec = cli.trial.profiles()["fedora"]
+        lock = registry.read_lock(registry.HERE / spec["lock"])
+        _, url, length, digest = next(cli.sources("fedora", spec))
+        self.assertEqual(length, 156364295)
+        self.assertEqual(digest, "9a25779562113c10ce8f480857217d52f6a386cee2301752d2a34a320e8fd35c")
+        with patch.object(cli, "probe", return_value={"ok": True}) as probe, redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["--profile", "fedora", "--range-only"]), 0)
+            probe.assert_called_once_with(url, ("dl.fedoraproject.org",), length, offset=32768)
+        for field in ("archive_url", "checksum_url"):
+            source = {**lock["source"], field: lock["source"][field].replace("/45/", "/latest/")}
+            with patch.object(registry, "read_lock", return_value={**lock, "source": source}):
+                with self.assertRaises(ValueError):
+                    list(cli.sources("fedora", spec))
 
 
 class FileTest(unittest.TestCase):

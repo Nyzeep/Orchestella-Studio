@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Validate the UML trial registry offline. Only --urls-only contacts the network."""
+"""Validate the UML trial registry offline unless a source or range probe is selected."""
 import argparse
 import json
 import lzma
@@ -22,15 +22,18 @@ def run(args):
     ok = True
     for name in selected:
         spec = profiles[name]
-        if args.urls_only:
+        if args.urls_only or args.range_only:
             entries = list(sources(name, spec))
             if not entries:
-                print(json.dumps(dict(profile=name, stage="source", status="no_pinned_url")))
+                status = "oci_digest_only" if name == "almalinux" else "no_pinned_url"
+                print(json.dumps(dict(profile=name, stage="source", status=status,
+                                      ok=False, sha256_verified=False, requests=[])))
                 if args.profile:
                     return 1
             for tier, url, size, _ in entries:
-                report = probe(url, HOSTS[name], size)
-                print(json.dumps(dict(profile=name, stage="source", tier=tier, **report)), flush=True)
+                report = probe(url, HOSTS[name], size, offset=32768 if args.range_only else None)
+                stage = "range" if args.range_only else "source"
+                print(json.dumps(dict(profile=name, stage=stage, tier=tier, **report)), flush=True)
                 ok &= report["ok"]
         elif args.archive:
             details = trial.check_archive(args.archive, name, spec)
@@ -50,6 +53,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--lint", action="store_true", help="Check all metadata offline (default)")
     mode.add_argument("--urls-only", action="store_true", help="Check HTTPS response metadata only")
+    mode.add_argument("--range-only", action="store_true", help="Require a one-byte HTTPS range at offset 32768")
     mode.add_argument("--archive", type=Path, help="Check pinned bytes and required files without extracting")
     mode.add_argument("--directory", type=Path, help="Check a quiescent, unpacked POSIX root without repairs")
     args = parser.parse_args(argv)

@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-package io.github.nyzeep.orchestella.qa.s2r03window;
+package io.github.nyzeep.orchestella.qa.s2r04window;
 
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 import javax.crypto.Mac;
@@ -20,10 +23,51 @@ final class WindowLink {
     private final DataInputStream in;
     private final DataOutputStream out;
     final String id;
+    static final int TW = 80, TH = 32, TILES = WIDTH * HEIGHT / (TW * TH), TILE_BYTES = 1 + TW * TH * 3;
+    private final Mac mac;
+    private boolean direct;
     private int seq;
     private int last;
     private byte[] base;
-    private byte[] next = new byte[HEIGHT * STRIDE];
+    private byte[] next;
+
+    /** Manual transitions wait for earlier edits. Focus loss never replays input. */
+    static final class Commands {
+        private final ArrayBlockingQueue<String> queue = new ArrayBlockingQueue<>(64);
+        private boolean transition;
+        private int pending;
+
+        static boolean reconnect(String command) {
+            return "reconnect".equals(command) || "mode".equals(command);
+        }
+
+        synchronized boolean offer(String command) {
+            if (transition || !queue.offer(command)) return false;
+            transition = reconnect(command) || "quit".equals(command);
+            if (!transition) pending++;
+            return true;
+        }
+
+        String take() throws InterruptedException { return queue.take(); }
+
+        synchronized void confirmed() {
+            if (pending == 0) throw new IllegalStateException("unexpected confirmation");
+            pending--;
+        }
+
+        synchronized boolean cancel() {
+            boolean uncertain = pending > 0;
+            pending = 0;
+            transition = false;
+            queue.clear();
+            queue.offer("cancel");
+            return uncertain;
+        }
+
+        synchronized void begin() {
+            queue.remove("cancel");
+        }
+    }
 
     static String hex(byte[] data) {
         StringBuilder result = new StringBuilder();
@@ -46,7 +90,7 @@ final class WindowLink {
         socket.setSoTimeout(12000);
         socket.setTcpNoDelay(true);
         in = new DataInputStream(socket.getInputStream());
-        out = new DataOutputStream(socket.getOutputStream());
+        out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
         last = floor;
         byte[] nonce = new byte[64], response = new byte[32];
         new SecureRandom().nextBytes(nonce);
@@ -55,12 +99,14 @@ final class WindowLink {
         in.readFully(nonce, 32, 32);
         in.readFully(response);
         try {
-            Mac mac = Mac.getInstance("HmacSHA256");
+            mac = Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(key, "HmacSHA256"));
             mac.update((byte)'G');
             if (!MessageDigest.isEqual(response, mac.doFinal(nonce))) throw new IOException("unknown guest");
             mac.update((byte)'H');
             out.write(mac.doFinal(nonce));
+            mac.update("notes-v2".getBytes(StandardCharsets.US_ASCII));
+            mac.init(new SecretKeySpec(mac.doFinal(nonce), "HmacSHA256"));
             out.flush();
         } catch (GeneralSecurityException e) {
             throw new IOException(e);
@@ -70,20 +116,31 @@ final class WindowLink {
 
     static final class Frame {
         final int gen, seq, top, rows;
-        final byte[] rgb, compressed;
-        final String hash;
-        final long received;
+        final byte[] rgb, payload;
+        final String imageHash, wireTag;
+        final long received, decoded;
+        final boolean direct;
 
-        Frame(int gen, int seq, int top, int rows, byte[] rgb, byte[] compressed,
-              String hash, long received) {
+        private Frame(int gen, int seq, int top, int rows, byte[] rgb, byte[] payload,
+                      String imageHash, String wireTag, long received) {
             this.gen = gen;
             this.seq = seq;
             this.top = top;
             this.rows = rows;
             this.rgb = rgb;
-            this.compressed = compressed;
-            this.hash = hash;
+            this.payload = payload;
+            this.imageHash = imageHash;
+            this.wireTag = wireTag;
             this.received = received;
+            this.direct = wireTag != null;
+            this.decoded = System.nanoTime();
+        }
+
+        String receipt(String session, String command, long sent, String reconstruction) {
+            String wire = direct ? wireTag : hex(digest(payload));
+            String image = direct ? reconstruction : imageHash;
+            return session + " " + seq + " " + gen + " " + command.split(" ")[0] + " "
+                    + top + " " + rows + " " + image + " " + wire + " " + sent + " " + received;
         }
     }
 
@@ -113,29 +170,65 @@ final class WindowLink {
         return rgb;
     }
 
+    static void validateTiles(int count, byte[] tiles, boolean first) throws IOException {
+        if (count < 1 || count > TILES || (first && count != TILES) || tiles.length != count * TILE_BYTES)
+            throw new IOException("invalid tile count");
+        int last = -1;
+        for (int i = 0; i < tiles.length; i += TILE_BYTES) {
+            int index = tiles[i] & 255;
+            if (index <= last || index >= TILES) throw new IOException("invalid tile order");
+            last = index;
+        }
+    }
+
     Frame request(String command) throws IOException {
         byte[] text = command.getBytes(StandardCharsets.UTF_8);
-        if (text.length < 1 || text.length > 1024 || (seq == 0 && !"focus".equals(command)))
-            throw new IOException("invalid command");
-        out.writeInt(++seq);
-        out.writeInt(text.length);
-        out.write(text);
+        if (seq == 0) {
+            direct = "focus direct".equals(command);
+            if (!direct && !"focus".equals(command)) throw new IOException("first command");
+        } else if (command.startsWith("focus")) throw new IOException("nested focus");
+        if (text.length < 1 || text.length > 1024) throw new IOException("invalid command");
+        byte[] request = ByteBuffer.allocate(8 + text.length).putInt(++seq).putInt(text.length).put(text).array();
+        mac.update((byte)'Q');
+        out.write(request);
+        out.write(mac.doFinal(request));
         out.flush();
-        if (in.readInt() != seq) throw new IOException("wrong request");
-        int gen = in.readInt();
-        if ("quit".equals(command) && gen == 0) return null;
-        if (gen <= last || gen > 1024 || (seq > 1 && gen != last + 1))
-            throw new IOException("wrong generation");
-        int top = in.readInt(), rows = in.readInt(), size = in.readInt();
-        if (size < 1 || size > HEIGHT * STRIDE + 4096) throw new IOException("invalid payload");
-        byte[] hash = new byte[32], encoded = new byte[size];
+
+        byte[] header = new byte[20];
+        in.readFully(header);
+        ByteBuffer values = ByteBuffer.wrap(header);
+        if (values.getInt() != seq) throw new IOException("wrong request");
+        int gen = values.getInt(), top = values.getInt(), rows = values.getInt(), size = values.getInt();
+        boolean quit = "quit".equals(command);
+        if (quit) {
+            if ((gen | top | rows | size) != 0) throw new IOException("invalid quit");
+        } else {
+            if (gen <= last || gen > 1024 || (seq > 1 && gen != last + 1))
+                throw new IOException("wrong generation");
+            if (size < 1 || size > HEIGHT * STRIDE + 4096) throw new IOException("invalid payload");
+            if (direct && (top != 0 || rows < 1 || rows > TILES || size != rows * TILE_BYTES))
+                throw new IOException("invalid tiles");
+        }
+        byte[] hash = new byte[direct || quit ? 0 : 32], encoded = new byte[size], tag = new byte[32];
         in.readFully(hash);
         in.readFully(encoded);
+        in.readFully(tag);
         long received = System.nanoTime();
+        mac.update((byte)'R');
+        mac.update(header);
+        mac.update(hash);
+        if (!MessageDigest.isEqual(tag, mac.doFinal(encoded))) throw new IOException("invalid reply tag");
+        if (quit) return null;
+        if (direct) {
+            validateTiles(rows, encoded, seq == 1);
+            last = gen;
+            return new Frame(gen, seq, 0, rows, null, encoded, null, hex(tag), received);
+        }
+        if (next == null) next = new byte[HEIGHT * STRIDE];
         byte[] rgb = decode(base, top, rows, encoded, hash, next);
         next = base == null ? new byte[HEIGHT * STRIDE] : base;
         base = rgb;
         last = gen;
-        return new Frame(gen, seq, top, rows, rgb, encoded, hex(hash), received);
+        return new Frame(gen, seq, top, rows, rgb, encoded, hex(hash), null, received);
     }
 }

@@ -105,7 +105,7 @@ def verify_audit_profile(action, spec, record):
 
 
 TRIAL_PREFIXES = ("OE_TRIAL_", "OE_NIXOS_", "OE_VOID_", "OE_XBPS_", "ORCHESTELLA/",
-                  "ORCHESTELLA_GUEST_POWER_", "XBPS_SELF_UPDATE")
+                  "ORCHESTELLA_GUEST_POWER_", "XBPS_SELF_UPDATE", "XBPS_INDEX=")
 FILE_RECEIPT = re.compile(r"^\s*[0-9a-f]{64}  /usr/", re.M)
 VOID_CUT_ERRORS = [
     "ERROR: [trans] failed to download `libcrypto3-3.5.10_1' package from `http://127.0.0.1:19223': I/O error",
@@ -142,6 +142,8 @@ def classify_void_interruption(output):
         return "package_transaction_interrupted" if unpacked else "download_interrupted"
     if "Transaction failed!" in output or (unpacked and "ERROR:" in output):
         return "package_transaction_interrupted"
+    if re.search(r"XBPS_INDEX=unknown|SSL_connect|ERROR: \[reposync\]", output):
+        return "package_transaction_interrupted" if unpacked else "index_unconfirmed"
     if "ERROR:" in output:
         return "error"
     if "XBPS_SELF_UPDATE=approval_required" in lines and "OE_XBPS_CUT " not in output:
@@ -200,18 +202,22 @@ def recovery_receipt(output, nonce, number):
     # The guest dumps the server trace *after* XBPS returns. Bind the cut and
     # restart to actual byte ranges for the same package, not just helper labels.
     request = "OE_XBPS_GET libcrypto3-3.5.10_1.aarch64-musl.xbps "
+    # The signed, pinned loopback fixture is fetched once for disk sync and once uncached.
+    # Only those two exact GETs may repeat. Package range receipts remain unique.
+    index = "OE_XBPS_GET aarch64-musl-repodata offset=0 end=2096511"
     # Download-only XBPS emits its own "Transaction failed!" for the intended
     # range cut. Admit just that exact pair, in its original position in pass 1.
     stages = {
         1: ["XBPS_SELF_UPDATE=approval_required", *VOID_CUT_ERRORS,
-            "XBPS_SELF_UPDATE=download_failed", "OE_XBPS_LISTEN",
+            "XBPS_SELF_UPDATE=download_failed", "OE_XBPS_LISTEN", index, index,
             request + "offset=0 end=32768", "OE_XBPS_CUT bytes=32768", "OE_XBPS_INTERRUPTED"],
         2: ["libcrypto3-3.5.10_1: verifying RSA signature...",
             "libcrypto3-3.5.10_1: verifying RSA signature...",
             "musl-1.2.6_2: updated successfully.", "libcrypto3-3.5.10_1: updated successfully.",
             "libssl3-3.5.10_1: updated successfully.", "libxbps-0.60.7_1: updated successfully.",
             "xbps-0.60.7_1: updated successfully.", "XBPS_SELF_UPDATE=xbps-0.60.7_1",
-            "tree-2.3.2_1: installed successfully.", "OE_XBPS_LISTEN", request + "offset=32768 end=2514068",
+            "tree-2.3.2_1: installed successfully.", "OE_XBPS_LISTEN", index, index,
+            request + "offset=32768 end=2514068",
             "OE_XBPS_RETRIED offset=32768"],
         3: [],
     }
@@ -222,10 +228,10 @@ def recovery_receipt(output, nonce, number):
     events = []
     seen_requests = set()
     for line in lines:
-        if line.startswith("OE_XBPS_GET ") and not line.startswith(request):
+        if line.startswith("OE_XBPS_GET ") and not line.startswith((request, "OE_XBPS_GET aarch64-musl-repodata ")):
             extra = re.fullmatch(r"OE_XBPS_GET ([\w.+-]+) offset=0 end=[1-9]\d*", line)
             if (not extra or extra[1] in seen_requests or not events or
-                    events[-1] not in ("OE_XBPS_LISTEN", request + "offset=32768 end=2514068")):
+                    events[-1] not in (index, request + "offset=32768 end=2514068")):
                 return None
             seen_requests.add(extra[1])
             continue

@@ -32,6 +32,7 @@ import '../theme_studio/theme_studio_screen.dart';
 import 'widgets/floating_glass_dock.dart';
 import 'widgets/instance_switcher_section.dart';
 import 'widgets/primary_instance_deck.dart';
+import 'widgets/project_tasks.dart';
 import 'widgets/resource_activity.dart';
 import 'widgets/telemetry_meter_strip.dart';
 import 'widgets/workstation_status_ribbon.dart';
@@ -141,7 +142,10 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     _scrollController.addListener(_schedulePrimaryDeckVisibilityCheck);
     FocusManager.instance.addListener(_onPrimaryFocusChanged);
     _lifecycle = AppLifecycleListener(
-      onPause: () => widget.viewModel.expireSuccesses(),
+      onPause: () {
+        widget.viewModel.expireSuccesses();
+        unawaited(widget.viewModel.tasks.leaveProject());
+      },
       onResume: _refreshOnResume,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -247,6 +251,7 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
     }
     if (hasSubpage != _hadOpenSubpage ||
         _previousTab != widget.viewModel.activeTab) {
+      unawaited(widget.viewModel.tasks.leaveProject());
       if (!_hadOpenSubpage) _finishOutgoingScrolls();
       _hostController.setHotScrollActive(false);
       if (_previousTab != widget.viewModel.activeTab) _resource.value = null;
@@ -426,12 +431,14 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
                                 )
                               : vm.settingsSubpage != null
                               ? switch (vm.settingsSubpage) {
+                                  'tasks' => TaskCenter(vm: vm),
                                   'system' => SettingsSubScreen(
                                     key: const ValueKey('settings_sub_screen'),
                                     viewModel: vm,
                                     onClose: _closeSettings,
                                   ),
-                                  'guest_features' => GuestFeaturesScreen(
+                                  'guest_features' || 'editor_services' => GuestFeaturesScreen(
+                                    showEditorFirst: vm.settingsSubpage == 'editor_services',
                                     key: const ValueKey(
                                       'guest_features_screen',
                                     ),
@@ -795,15 +802,34 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
         ],
       );
 
-      return FocusTraversalGroup(
-        policy: OrderedTraversalPolicy(),
-        child: OrchestellaGlassHost(
-          controller: _hostController,
-          reduceTransparency: vm.reduceTransparency,
-          highContrast: vm.highContrast,
-          lowRamDevice: vm.lowRamDevice,
-          backdrop: backdropContent,
-          overlay: overlayChrome,
+      return CallbackShortcuts(
+        bindings: {
+          if (vm.activeTab == 'workstation' && !vm.detailSheetOpen)
+            const SingleActivator(LogicalKeyboardKey.keyJ, control: true, shift: true):
+                () => vm.openSettingsSubpage('tasks'),
+          if (vm.activeTab == 'workstation' &&
+              !vm.detailSheetOpen &&
+              !vm.bridgeDisconnected &&
+              active != null &&
+              vm.snapshot?.pendingCommand?.instanceId != active.id &&
+              vm.tasks.status(active.id)?.project?.editable == true)
+            const SingleActivator(LogicalKeyboardKey.keyO, control: true, shift: true):
+                () => vm.tasks.openProject(active),
+        },
+        child: Focus(
+          autofocus: true,
+          skipTraversal: true,
+          child: FocusTraversalGroup(
+            policy: OrderedTraversalPolicy(),
+            child: OrchestellaGlassHost(
+              controller: _hostController,
+              reduceTransparency: vm.reduceTransparency,
+              highContrast: vm.highContrast,
+              lowRamDevice: vm.lowRamDevice,
+              backdrop: backdropContent,
+              overlay: overlayChrome,
+            ),
+          ),
         ),
       );
     },
@@ -815,6 +841,11 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
       context,
       title: '工作站工具',
       actions: const [
+        OpticalMenuAction(
+          id: 'tasks',
+          label: '任务中心',
+          iconAsset: OrchestellaIconAssets.icOeLog,
+        ),
         OpticalMenuAction(
           id: 'create',
           label: '新建实例',
@@ -1050,6 +1081,16 @@ class _WorkstationScreenState extends State<WorkstationScreen> {
           id,
     ];
     final bodyChildren = <Widget>[section(toolbar)];
+    if (ProjectTasks.visible(vm, compact: compact)) {
+      // Keep the deck's focus and semantics nodes when this optional row
+      // appears or disappears between the toolbar and the instance actions.
+      bodyChildren.add(
+        KeyedSubtree(
+          key: const ValueKey('workstation_task_section'),
+          child: section(ProjectTasks(vm: vm)),
+        ),
+      );
+    }
     if (!primaryVisible && errorBanner != null) {
       bodyChildren.add(section(errorBanner));
     }
@@ -1317,99 +1358,109 @@ class _InstanceDetailOverlayCard extends StatelessWidget {
           tierOverride: OpticalGlassTier.solid,
           borderRadius: BorderRadius.circular(theme.cardCornerRadius),
           padding: const EdgeInsets.all(16),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    if (item != null) ...[
-                      DistroEmblemBadge(
-                        distroId: item.distroId,
-                        boxSize: 38,
-                        iconSize: 30,
-                        emphasized: true,
-                      ),
-                      const SizedBox(width: 12),
-                    ],
-                    Expanded(
-                      child: Text(
-                        item?.name ?? '实例详情',
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(
-                              color: theme.text,
-                              fontWeight: FontWeight.w700,
-                            ),
-                      ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (item != null) ...[
+                    DistroEmblemBadge(
+                      distroId: item.distroId,
+                      boxSize: 38,
+                      iconSize: 30,
+                      emphasized: true,
                     ),
-                    SizedBox(
-                      width: 48,
-                      height: 48,
-                      child: IconButton(
-                        key: const ValueKey('detail_sheet_close_btn'),
-                        tooltip: '关闭详情弹层',
-                        onPressed: onClose,
-                        icon: Icon(Icons.close_rounded, color: theme.text),
-                      ),
-                    ),
+                    const SizedBox(width: 12),
                   ],
+                  Expanded(
+                    child: Text(
+                      item?.name ?? '实例详情',
+                      style: Theme.of(context).textTheme.titleMedium
+                          ?.copyWith(
+                            color: theme.text,
+                            fontWeight: FontWeight.w700,
+                          ),
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    height: 48,
+                    child: IconButton(
+                      key: const ValueKey('detail_sheet_close_btn'),
+                      tooltip: '关闭详情弹层',
+                      onPressed: onClose,
+                      icon: Icon(Icons.close_rounded, color: theme.text),
+                    ),
+                  ),
+                ],
+              ),
+              if (item != null) ...[
+                Flexible(
+                  child: SingleChildScrollView(
+                    primary: false,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const SizedBox(height: 6),
+                        Text(
+                          '${item.hostname}  ·  ${item.engineLabel}',
+                          style: Theme.of(context).textTheme.bodySmall
+                              ?.copyWith(color: theme.textDim),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '${item.cpuCores} vCPU · 内存 ${capacityText(item.ramMb << 20)} · 磁盘 ${item.diskGb} GiB',
+                          key: const ValueKey('detail_sheet_specs'),
+                          style: detailStyle,
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          !connected
+                              ? '等待主机连接'
+                              : !desktopEntryAllowed
+                              ? '桌面入口未开放'
+                              : item.canOpenDesktop
+                              ? '桌面可用'
+                              : '桌面暂不可用',
+                          style: detailStyle,
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          '状态 · ${instanceStatusLabel(item.status)}'
+                          '${item.statusDetail != null ? ' — ${item.statusDetail}' : ''}',
+                          style: detailStyle,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
-                if (item != null) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    '${item.hostname}  ·  ${item.engineLabel}',
-                    style: Theme.of(context).textTheme.bodySmall
-                        ?.copyWith(color: theme.textDim),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '${item.cpuCores} vCPU · 内存 ${capacityText(item.ramMb << 20)} · 磁盘 ${item.diskGb} GiB',
-                    key: const ValueKey('detail_sheet_specs'),
-                    style: detailStyle,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    !connected
-                        ? '等待主机连接'
-                        : !desktopEntryAllowed
-                        ? '桌面入口未开放'
-                        : item.canOpenDesktop
-                        ? '桌面可用'
-                        : '桌面暂不可用',
-                    style: detailStyle,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    '状态 · ${instanceStatusLabel(item.status)}'
-                    '${item.statusDetail != null ? ' — ${item.statusDetail}' : ''}',
-                    style: detailStyle,
-                  ),
-                  const SizedBox(height: 14),
+                if (onOpenFullDetail != null) ...[
+                  const SizedBox(height: 10),
                   Wrap(
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      if (onOpenFullDetail != null)
-                        ConstrainedBox(
-                          constraints: const BoxConstraints(minHeight: 48),
-                          child: FilledButton(
-                            key: const ValueKey(
-                              'detail_sheet_open_flutter_btn',
-                            ),
-                            onPressed: onOpenFullDetail,
-                            style: FilledButton.styleFrom(
-                              backgroundColor: theme.primary,
-                              foregroundColor: theme.onPrimary,
-                            ),
-                            child: const Text('管理实例'),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 48),
+                        child: FilledButton(
+                          key: const ValueKey(
+                            'detail_sheet_open_flutter_btn',
                           ),
+                          onPressed: onOpenFullDetail,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: theme.primary,
+                            foregroundColor: theme.onPrimary,
+                          ),
+                          child: const Text('管理实例'),
                         ),
+                      ),
                     ],
                   ),
                 ],
               ],
-            ),
+            ],
           ),
         ),
       ),

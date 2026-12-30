@@ -20,6 +20,7 @@ HOSTS = {
     "gentoo": ("distfiles.gentoo.org",),
     "nixos": ("images.linuxcontainers.org", "sgp1mirror01.do.images.linuxcontainers.org"),
     "rocky": ("dl.rockylinux.org",),
+    "fedora": ("dl.fedoraproject.org",),
     "opensuse": ("download.opensuse.org",),
 }
 
@@ -44,6 +45,12 @@ def sources(name, spec):
     if "lock" in spec:
         lock = read_lock(HERE / spec["lock"])
         source = lock["source"]
+        if name == "fedora":
+            base = "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Container/aarch64/images/"
+            if (source.get("archive_url") != base + "Fedora-WSL-Base-45-1.4.aarch64.wsl"
+                    or source.get("checksum_url") != base + "Fedora-Container-45-1.4-aarch64-CHECKSUM"
+                    or source["release_signing"]["primary_fingerprint"] != "4F50A6114CD5C6976A7F1179655A4B02F577861E"):
+                raise ValueError("Unexpected Fedora release or signing authority")
         if "archive_url" in source:
             yield ("derivation_input", source["archive_url"], source["archive_size_bytes"],
                    source["release_signing"]["archive_sha256"])

@@ -25,9 +25,11 @@ import io.github.nyzeep.orchestella.runtime.engineuml.CpioNewcToolExtractor;
 import io.github.nyzeep.orchestella.runtime.engineuml.GuestFeatureBundleExtractor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlBootPlan;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlBootPlanResolver;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlComponentVolume;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroRuntimeProfile;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlEphemeralRootFixture;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGuestComponentUpgrader;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuBackendSupervisor;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuCapabilityAdapter;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuEndpointLayout;
@@ -50,6 +52,7 @@ import io.github.nyzeep.orchestella.runtime.engineuml.UmlShmRingFormat;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlVolumeInspector;
 import io.github.nyzeep.orchestella.runtime.instance.GatewaySlotArbiter;
 import io.github.nyzeep.orchestella.runtime.instance.InstanceLifecycle;
+import io.github.nyzeep.orchestella.runtime.instance.UmlComponentStorage;
 import io.github.nyzeep.orchestella.runtime.network.LoopbackEndpointRegistry;
 import io.github.nyzeep.orchestella.runtime.network.download.ResilientDownloadEngine;
 import java.io.ByteArrayOutputStream;
@@ -1980,6 +1983,61 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 }
             }
             throw failure;
+        }
+    }
+
+    /** Explicit stopped-volume operation only. Ordinary launch never authorizes a component swap. */
+    UmlComponentVolume.Inspection maintainComponents(
+            InstanceLifecycle.Instance instance, String generation, GuestFeatureBundleExtractor.Bundle bundle,
+            String approvedVolumeSha256, UmlInstanceRootfsProvisioner.GenerationGuard guard) throws IOException {
+        String id = instance.id();
+        Path root = instance.rootVolume();
+        var reservation = reservationRegistry.acquire(root, id, generation);
+        boolean retain = false;
+        UmlComponentStorage storage = null;
+        UmlInstanceBudget.MemoryLease memory = null;
+        try {
+            String distro = instance.distro().id();
+            String version = instance.distro().version();
+            UmlBootPlan plan = UmlBootPlanResolver.resolve(
+                    new UmlBootPlanResolver.RequestInputs(distro, version, instance.kernelProfile(), root),
+                    loadPersistedMetadata(id), UmlVolumeInspector.inspect(root),
+                    isolatedQaChannelAllowed.getAsBoolean(),
+                    StandaloneUmlPreflightProbe.isDistroValidationBuild(distro, version));
+            if (!plan.isAllowed() || plan.bootMode() != UmlBootPlan.BootMode.ASSEMBLED_REBOOT
+                    || !plan.runtimeProfile().usesNativeSystemdInit()) {
+                throw new IOException("component maintenance unavailable");
+            }
+            var profile = plan.runtimeProfile();
+            var descriptor = profile.profileDescriptor();
+            verifyProfilePreflight(profile, false);
+            memory = instanceBudget.acquire(id, generation, profile.provisionMemMb());
+            Path runtime = filesDir.toPath().resolve("uml-component-maintenance");
+            Files.createDirectories(runtime.resolve("tmp"));
+            UmlLaunchSpec boot = UmlLaunchSpec.builder()
+                    .kernelPath(resolveProfileBinary(descriptor, descriptor.kernelLibName(),
+                            UmlKernelPayloadContract.FailureCode.MISSING_PAYLOAD))
+                    .stubExePath(resolveProfileBinary(descriptor, descriptor.stubLibName(),
+                            UmlKernelPayloadContract.FailureCode.MISSING_STUB))
+                    .memMb(profile.provisionMemMb())
+                    .vcpus(UmlLaunchSpec.resolveVcpus(
+                            descriptor.smpCompiled(), instance.hardwareConfig().cpuCores()))
+                    .smpKernel(descriptor.smpCompiled()).rootMode(UmlLaunchSpec.RootMode.EXT4_UBD)
+                    .ubd0Path(root).runtimeDir(runtime).build();
+            var components = new UmlGuestComponentUpgrader.Components(
+                    id, instance.provisioningEvidence().rootfsSha256(), profile, bundle);
+            storage = instanceStore.reserveComponentStorage(id, approvedVolumeSha256);
+            return UmlComponentVolume.maintain(instanceProvisioner, boot, components, reservation,
+                    guard, instanceWriteLock, approvedVolumeSha256, storage.transactionDir());
+        } catch (UmlInstanceRootfsProvisioner.ProvisionException failure) {
+            retain = UmlInstanceRootfsProvisioner.REASON_GUEST_STOP_UNCONFIRMED.equals(failure.reason());
+            throw failure;
+        } finally {
+            if (!retain) {
+                if (storage != null) storage.close();
+                if (memory != null) instanceBudget.release(memory);
+                reservationRegistry.release(reservation);
+            }
         }
     }
 

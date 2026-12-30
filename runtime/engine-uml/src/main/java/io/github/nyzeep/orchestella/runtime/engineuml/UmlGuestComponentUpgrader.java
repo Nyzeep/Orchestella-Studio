@@ -7,6 +7,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -29,6 +30,222 @@ public final class UmlGuestComponentUpgrader {
     private static final String STAGE_PREFIX = "/guest-assets";
 
     private UmlGuestComponentUpgrader() {}
+
+    /** The APK's managed feature files only. Do not change the boot agent or provisioning state. */
+    public record Components(String instanceId, String seedSha256, UmlDistroRuntimeProfile profile,
+                             GuestFeatureBundleExtractor.Bundle bundle) {
+        public Components {
+            if (!profile.usesNativeSystemdInit() || !instanceId.matches("[A-Za-z0-9_-]{1,128}")
+                    || !seedSha256.matches("[a-f0-9]{64}")
+                    || !profile.distroId().matches("[a-z0-9-]+")
+                    || !profile.version().matches("[a-zA-Z0-9._-]+")) {
+                throw new IllegalArgumentException("unsupported component target");
+            }
+            if (bundle.files().size() != GuestFeatureBundleExtractor.REQUIRED_FILES.size()
+                    || !bundle.byName().keySet().equals(GuestFeatureBundleExtractor.REQUIRED_FILES)) {
+                throw new IllegalArgumentException("unexpected component set");
+            }
+            StringBuilder manifest = new StringBuilder();
+            for (var file : ordered(bundle)) {
+                if (!file.sha256().equals(GuestFeatureBundleExtractor.sha256Hex(file.content()))) {
+                    throw new IllegalArgumentException("invalid component digest");
+                }
+                manifest.append(entry(file)).append('\n');
+            }
+            if (!bundle.bundleSha256().equals(GuestFeatureBundleExtractor.sha256Hex(
+                    manifest.toString().getBytes(StandardCharsets.US_ASCII)))) {
+                throw new IllegalArgumentException("invalid component manifest");
+            }
+        }
+
+        private static List<GuestFeatureBundleExtractor.ExtractedFile> ordered(
+                GuestFeatureBundleExtractor.Bundle bundle) {
+            return bundle.files().stream()
+                    .sorted(Comparator.comparing(GuestFeatureBundleExtractor.ExtractedFile::fileName))
+                    .toList();
+        }
+
+        private static String entry(GuestFeatureBundleExtractor.ExtractedFile file) {
+            return file.fileName() + ":0" + Integer.toOctalString(file.modeOctal()) + ":" + file.sha256();
+        }
+
+        private String versionFile() {
+            return "sha256=" + bundle.bundleSha256() + "\n";
+        }
+
+        private String versionEntry() {
+            return "feature-bundle-version:0644:" + GuestFeatureBundleExtractor.sha256Hex(
+                    versionFile().getBytes(StandardCharsets.US_ASCII));
+        }
+
+        private List<String> entries() {
+            List<String> lines = new ArrayList<>();
+            for (var file : ordered(bundle)) lines.add(entry(file));
+            lines.add(versionEntry());
+            return lines;
+        }
+
+        void stage(Path stage, boolean writeCopy) throws IOException {
+            writeLines(stage.resolve("manifest"), entries());
+            writeLines(stage.resolve("identity"), List.of(
+                    "marker_version=1", "instance_id=" + instanceId, "distro_id=" + profile.distroId(),
+                    "distro_version=" + profile.version(), "rootfs_sha256=" + seedSha256,
+                    "kernel_profile=" + profile.profileDescriptor().profileId(), "format=RAW_SPARSE_EXT4"));
+            if (writeCopy) {
+                for (var file : bundle.files()) Files.write(stage.resolve(file.fileName()), file.content());
+                Files.write(stage.resolve("feature-bundle-version"), versionFile().getBytes(StandardCharsets.US_ASCII));
+            }
+        }
+
+        private static void writeLines(Path path, List<String> lines) throws IOException {
+            Files.write(path, (String.join("\n", lines) + "\n").getBytes(StandardCharsets.US_ASCII));
+        }
+
+        /** Require a complete, ordered inventory and the final marker, emitted only after unmount. */
+        Inventory read(String console, String tag) throws IOException {
+            List<String> lines = new ArrayList<>();
+            for (String raw : console.split("\\R")) {
+                String line = raw.trim();
+                if (line.startsWith(tag)) lines.add(line.substring(tag.length()));
+            }
+            List<String> expected = entries();
+            if (lines.size() != expected.size() + 1 || !"DONE".equals(lines.get(expected.size()))) {
+                throw new IOException("incomplete component inventory");
+            }
+            List<String> changed = new ArrayList<>();
+            StringBuilder actual = new StringBuilder();
+            boolean complete = true;
+            for (int i = 0; i < expected.size(); i++) {
+                String name = expected.get(i).split(":")[0];
+                String line = lines.get(i);
+                if (!line.startsWith(name + ":")
+                        || !line.substring(name.length() + 1).matches("missing|0[0-7]{3,4}:[a-f0-9]{64}")) {
+                    throw new IOException("invalid component inventory");
+                }
+                if (!line.equals(expected.get(i))) changed.add(name);
+                if (i < bundle.files().size()) {
+                    complete &= !line.endsWith(":missing");
+                    actual.append(line).append('\n');
+                }
+            }
+            return new Inventory(complete ? GuestFeatureBundleExtractor.sha256Hex(
+                    actual.toString().getBytes(StandardCharsets.US_ASCII)) : "", changed);
+        }
+    }
+
+    public record Inventory(String currentSha256, List<String> changedFiles) {
+        public Inventory {
+            changedFiles = List.copyOf(changedFiles);
+        }
+    }
+
+    // Only the APK BusyBox runs. Never execute programs from the inspected root. With writeCopy
+    // set the *whole* disk is disposable until the host has verified this boot and committed it.
+    static String maintenanceCommand(boolean writeCopy, String tag) {
+        if (!tag.matches("ORC_COMPONENT_[a-f0-9-]+ ")) throw new IllegalArgumentException("invalid tag");
+        return """
+                #!/bin/busybox sh
+                set -eu
+                b=/bin/busybox
+                r=/mnt/target
+                cleanup() {
+                    "$b" umount "$r" 2>/dev/null || :
+                    "$b" poweroff -f || :
+                }
+                trap cleanup EXIT
+                "$b" mkdir -p /dev "$r"
+                [ -b /dev/ubda ] || "$b" mknod -m 0660 /dev/ubda b 98 0
+                mount_readonly() { "$b" mount -t ext4 -o ro,noload /dev/ubda "$r"; }
+                wrong_identity() {
+                    "$b" umount "$r"
+                    printf '%sIDENTITY_MISMATCH\\n' '@@TAG@@'
+                    trap - EXIT
+                    "$b" poweroff -f
+                    exit 0
+                }
+                trusted_dir() {
+                    [ ! -L "$1" ] && [ -d "$1" ] || exit 1
+                    [ "$("$b" stat -c %u "$1")" = 0 ]
+                    perms=$("$b" stat -c %a "$1")
+                    [ "$((0$perms & 0133))" -eq "$((0111))" ]
+                }
+                check_root() {
+                    trusted_dir "$r"
+                    for dir in etc etc/orchestella usr usr/local usr/local/lib; do
+                        trusted_dir "$r/$dir"
+                    done
+                    marker="$r/etc/orchestella/provision-marker"
+                    [ ! -L "$marker" ] && [ -f "$marker" ] || wrong_identity
+                    [ "$("$b" stat -c %s "$marker")" -le 4096 ] || wrong_identity
+                    while read -r key; do
+                        [ "$("$b" grep -Fxc "$key" "$marker")" = 1 ] || wrong_identity
+                        [ "$("$b" grep -c "^${key%%=*}=" "$marker")" = 1 ] || wrong_identity
+                    done < /identity
+                    dir="$r/usr/local/lib/orchestella"
+                    [ ! -L "$dir" ]
+                    if [ -e "$dir" ]; then trusted_dir "$dir"; fi
+                }
+                select_target() {
+                    case "$name" in
+                        feature-bundle-version) file="$r/etc/orchestella/$name" ;;
+                        *) file="$dir/$name" ;;
+                    esac
+                    [ ! -L "$file" ]
+                    if [ -e "$file" ]; then
+                        [ -f "$file" ]
+                        [ "$("$b" stat -c %u:%g:%h "$file")" = 0:0:1 ]
+                    fi
+                }
+                inspect() {
+                    if [ ! -f "$file" ]; then
+                        seen=missing
+                    else
+                        sum=$("$b" sha256sum < "$file")
+                        bits=$("$b" stat -c %a "$file")
+                        padded=$(printf '0%03o' "0$bits")
+                        seen=$padded:${sum%% *}
+                    fi
+                }
+                mount_readonly
+                check_root
+                @@UPDATE@@
+                while IFS=: read -r name mode pin; do
+                    select_target
+                    inspect
+                    printf '%s%s:%s\\n' '@@TAG@@' "$name" "$seen"
+                done < /manifest
+                "$b" umount "$r"
+                printf '%sDONE\\n' '@@TAG@@'
+                trap - EXIT
+                "$b" poweroff -f
+                """.replace("@@UPDATE@@", writeCopy ? UPDATE_COPY : "")
+                .replace("@@TAG@@", tag);
+    }
+
+    private static final String UPDATE_COPY = """
+            "$b" umount "$r"
+            "$b" mount -t ext4 /dev/ubda "$r"
+            check_root
+            [ -d "$dir" ] || "$b" mkdir -m 0755 "$dir"
+            while IFS=: read -r name mode pin; do
+                select_target
+                inspect
+                if [ "$seen" != "$mode:$pin" ]; then
+                    next="$file.next"
+                    [ ! -e "$next" ] && [ ! -L "$next" ] || exit 1
+                    "$b" cp "/$name" "$next"
+                    "$b" chmod "$mode" "$next"
+                    "$b" mv "$next" "$file"
+                fi
+                select_target
+                inspect
+                [ "$seen" = "$mode:$pin" ]
+            done < /manifest
+            "$b" sync
+            "$b" umount "$r"
+            mount_readonly
+            check_root
+            """;
 
     private record BackupEntry(Path target, byte[] originalContent, boolean existed) {}
 
