@@ -34,9 +34,10 @@ static const char *inspect_gpu(VkPhysicalDevice gpu) {
     VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                                           .pNext = clip ? &depth : NULL};
     vkGetPhysicalDeviceFeatures2(gpu, &features);
-    printf("vk_%u.%u.%u_driver_%u_turnip_%u_clip_%u_%u_clamp_%u_geometry_%u_point_%u_ahb_%u\n",
+    printf("vk_%u.%u.%u_type_%u_driver_%u_version_%u_turnip_%u_clip_%u_%u_clamp_%u_geometry_%u_point_%u_ahb_%u\n",
            VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion),
-           VK_VERSION_PATCH(props.apiVersion), info.driverID, info.driverID == VK_DRIVER_ID_MESA_TURNIP,
+           VK_VERSION_PATCH(props.apiVersion), props.deviceType, info.driverID, props.driverVersion,
+           info.driverID == VK_DRIVER_ID_MESA_TURNIP,
            clip, depth.depthClipEnable, features.features.depthClamp, features.features.geometryShader,
            features.features.shaderTessellationAndGeometryPointSize, ahb);
     return NULL;

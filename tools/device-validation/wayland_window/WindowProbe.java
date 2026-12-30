@@ -18,7 +18,7 @@ final class WindowProbe {
 
     static boolean reusable(String previous, String fingerprint, long updated, String vk) {
         return !fingerprint.isEmpty() && !"unknown".equals(fingerprint) && updated > 0
-                && vk.matches("vk_[0-9]+\\.[0-9]+\\.[0-9]+_driver_[0-9]+_turnip_[01]"
+                && vk.matches("vk_[0-9]+\\.[0-9]+\\.[0-9]+_type_[12]_driver_[0-9]+_version_[0-9]+_turnip_[01]"
                         + "_clip_[01]_[01]_clamp_[01]_geometry_[01]_point_[01]_ahb_[01]")
                 && cacheKey(fingerprint, updated, vk).equals(previous);
     }
