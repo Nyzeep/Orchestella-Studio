@@ -41,6 +41,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * (bridge control + terminal) for {@link TerminalActivity}.
  */
 public final class QemuInstanceLauncher {
+    /** Thrown when a potentially exposed host forward cannot be rolled back cleanly. */
+    static final class UnconfirmedForwardRevocationException extends IOException {
+        UnconfirmedForwardRevocationException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     /** Live QEMU session exposing only the strategy-neutral surface. */
     public static final class Session implements ExecutionSession, RuntimeOwnedSession {
         private final String controlSocketName;
@@ -435,7 +442,7 @@ public final class QemuInstanceLauncher {
                 } catch (IOException removal) {
                     failure.addSuppressed(removal);
                     serviceForwards.add(forward);
-                    throw new IOException("本地转发撤销未确认，请停止实例以关闭监听", failure);
+                    throw new UnconfirmedForwardRevocationException("本地转发撤销未确认，请停止实例以关闭监听", failure);
                 }
                 throw failure;
             }

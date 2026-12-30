@@ -299,20 +299,21 @@ public final class RuntimeProcessSupervisorTest {
     public void openServiceForwardSkipsReservedPortsAndClosesSkippedCandidates() throws Exception {
         String instanceId = "t4-skip-reserved";
         Process process = TestProcesses.longRunning();
-        File apiSocket = temporaryFolder.newFile("t4-skip-reserved.sock");
-        FakeForwardingApi api = new FakeForwardingApi();
-        NetworkGatewayDaemon.ForwardingEngine engine =
-                new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
-        NetworkGatewayDaemon.Running gateway = new NetworkGatewayDaemon.Running(
-                "/tmp/net.yaml", 24198, process, instanceId, apiSocket, engine);
-        NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
-        QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
-                "t4-r-ctl", "t4-r-term", null, null, null, handleFor(process), instanceId, gateway);
-        int[] ports = {3632, 3633, 41234};
-        List<Boolean> closed = new ArrayList<>();
-        List<Boolean> skippedClosedBeforeSuccess = new ArrayList<>();
-        AtomicInteger next = new AtomicInteger();
+        NetworkGatewayDaemon.Running gateway = null;
         try {
+            File apiSocket = temporaryFolder.newFile("t4-skip-reserved.sock");
+            FakeForwardingApi api = new FakeForwardingApi();
+            NetworkGatewayDaemon.ForwardingEngine engine =
+                    new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
+            gateway = new NetworkGatewayDaemon.Running(
+                    "/tmp/net.yaml", 24198, process, instanceId, apiSocket, engine);
+            NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
+            QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
+                    "t4-r-ctl", "t4-r-term", null, null, null, handleFor(process), instanceId, gateway);
+            int[] ports = {3632, 3633, 41234};
+            List<Boolean> closed = new ArrayList<>();
+            List<Boolean> skippedClosedBeforeSuccess = new ArrayList<>();
+            AtomicInteger next = new AtomicInteger();
             ExecutionSession.ServiceForward forward = session.openServiceForward(18080, () -> {
                 int idx = next.getAndIncrement();
                 if (idx == 2) {
@@ -334,7 +335,7 @@ public final class RuntimeProcessSupervisorTest {
             assertEquals(0, session.trackedServiceForwardCount());
             assertEquals(1, api.unexposes.get());
         } finally {
-            NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
+            if (gateway != null) NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
             process.destroyForcibly();
         }
     }
@@ -343,18 +344,19 @@ public final class RuntimeProcessSupervisorTest {
     public void openServiceForwardFailsWithoutTrackingWhenOnlyReservedPortsExist() throws Exception {
         String instanceId = "t4-all-reserved";
         Process process = TestProcesses.longRunning();
-        File apiSocket = temporaryFolder.newFile("t4-all-reserved.sock");
-        FakeForwardingApi api = new FakeForwardingApi();
-        NetworkGatewayDaemon.ForwardingEngine engine =
-                new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
-        NetworkGatewayDaemon.Running gateway = new NetworkGatewayDaemon.Running(
-                "/tmp/net.yaml", 24199, process, instanceId, apiSocket, engine);
-        NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
-        QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
-                "t4-a-ctl", "t4-a-term", null, null, null, handleFor(process), instanceId, gateway);
-        List<Boolean> closed = new ArrayList<>();
-        AtomicInteger next = new AtomicInteger();
+        NetworkGatewayDaemon.Running gateway = null;
         try {
+            File apiSocket = temporaryFolder.newFile("t4-all-reserved.sock");
+            FakeForwardingApi api = new FakeForwardingApi();
+            NetworkGatewayDaemon.ForwardingEngine engine =
+                    new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
+            gateway = new NetworkGatewayDaemon.Running(
+                    "/tmp/net.yaml", 24199, process, instanceId, apiSocket, engine);
+            NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
+            QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
+                    "t4-a-ctl", "t4-a-term", null, null, null, handleFor(process), instanceId, gateway);
+            List<Boolean> closed = new ArrayList<>();
+            AtomicInteger next = new AtomicInteger();
             boolean threw = false;
             try {
                 session.openServiceForward(18080, () -> {
@@ -376,7 +378,7 @@ public final class RuntimeProcessSupervisorTest {
             assertEquals(0, api.exposes.get());
             assertEquals(0, api.unexposes.get());
         } finally {
-            NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
+            if (gateway != null) NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
             process.destroyForcibly();
         }
     }
@@ -385,33 +387,41 @@ public final class RuntimeProcessSupervisorTest {
     public void openServiceForwardRetainsTrackingOnlyWhenRollbackUnexposeFails() throws Exception {
         String instanceId = "t4-rollback-fail";
         Process process = TestProcesses.longRunning();
-        File apiSocket = temporaryFolder.newFile("t4-rollback-fail.sock");
-        FakeForwardingApi api = new FakeForwardingApi();
-        api.failPostExposeRefresh = true;
-        api.failUnexpose = true;
-        NetworkGatewayDaemon.ForwardingEngine engine =
-                new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
-        NetworkGatewayDaemon.Running gateway = new NetworkGatewayDaemon.Running(
-                "/tmp/net.yaml", 24200, process, instanceId, apiSocket, engine);
-        NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
-        QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
-                "t4-rb-ctl", "t4-rb-term", null, null, null, handleFor(process), instanceId, gateway);
+        NetworkGatewayDaemon.Running gateway = null;
         try {
-            IOException caught = null;
+            File apiSocket = temporaryFolder.newFile("t4-rollback-fail.sock");
+            FakeForwardingApi api = new FakeForwardingApi();
+            api.failPostExposeRefresh = true;
+            api.failUnexpose = true;
+            NetworkGatewayDaemon.ForwardingEngine engine =
+                    new NetworkGatewayDaemon.ForwardingEngine(api, process::isAlive);
+            gateway = new NetworkGatewayDaemon.Running(
+                    "/tmp/net.yaml", 24200, process, instanceId, apiSocket, engine);
+            NetworkGatewayDaemon.LIVE.put(instanceId, gateway);
+            QemuInstanceLauncher.Session session = new QemuInstanceLauncher.Session(
+                    "t4-rb-ctl", "t4-rb-term", null, null, null, handleFor(process), instanceId, gateway);
+            QemuInstanceLauncher.UnconfirmedForwardRevocationException caught = null;
             try {
                 session.openServiceForward(18080, () -> new QemuInstanceLauncher.Session.PortCandidate() {
                     @Override public int localPort() { return 41236; }
                     @Override public void close() {}
                 });
-            } catch (IOException expected) {
+            } catch (QemuInstanceLauncher.UnconfirmedForwardRevocationException expected) {
                 caught = expected;
             }
             assertTrue(caught != null && caught.getMessage().contains("本地转发撤销未确认"));
+            assertTrue(EditorRevocationTracker.Companion.containsUnconfirmedForwardRevocation(caught));
+            EditorRevocationTracker tracker = new EditorRevocationTracker();
+            tracker.markUnconfirmed(session);
+            // Even if guest UNEXPOSE succeeds, revocation stays unconfirmed while session is registered.
+            assertTrue(tracker.isStillUnconfirmed(session));
             assertEquals(1, session.trackedServiceForwardCount());
             assertEquals(StopResult.CONFIRMED, session.stopRuntime(200));
             assertEquals(0, session.trackedServiceForwardCount());
+            // Once the runtime stops and leaves the registry, retry is unblocked cleanly.
+            assertFalse(tracker.isStillUnconfirmed(null));
         } finally {
-            NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
+            if (gateway != null) NetworkGatewayDaemon.LIVE.remove(instanceId, gateway);
             process.destroyForcibly();
         }
     }

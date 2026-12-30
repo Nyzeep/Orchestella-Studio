@@ -269,4 +269,88 @@ class EditorRecheckTest {
         assertEquals(1, closed.size)
         assertTrue(closed[0].contains("WebView 渲染进程已退出"))
     }
+
+    @Test fun classifyCloseDistinguishesTimeoutIneligibleAndRepeatFailure() {
+        val state = EditorRecheck()
+        assertEquals(EditorRecheck.CloseOutcome.NONE, state.classifyClose(null, EditorCheck.VERIFIED, true, 10))
+        assertEquals(EditorRecheck.CloseOutcome.FAILED, state.classifyClose(null, EditorCheck.REJECTED, true, 10))
+        assertEquals(EditorRecheck.Action.COVER, state.complete(null, EditorCheck.UNAVAILABLE, true, true, 100))
+        val ticket = checkNotNull(state.pending)
+        // True timeout (>= LIMIT_MS)
+        assertEquals(EditorRecheck.CloseOutcome.EXPIRED,
+            state.classifyClose(ticket, EditorCheck.VERIFIED, true, 100L + EditorRecheck.LIMIT_MS))
+        // Negative clock jump outside [0, LIMIT_MS)
+        assertEquals(EditorRecheck.CloseOutcome.EXPIRED,
+            state.classifyClose(ticket, EditorCheck.VERIFIED, true, 99L))
+        // Eligibility lost inside window
+        assertEquals(EditorRecheck.CloseOutcome.INELIGIBLE,
+            state.classifyClose(ticket, EditorCheck.HTTP_TIMEOUT, false, 500L))
+        // Repeat/fatal failure while still eligible inside window
+        assertEquals(EditorRecheck.CloseOutcome.FAILED,
+            state.classifyClose(ticket, EditorCheck.HTTP_TIMEOUT, true, 500L))
+        assertEquals(EditorRecheck.CloseOutcome.FAILED,
+            state.classifyClose(ticket, EditorCheck.REJECTED, true, 500L))
+        // Pre-close state is preserved when passed explicitly after complete() clears pending
+        val recorder = EditorTelemetry.FirstCloseRecorder()
+        val line = recorder.record(
+            EditorTelemetry.CloseReason.RECHECK_FAILED,
+            0,
+            recheckPending = true,
+            check = EditorCheck.HTTP_TIMEOUT,
+            detail = "repeat_fail",
+        )
+        assertTrue(line != null && line.contains("reason=recheck_failed") &&
+            line.contains("recheck_pending=true") && line.contains("detail=repeat_fail"))
+        assertEquals(EditorRecheck.Action.CLOSE, state.complete(ticket, EditorCheck.HTTP_TIMEOUT, true, true, 500L))
+        assertNull(state.pending)
+    }
+
+    @Test fun probeTelemetryAllowlistMapsUnknownShortStringsToOther() {
+        for (unknown in listOf("tok_abc123", "pw_hunter2", "alice-key", "z9-secret")) {
+            val summary = EditorTelemetry.probeSummary(
+                accepted = false,
+                kind = unknown,
+                state = unknown,
+                phase = unknown,
+                reason = unknown,
+                genPresent = false,
+                genMatches = false,
+            )
+            assertEquals("kind leaked $unknown", "other", summary.kind)
+            assertEquals("state leaked $unknown", "other", summary.state)
+            assertEquals("phase leaked $unknown", "other", summary.phase)
+            assertEquals("reason leaked $unknown", "other", summary.reason)
+            val line = EditorTelemetry.formatProbe(summary)
+            assertFalse("formatted probe leaked $unknown: $line", line.contains(unknown))
+        }
+        val valid = EditorTelemetry.probeSummary(
+            accepted = true,
+            kind = "ok-features",
+            state = "installed",
+            phase = "authenticated-http",
+            reason = "restart-required",
+            genPresent = true,
+            genMatches = true,
+        )
+        assertEquals("ok-features", valid.kind)
+        assertEquals("installed", valid.state)
+        assertEquals("authenticated-http", valid.phase)
+        assertEquals("restart-required", valid.reason)
+        assertEquals("unparsed", EditorTelemetry.probeSummary(true, "ok-features", "unparsed", "verification-pending", "command-timeout", false, false).state)
+    }
+
+    @Test fun revocationTrackerStaysBlockedUntilSessionLeavesRegistry() {
+        val session = Any()
+        val other = Any()
+        val tracker = EditorRevocationTracker()
+        assertFalse(tracker.isStillUnconfirmed(session))
+        tracker.markUnconfirmed(session)
+        assertTrue(tracker.isStillUnconfirmed(session))
+        assertFalse(tracker.isStillUnconfirmed(other))
+        assertFalse(tracker.isStillUnconfirmed(session))
+        val cause = QemuInstanceLauncher.UnconfirmedForwardRevocationException("本地转发撤销未确认，请停止实例以关闭监听", java.io.IOException("boom"))
+        assertTrue(EditorRevocationTracker.containsUnconfirmedForwardRevocation(cause))
+        assertTrue(EditorRevocationTracker.containsUnconfirmedForwardRevocation(java.io.IOException("wrap", cause)))
+        assertFalse(EditorRevocationTracker.containsUnconfirmedForwardRevocation(java.io.IOException("plain")))
+    }
 }

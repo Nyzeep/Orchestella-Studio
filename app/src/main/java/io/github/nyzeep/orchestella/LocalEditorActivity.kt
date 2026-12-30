@@ -112,6 +112,7 @@ class LocalEditorActivity : AppCompatActivity() {
     @Volatile private var authenticated = false
     @Volatile private var ownedSession: ExecutionSession? = null
     @Volatile private var firstClose = EditorTelemetry.FirstCloseRecorder()
+    private val hostRevocation = EditorRevocationTracker()
     private val recheck = EditorRecheck()
     private fun logEditor(line: String) {
         runCatching { Log.i(EditorTelemetry.LOG_TAG, line) }
@@ -133,8 +134,9 @@ class LocalEditorActivity : AppCompatActivity() {
         failMask: Int = 0,
         check: EditorCheck? = null,
         detail: String = "none",
+        recheckPending: Boolean = recheck.pending != null,
     ) {
-        firstClose.record(reason, failMask, recheck.pending != null, check, detail)?.let(::logEditor)
+        firstClose.record(reason, failMask, recheckPending, check, detail)?.let(::logEditor)
     }
     private data class PageCheckOutcome(
         val check: EditorCheck,
@@ -168,13 +170,17 @@ class LocalEditorActivity : AppCompatActivity() {
                     val hasForward = curForward != null
                     val sameForward = curForward === lease
                     val leaseActive = lease.isActive
-                    if (failMask != 0) {
+                    val hadPending = attempt != null
+                    fun logHealth(check: EditorCheck) {
                         logEditor(EditorTelemetry.formatCheck(
-                            result = outcome.check, probe = outcome.probeCheck, http = outcome.http,
+                            result = check, probe = outcome.probeCheck, http = outcome.http,
                             elapsedMs = elapsedMs, hasForward = hasForward, sameForward = sameForward,
-                            leaseActive = leaseActive, resuming = resuming, recheckPending = recheck.pending != null,
+                            leaseActive = leaseActive, resuming = resuming, recheckPending = hadPending,
                             samePageFailMask = failMask, stage = outcome.stage, errorClass = outcome.errorClass,
                         ))
+                    }
+                    if (failMask != 0) {
+                        logHealth(outcome.check)
                         // A resume or a fresh page may have posted a check while this one was in flight.
                         if (!closed && !stopping && foreground && cookiesReady && policy != null && web != null) {
                             main.removeCallbacks(this)
@@ -187,18 +193,15 @@ class LocalEditorActivity : AppCompatActivity() {
                         curForward !== lease || !leaseActive -> EditorCheck.FORWARD_LOST
                         else -> outcome.check
                     }
-                    if (result != EditorCheck.VERIFIED || resuming || attempt != null) {
+                    if (result != EditorCheck.VERIFIED || resuming || hadPending) {
                         outcome.probeSummary?.let { logEditor(EditorTelemetry.formatProbe(it)) }
-                        logEditor(EditorTelemetry.formatCheck(
-                            result = result, probe = outcome.probeCheck, http = outcome.http,
-                            elapsedMs = elapsedMs, hasForward = hasForward, sameForward = sameForward,
-                            leaseActive = leaseActive, resuming = resuming, recheckPending = recheck.pending != null,
-                            samePageFailMask = failMask, stage = outcome.stage, errorClass = outcome.errorClass,
-                        ))
+                        logHealth(result)
                     }
                     val eligible = session is UmlInstanceLauncher.Session && destination?.project != null &&
                         lastLogout?.confirmedAt != -1L
-                    val action = recheck.complete(attempt, result, failMask == 0, eligible, SystemClock.elapsedRealtime()) {
+                    val now = SystemClock.elapsedRealtime()
+                    val closeOutcome = recheck.classifyClose(attempt, result, eligible, now)
+                    val action = recheck.complete(attempt, result, failMask == 0, eligible, now) {
                         // The single editor worker may still be waiting for a PTY. Revoke the
                         // captured listener independently. Its close checks the exact lease.
                         if (forward === lease && ownedSession === session && policy === endpoint) {
@@ -221,7 +224,8 @@ class LocalEditorActivity : AppCompatActivity() {
                                         closeReason = EditorTelemetry.CloseReason.RECHECK_EXPIRED,
                                         failMask = samePageMask(endpoint, page, visible, pauseEpoch),
                                         check = result,
-                                        detail = outcome.http?.failure?.name ?: outcome.stage,
+                                        detail = "timeout",
+                                        recheckPending = true,
                                     )
                                 }
                             }, EditorRecheck.LIMIT_MS)
@@ -238,14 +242,28 @@ class LocalEditorActivity : AppCompatActivity() {
                             lanButton.isEnabled = session is QemuInstanceLauncher.Session
                             main.postDelayed(this, 2000)
                         }
-                        EditorRecheck.Action.CLOSE -> disconnectPrivate(
-                            reason = logoutFailure() ?: result.message(),
-                            closeReason = if (attempt != null) EditorTelemetry.CloseReason.RECHECK_EXPIRED
-                                else EditorTelemetry.CloseReason.HEALTH_CHECK,
-                            failMask = failMask,
-                            check = result,
-                            detail = outcome.http?.failure?.name ?: outcome.stage,
-                        )
+                        EditorRecheck.Action.CLOSE -> {
+                            val closeReason = when {
+                                !hadPending -> EditorTelemetry.CloseReason.HEALTH_CHECK
+                                closeOutcome == EditorRecheck.CloseOutcome.EXPIRED -> EditorTelemetry.CloseReason.RECHECK_EXPIRED
+                                closeOutcome == EditorRecheck.CloseOutcome.INELIGIBLE -> EditorTelemetry.CloseReason.RECHECK_INELIGIBLE
+                                else -> EditorTelemetry.CloseReason.RECHECK_FAILED
+                            }
+                            val closeDetail = when {
+                                hadPending && closeOutcome == EditorRecheck.CloseOutcome.EXPIRED -> "timeout"
+                                hadPending && closeOutcome == EditorRecheck.CloseOutcome.INELIGIBLE -> "ineligible"
+                                hadPending && closeOutcome == EditorRecheck.CloseOutcome.FAILED -> "repeat_fail"
+                                else -> outcome.http?.failure?.name ?: outcome.stage
+                            }
+                            disconnectPrivate(
+                                reason = logoutFailure() ?: result.message(),
+                                closeReason = closeReason,
+                                failMask = failMask,
+                                check = result,
+                                detail = closeDetail,
+                                recheckPending = hadPending,
+                            )
+                        }
                         EditorRecheck.Action.IGNORE -> Unit
                     }
                 }
@@ -402,7 +420,8 @@ class LocalEditorActivity : AppCompatActivity() {
             else "未能确认端口已撤销，请先停止对应实例。"
         manage.text = if (canManage) "管理 code-server" else "打开实例终端"
         manage.visibility = if (revoked && ExecutionSessionRegistry.get(id) != null) View.VISIBLE else View.GONE
-        retry.visibility = View.VISIBLE
+        retry.isEnabled = revoked
+        retry.visibility = if (revoked) View.VISIBLE else View.GONE
     }
 
     private fun connect(approval: EditorStartOffer? = null) {
@@ -562,9 +581,15 @@ class LocalEditorActivity : AppCompatActivity() {
                 }
             } catch (failure: Exception) {
                 logEditor(EditorTelemetry.formatConnectError(failure, forward != null, forward?.isActive == true))
+                val hostUnconfirmed = EditorRevocationTracker.containsUnconfirmedForwardRevocation(failure)
+                if (hostUnconfirmed) hostRevocation.markUnconfirmed(ownedSession)
                 val revoked = cleanup() && pendingRevocation == null
-                val message = if (failure is IllegalStateException || failure is ProjectProblem ||
-                    failure is WebLabGuest.Problem) failure.message else null
+                val message = when {
+                    hostUnconfirmed -> EditorRevocationTracker.UNCONFIRMED_MESSAGE
+                    failure is IllegalStateException || failure is ProjectProblem ||
+                        failure is WebLabGuest.Problem -> failure.message
+                    else -> null
+                }
                 recordFirstClose(EditorTelemetry.CloseReason.CONNECT_FAIL, detail = EditorTelemetry.safeClassName(failure))
                 postResult(operation) { showProblem(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
             }
@@ -1009,9 +1034,10 @@ class LocalEditorActivity : AppCompatActivity() {
         authenticated = false
         editorGeneration = null
         policy = null
-        var revoked = true
-        try { closeLan() } catch (_: Exception) { revoked = false }
-        try { forward?.close(); forward = null } catch (_: Exception) { revoked = false }
+        var closeOk = true
+        try { closeLan() } catch (_: Exception) { closeOk = false }
+        try { forward?.close(); forward = null } catch (_: Exception) { closeOk = false }
+        var guestRevoked = true
         try {
             val session = ownedSession
             if (needsRevocation && session != null && ExecutionSessionRegistry.get(id) === session) {
@@ -1031,12 +1057,14 @@ class LocalEditorActivity : AppCompatActivity() {
                     }
                     Thread.sleep(200)
                 }
-                if (!terminal) revoked = false
+                if (!terminal) guestRevoked = false
             }
-        } catch (_: Exception) { revoked = false }
+        } catch (_: Exception) { guestRevoked = false }
         policy = null
+        if (guestRevoked) needsRevocation = false
+        val hostStillUnconfirmed = hostRevocation.isStillUnconfirmed(ExecutionSessionRegistry.get(id))
+        val revoked = closeOk && guestRevoked && !hostStillUnconfirmed
         if (revoked) {
-            needsRevocation = false
             ownedSession = null
             if (pendingRevocation === this) pendingRevocation = null
         } else {
@@ -1127,8 +1155,9 @@ class LocalEditorActivity : AppCompatActivity() {
         failMask: Int = 0,
         check: EditorCheck? = null,
         detail: String = "none",
+        recheckPending: Boolean = recheck.pending != null,
     ) {
-        recordFirstClose(closeReason, failMask, check, detail)
+        recordFirstClose(closeReason, failMask, check, detail, recheckPending)
         val operation = operations.begin()
         pauseEpoch++
         offer = null
