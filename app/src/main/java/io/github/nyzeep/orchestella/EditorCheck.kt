@@ -203,12 +203,21 @@ internal object EditorTelemetry {
         VISIBILITY_CHANGED, LOGIN_CHECK_FAILED,
     }
 
-    enum class HttpStage { NONE, HEALTHZ, ROOT }
+    enum class HttpStage { NONE, HEALTHZ, ROOT, HEARTBEAT_REFRESH }
 
     enum class HttpFailure {
         NONE, OK, CONNECT_TIMEOUT, READ_TIMEOUT, CONNECT_REFUSED, EOF,
         HTTP_STATUS, BAD_JSON, BODY_LIMIT, OWNER_LOST, OTHER_IO, OTHER_ERROR,
+        EXPIRED_HEARTBEAT, STALE_HEARTBEAT, BUDGET_EXHAUSTED,
     }
+
+    enum class LogoutStage {
+        REQUEST, MAIN_STARTED, NAV_DENIED, RESOURCE_DENIED, MAIN_NETWORK_ERROR, MAIN_HTTP_ERROR,
+        COMMITTED, FINISHED, LOGIN_LOADED, FORM_ABSENT, CONFIRMED,
+    }
+
+    fun formatLogout(stage: LogoutStage, elapsedMs: Long) =
+        "event=logout stage=" + safeEnum(stage.name) + " elapsed_ms=" + elapsedMs.coerceAtLeast(0L)
 
     data class HttpResult(
         val check: EditorCheck,
