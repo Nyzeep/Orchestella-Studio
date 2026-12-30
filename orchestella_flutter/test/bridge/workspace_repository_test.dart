@@ -82,6 +82,75 @@ void main() {
   group('WorkspaceRepository Pigeon bridge contract', () {
     const id = 'inst-ubuntu';
 
+    test('disposing before the read completes drops the late reply', () async {
+      final bridge = _PowerBridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      await repo.initialize();
+      final pending = bridge.delayed = Completer<WorkspaceSnapshot>();
+      final request = repo.refresh();
+      repo.dispose();
+      pending.completeError(TimeoutException('page closed'));
+      await request;
+      expect(repo.bridgeDisconnected, isFalse);
+    });
+
+    test('late refresh errors never override a newer host snapshot', () async {
+      final bridge = _PowerBridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      final delayed = bridge.delayed = Completer<WorkspaceSnapshot>();
+      final read = repo.refresh();
+      bridge.pushHostSnapshot(buildSampleSnapshot(version: 11));
+      delayed.completeError(TimeoutException('old read'));
+      await read;
+      expect(repo.snapshot!.version, 11);
+      expect(repo.bridgeDisconnected, isFalse);
+      expect(repo.connectionError, isNull);
+      expect(repo.loading, isFalse);
+    });
+
+    test('older errors cannot finish a newer read or hide its error', () async {
+      final bridge = _PowerBridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      final first = bridge.delayed = Completer<WorkspaceSnapshot>();
+      final earlier = repo.refresh();
+      final second = bridge.delayed = Completer<WorkspaceSnapshot>();
+      final latest = repo.refresh();
+      first.completeError(TimeoutException('old request'));
+      await earlier;
+      expect(repo.bridgeDisconnected, isFalse);
+      expect(repo.loading, isTrue);
+      bridge.pushHostSnapshot(buildSampleSnapshot(version: 9));
+      expect(repo.snapshot!.version, 10);
+      second.completeError(TimeoutException('current request'));
+      await latest;
+      expect(repo.bridgeDisconnected, isTrue);
+      expect(repo.connectionError, isNotNull);
+      expect(repo.loading, isFalse);
+    });
+
+    test('a superseded read cannot resurrect an old host session', () async {
+      final bridge = _PowerBridge();
+      final repo = WorkspaceRepository(bridge: bridge);
+      addTearDown(repo.dispose);
+      await repo.initialize();
+      final pending = bridge.delayed = Completer<WorkspaceSnapshot>();
+      final oldRead = repo.refresh();
+      bridge.delayed = null;
+      bridge.failNextSnapshot = true;
+      await repo.refresh();
+      expect(repo.bridgeDisconnected, isTrue);
+      bridge.pushHostSnapshot(buildSampleSnapshot(version: 1));
+      await repo.refresh();
+      expect(repo.snapshot!.version, 1);
+      pending.complete(buildSampleSnapshot(version: 11));
+      await oldRead;
+      expect(repo.snapshot!.version, 1);
+    });
+
     for (final start in [true, false]) {
       test(
         'same-version completion waits for fresh state, start = $start',

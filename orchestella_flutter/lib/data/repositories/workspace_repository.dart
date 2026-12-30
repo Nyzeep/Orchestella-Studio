@@ -84,6 +84,8 @@ class WorkspaceRepository extends ChangeNotifier {
 
   int _settingsReadEpoch = 0;
   int _settingsWriteEpoch = 0;
+  int _snapshotReadEpoch = 0;
+  int _acceptedSnapshots = 0;
 
   bool _loading = false;
   bool get loading => _loading;
@@ -147,47 +149,41 @@ class WorkspaceRepository extends ChangeNotifier {
     }
   }
 
-  Future<void> loadInitialSnapshot() async {
-    _loading = true;
-    notifyListeners();
-    try {
-      final snap = await _bridge.getWorkspaceSnapshot();
-      final wasDisconnected = _bridgeDisconnected;
-      _bridgeDisconnected = false;
-      _connectionError = null;
-      _applySnapshot(
-        snap,
-        allowVersionReset: _snapshot == null || wasDisconnected,
-      );
-    } catch (e) {
-      _bridgeDisconnected = true;
-      _connectionError = workspaceFailureMessage('无法连接 Android 宿主状态源', e);
-      backups.connectionLost();
-    } finally {
-      _loading = false;
-      notifyListeners();
-    }
-  }
+  Future<void> loadInitialSnapshot() =>
+      _readSnapshot(_bridge.getWorkspaceSnapshot, '无法连接 Android 宿主状态源');
 
-  Future<void> refresh() async {
+  Future<void> refresh() => _readSnapshot(_bridge.refreshWorkspace, '刷新宿主状态失败');
+
+  Future<void> _readSnapshot(
+    Future<WorkspaceSnapshot> Function() read,
+    String failureMessage,
+  ) async {
+    final request = ++_snapshotReadEpoch;
+    final acceptedBeforeRead = _acceptedSnapshots;
     _loading = true;
     notifyListeners();
     try {
-      final snap = await _bridge.refreshWorkspace();
-      final wasDisconnected = _bridgeDisconnected;
-      _bridgeDisconnected = false;
-      _connectionError = null;
+      final snap = await read();
+      if (request != _snapshotReadEpoch) return;
       _applySnapshot(
         snap,
-        allowVersionReset: _snapshot == null || wasDisconnected,
+        allowVersionReset: _snapshot == null || _bridgeDisconnected,
       );
     } catch (e) {
+      // A valid host push can overtake the request. Its late failure must
+      // neither flash a disconnect banner nor invalidate active transfers.
+      if (request != _snapshotReadEpoch ||
+          acceptedBeforeRead != _acceptedSnapshots) {
+        return;
+      }
       _bridgeDisconnected = true;
-      _connectionError = workspaceFailureMessage('刷新宿主状态失败', e);
+      _connectionError = workspaceFailureMessage(failureMessage, e);
       backups.connectionLost();
     } finally {
-      _loading = false;
-      notifyListeners();
+      if (request == _snapshotReadEpoch) {
+        _loading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -816,6 +812,7 @@ class WorkspaceRepository extends ChangeNotifier {
         incoming.version < existing.version) {
       return;
     }
+    _acceptedSnapshots++;
     _snapshot = incoming;
     _bridgeDisconnected = false;
     _connectionError = null;
@@ -1014,6 +1011,7 @@ class WorkspaceRepository extends ChangeNotifier {
 
   @override
   void dispose() {
+    _snapshotReadEpoch++;
     _commands.clear();
     _dismissedPower.clear();
     backups.dispose();
