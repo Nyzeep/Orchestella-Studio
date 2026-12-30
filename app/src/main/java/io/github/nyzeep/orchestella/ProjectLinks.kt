@@ -346,6 +346,13 @@ internal class ProjectLinks @JvmOverloads constructor(
         checkLocation(target, plan.source)
     }
 
+    fun checkArtifactDestination(target: TerminalProjectTarget, source: ProjectLocation, destination: Uri) {
+        checkLocation(target, source)
+        if (blocked(target) || pending(target) != null) throw ProjectProblem("请先核对原项目关联和上次写回。")
+        get(target)?.let { ProjectDestination.check(context, it.uri, destination) }
+        checkLocation(target, source)
+    }
+
     fun exportFiles(target: ProjectTarget, plan: ProjectExport, readPhone: (Uri) -> ProjectFiles): ProjectFiles {
         checkLocation(target, plan.source)
         val linux = plan.recovery?.let { recoveryFiles(target, it, plan.name) } ?: target.snapshot(plan.name)

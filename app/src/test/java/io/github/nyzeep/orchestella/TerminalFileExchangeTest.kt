@@ -1,9 +1,13 @@
 package io.github.nyzeep.orchestella
 
 import android.app.Application
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.view.View
 import android.widget.Button
 import android.widget.FrameLayout
@@ -20,6 +24,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -100,6 +105,50 @@ class TerminalFileExchangeTest {
         assertTrue(guest.hub.available())
         assertTrue(ExecutionSessionRegistry.getLiveSession(ID).isAlive)
         assertTrue(model.message().contains("中断"))
+    }
+
+    @Test fun artifactRechecksGrantAndVolumeBeforeOpeningAndCancelsOnlyThePrivatePort() = withGuest { model, guest ->
+        val project = TerminalProjectTarget(requireNotNull(model.target))
+        var volume = "a".repeat(64)
+        var granted = true
+        val activity = object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+            override fun checkUriPermission(uri: Uri, pid: Int, uid: Int, modeFlags: Int) =
+                if (granted) PackageManager.PERMISSION_GRANTED else PackageManager.PERMISSION_DENIED
+        }
+        val links = ProjectLinks(activity) { volume }
+        val request = ArtifactRequest(project, links.location(project), "私有/产物.zip", "独立.zip")
+        val tree = DocumentsContract.buildTreeDocumentUri("artifact.test", "out")
+        val flags = Intent.FLAG_GRANT_PREFIX_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        fun execute(task: ArtifactExport) = runBlocking { task.run(activity, links, tree, flags) }
+        volume = "b".repeat(64)
+        assertTrue(execute(ArtifactExport(request)).contains("实例卷"))
+        volume = request.location.volume
+        granted = false
+        assertTrue(execute(ArtifactExport(request)).contains("授权"))
+        assertTrue(guest.frames.isEmpty())
+        granted = true
+        val export = ArtifactExport(request)
+        val task = FutureTask { execute(export) }
+        Thread(task).start()
+        try {
+            val id = guest.next(Frames.FRAME_TYPE_CREATE).sessionId()
+            guest.receive(Frames.encodeFrame(Frames.FRAME_TYPE_CREATE, id, null))
+            val loader = guest.next(Frames.FRAME_TYPE_DATA)
+            assertEquals(id, loader.sessionId())
+            assertFalse(loader.payloadAsString().contains("私有"))
+            export.cancel()
+            assertEquals(id, guest.next(Frames.FRAME_TYPE_CLOSE).sessionId())
+            assertTrue(task.get(5, TimeUnit.SECONDS).contains("已取消"))
+            assertTrue(project.current() && guest.hub.available())
+            val receipt = requireNotNull(ArtifactReceipts.status(ID))
+            assertEquals(ArtifactPhase.CANCELLED, receipt.phase)
+            assertEquals(ArtifactResidue.NONE, receipt.residue)
+            assertFalse(receipt.publicFields().toString().contains(".zip"))
+            assertNull(ArtifactReceipts.status(ID + "-other"))
+        } finally {
+            export.leave()
+        }
     }
 
     @Test fun projectsAndUsbUseOnlyTheBoundPrivateChannel() = withGuest { model, guest ->

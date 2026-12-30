@@ -35,6 +35,7 @@ object PhoneDocuments {
     fun show(
         activity: ComponentActivity, detail: String, onImport: Runnable, onExport: Runnable,
         onProjects: (() -> Unit)? = null, onUsb: (() -> Unit)? = null,
+        onArtifact: (() -> Unit)? = null,
     ) {
         OeDialogHost.attach(activity).show(
             OeDialogSpec(
@@ -44,15 +45,17 @@ object PhoneDocuments {
                     "从手机或 U 盘导入", "导出到手机或 U 盘",
                     if (onUsb == null) "查看 USB 设备" else "USB 设备与串口",
                     if (onProjects == null) null else "项目目录与开发模板",
+                    if (onProjects != null && onArtifact != null) "导出单个成果文件 · 最多 1 GiB" else null,
                 ),
                 onItemSelected = { index ->
                     when (index) {
                         0 -> onImport.run()
                         1 -> onExport.run()
                         2 -> if (onUsb != null) onUsb() else usbDevices(activity) {
-                            show(activity, detail, onImport, onExport, onProjects)
+                            show(activity, detail, onImport, onExport, onProjects, onArtifact = onArtifact)
                         }
                         3 -> onProjects?.invoke()
+                        4 -> onArtifact?.invoke()
                     }
                 },
                 modal = true,

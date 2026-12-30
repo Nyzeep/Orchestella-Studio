@@ -335,7 +335,10 @@ class OeDialogSpec(
     val testTag: String? = null,
     val modal: Boolean = false,
     val onDismissed: ((userInitiated: Boolean) -> Unit)? = null,
-)
+) {
+    // Update long-running work in place. Replacing the dialog resets focus and scroll.
+    internal var progressMessage by mutableStateOf<String?>(null)
+}
 
 class OeDialogInput(
     val label: String? = null,
@@ -430,7 +433,7 @@ private fun OeDialogOverlay(spec: OeDialogSpec, open: Boolean, terminal: Boolean
                     color = titleInk.oe3Color(),
                 )
 
-                spec.message?.let { message ->
+                (spec.progressMessage ?: spec.message)?.let { message ->
                     val scroll = if (spec.modal && !terminal) {
                         Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())
                     } else Modifier
