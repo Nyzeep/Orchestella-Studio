@@ -37,6 +37,7 @@ import io.github.nyzeep.orchestella.ui.design.tokens.OeTypeRole
 import io.github.nyzeep.orchestella.ui.theme.ThemeApplier
 import io.github.nyzeep.orchestella.ui.theme.ThemeStore
 import org.json.JSONObject
+import io.github.nyzeep.orchestella.EditorTelemetry.LogoutStage
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
@@ -160,7 +161,7 @@ class LocalEditorActivity : AppCompatActivity() {
             if (!samePage() || !healthPending.compareAndSet(false, true)) return
             val checkStartMs = SystemClock.elapsedRealtime()
             work.execute {
-                val outcome = if (samePage()) checkPageDetailed(session, lease, resuming)
+                val outcome = if (samePage()) checkPageDetailed(session, lease, resuming, ::samePage)
                     else PageCheckOutcome(EditorCheck.OWNER_LOST, stage = "pre_worker")
                 val elapsedMs = SystemClock.elapsedRealtime() - checkStartMs
                 main.post {
@@ -193,7 +194,8 @@ class LocalEditorActivity : AppCompatActivity() {
                         curForward !== lease || !leaseActive -> EditorCheck.FORWARD_LOST
                         else -> outcome.check
                     }
-                    if (result != EditorCheck.VERIFIED || resuming || hadPending) {
+                    if (result != EditorCheck.VERIFIED || resuming || hadPending ||
+                        outcome.http?.stage == EditorTelemetry.HttpStage.HEARTBEAT_REFRESH) {
                         outcome.probeSummary?.let { logEditor(EditorTelemetry.formatProbe(it)) }
                         logHealth(result)
                     }
@@ -568,8 +570,15 @@ class LocalEditorActivity : AppCompatActivity() {
                     if (!exposed || closed || ExecutionSessionRegistry.get(id) !== session) error("未能核验本次编辑器转发，请重新检查。")
                     forward = session.openServiceForward(18080)
                 }
-                policy = EndpointPolicy.loopback("http", forward!!.hostPort())
-                if (closed || !healthy() || !currentAuthentication() || forward?.isActive != true ||
+                val lease = checkNotNull(forward)
+                val expected = editorGeneration
+                policy = EndpointPolicy.loopback("http", lease.hostPort())
+                fun connected() = session is UmlInstanceLauncher.Session && active() && ownedSession === session &&
+                    session.bridgeClient() === client && client.isControlAuthenticated &&
+                    session.editorService() === service && expected != null && editorGeneration == expected &&
+                    forward === lease && lease.isActive
+                val valid = !closed && if (session is UmlInstanceLauncher.Session) healthy(::connected) else healthy()
+                if (closed || !valid || !currentAuthentication() || forward?.isActive != true ||
                     session is UmlInstanceLauncher.Session && !active()) {
                     error("编辑器转发或本次认证检查未通过，请重新检查。")
                 }
@@ -638,16 +647,41 @@ class LocalEditorActivity : AppCompatActivity() {
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(page, false)
             page.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    web !== page || !allowed(request.url.toString(), !request.isForMainFrame)
+                private val observed = java.util.concurrent.ConcurrentHashMap.newKeySet<LogoutStage>()
+                private fun observe(stage: LogoutStage) {
+                    if (logout == null || web !== page || !observed.add(stage)) return
+                    logEditor(EditorTelemetry.formatLogout(stage,
+                        (SystemClock.elapsedRealtimeNanos() - logout.startedAt) / 1_000_000L))
+                }
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    val reject = web !== page || !allowed(request.url.toString(), !request.isForMainFrame)
+                    if (reject && request.isForMainFrame) observe(LogoutStage.NAV_DENIED)
+                    return reject
+                }
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    if (web !== page || !allowed(request.url.toString(), true)) return denied()
-                    if (request.isForMainFrame && request.url.path == "/logout")
+                    if (web !== page || !allowed(request.url.toString(), true)) {
+                        if (request.isForMainFrame) observe(LogoutStage.RESOURCE_DENIED)
+                        return denied()
+                    }
+                    if (request.isForMainFrame && request.url.path == "/logout") {
                         logout?.requested(SystemClock.elapsedRealtimeNanos())
+                        observe(LogoutStage.REQUEST)
+                    }
                     return null
+                }
+                override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) =
+                    observe(LogoutStage.MAIN_STARTED)
+                override fun onPageCommitVisible(view: WebView, url: String) = observe(LogoutStage.COMMITTED)
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                    if (request.isForMainFrame) observe(LogoutStage.MAIN_NETWORK_ERROR)
+                    super.onReceivedError(view, request, error)
+                }
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                    if (request.isForMainFrame) observe(LogoutStage.MAIN_HTTP_ERROR)
                 }
                 override fun onPageFinished(view: WebView, url: String) {
                     if (!privateOnly || !current() || web !== view) return
+                    observe(LogoutStage.FINISHED)
                     if (!allowed(url, false)) {
                         disconnectPrivate(
                             "页面没有返回指定项目，已关闭本机入口。请重新核对项目。",
@@ -662,10 +696,13 @@ class LocalEditorActivity : AppCompatActivity() {
                     }
                     if (path != "/login" || logout == null || logout !== lastLogout || logout.confirmedAt >= 0) return
                     logout.loginLoaded(SystemClock.elapsedRealtimeNanos())
+                    observe(LogoutStage.LOGIN_LOADED)
                     // Observe one boolean only. No credentials or document contents cross the WebView boundary.
                     view.evaluateJavascript("!!document.querySelector('input[type=password]')?.getClientRects().length") { visible ->
                         if (!current() || web !== view || logout !== lastLogout || view.url != url) return@evaluateJavascript
+                        if (visible != "true") observe(LogoutStage.FORM_ABSENT)
                         if (logout.confirm(SystemClock.elapsedRealtimeNanos(), forward?.isActive == true, visible == "true")) {
+                            observe(LogoutStage.CONFIRMED)
                             receipt = "此窗口已注销 · 服务仍在运行"
                             signOut.isEnabled = true
                             status.text = privateStatus()
@@ -877,6 +914,7 @@ class LocalEditorActivity : AppCompatActivity() {
 
     private fun checkPageDetailed(
         session: ExecutionSession, lease: ExecutionSession.ServiceForward, resuming: Boolean,
+        samePage: () -> Boolean,
     ): PageCheckOutcome {
         var stage = "owner_entry"
         return try {
@@ -905,7 +943,12 @@ class LocalEditorActivity : AppCompatActivity() {
             val probe = service.check(client, expected) { probeSummary = it }
             val http = if (probe == EditorCheck.VERIFIED) {
                 stage = "http"
-                checkHttpDetailed()
+                checkHttpDetailed {
+                    samePage() && ownedSession === session && ExecutionSessionRegistry.get(id) === session &&
+                        client.isControlAuthenticated && session.bridgeClient() === client &&
+                        session.editorService() === service && editorGeneration == expected &&
+                        forward === lease && lease.isActive && bindingCurrent(false)
+                }
             } else null
             val result = http?.check ?: probe
             stage = "post_identity"
@@ -929,9 +972,10 @@ class LocalEditorActivity : AppCompatActivity() {
         }
     }
 
-    private fun healthy() = checkHttpDetailed().check == EditorCheck.VERIFIED
+    private fun healthy(current: (() -> Boolean)? = null) =
+        checkHttpDetailed(current).check == EditorCheck.VERIFIED
 
-    private fun checkHttpDetailed(): EditorTelemetry.HttpResult {
+    private fun checkHttpDetailed(current: (() -> Boolean)? = null): EditorTelemetry.HttpResult {
         val startMs = SystemClock.elapsedRealtime()
         var stage = EditorTelemetry.HttpStage.NONE
         var connected = false
@@ -942,57 +986,66 @@ class LocalEditorActivity : AppCompatActivity() {
                 lastStatus, SystemClock.elapsedRealtime() - startMs,
             )
             val origin = endpoint.origin().toString()
-            fun request(
+            fun elapsed() = SystemClock.elapsedRealtime() - startMs
+            fun timeout(): Int {
+                if (current == null) return 2000
+                val remaining = EditorHeartbeat.BUDGET_MS - elapsed()
+                if (remaining <= 0) throw java.net.SocketTimeoutException()
+                return minOf(2000L, remaining).toInt()
+            }
+            fun <T> request(
                 currentStage: EditorTelemetry.HttpStage,
                 path: String,
-                check: (HttpURLConnection) -> EditorTelemetry.HttpFailure,
-            ): EditorTelemetry.HttpFailure {
+                check: (HttpURLConnection) -> T,
+            ): T {
                 stage = currentStage
                 connected = false
                 lastStatus = -1
                 val connection = URL(origin + path).openConnection(Proxy.NO_PROXY) as HttpURLConnection
                 try {
-                    connection.connectTimeout = 2000
-                    connection.readTimeout = 2000
+                    connection.connectTimeout = timeout()
+                    connection.readTimeout = timeout()
                     connection.instanceFollowRedirects = false
                     connection.useCaches = false
                     connection.setRequestProperty("Connection", "close")
                     if (path.isEmpty()) connection.setRequestProperty("Accept", "text/html")
                     connection.connect()
                     connected = true
+                    lastStatus = connection.responseCode
                     return check(connection)
                 } finally { connection.disconnect() }
             }
-            val uml = ownedSession is UmlInstanceLauncher.Session
-            val healthResult = request(EditorTelemetry.HttpStage.HEALTHZ, "healthz") {
-                lastStatus = it.responseCode
-                if (lastStatus != 200) return@request EditorTelemetry.HttpFailure.HTTP_STATUS
-                if (!uml) return@request EditorTelemetry.HttpFailure.OK
-                it.inputStream.bufferedReader().use { reader ->
-                    val body = CharArray(1025)
-                    var count = 0
-                    while (count < body.size) {
-                        val n = reader.read(body, count, body.size - count)
-                        if (n < 0) break
-                        count += n
-                    }
-                    when {
-                        count >= body.size -> EditorTelemetry.HttpFailure.BODY_LIMIT
-                        JSONObject(String(body, 0, count)).opt("status") == "alive" -> EditorTelemetry.HttpFailure.OK
-                        else -> EditorTelemetry.HttpFailure.BAD_JSON
-                    }
+            val finalFailure = if (current == null) {
+                if (ownedSession !is QemuInstanceLauncher.Session) EditorTelemetry.HttpFailure.OWNER_LOST
+                else request(EditorTelemetry.HttpStage.HEALTHZ, "healthz") {
+                    if (lastStatus == 200) EditorTelemetry.HttpFailure.OK else EditorTelemetry.HttpFailure.HTTP_STATUS
                 }
-            }
-            val finalFailure = if (healthResult != EditorTelemetry.HttpFailure.OK || !uml) healthResult
-            else request(EditorTelemetry.HttpStage.ROOT, "") {
-                lastStatus = it.responseCode
-                if (lastStatus in setOf(302, 303, 401, 403)) EditorTelemetry.HttpFailure.OK
-                else EditorTelemetry.HttpFailure.HTTP_STATUS
-            }
+            } else EditorHeartbeat.verify(
+                current = { policy === endpoint && current() }, elapsed = ::elapsed,
+                health = { refresh ->
+                    val step = if (refresh) EditorTelemetry.HttpStage.HEARTBEAT_REFRESH else EditorTelemetry.HttpStage.HEALTHZ
+                    request(step, "healthz") { connection ->
+                        val body = if (lastStatus != 200) "" else connection.inputStream.bufferedReader().use { reader ->
+                            val buffer = CharArray(EditorHeartbeat.LIMIT + 1)
+                            var count = 0
+                            while (count < buffer.size) {
+                                timeout()
+                                val n = reader.read(buffer, count, buffer.size - count)
+                                if (n < 0) break
+                                count += n
+                            }
+                            String(buffer, 0, count)
+                        }
+                        EditorHeartbeat.Response(lastStatus, body)
+                    }
+                },
+                anonymousRoot = { request(EditorTelemetry.HttpStage.ROOT, "") { lastStatus } },
+            )
             val check = if (finalFailure == EditorTelemetry.HttpFailure.OK) EditorCheck.VERIFIED else EditorCheck.HTTP_DENIED
             EditorTelemetry.HttpResult(check, stage, finalFailure, lastStatus, SystemClock.elapsedRealtime() - startMs)
         } catch (error: Exception) {
-            val failure = EditorTelemetry.classifyHttpException(error, connected)
+            val failure = if (current != null && SystemClock.elapsedRealtime() - startMs >= EditorHeartbeat.BUDGET_MS)
+                EditorTelemetry.HttpFailure.BUDGET_EXHAUSTED else EditorTelemetry.classifyHttpException(error, connected)
             val check = if (failure == EditorTelemetry.HttpFailure.READ_TIMEOUT) EditorCheck.HTTP_TIMEOUT
                 else EditorCheck.HTTP_DENIED
             EditorTelemetry.HttpResult(
