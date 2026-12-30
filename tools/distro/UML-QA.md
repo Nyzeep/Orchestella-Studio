@@ -68,6 +68,30 @@ python3 -B tools/distro/preflight_uml.py --urls-only
 Design references include the [LinuxOnAndroid URL check](https://github.com/devwithzachary/LinuxOnAndroid/blob/main/scripts/test_distro_installations.sh)
 and the [Droidspaces offline metadata lint](https://github.com/Droidspaces/Droidspaces-rootfs-builder/blob/main/scripts/generate_rootfs_json.py).
 
+## Debian 13 offline dependency cache
+
+Run the read-only checker immediately before using the reviewed QA cache.
+It requires the pinned Debian seed, its archive keyring and the original
+cache identified by `REFERENCE` in [the verifier](verify_debian_cache.py).
+It does not install packages, access a device, download files or change pins.
+
+```sh
+python3 -B tools/distro/verify_debian_cache.py --seed "$SEED" --reference "$CACHE"
+python3 -B tools/distro/verify_debian_cache.py --seed "$SEED" --reference "$CACHE" --candidate "$NEW"
+```
+
+The earliest [signed expiry](https://manpages.debian.org/trixie/apt/sources.list.5.en.html)
+controls the result. `expiring` is a warning within 72 hours, adjustable with
+`--warn-hours`. Future timestamps, missing dynamic expiries or reaching
+the deadline fail the check. Only the stable trixie suite may omit expiry.
+For a refresh, obtain signed InRelease and matching main/binary-arm64/Packages
+for trixie, trixie-updates and trixie-security from Debian in a separate
+bundle. Preserve all 25 paths and the exact 23 package contents. Recheck
+the candidate against the original, which can still provide the rollback
+floor after expiry. Review the `renewed` suites and new deadline before use.
+An unchanged cache cannot extend a deadline. Keep the original and recheck
+the chosen bundle each time.
+
 ## NixOS 26.11
 
 Use the Linux Containers ARM64 image, signed catalog and detached signature
