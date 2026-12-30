@@ -316,6 +316,11 @@ android {
         // .local/r14-spec-checkout/docs/agent-handoff/DEFENSIVE_CONSTRAINTS/).
         versionCode = 701
         versionName = "0.7.1"
+        if (enablePreview) {
+            require(versionName.orEmpty().matches(Regex("""[0-9]+\.[0-9]+\.[0-9]+"""))) {
+                "Preview requires a plain MAJOR.MINOR.PATCH base. Record RC numbers outside the shared versionName."
+            }
+        }
         buildConfigField("String", "BUILD_CHANNEL", "\"$buildChannel\"")
         buildConfigField("boolean", "IS_ISOLATED_QA_BUILD", (buildChannel == "qa").toString())
         buildConfigField("boolean", "DEVELOPMENT_PREVIEW", "true")
@@ -1221,6 +1226,7 @@ tasks.matching {
 if (enablePreview) {
     // Deliberately unsigned: the offline preview signer must be independent of
     // both the debug identity and the production signing pipeline.
+    val expectedPreviewVersion = "${android.defaultConfig.versionName}-preview.g$gitShortSha"
     tasks.register<Exec>("verifyPreviewBoundary") {
         group = "verification"
         description = "Check the non-debuggable ARM64 user preview before separate signing."
@@ -1229,7 +1235,10 @@ if (enablePreview) {
         inputs.file(apk)
         val gate = rootProject.file("tools/release/check_preview_apk.py")
         inputs.file(gate)
-        commandLine(pythonExecutable, "-B", gate.absolutePath, "--apk", apk.get().asFile.absolutePath)
+        commandLine(
+            pythonExecutable, "-B", gate.absolutePath, "--apk", apk.get().asFile.absolutePath,
+            "--expected-version-name", expectedPreviewVersion,
+        )
     }
 }
 

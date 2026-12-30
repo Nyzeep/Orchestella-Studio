@@ -10,8 +10,10 @@ import re
 import struct
 import zipfile
 
-from check_compat_release import INTERNAL_LIBS, SESSION_QA_PAYLOADS, session_qa_manifest, session_qa_name
-from verify_three_apk_isolation import ANDROID_NS, QA_DEX_PROBE_RE, parse_axml_manifest, parse_dex_defined_classes
+from check_compat_release import INTERNAL_LIBS, SESSION_QA_PAYLOADS, qa_manifest, qa_name, valid_apk_layout
+from check_release_fields import BASE_VERSION_PATTERN
+from verify_apk import validate_version_code
+from verify_three_apk_isolation import ANDROID_NS, parse_axml_manifest, parse_dex_defined_classes
 
 BASE = "io.github.nyzeep.orchestella"
 PACKAGE = BASE + ".preview"
@@ -46,11 +48,16 @@ def require(condition, code):
         raise InvalidPreview(code)
 
 
-def check_manifest(root):
+def check_manifest(root, expected_version_name=None):
     require(root.get("package") == PACKAGE, "PACKAGE")
-    require(not session_qa_manifest(root), "INTERNAL_COMPONENT")
-    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-preview\.g[0-9a-f]{7,40}",
-                         root.get(A + "versionName", "")), "VERSION")
+    require(not qa_manifest(root), "INTERNAL_COMPONENT")
+    version = root.get(A + "versionName", "")
+    base, _, revision = version.partition("-preview.g")
+    require(BASE_VERSION_PATTERN.fullmatch(base) and re.fullmatch(r"[0-9a-f]{7,40}", revision)
+            and (expected_version_name is None or version == expected_version_name), "VERSION")
+    code = root.get(A + "versionCode", "")
+    require(root.get(A + "versionCodeMajor", "0") == "0" and re.fullmatch(r"[1-9][0-9]{0,9}", code)
+            and int(code) <= 0x7FFFFFFF and not validate_version_code(base, code), "VERSION_CODE")
     require(root.find("instrumentation") is None and root.get(A + "sharedUserId") is None, "INSTRUMENTATION_OR_SHARED_UID")
     for p in root:
         if p.tag.startswith("uses-permission"):
@@ -84,11 +91,11 @@ def check_manifest(root):
     require((PRIVATE | {LAUNCHER}) <= seen, "MISSING_COMPONENT")
 
 
-def check(archive):
+def check(archive, expected_version_name=None):
     names = archive.namelist()
-    require(len(names) == len(set(names)) and "classes.dex" in names, "LAYOUT")
+    require(valid_apk_layout(names), "LAYOUT")
     root, extract = parse_axml_manifest(archive.read("AndroidManifest.xml"))
-    check_manifest(root)
+    check_manifest(root, expected_version_name)
     require(extract is True, "EXTRACTION")
     for lib in REQUIRED:
         require(ABI + lib in names and archive.getinfo(ABI + lib).file_size > 0, "MISSING_LIBRARY")
@@ -99,14 +106,12 @@ def check(archive):
                 "INTERNAL_RUNTIME")
         if leaf in TOOLS:
             require(name == ABI + leaf, "DUPLICATE_TOOL")
-        if re.fullmatch(r"classes[0-9]*\.dex", name):
+        if name.endswith(".dex"):
             entries = parse_dex_defined_classes(archive.read(name))
             require(entries, "EMPTY_DEX")
             for entry in entries:
-                require(not session_qa_name(entry[1:-1].replace("/", ".")), "INTERNAL_CLASS")
-                require(not QA_DEX_PROBE_RE.fullmatch(entry) and not entry.startswith((
-                    "Lio/github/nyzeep/orchestella/bench/", "Lio/github/nyzeep/orchestella/GatewaySlotProbeProvider",
-                )), "INTERNAL_CLASS")
+                require(entry.startswith("L") and entry.endswith(";"), "INVALID_CLASS")
+                require(not qa_name(entry[1:-1].replace("/", ".")), "INTERNAL_CLASS")
             classes.update(entries)
     for name in PRIVATE | {LAUNCHER}:
         require("L" + name.replace(".", "/") + ";" in classes, "MISSING_CLASS")
@@ -143,10 +148,11 @@ def check(archive):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apk", required=True, type=Path)
+    parser.add_argument("--expected-version-name", help="Exact preview version from the source build")
     args = parser.parse_args()
     try:
         with zipfile.ZipFile(args.apk) as archive:
-            check(archive)
+            check(archive, args.expected_version_name)
     except InvalidPreview as exc:
         print(f"PREVIEW_REJECTED code={exc}")
         return 1

@@ -28,21 +28,40 @@ SESSION_QA_PAYLOADS = {
     "libproot.so", "libloader.so", "libroots.so", "libsession.so", "libsample.so",
     "libalpinepty.so", "liblitealpine.so", "pair.bin", "alpine.bin", "proot.spdx.json",
 }
-SESSION_QA_PACKAGES = ("qa.litesession", "qa.litepair", "qa.litealpine", "qa.litefiles")
-INTERNAL_CLASSES = ("compat.", "CompatTerminalPane", "bench.TerminalBenchActivity", "GatewaySlotProbeProvider")
+INTERNAL_CLASSES = ("compat.", "CompatTerminalPane")
 
 
-def session_qa_name(name: str) -> bool:
+def valid_apk_layout(names: list[str]) -> bool:
+    # Unrecognized paths and duplicate members can leave DEX definitions uninspected.
+    return "classes.dex" in names and len(names) == len(set(names)) and all(
+        re.fullmatch(r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", name)
+        for name in names if name.lower().endswith(".dex")
+    )
+
+
+def qualified_name(name: str) -> str:
     # Both manifest-relative and fully-qualified names may appear in an APK.
-    relative = name.removeprefix(BASE + ".").removeprefix("preview.").lstrip(".")
-    return any(relative == pkg or relative.startswith(pkg + ".") for pkg in SESSION_QA_PACKAGES)
+    if name.startswith("."):
+        return BASE + name
+    return name if "." in name else BASE + "." + name
 
 
-def session_qa_manifest(root) -> bool:
-    if session_qa_name(root.get("package", "")):
+def qa_name(name: str) -> bool:
+    if not name:
+        return False
+    name = qualified_name(name)
+    relative = name.removeprefix(BASE + ".").removeprefix("preview.")
+    if relative.startswith(("qa.", "bench.", "GatewaySlotProbeProvider")):
         return True
-    return any(session_qa_name(node.get(f"{{{ANDROID_NS}}}{attr}", "")) for node in root.iter()
-               for attr in ("name", "targetActivity", "permission"))
+    descriptor = "L" + name.replace(".", "/") + ";"
+    return QA_DEX_PROBE_RE.fullmatch(descriptor) is not None
+
+
+def qa_manifest(root) -> bool:
+    if qa_name(root.get("package", "")):
+        return True
+    return any(qa_name(node.get(f"{{{ANDROID_NS}}}{attr}", "")) for node in root.iter()
+               for attr in ("name", "targetActivity", "parentActivityName", "permission"))
 
 
 class IsolationError(ValueError):
@@ -50,18 +69,15 @@ class IsolationError(ValueError):
 
 
 def internal_class(name: str) -> bool:
-    if session_qa_name(name):
+    if qa_name(name):
         return True
-    if name.startswith("."):
-        name = BASE + name
-    elif "." not in name:
-        name = f"{BASE}.{name}"
+    name = qualified_name(name)
     return name.startswith(BASE + ".") and name.removeprefix(BASE + ".").startswith(INTERNAL_CLASSES)
 
 
 def check(archive: zipfile.ZipFile) -> None:
     names = archive.namelist()
-    if len(names) != len(set(names)) or "classes.dex" not in names:
+    if not valid_apk_layout(names):
         raise IsolationError("INVALID_APK_LAYOUT")
     blocked = INTERNAL_LIBS | SESSION_QA_PAYLOADS
     if any(name.replace("\\", "/").rsplit("/", 1)[-1] in blocked for name in names):
@@ -71,7 +87,7 @@ def check(archive: zipfile.ZipFile) -> None:
     app = manifest.find("application")
     if app is None or manifest.find("instrumentation") is not None:
         raise IsolationError("INVALID_RELEASE_MANIFEST")
-    if session_qa_manifest(manifest):
+    if qa_manifest(manifest):
         raise IsolationError("INTERNAL_COMPONENT")
     for child in app:
         for attr in ("name", "targetActivity"):
@@ -81,7 +97,7 @@ def check(archive: zipfile.ZipFile) -> None:
     # Check definitions in every DEX, including classes absent from the
     # manifest. A package-private activity or a disabled provider still leaks.
     for name in names:
-        if not re.fullmatch(r"classes[0-9]*\.dex", name):
+        if not name.endswith(".dex"):
             continue
         classes = parse_dex_defined_classes(archive.read(name))
         if not classes:
@@ -89,7 +105,7 @@ def check(archive: zipfile.ZipFile) -> None:
         for descriptor in classes:
             if not descriptor.startswith("L") or not descriptor.endswith(";"):
                 raise IsolationError("INVALID_CLASS")
-            if QA_DEX_PROBE_RE.fullmatch(descriptor) or internal_class(descriptor[1:-1].replace("/", ".")):
+            if internal_class(descriptor[1:-1].replace("/", ".")):
                 raise IsolationError("INTERNAL_CLASS")
 
 
