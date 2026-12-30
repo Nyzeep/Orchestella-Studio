@@ -247,8 +247,12 @@ object ThemeJsonCodec {
             store.setUiPureBlack(it)
             restoredKeys++
         }
-        (root[ThemeStore.KEY_UI_GLASS_LEVEL] as? String)?.let {
-            store.setUiGlassLevel(it)
+        // Schema 1 exports null when the source has no explicit choice. Like an
+        // omitted key, it preserves the local level. Only "none" means opt-out.
+        val rawGlassLevel = root[ThemeStore.KEY_UI_GLASS_LEVEL]
+        val glassLevel = ThemeStore.validUiGlassLevel(rawGlassLevel as? String)
+        if (glassLevel != null) {
+            store.setUiGlassLevel(glassLevel)
             restoredKeys++
         }
         (root[ThemeStore.KEY_UI_GLASS_MODE] as? String)?.let {
@@ -298,7 +302,12 @@ object ThemeJsonCodec {
             applied = true,
             restoredKeyCount = restoredKeys,
             errorCode = null,
-            message = "已导入并同步主题配置（共 $restoredKeys 项）",
+            message = when {
+                glassLevel != null || !root.containsKey(ThemeStore.KEY_UI_GLASS_LEVEL) ->
+                    "已导入并同步主题配置（共 $restoredKeys 项）"
+                rawGlassLevel == null -> "已导入 $restoredKeys 项主题配置，保留本机玻璃档位"
+                else -> "已导入 $restoredKeys 项主题配置，已跳过无效的玻璃档位"
+            },
         )
     }
 

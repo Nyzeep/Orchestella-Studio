@@ -311,14 +311,11 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
     }
 
     /** "none"|"standard"|"ultra"; a corrupt or unknown value falls back to "none". */
-    fun uiGlassLevel(): String {
-        val stored = prefs.getString(KEY_UI_GLASS_LEVEL, null) ?: return DEFAULT_UI_GLASS_LEVEL
-        return if (stored in UI_GLASS_LEVELS) stored else DEFAULT_UI_GLASS_LEVEL
-    }
+    fun uiGlassLevel(): String = uiGlassLevelKeyOrNull() ?: DEFAULT_UI_GLASS_LEVEL
 
     fun setUiGlassLevel(level: String) {
         prefs.edit()
-            .putString(KEY_UI_GLASS_LEVEL, if (level in UI_GLASS_LEVELS) level else DEFAULT_UI_GLASS_LEVEL)
+            .putString(KEY_UI_GLASS_LEVEL, validUiGlassLevel(level) ?: DEFAULT_UI_GLASS_LEVEL)
             .apply()
     }
 
@@ -329,7 +326,7 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
      * 明确关闭」（自动模式也必须尊重）。
      */
     fun uiGlassLevelKeyOrNull(): String? =
-        prefs.getString(KEY_UI_GLASS_LEVEL, null)?.takeIf { it in UI_GLASS_LEVELS }
+        validUiGlassLevel(prefs.getString(KEY_UI_GLASS_LEVEL, null))
 
     /**
      * UI-06：「关闭(off)/自动(auto)/始终(always)」三档玻璃模式，默认 auto。
@@ -594,6 +591,9 @@ class ThemeStore(private val prefs: SharedPreferences, private val context: Cont
         private val SLOT_FIELDS = listOf(
             "name", "dark", "bg", "surface", "primary", "accent", "text", "text_dim", "term_bg", "term_fg",
         )
+
+        internal fun validUiGlassLevel(level: String?): String? = level?.takeIf { it in UI_GLASS_LEVELS }
+
         private fun slotKey(slotNumber: Int, field: String) = "${KEY_CUSTOM_SLOT_PREFIX}${slotNumber}_$field"
     }
 }
