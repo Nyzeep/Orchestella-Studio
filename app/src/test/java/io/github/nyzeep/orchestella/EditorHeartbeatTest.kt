@@ -76,7 +76,7 @@ class EditorHeartbeatTest {
             expired.body.replace("}", ""","lastHeartbeat":5}"""),
             expired.body.replace("}", ""","extra":true}"""),
             expired.body.replace("\"", "'"), expired.body.replace(",", "\u000c,"),
-        ) + listOf("0", "-1", "\"1\"", "1e2", "1.2", "null", "01", "9007199254740992").map {
+        ) + listOf("0", "-1", "\"1\"", "1e2", "1.2", "null", "01", (1L shl 53).toString()).map {
             expired.body.replace("120000", it)
         }
         for (body in bad) {
