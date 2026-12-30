@@ -54,25 +54,26 @@ public final class UmlComponentVolume {
         requireCurrent(current);
         byte[] uuid = checkColdDisk(root);
         if (approved == null) {
-            Fingerprint before = scan(root, null);
+            Fingerprint before = fingerprint(root);
             Inventory inventory = guest.run(root, false);
             requireCurrent(current);
-            if (!before.equals(scan(root, null))) throw new IOException("volume changed during inspection");
+            if (!before.equals(fingerprint(root))) throw new IOException("volume changed during inspection");
             return new Inspection(inventory, before.sha256());
         }
         if (!approved.matches("[a-f0-9]{64}")) throw new IOException("missing component approval");
         BasicFileAttributes initial = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-        Fingerprint source = scan(root, null);
+        SparseOutput budget = new SparseOutput(null);
+        Fingerprint source = scan(root, budget);
         if (!approved.equals(source.sha256())) throw new IOException("approved volume changed");
         Path backup = transactionDir.resolve("disk.previous");
         boolean reuse = Files.exists(backup, LinkOption.NOFOLLOW_LINKS);
         if (reuse && (!Files.isRegularFile(backup, LinkOption.NOFOLLOW_LINKS)
-                || Files.isSameFile(backup, root) || !source.equals(scan(backup, null)))) {
+                || Files.isSameFile(backup, root) || !source.equals(fingerprint(backup)))) {
             throw new IOException("invalid recovery point");
         }
-        long required = Math.addExact(Math.multiplyExact(source.copyBytes(), reuse ? 1L : 2L), HEADROOM);
+        long required = Math.addExact(Math.multiplyExact(budget.bytes, reuse ? 1L : 2L), HEADROOM);
         StorageContract.StoragePreflight.checkCreationSpace(space, root.getParent(), required);
-        Path copy = verifiedCopy(root, source, transactionDir.resolve("candidate.part"));
+        Path copy = verifiedCopy(root, source, budget.bytes, transactionDir.resolve("candidate.part"));
         boolean retain = false;
         try {
             requireCurrent(current);
@@ -88,7 +89,7 @@ public final class UmlComponentVolume {
             if (!reuse) {
                 // The rollback image must already be independent if the host dies between the
                 // two renames. A hard link to the running path would follow future guest writes.
-                Path recovery = verifiedCopy(root, source, transactionDir.resolve("recovery.part"));
+                Path recovery = verifiedCopy(root, source, budget.bytes, transactionDir.resolve("recovery.part"));
                 try {
                     requireCurrent(current);
                     if (Files.exists(backup, LinkOption.NOFOLLOW_LINKS)) {
@@ -99,7 +100,7 @@ public final class UmlComponentVolume {
                     Files.deleteIfExists(recovery);
                 }
             }
-            if (!source.equals(scan(root, null)) || !source.equals(scan(backup, null))) {
+            if (!source.equals(fingerprint(root)) || !source.equals(fingerprint(backup))) {
                 throw new IOException("original or recovery point changed");
             }
             synchronized (stateMonitor) {
@@ -128,13 +129,14 @@ public final class UmlComponentVolume {
         }
     }
 
-    private static Path verifiedCopy(Path root, Fingerprint source, Path copy) throws IOException {
+    private static Path verifiedCopy(Path root, Fingerprint source, long budget, Path copy) throws IOException {
         Files.createFile(copy);
         try {
             if (copy.getFileSystem().supportedFileAttributeViews().contains("posix")) {
                 Files.setPosixFilePermissions(copy, PosixFilePermissions.fromString("rw-------"));
             }
-            if (!source.equals(scan(root, copy)) || !source.equals(scan(copy, null))) {
+            SparseOutput output = new SparseOutput(copy);
+            if (!source.equals(scan(root, output)) || output.bytes != budget || !source.equals(fingerprint(copy))) {
                 throw new IOException("component copy mismatch");
             }
             return copy;
@@ -166,7 +168,20 @@ public final class UmlComponentVolume {
         return uuid;
     }
 
-    private record Fingerprint(String sha256, long size, long copyBytes) {}
+    private record Fingerprint(String sha256, long size) {}
+
+    /** Only estimation and actual sparse writes need the exact non-hole byte count. */
+    private static final class SparseOutput {
+        final Path destination;
+        long bytes;
+        SparseOutput(Path destination) { this.destination = destination; }
+    }
+
+    private static Fingerprint fingerprint(Path disk) throws IOException {
+        // Read the entire logical volume, including holes. Do not recalculate the
+        // copy budget on independent readbacks where no block will be written.
+        return scan(disk, null);
+    }
 
     static boolean isFullZeroBlock(LongBuffer words, int count) {
         // Short reads are always copied. A full block contains only complete words.
@@ -177,7 +192,7 @@ public final class UmlComponentVolume {
         return true;
     }
 
-    private static Fingerprint scan(Path source, Path copy) throws IOException {
+    private static Fingerprint scan(Path source, SparseOutput sparse) throws IOException {
         MessageDigest hash;
         try {
             hash = MessageDigest.getInstance("SHA-256");
@@ -185,21 +200,21 @@ public final class UmlComponentVolume {
             throw new AssertionError(impossible);
         }
         long size = 0;
-        long bytes = 0;
+        Path copy = sparse == null ? null : sparse.destination;
         try (var input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
              RandomAccessFile output = copy == null ? null : new RandomAccessFile(copy.toFile(), "rw")) {
             byte[] buffer = new byte[BLOCK_BYTES];
-            LongBuffer words = ByteBuffer.wrap(buffer).order(ByteOrder.nativeOrder()).asLongBuffer();
+            LongBuffer words = sparse == null ? null : ByteBuffer.wrap(buffer).order(ByteOrder.nativeOrder()).asLongBuffer();
             int count;
             while ((count = input.read(buffer)) != -1) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
                 hash.update(buffer, 0, count);
-                if (!isFullZeroBlock(words, count)) {
+                if (sparse != null && !isFullZeroBlock(words, count)) {
                     if (output != null) {
                         output.seek(size);
                         output.write(buffer, 0, count);
                     }
-                    bytes += count;
+                    sparse.bytes += count;
                 }
                 size += count;
             }
@@ -208,6 +223,6 @@ public final class UmlComponentVolume {
                 output.getFD().sync();
             }
         }
-        return new Fingerprint(GuestFeatureBundleExtractor.toHex(hash.digest()), size, bytes);
+        return new Fingerprint(GuestFeatureBundleExtractor.toHex(hash.digest()), size);
     }
 }

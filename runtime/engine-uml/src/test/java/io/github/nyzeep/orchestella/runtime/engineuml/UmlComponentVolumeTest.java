@@ -129,6 +129,55 @@ public class UmlComponentVolumeTest {
         assertEquals(77, Files.readAllBytes(root)[4096]);
     }
 
+    @Test public void readbacksIncludeEveryByteEvenWhenTheSparseBudgetIsUnchanged() throws Exception {
+        // Same length and same number of nonzero blocks, with a change at the very end.
+        original[original.length - 1] = 1;
+        Files.write(root, original);
+        byte[] changed = original.clone();
+        changed[changed.length - 1] = 2;
+        assertThrows(IOException.class, () -> execute(null, (path, write) -> {
+            assertFalse(write);
+            Files.write(path, changed);
+            return VERIFIED;
+        }));
+
+        Files.write(root, original);
+        String digest = execute(null, (path, write) -> VERIFIED).volumeSha256();
+        assertEquals(GuestFeatureBundleExtractor.toHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(original)), digest);
+        Path backup = root.resolveSibling("disk.previous");
+        Files.write(backup, original);
+        IOException failure = assertThrows(IOException.class, () -> execute(digest, (path, write) -> {
+            assertTrue(write);
+            Files.write(backup, changed);
+            return VERIFIED;
+        }));
+        assertEquals("original or recovery point changed", failure.getMessage());
+        assertArrayEquals(original, Files.readAllBytes(root));
+        assertFalse(Files.exists(root.resolveSibling("candidate.part")));
+    }
+
+    @Test public void interruptedReadbackCannotReturnAnInspection() {
+        AtomicBoolean inspected = new AtomicBoolean();
+        try {
+            IOException failure = assertThrows(IOException.class, () -> UmlComponentVolume.execute(
+                    root, TARGET, null, root.getParent(), ignored -> Long.MAX_VALUE, this,
+                    () -> {
+                        // Interrupt after the ownership guard's initial interrupt check, just before readback.
+                        if (inspected.get()) Thread.currentThread().interrupt();
+                        return true;
+                    }, (path, write) -> {
+                        inspected.set(true);
+                        return VERIFIED;
+                    }));
+            assertTrue(inspected.get());
+            assertTrue(failure instanceof java.io.InterruptedIOException
+                    || failure instanceof java.nio.channels.ClosedByInterruptException);
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
     @Test public void abortsBeforePublicationOnFailureStaleOwnerOrInvalidEvidence() throws Exception {
         for (String cause : List.of("interruption", "owner", "content", "uuid", "dirty", "version")) {
             active.set(true);
