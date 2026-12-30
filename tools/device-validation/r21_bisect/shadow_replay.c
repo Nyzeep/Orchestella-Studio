@@ -5,6 +5,8 @@
  * then linear|nearest (suffix 8 for unblended, 10 for native RGB10) and the external 24x24 premultiplied BGRA.
  * Single-target scene: vs shadow_fs draws 15 output static scene8|scene16|scene32 cursor.bgra texture_fs
  * Append "nearest" to the scene name for nearest sampling. No region is read back separately.
+ * scene32base renders the entire scene with the inner nearest cursor only.
+ * The independent output cursor is composited after projection by r21_scene.py.
  * 1/2/4/8 select the four strips, 15 reproduces all four in order. */
 #include <stdint.h>
 #include <stdio.h>
@@ -126,13 +128,14 @@ int main(int argc, char **argv) {
     int cursor = argc >= 9;
     int scene8 = scene && (!strcmp(argv[7], "scene8") || !strcmp(argv[7], "scene8nearest"));
     int scene16 = scene && (!strcmp(argv[7], "scene16") || !strcmp(argv[7], "scene16nearest"));
-    int scene32 = scene && (!strcmp(argv[7], "scene32") || !strcmp(argv[7], "scene32nearest"));
+    int separate = scene && !strcmp(argv[7], "scene32base");
+    int scene32 = separate || (scene && (!strcmp(argv[7], "scene32") || !strcmp(argv[7], "scene32nearest")));
     CHECK(!scene || scene8 || scene16 || scene32);
     int packed = cursor ? (!strcmp(argv[7], "linear10") || !strcmp(argv[7], "nearest10"))
                         : (argc == 8 && !strcmp(argv[7], "packed10"));
     int source = (argc == 8 && !packed) || (cursor && (!strcmp(argv[7], "linear8") || !strcmp(argv[7], "nearest8")));
     int linear = cursor && (!strcmp(argv[7], "linear") || !strcmp(argv[7], "linear8") || !strcmp(argv[7], "linear10"));
-    if (scene) linear = !strstr(argv[7], "nearest");
+    if (scene) linear = !separate && !strstr(argv[7], "nearest");
     CHECK(!cursor || scene || packed || source || linear || !strcmp(argv[7], "nearest"));
     int fp32 = scene32 || (source && !strcmp(argv[7], "source32"));
     CHECK(!source || cursor || fp32 || !strcmp(argv[7], "source8"));
@@ -366,6 +369,7 @@ int main(int argc, char **argv) {
     if (cursor) vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 2, 1, &texture.set, 0, NULL);
     if (topology) set_topology(cmd, ia.topology);
     for (unsigned i = 0; i < (scene ? 6u : 4u); i++) {
+        if (separate && i == 5) break;
         if (i < 4 && !(mask & (1u << i))) continue;
         if (i == 4) {
             const float g = scene8 ? 64.f/255 : 256.f/1023;
