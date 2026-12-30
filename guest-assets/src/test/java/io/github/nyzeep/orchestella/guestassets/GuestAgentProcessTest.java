@@ -20,6 +20,19 @@ final class GuestAgentProcessTest {
     @TempDir Path temporaryDirectory;
 
     @Test
+    void featureDispatchSharesOneThreeSecondBudgetAcrossPipeAndChildExit() throws Exception {
+        assumeFalse(isWindows(), "the feature dispatcher uses POSIX pipes and fork");
+        Path source = Path.of(System.getProperty("guestAssetsProjectDir"), "agent/test_feature_budget.c");
+        Path executable = temporaryDirectory.resolve("feature-budget");
+        String compiler = System.getenv().getOrDefault("CC", "gcc");
+        ProcessResult build = runProcess(List.of(compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                source.toString(), "-o", executable.toString()), null);
+        assertEquals(0, build.exitCode(), build.standardError());
+        ProcessResult result = runProcess(List.of(executable.toString()), null);
+        assertEquals(0, result.exitCode(), result.standardError());
+    }
+
+    @Test
     void acceptsAProvisionedTokenAndNegotiatesProtocolVersionOne() throws Exception {
         assumeFalse(isWindows(), "the authenticated session hands off to the Linux guest shell");
         Path executable = compileAgent();

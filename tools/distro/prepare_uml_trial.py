@@ -55,8 +55,7 @@ def void_service(write_fault):
 
 def recovery_inputs(write_fault=False):
     import build_void_agent as agent
-    if agent.SOURCE.is_symlink() or sha(agent.SOURCE) != agent.SOURCE_SHA256:
-        raise ValueError("Void agent source lock changed")
+    agent.pinned_source()  # Verify both the working source and the historical runit input.
     files = (VOID_CHECK, HERE / "uml_trial_identity.sh", void_service(write_fault),
              HERE / "void/loopback.c", HERE / "void/xbps.sha256")
     return dict({f.name: sha(f) for f in files},
