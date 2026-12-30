@@ -287,7 +287,7 @@ public final class UmlGpuSessionWiringTest {
                         ("{\"available\":true,\"tier\":\"vulkan-zink-gl43\","
                                 + "\"deviceName\":\"Adreno 740\",\"instanceApiVersion\":\"1.3.275\","
                                 + "\"deviceApiVersion\":\"1.3.275\",\"deviceType\":\"INTEGRATED_GPU\","
-                                + "\"quotaBytes\":268435456,\"renderSmokePassed\":true}\n")
+                                + "\"quotaBytes\":" + argValue(argv, "--quota-bytes") + ",\"renderSmokePassed\":true}\n")
                                 .getBytes(StandardCharsets.UTF_8));
                 return FakeGpuDaemonHandle.exitedImmediately(41001L, 0);
             }
@@ -443,6 +443,52 @@ public final class UmlGpuSessionWiringTest {
     }
 
     @Test
+    public void liveProbeMustConfirmHardwareAndCurrentQuotaBeforeStartingDaemon() throws Exception {
+        File nativeDir = tmp.newFolder("native-recheck");
+        Files.write(nativeDir.toPath().resolve("libuml_kernel.so"), new byte[]{1});
+        Files.write(nativeDir.toPath().resolve("libuml_stub.so"), new byte[]{1});
+        File backend = new File(nativeDir, UmlKernelAssets.GpuBackend.HOST_LIB_NAME);
+        Files.write(backend.toPath(), new byte[]{1});
+        assertTrue(backend.setExecutable(true));
+        File filesDir = tmp.newFolder("recheck");
+        var previous = UmlGpuCapabilityEvaluator.evaluatePreLaunch(true, true, true, "vulkan-zink", true, "ok");
+        var config = VmHardwareConfig.builder().cpuCores(2).ramMegabytes(1024)
+                .diskCapacityBytes(VmHardwareConfig.MIN_DISK_CAPACITY_BYTES).gpuAccelerationEnabled(true).build();
+        for (String invalid : List.of("quota", "renderer")) {
+            String id = "uml-recheck-" + invalid;
+            cleanupInstanceIds.add(id);
+            var endpoints = new LoopbackEndpointRegistry();
+            List<UmlLaunchSpec> specs = new ArrayList<>();
+            AtomicInteger probes = new AtomicInteger();
+            UmlGpuProcessFactory factory = (argv, env, dir) -> {
+                assertTrue("invalid live probe must never start a daemon", argv.contains("--probe"));
+                probes.incrementAndGet();
+                String quota = invalid.equals("quota") ? "1" : argValue(argv, "--quota-bytes");
+                String renderer = invalid.equals("renderer") ? "llvmpipe" : "fixture";
+                String json = "{\"available\":true,\"tier\":\"vulkan-zink-gl43\",\"renderSmokePassed\":true,"
+                        + "\"deviceType\":\"INTEGRATED_GPU\",\"instanceApiVersion\":\"1.3\",\"deviceApiVersion\":\"1.3\","
+                        + "\"quotaBytes\":" + quota + ",\"deviceName\":\"" + renderer + "\"}";
+                Files.write(Paths.get(argValue(argv, "--probe-out")), json.getBytes(StandardCharsets.UTF_8));
+                return FakeGpuDaemonHandle.exitedImmediately(43003L, 0);
+            };
+            var launcher = new UmlInstanceLauncher(nativeDir, filesDir, recordingFactory(specs),
+                    new UmlRootReservationRegistry(), new UmlInstanceBudget(
+                            () -> new UmlInstanceBudget.HostMemorySnapshot(65536, 65536, false),
+                            () -> 0, UmlInstanceBudget.BudgetPolicy.defaults()),
+                    endpoints, minimalTarSource(), System::nanoTime, 100L, 200L, 200L,
+                    (qa, profile) -> previous, factory, () -> UmlGpuQuotaPolicy.ofVramMb(128), () -> true, null);
+            var session = (UmlInstanceLauncher.Session) launcher.launch(new InstanceStrategyLauncher.LaunchParameters(
+                    id, TOKEN, "alpine-minirootfs.tar.gz", Files.createFile(filesDir.toPath().resolve(id + ".raw")).toString(),
+                    filesDir.toPath().resolve(id).toString(), filesDir.toPath().resolve("inputs").toString(), null, config));
+            assertEquals(1, probes.get());
+            assertFalse(specs.get(0).gpuAccelerationEnabled());
+            assertEquals(-1L, session.getGpuDaemonPid());
+            assertFalse(endpoints.hasActiveEndpointForInstance(id));
+            session.close();
+        }
+    }
+
+    @Test
     public void lowHostRamQuotaFallsBackGracefullyWithoutBlockingLaunchAndLaunchFailureReleasesGpu()
             throws Exception {
         File nativeDir = tmp.newFolder("native-lib-quota-fail");
@@ -524,6 +570,7 @@ public final class UmlGpuSessionWiringTest {
                         probeOut,
                         ("{\"available\":true,\"tier\":\"vulkan-zink-gl43\","
                                 + "\"deviceName\":\"Adreno 740\",\"deviceApiVersion\":\"1.3.275\","
+                                + "\"instanceApiVersion\":\"1.3.275\",\"quotaBytes\":" + argValue(argv, "--quota-bytes") + ","
                                 + "\"deviceType\":\"INTEGRATED_GPU\",\"renderSmokePassed\":true}\n")
                                 .getBytes(StandardCharsets.UTF_8));
                 return FakeGpuDaemonHandle.exitedImmediately(43001L, 0);

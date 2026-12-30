@@ -7,6 +7,7 @@ import android.system.OsConstants;
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator;
 import io.github.nyzeep.orchestella.runtime.distro.OfficialVoidCatalog;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroRuntimeProfile;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlKernelPayloadContract;
 import java.io.File;
 import java.io.InputStream;
@@ -183,6 +184,33 @@ public final class StandaloneUmlPreflightProbe {
         return bytes > 0L && bytes <= Integer.MAX_VALUE ? (int) bytes : UNKNOWN_HOST_PAGE_SIZE_BYTES;
     }
 
+    private static ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight unknownPageSize(int bytes) {
+        // An invalid sysconf value must still stop launch before the atomic fallback path.
+        return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
+                ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNAVAILABLE,
+                bytes, 0L, "暂时无法读取宿主页大小，请重试");
+    }
+
+    private static UmlPreflightCache.Environment environment(
+            Context context, UmlDistroCapabilityCatalog.KernelProfile profile, int pageSize) {
+        return new UmlPreflightCache.Environment(
+                BuildConfig.APPLICATION_ID, BuildConfig.VERSION_CODE, context.getApplicationInfo().sourceDir,
+                Build.FINGERPRINT, System.getProperty("os.version"), pageSize, profile,
+                profile == UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64
+                        ? UmlKernelAssets.FullProfile.packagedPins() : UmlKernelAssets.FastProfile.packagedPins());
+    }
+
+    static UmlPreflightCache.Boot bootKey(Context context, UmlDistroRuntimeProfile runtime, int pageSize) {
+        return new UmlPreflightCache.Boot(environment(context, runtime.profileDescriptor().profile(), pageSize),
+                runtime.distroId(), runtime.version());
+    }
+
+    static UmlPreflightCache.Gpu gpuKey(Context context, String path) {
+        return new UmlPreflightCache.Gpu(environment(context,
+                UmlDistroCapabilityCatalog.KernelProfile.FULL_SMP_ARM64, detectHostPageSizeBytes()),
+                path, UmlKernelAssets.GpuBackend.packagedPins().get(UmlKernelAssets.GpuBackend.HOST_LIB_NAME));
+    }
+
     /**
      * Bucket check only. A known 16 KB host may run an isolated validation build;
      * that never substitutes for physical evidence or opens public admission.
@@ -338,6 +366,7 @@ public final class StandaloneUmlPreflightProbe {
                     0L,
                     "无法读取宿主页大小：" + failure.getClass().getSimpleName());
         }
+        if (pageSize <= 0) return unknownPageSize(pageSize);
         if (!allowsHostPageSize(pageSize, BuildConfig.IS_ISOLATED_QA_BUILD)) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
@@ -409,9 +438,10 @@ public final class StandaloneUmlPreflightProbe {
         boolean hasSeed = !requireRootfsSeed || (full
                 ? hasSeedForProfile(appContext, runtimeProfile)
                 : hasBundledOrStagedAlpineRootfs(appContext));
-        return evaluateProfilePreflight(profile, pageSize, new File(nativeDir), manifest,
+        var checked = evaluateProfilePreflight(profile, pageSize, new File(nativeDir), manifest,
                 full ? UmlKernelAssets.FullProfile.packagedPins() : UmlKernelAssets.FastProfile.packagedPins(),
                 hasSeed, requireRootfsSeed, BuildConfig.IS_ISOLATED_QA_BUILD);
+        return UmlPreflightCache.PROCESS.describe(bootKey(appContext, runtimeProfile, pageSize), checked);
     }
 
     private static boolean hasSeedForProfile(
@@ -554,6 +584,7 @@ public final class StandaloneUmlPreflightProbe {
                     "[" + UmlKernelPayloadContract.FailureCode.PROFILE_MISMATCH + "] "
                             + new UmlDistroCapabilityCatalog.DistroNotCreatableException(verdict).getMessage());
         }
+        if (hostPageSize <= 0) return unknownPageSize(hostPageSize);
         if (!verdict.allowsHostPageSize(hostPageSize)) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,
@@ -595,6 +626,7 @@ public final class StandaloneUmlPreflightProbe {
             boolean requireRootfsSeed,
             boolean isolatedQaChannelAllowed) {
         Objects.requireNonNull(profile, "profile");
+        if (hostPageSize <= 0) return unknownPageSize(hostPageSize);
         if (hostPageSize != 4096 && hostPageSize != 16384) {
             return new ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight(
                     ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus.UNSUPPORTED_HOST_PAGE_SIZE,

@@ -234,8 +234,6 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     private static final String DISPLAY_SHM_CAPTURE_BIN_NAME = "orchestella-shm-capture";
     static final String UDP_RELAY_PAYLOAD_NAME = "udp_relay_guest";
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
-    private static final ConcurrentMap<String, UmlGpuPreflightResult> HOST_UML_GPU_PREFLIGHT_CACHE =
-            new ConcurrentHashMap<>();
 
     private final Context context;
     private final ExecutableResolver executableResolver;
@@ -267,7 +265,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     /**
      * Evaluates host pre-launch UML GPU eligibility on Android using QA channel status,
      * {@code full-smp-arm64} profile requirement, verified {@code libuml_vk_host.so} bundle,
-     * and isolated subprocess Vulkan preflight (process-cached per verified binary path).
+     * and isolated subprocess Vulkan preflight (positive results scoped to this runtime and quota).
      */
     public static UmlGpuCapabilityEvaluator.Assessment evaluateHostUmlGpuPreLaunch(
             Context context, UmlDistroCapabilityCatalog.KernelProfile kernelProfile) {
@@ -303,6 +301,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 UmlKernelAssets.verifyGpuBackendPayload(
                         libDir, manifestDigests, UmlKernelAssets.GpuBackend.packagedPins());
         if (!verification.ok() || verification.binaryPath() == null) {
+            UmlPreflightCache.PROCESS.invalidateGpu();
             return UmlGpuCapabilityAdapter.assessPreLaunch(
                     qaChannelEnabled,
                     kernelProfile,
@@ -310,10 +309,10 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     UmlGpuPreflightResult.unavailable(verification.detail()));
         }
         String binaryPath = verification.binaryPath();
-        UmlGpuPreflightResult preflight =
-                HOST_UML_GPU_PREFLIGHT_CACHE.computeIfAbsent(
-                        binaryPath,
-                        path -> runHostVulkanPreflight(appContext, Paths.get(path)));
+        UmlGpuPreflightResult preflight = UmlPreflightCache.PROCESS.probe(
+                StandaloneUmlPreflightProbe.gpuKey(appContext, binaryPath),
+                () -> hostGpuQuota(appContext),
+                quota -> runHostVulkanPreflight(appContext, Paths.get(binaryPath), quota));
         return UmlGpuCapabilityAdapter.assessPreLaunch(
                 qaChannelEnabled, kernelProfile, true, preflight);
     }
@@ -345,7 +344,8 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         }
         String candidatePath =
                 new File(nativeDir, UmlKernelAssets.GpuBackend.HOST_LIB_NAME).getAbsolutePath();
-        UmlGpuPreflightResult cached = HOST_UML_GPU_PREFLIGHT_CACHE.get(candidatePath);
+        UmlGpuPreflightResult cached = UmlPreflightCache.PROCESS.peek(
+                StandaloneUmlPreflightProbe.gpuKey(appContext, candidatePath));
         if (cached == null) {
             return null;
         }
@@ -381,12 +381,18 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         }
     }
 
+    private static UmlGpuQuotaPolicy hostGpuQuota(Context appContext) {
+        HostHardwareProfile profile = HostHardwareDetector.detect(appContext);
+        if (profile.isLowMemory()) {
+            throw new UmlGpuQuotaPolicy.QuotaViolationException(
+                    UmlGpuQuotaPolicy.ViolationCode.BELOW_FLOOR, "当前可用内存不足，请稍后重试 GPU 预检。");
+        }
+        return UmlGpuQuotaPolicy.forHostRamMb(profile.totalRamMb(), profile.availRamMb());
+    }
+
     private static UmlGpuPreflightResult runHostVulkanPreflight(
-            Context appContext, Path hostBinaryPath) {
+            Context appContext, Path hostBinaryPath, UmlGpuQuotaPolicy quotaPolicy) {
         try {
-            HostHardwareProfile profile = HostHardwareDetector.detect(appContext);
-            UmlGpuQuotaPolicy quotaPolicy =
-                    UmlGpuQuotaPolicy.forHostRamMb(profile.totalRamMb(), profile.availRamMb());
             Path probeRuntimeDir = appContext.getFilesDir().toPath().resolve("uml-gpu-preflight");
             Files.createDirectories(probeRuntimeDir);
             UmlGpuBackendSupervisor supervisor =
@@ -398,8 +404,6 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     "probe",
                     quotaPolicy,
                     UML_GPU_PREFLIGHT_TIMEOUT_MS);
-        } catch (UmlGpuQuotaPolicy.QuotaViolationException quotaFailure) {
-            return UmlGpuPreflightResult.unavailable(quotaFailure.getMessage());
         } catch (IOException | RuntimeException failure) {
             String msg = failure.getMessage();
             return UmlGpuPreflightResult.unavailable(
@@ -489,10 +493,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                 evaluateHostUmlGpuPreLaunch(appContext, qa, profile);
         this.umlGpuHostStateSupplier = null;
         this.umlGpuProcessFactory = UmlGpuProcessFactory.systemDefault();
-        this.umlGpuQuotaPolicySupplier = () -> {
-            HostHardwareProfile profile = HostHardwareDetector.detect(appContext);
-            return UmlGpuQuotaPolicy.forHostRamMb(profile.totalRamMb(), profile.availRamMb());
-        };
+        this.umlGpuQuotaPolicySupplier = () -> hostGpuQuota(appContext);
         this.umlGpuBackendBundledSupplier = () -> BuildConfig.UML_BUNDLED_GPU_BACKEND;
         this.guestIcdAssetStager = credsDir -> stageOptionalGuestIcdAssets(appContext, credsDir);
         this.seedInputSupplier = (parameters, distroId) ->
@@ -943,11 +944,13 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     UmlKernelAssets.verifyGpuBackendPayload(
                             libDir, manifestDigests, UmlKernelAssets.GpuBackend.packagedPins());
             if (!verification.ok() || verification.binaryPath() == null) {
+                UmlPreflightCache.PROCESS.invalidateGpu();
                 Log.w(TAG, "uml-gpu-host-unverified: " + verification.detail());
                 return StartedGpuBackend.inactive(UmlGpuBackendSupervisor.State.UNAVAILABLE);
             }
             hostBinaryPath = Paths.get(verification.binaryPath());
-            preVerifiedPreflight = HOST_UML_GPU_PREFLIGHT_CACHE.get(verification.binaryPath());
+            preVerifiedPreflight = UmlPreflightCache.PROCESS.peek(
+                    StandaloneUmlPreflightProbe.gpuKey(context, verification.binaryPath()));
         } else {
             try {
                 String resolved = executableResolver.resolve(UmlKernelAssets.GpuBackend.HOST_LIB_NAME);
@@ -996,7 +999,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
         HostCompositorBridge compositorBridge = null;
         try {
             UmlGpuPreflightResult effectivePreflight = preVerifiedPreflight;
-            if (effectivePreflight == null) {
+            if (effectivePreflight == null || effectivePreflight.quotaBytes() != quotaPolicy.vramQuotaBytes()) {
                 effectivePreflight = supervisor.preflight(
                         hostBinaryPath,
                         runtimeDir,
@@ -1005,6 +1008,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                         quotaPolicy,
                         UML_GPU_PREFLIGHT_TIMEOUT_MS);
             }
+            effectivePreflight = UmlPreflightCache.validateGpu(effectivePreflight, quotaPolicy);
             Path compositeSocketPath = null;
             if (effectivePreflight.available() && HostCompositorBridge.isNativeAvailable()) {
                 Path cacheDir = context != null ? context.getCacheDir().toPath() : null;
@@ -1395,11 +1399,16 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
             final boolean userGpuEnabled = config.gpuAccelerationEnabled();
             final boolean allowHostLoopbackForGpu;
             long initialNetworkTimeout = UmlPasstNetwork.START_TIMEOUT_MS;
+            UmlPreflightCache.Boot bootKey = null;
             if (persistentVolumeMode) {
                 UmlBootPlan plan = resolvePersistentBootPlan(
                         parameters, requestedDistroId, rootVolumePath);
                 ResolvedLaunchBinaries binaries = verifyAndResolveBinaries(
                         parameters, plan.runtimeProfile(), plan.requireRootfsSeed());
+                if (context != null) {
+                    bootKey = StandaloneUmlPreflightProbe.bootKey(context, binaries.runtimeProfile(),
+                            StandaloneUmlPreflightProbe.detectHostPageSizeBytes());
+                }
                 initialNetworkTimeout = UmlPasstNetwork.initialTimeoutMs(
                         binaries.runtimeProfile().distroId(), binaries.runtimeProfile().version(),
                         plan.bootMode() == UmlBootPlan.BootMode.ASSEMBLED_REBOOT);
@@ -1807,6 +1816,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
                     endpointRegistry,
                     startedGpu.daemonPid(),
                     true);
+            session.bootKey = bootKey;
             if (archGuest && BuildConfig.IS_ISOLATED_QA_BUILD && BuildConfig.UML_BUNDLED_FULL_PROFILE
                     && ArchPowerGuard.isProbeHost(parameters.hostname)) {
                 session.archGuard = ArchPowerGuard.create(session, parameters.instanceId, generation);
@@ -2705,6 +2715,7 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
     /** Standalone UML session owning PTY, Bridge v1 client, ephemeral root, and reservation. */
     public static final class Session implements ExecutionSession, RuntimeOwnedSession, ArchPowerGuard.Owner {
         private ArchPowerGuard archGuard;
+        private UmlPreflightCache.Boot bootKey;
 
         @Override public ArchPowerGuard archPowerGuard() { return archGuard; }
         @Override public TerminalPtyHub secondaryTerminals() {
@@ -3470,7 +3481,14 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
         @Override
         public String networkStatusHint() {
-            return UmlPasstNetwork.userStatusHint(networkStatus());
+            return liveNetworkHint(networkStatus(),
+                    !closed.get() && isCurrentGeneration() && readinessTracker.snapshot().shellReady());
+        }
+
+        static String liveNetworkHint(UmlPasstNetwork.Status status, boolean shellReady) {
+            String hint = UmlPasstNetwork.userStatusHint(status);
+            return shellReady && (status == UmlPasstNetwork.Status.OFFLINE || status == UmlPasstNetwork.Status.NO_IPV4_DNS)
+                    ? "本地终端已就绪。" + hint : hint;
         }
 
         UmlPasstNetwork.Status networkStatus() {
@@ -3833,6 +3851,9 @@ public final class UmlInstanceLauncher implements InstanceStrategyLauncher.UserM
 
         private void publishShellReady() {
             timeline.mark(LaunchTimeline.Stage.SHELL_READY);
+            if (bootKey != null && !closed.get() && isCurrentGeneration()) {
+                UmlPreflightCache.PROCESS.observe(bootKey, readinessTracker.snapshot());
+            }
             if (network != null && editor != null) network.shellReady(generation, this::privateServicesAvailable);
         }
 
