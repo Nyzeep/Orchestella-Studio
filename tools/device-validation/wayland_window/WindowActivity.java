@@ -52,14 +52,16 @@ import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import io.github.nyzeep.orchestella.qa.s2r04window.WindowSession.Phase;
+
 /** QA display. The document and all editing operations live in Linux. */
 public final class WindowActivity extends Activity {
     private static final int W = WindowLink.WIDTH, H = WindowLink.HEIGHT;
     private static final String TAG = "NotesWindowQA";
     private final WindowLink.Commands commands = new WindowLink.Commands();
-    private final Object state = new Object();
-    private volatile int epoch;
-    private volatile boolean active, closed, ready, direct;
+    private final WindowSession state = new WindowSession();
+    private boolean resumed, focused;
+    private volatile boolean direct;
     private final StringBuilder records = new StringBuilder(), timings = new StringBuilder();
     private volatile ServerSocket server;
     private volatile Socket peer;
@@ -76,12 +78,20 @@ public final class WindowActivity extends Activity {
         final Bitmap[] visible = new Bitmap[WindowLink.TILES];
         Bitmap bitmap;
         boolean tiled;
+        boolean pointing;
         void clearFrame() {
             bitmap = null;
             tiled = false;
+            pointing = false;
             Arrays.fill(visible, null);
             target.setEmpty();
             invalidate();
+        }
+        @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            pointing = false;
+            target.setEmpty();
+            updateVisibility();
         }
         Screen(Context context) {
             super(context);
@@ -109,31 +119,53 @@ public final class WindowActivity extends Activity {
         }
         @Override public boolean onTouchEvent(MotionEvent event) {
             boolean mouse = event.isFromSource(InputDevice.SOURCE_MOUSE);
-            if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                int x = (int)Math.floor(event.getX()) - target.left;
-                int y = (int)Math.floor(event.getY()) - target.top;
-                if (x >= 0 && y >= 0 && x < W && y < H) enqueue("point " + x + " " + y);
-                if (!mouse) performClick();
+            int x = (int)Math.floor(event.getX()), y = (int)Math.floor(event.getY());
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    pointing = state.ready() && target.contains(x, y)
+                            && (!mouse || event.isButtonPressed(MotionEvent.BUTTON_PRIMARY));
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_CANCEL:
+                    pointing = false;
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (pointing && target.contains(x, y)
+                            && enqueue("point " + (x - target.left) + " " + (y - target.top)) && !mouse)
+                        performClick();
+                    pointing = false;
+                    break;
             }
             return true;
         }
         @Override public boolean onGenericMotionEvent(MotionEvent event) {
             if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
                 float offset = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
-                if (offset != 0) return enqueue(offset > 0 ? "wheel-up" : "wheel-down");
+                if (offset != 0 && state.ready() && target.contains((int)event.getX(), (int)event.getY())) {
+                    int steps = state.scroll(offset);
+                    for (int n = 0; n < Math.abs(steps); n++)
+                        if (!enqueue(steps > 0 ? "wheel-up" : "wheel-down")) break;
+                    return true;
+                }
             }
             return super.onGenericMotionEvent(event);
         }
         @Override public boolean onCheckIsTextEditor() { return true; }
         @Override public InputConnection onCreateInputConnection(EditorInfo options) {
+            return inputConnection(options, false);
+        }
+        private InputConnection inputConnection(EditorInfo options, boolean synthetic) {
+            if (!state.ready()) return null;
             options.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             options.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
-            final int owner = epoch;
+            final long owner = state.beginInput();
+            milestone(synthetic ? "synthetic_connection" : "ime_connection", state.epoch());
+            preview.setText("");
             return new BaseInputConnection(this, true) {
                 private String composing = "";
                 private boolean valid() {
-                    return owner == epoch && active && ready && !closed;
+                    return state.ownsInput(owner);
                 }
                 @Override public boolean setComposingText(CharSequence s, int position) {
                     if (!valid() || s == null || position != 1 || !safeText(s.toString())) return false;
@@ -142,7 +174,7 @@ public final class WindowActivity extends Activity {
                     return true;
                 }
                 @Override public boolean finishComposingText() {
-                    return composing.isEmpty() || commitText(composing, 1);
+                    return valid() && (composing.isEmpty() || commitText(composing, 1));
                 }
                 @Override public boolean commitText(CharSequence s, int position) {
                     if (!valid() || position != 1 || s == null || !safeText(s.toString())) return false;
@@ -157,9 +189,15 @@ public final class WindowActivity extends Activity {
                             : before == 0 && after == 1 && enqueue("delete");
                 }
                 @Override public boolean performContextMenuAction(int id) { return false; }
+                @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+                    return deleteSurroundingText(before, after);
+                }
+                @Override public boolean sendKeyEvent(KeyEvent event) {
+                    return valid() && event != null && WindowActivity.this.dispatchKeyEvent(event);
+                }
                 @Override public void closeConnection() {
                     composing = "";
-                    if (owner == epoch) preview.setText("");
+                    if (state.endInput(owner)) preview.setText("");
                     super.closeConnection();
                 }
             };
@@ -183,6 +221,7 @@ public final class WindowActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        milestone("created", state.epoch());
         File table = new File(getFilesDir(), "display-p3.rgb");
         if (table.isFile() && table.length() == 3L * (1 << 24) && getDisplay().isWideColorGamut()) {
             try (FileInputStream file = new FileInputStream(table)) {
@@ -203,6 +242,7 @@ public final class WindowActivity extends Activity {
             return insets;
         });
         status = new TextView(this);
+        status.setSingleLine();
         status.setGravity(Gravity.CENTER);
         status.setText("等待 Linux 窗口");
         root.addView(status);
@@ -232,7 +272,7 @@ public final class WindowActivity extends Activity {
         worker = new Thread(this::listen, "NotesWindow");
         worker.start();
         screen.postDelayed(() -> {
-            if (!closed && active && !ready) status.setText("还没有 Linux 画面，请检查来宾是否已启动");
+            if (state.active() && !state.ready()) status.setText("还没有 Linux 画面，请检查来宾是否已启动");
         }, 15000);
     }
 
@@ -246,12 +286,12 @@ public final class WindowActivity extends Activity {
             else if (key == KeyEvent.KEYCODE_V) command = "paste";
             else return super.dispatchKeyEvent(event);
         } else if (key == KeyEvent.KEYCODE_F10) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && active && !closed)
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && state.active())
                 probeGraphics();
             return true;
         } else if (key == KeyEvent.KEYCODE_F7) command = "mode";
         else if (key == KeyEvent.KEYCODE_F8 || key == KeyEvent.KEYCODE_F9) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && active && ready)
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && state.ready())
                 exercise(key == KeyEvent.KEYCODE_F8);
             return true;
         } else if (key >= KeyEvent.KEYCODE_F1 && key <= KeyEvent.KEYCODE_F6) {
@@ -304,11 +344,13 @@ public final class WindowActivity extends Activity {
     private void exercise(boolean ime) {
         long t = SystemClock.uptimeMillis();
         if (ime) {
-            InputConnection editor = screen.onCreateInputConnection(new EditorInfo());
+            InputConnection editor = screen.inputConnection(new EditorInfo(), true);
+            if (editor == null) return;
             boolean ok = editor.setComposingText("zhong", 1) && preview.getText().toString().equals("zhong")
                     && editor.setComposingText("zhongwen", 1) && editor.commitText("中文", 1)
                     && preview.length() == 0 && editor.finishComposingText();
             editor.closeConnection();
+            getSystemService(InputMethodManager.class).restartInput(screen);
             if (ok) dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_S, 0,
                     KeyEvent.META_CTRL_ON));
             Log.i(TAG, "synthetic_composition=" + ok);
@@ -316,16 +358,21 @@ public final class WindowActivity extends Activity {
         }
         for (int code : new int[]{KeyEvent.KEYCODE_C, KeyEvent.KEYCODE_V})
             dispatchKeyEvent(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0, KeyEvent.META_CTRL_ON));
-        MotionEvent mouse = MotionEvent.obtain(t, t, MotionEvent.ACTION_UP, screen.target.left + 82,
-                screen.target.top + 84, 0);
-        mouse.setSource(InputDevice.SOURCE_MOUSE);
-        try { screen.onTouchEvent(mouse); } finally { mouse.recycle(); }
-        enqueue("end");
-        enqueue("type \n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12");
         MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
         prop.id = 0;
         prop.toolType = MotionEvent.TOOL_TYPE_MOUSE;
         MotionEvent.PointerCoords pointer = new MotionEvent.PointerCoords();
+        pointer.x = screen.target.left + 82;
+        pointer.y = screen.target.top + 84;
+        for (int action : new int[]{MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP}) {
+            MotionEvent mouse = MotionEvent.obtain(t, t, action, 1,
+                    new MotionEvent.PointerProperties[]{prop}, new MotionEvent.PointerCoords[]{pointer},
+                    0, action == MotionEvent.ACTION_DOWN ? MotionEvent.BUTTON_PRIMARY : 0,
+                    1, 1, -1, 0, InputDevice.SOURCE_MOUSE, 0);
+            try { screen.onTouchEvent(mouse); } finally { mouse.recycle(); }
+        }
+        enqueue("end");
+        enqueue("type \n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12");
         for (int direction : new int[]{1, -1}) {
             pointer.setAxisValue(MotionEvent.AXIS_VSCROLL, direction);
             MotionEvent wheel = MotionEvent.obtain(t, t, MotionEvent.ACTION_SCROLL, 1,
@@ -339,7 +386,7 @@ public final class WindowActivity extends Activity {
         if (command.startsWith("type ") && !safeText(command.substring(5))) return false;
         boolean ok;
         synchronized (state) {
-            if (!active || !ready || closed || command.getBytes(StandardCharsets.UTF_8).length > 1024)
+            if (!state.ready() || command.getBytes(StandardCharsets.UTF_8).length > 1024)
                 return false;
             ok = commands.offer(command);
         }
@@ -350,39 +397,66 @@ public final class WindowActivity extends Activity {
     private void reconnect(int ticket, boolean changeMode) throws InterruptedException, IOException {
         CountDownLatch resetDone = new CountDownLatch(1);
         runOnUiThread(() -> {
-            if (ticket == epoch && active && !closed) {
+            if (ticket == state.epoch() && state.ready()) {
                 if (changeMode) direct = !direct;
-                reset(true);
+                reset(Phase.CONNECTING, true);
             }
             resetDone.countDown();
         });
         if (!resetDone.await(4, TimeUnit.SECONDS)) throw new IOException("reconnect timeout");
     }
 
-    private void reset(boolean focused) {
+    private static void milestone(String event, int epoch) {
+        long sinceStart = SystemClock.elapsedRealtime() - android.os.Process.getStartElapsedRealtime();
+        Log.i(TAG, "lifecycle=" + event + " epoch=" + epoch + " process_ms=" + sinceStart);
+    }
+
+    private void reset(Phase next, boolean reconnect) {
         synchronized (state) {
-            active = focused;
-            ready = false;
-            epoch++;
+            if (!state.transition(next, reconnect)) return;
             uncertainInput |= commands.cancel();
             try { if (peer != null) peer.close(); } catch (IOException ignored) {}
             state.notifyAll();
         }
         screen.clearFrame();
         preview.setText("");
-        if (focused) getSystemService(InputMethodManager.class).restartInput(screen);
-        status.setText(focused ? "连接 Linux 窗口…" : "已暂停输入");
-        Log.i(TAG, "focus=" + focused + " epoch=" + epoch);
+        status.setText(next == Phase.NO_HARDWARE ? "当前窗口无法验证硬件画布提交，已暂停连接"
+                : next == Phase.CONNECTING ? "连接 Linux 窗口…" : next == Phase.TOO_SMALL
+                ? "编辑区空间不足，请收起键盘或旋转屏幕" : "已暂停输入");
+        Log.i(TAG, "focus=" + state.active() + " epoch=" + state.epoch());
+        milestone(next.name(), state.epoch());
+    }
+
+    private void updateVisibility() {
+        if (screen != null)
+            reset(WindowSession.visibility(resumed && focused, screen.getWidth(), screen.getHeight(),
+                    screen.isHardwareAccelerated()), false);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        updateVisibility();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        updateVisibility();
+        super.onPause();
     }
 
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
-        if (screen != null && active != focus && !closed) reset(focus);
+        focused = focus;
+        updateVisibility();
     }
 
     @Override public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        if (active && ready) screen.post(() -> enqueue("refresh"));
+        int ticket = state.epoch();
+        if (state.ready()) screen.post(() -> {
+            if (ticket == state.epoch()) enqueue("refresh");
+        });
     }
 
     private void listen() {
@@ -393,33 +467,29 @@ public final class WindowActivity extends Activity {
             ServerSocket listener = incoming.socket();
             listener.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 1);
             server = listener;
-            File pending = new File(getFilesDir(), "pending");
-            try (FileOutputStream stream = new FileOutputStream(pending)) {
-                stream.write((listener.getLocalPort() + "\n").getBytes(StandardCharsets.US_ASCII));
-                stream.write(key);
-            }
-            if (!pending.renameTo(endpoint)) throw new IOException("endpoint");
+            if (!state.publish(endpoint, listener.getLocalPort(), key)) return;
             Log.i(TAG, "waiting");
             int floor = 0;
-            while (!closed) {
+            while (!state.closed()) {
                 synchronized (state) {
-                    while (!closed && !active) state.wait();
+                    while (!state.closed() && !state.active()) state.wait();
                 }
-                if (closed) return;
-                int ticket = epoch;
+                if (state.closed()) return;
+                int ticket = state.epoch();
                 try (SocketChannel channel = incoming.accept(); Selector idle = Selector.open()) {
                     Socket client = channel.socket();
                     synchronized (state) {
-                        if (!active || closed) continue;
+                        if (!state.active()) continue;
                         peer = client;
-                        ticket = epoch;
+                        ticket = state.epoch();
                         commands.begin();
                     }
                     WindowLink link = new WindowLink(client, key, floor);
+                    milestone("connected", ticket);
                     Uploads uploads = new Uploads(direct);
                     String command = uploads.tiled ? "focus direct" : "focus";
                     int burst = 0;
-                    while (active && epoch == ticket && !closed) {
+                    while (state.active() && state.epoch() == ticket) {
                         long sent = System.nanoTime();
                         WindowLink.Frame frame = link.request(command);
                         if (frame == null) {
@@ -432,10 +502,10 @@ public final class WindowActivity extends Activity {
                         floor = frame.gen;
                         present(ticket, link.id, command, sent, frame, burst == 0, uploads);
                         synchronized (state) {
-                            if (ticket != epoch || !active || closed) break;
+                            if (ticket != state.epoch() || !state.active()) break;
                             if (burst == 0 && !command.startsWith("focus")) commands.confirmed();
-                            ready = true;
                         }
+                        if (frame.seq == 1) enableInput(ticket);
                         if (burst == 0) command = commands.await(channel, idle);
                         if ("cancel".equals(command)) break;
                         if (WindowLink.Commands.reconnect(command)) {
@@ -452,31 +522,46 @@ public final class WindowActivity extends Activity {
                     Log.i(TAG, "link_closed");
                     final int failed;
                     synchronized (state) {
-                        if (ticket != epoch || closed) continue;
-                        ready = false;
+                        if (ticket != state.epoch() || state.closed()) continue;
+                        state.transition(Phase.CONNECTING, true);
                         uncertainInput |= commands.cancel();
-                        failed = ++epoch;
+                        failed = state.epoch();
+                        milestone("disconnected", failed);
                     }
                     runOnUiThread(() -> {
-                        if (failed == epoch && active && !closed) {
+                        if (failed == state.epoch() && state.active()) {
                             preview.setText("");
-                            getSystemService(InputMethodManager.class).restartInput(screen);
-                            if (!ready) {
+                            if (!state.ready()) {
                                 screen.clearFrame();
                                 status.setText("连接中断，等待 Linux 窗口重新连接");
                             }
                         }
                     });
                 } finally {
-                    ready = false;
                     peer = null;
                 }
             }
         } catch (IOException | InterruptedException e) {
-            if (!closed) Log.e(TAG, "receiver_failed");
+            if (!state.closed()) {
+                Log.e(TAG, "receiver_failed");
+                runOnUiThread(() -> {
+                    reset(Phase.CLOSED, false);
+                    status.setText("窗口接收器已停止，请关闭后重新打开");
+                });
+            }
         } finally {
-            if (endpoint.exists() && !endpoint.delete()) Log.e(TAG, "endpoint_cleanup_failed");
+            if (!state.retire(endpoint)) Log.e(TAG, "endpoint_cleanup_failed");
         }
+    }
+
+    private void enableInput(int ticket) {
+        runOnUiThread(() -> {
+            if (state.submitted(ticket)) {
+                boolean editorFocused = screen.requestFocus();
+                milestone(editorFocused ? "input_ready" : "commands_only", ticket);
+                if (editorFocused) getSystemService(InputMethodManager.class).restartInput(screen);
+            }
+        });
     }
 
     private void writeReceipt(String name, StringBuilder data) throws IOException {
@@ -554,8 +639,9 @@ public final class WindowActivity extends Activity {
         long[] stamp = new long[1];
         int[] pos = new int[3];
         runOnUiThread(() -> {
-            if (ticket != epoch || !active || closed || !screen.isHardwareAccelerated()
+            if (ticket != state.epoch() || !state.active() || !screen.isHardwareAccelerated()
                     || screen.getWidth() < W || screen.getHeight() < H) {
+                if (ticket == state.epoch()) updateVisibility();
                 fence.countDown();
                 return;
             }
@@ -573,8 +659,9 @@ public final class WindowActivity extends Activity {
             });
             screen.invalidate();
         });
-        if (!fence.await(4, TimeUnit.SECONDS) || ticket != epoch || stamp[0] == 0 || !active)
+        if (!fence.await(4, TimeUnit.SECONDS) || ticket != state.epoch() || stamp[0] == 0 || !state.active())
             throw new IOException("commit not observed");
+        if (f.seq == 1) milestone("first_submit", ticket);
         long persisted = 0;
         if (!f.direct) {
             long start = System.nanoTime();
@@ -597,7 +684,7 @@ public final class WindowActivity extends Activity {
                     + " java=" + (vm.totalMemory() - vm.freeMemory()) + " native=" + Debug.getNativeHeapAllocatedSize());
         }
         runOnUiThread(() -> {
-            if (ticket == epoch && active) {
+            if (ticket == state.epoch() && state.active()) {
                 if ("open".equals(command)) uncertainInput = false;
                 status.setText("Linux 笔记   ·   " + (f.direct ? "低开销" : "审计") + "   ·   " + f.gen
                         + (uncertainInput ? "   ·   连接中断前有操作未确认，请核对" : ""));
@@ -606,8 +693,7 @@ public final class WindowActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        closed = true;
-        reset(false);
+        reset(Phase.CLOSED, false);
         try { if (server != null) server.close(); } catch (IOException ignored) {}
         if (worker != null) worker.interrupt();
         if (probe != null) probe.interrupt();

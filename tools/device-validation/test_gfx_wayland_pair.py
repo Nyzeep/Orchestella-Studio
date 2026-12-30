@@ -44,6 +44,15 @@ def command(seq, text, secret=b"k"*32):
 
 class WindowPairTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "desktop JDK")
+    def test_window_visibility_reconnect_input_ownership_and_scroll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["javac", "--release", "8", "-d", tmp, offline.SOURCE/"WindowLink.java",
+                            offline.SOURCE/"WindowSession.java", offline.SOURCE/"WindowSessionTest.java"],
+                           cwd=tmp, check=True, timeout=45)
+            subprocess.run(["java", "-cp", tmp, offline.TEST.replace("LinkTest", "SessionTest")],
+                           cwd=tmp, check=True, timeout=10)
+
+    @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "desktop JDK")
     def test_optional_host_probes_are_isolated_and_cached_only_on_matching_success(self):
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run(["javac", "--release", "8", "-d", tmp, offline.SOURCE/"WindowProbe.java",
