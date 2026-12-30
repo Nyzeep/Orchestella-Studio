@@ -3,6 +3,7 @@ package io.github.nyzeep.orchestella.qa.s2r04window;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
@@ -63,6 +64,7 @@ public final class WindowActivity extends Activity {
     private Screen screen;
     private TextView status;
     private Thread worker;
+    private Thread probe;
     private volatile boolean uncertainInput;
     private final Bitmap[] slots = new Bitmap[2];
     private final byte[] rgba = new byte[W * H * 4];
@@ -237,6 +239,10 @@ public final class WindowActivity extends Activity {
             else if (key == KeyEvent.KEYCODE_C) command = "copy";
             else if (key == KeyEvent.KEYCODE_V) command = "paste";
             else return super.dispatchKeyEvent(event);
+        } else if (key == KeyEvent.KEYCODE_F10) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && active && !closed)
+                probeGraphics();
+            return true;
         } else if (key == KeyEvent.KEYCODE_F7) command = "mode";
         else if (key == KeyEvent.KEYCODE_F8 || key == KeyEvent.KEYCODE_F9) {
             if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0 && active && ready)
@@ -260,6 +266,32 @@ public final class WindowActivity extends Activity {
                 || (!event.isCtrlPressed() && (key < KeyEvent.KEYCODE_F1 || key > KeyEvent.KEYCODE_F12))))
             enqueue(command);
         return true;
+    }
+
+    private void probeGraphics() {
+        if (probe != null && probe.isAlive()) return;
+        probe = new Thread(() -> {
+            try {
+                WindowProbe checks = new WindowProbe(new File(getApplicationInfo().nativeLibraryDir));
+                String kgsl = checks.run("kgsl");
+                String vk = checks.run("vk");
+                // Only successful host readbacks are reusable. Never log the device fingerprint.
+                SharedPreferences cache = getSharedPreferences("host-graphics", MODE_PRIVATE);
+                String fingerprint = android.os.Build.FINGERPRINT;
+                long updated = getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime;
+                boolean cached = WindowProbe.reusable(cache.getString("exact", ""), fingerprint, updated, vk);
+                String ahb = cached ? WindowProbe.EXACT : checks.run("ahb");
+                if (!cached && WindowProbe.EXACT.equals(ahb))
+                    cache.edit().putString("exact", WindowProbe.cacheKey(fingerprint, updated, vk)).apply();
+                Log.i(TAG, "graphics kgsl=" + kgsl + " vulkan=" + vk + " host=" + ahb + " cached=" + cached
+                        + " provider=system external=not_packaged gl32=untested transport=shm_tcp no_guest_fd");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException e) {
+                Log.i(TAG, "graphics unavailable transport=shm_tcp");
+            }
+        }, "WindowProbe");
+        probe.start();
     }
 
     // Explicit synthetic QA controls. Exercise the same callbacks as the view.
@@ -550,6 +582,7 @@ public final class WindowActivity extends Activity {
         reset(false);
         try { if (server != null) server.close(); } catch (IOException ignored) {}
         if (worker != null) worker.interrupt();
+        if (probe != null) probe.interrupt();
         super.onDestroy();
     }
 }

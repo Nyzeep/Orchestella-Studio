@@ -44,6 +44,20 @@ def command(seq, text, secret=b"k"*32):
 
 class WindowPairTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "desktop JDK")
+    def test_optional_host_probes_are_isolated_and_cached_only_on_matching_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["javac", "--release", "8", "-d", tmp, offline.SOURCE/"WindowProbe.java",
+                            offline.SOURCE/"WindowProbeTest.java"], cwd=tmp, check=True, timeout=45)
+            check = ["java", "-cp", tmp, offline.TEST.replace("LinkTest", "ProbeTest")]
+            subprocess.run(check, cwd=tmp, check=True, timeout=10)
+            if sys.platform.startswith("linux"):
+                fake = Path(tmp)/"liboe_window_probe.so"
+                fake.write_text('#!/bin/sh\ncase "$1" in\n'
+                                'vk) exit 1;;\nkgsl) echo wrong;;\nahb) echo ahb_host_rgba8_exact;;\nesac\n')
+                fake.chmod(0o700)
+                subprocess.run(check + ["child"], cwd=tmp, check=True, timeout=10)
+
+    @unittest.skipUnless(shutil.which("java") and shutil.which("javac"), "desktop JDK")
     def test_java_receiver_rejects_bad_first_frame_and_skipped_generation(self):
         # A local authenticated fixture. No physical device or compositor is involved.
         with tempfile.TemporaryDirectory() as tmp:

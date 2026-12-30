@@ -24,6 +24,7 @@
 | 缩放、重连、连帧 | F3、F4、F5 | 100% / 150%，48 次逐次确认的按键 |
 | 退出、切换 | F6、F7 | 退出需签名回执并等来宾清退。切换在新连接选模式 |
 | 合成自检 | F8、F9 | 经 View 的输入连接、按键和指针回调模拟组合更新与提交、保存、样例复制粘贴、定位和滚动，不代表物理外设或系统输入法候选 |
+| 宿主能力 | F10 | 手动运行普通应用权限的独立探针，结果仅写本地 QA 日志，不切换显示后端 |
 
 这里的 Android 输入使用受限应用命令。通用 wl_seat 转发、外接屏、长时浸泡以及系统输入法的联想和选区恢复仍需另验。字号、旋转与配置变化不会改变源分辨率，空间不足时拒绝提交。
 
@@ -43,7 +44,15 @@ python3 -B -m unittest discover -s .. -p 'test_gfx_wayland_*.py'
 
 ## 独立 Android 测量
 
-仅编译 `WindowActivity.java`、`WindowLink.java` 和本目录清单。使用核验过的完整 UML 内核、stub、无入站监督器和 passt，确认 TCP、UDP 均无入站。准备全新 Debian 13 ARM64 实验盘。私有 hostfs 目录仅提供本次 endpoint、guest.sh、editor.py、surface.py 及可选的已固定摘要 Droid Sans Fallback 字体。挂载 proc、sysfs、运行目录、共享内存、devpts 和私有交接目录。由 guest.sh 核对系统和用户、清除已转交的端点，再以普通用户运行 labwc 和笔记。保持控制台输入打开，持续读输出，直到确认窗口消失、编辑器和子进程退出、来宾同步及关机。
+编译本目录不带 Test 后缀的 Java 类和清单。使用核验过的完整 UML 内核、stub、无入站监督器和 passt，确认 TCP、UDP 均无入站。准备全新 Debian 13 ARM64 实验盘。私有 hostfs 目录仅提供本次 endpoint、guest.sh、editor.py、surface.py 及可选的已固定摘要 Droid Sans Fallback 字体。挂载 proc、sysfs、运行目录、共享内存、devpts 和私有交接目录。由 guest.sh 核对系统和用户、清除已转交的端点，再以普通用户运行 labwc 和笔记。保持控制台输入打开，持续读输出，直到确认窗口消失、编辑器和子进程退出、来宾同步及关机。
+
+### 可选宿主探针
+
+用 NDK 的 `aarch64-linux-android30-clang -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 window_probe.c -o liboe_window_probe.so -lvulkan -landroid -lEGL -lGLESv2` 构建，随隔离包放到 `lib/arm64-v8a`。F10 逐项运行，每项最多等五秒。只允许从安装目录启动该文件。缺包、被拒、无回执、超时或进程崩溃均保留原图块路径。
+
+- `kgsl` 仅以只读、无符号链接方式打开字符节点后关闭，不发 ioctl，不改系统策略。可读不能推导可提交命令。
+- `vk` 仅查询系统加载器的唯一物理设备、驱动 ID、裁剪扩展和特性、深度钳制、几何与点大小。驱动 ID 为零表示未识别。没有随包提供第三方驱动。按 [Zink 要求](https://docs.mesa3d.org/drivers/zink.html#opengl-3-2) 还需独立验证实际转发、GL 核心上下文与整帧，枚举不能放行。
+- `ahb` 用 [NDK 公共接口](https://developer.android.com/ndk/reference/group/a-hardware-buffer) 分配宿主 800×448 RGBA8，按实际行距写入含变化透明度的图案，同步解锁，经 Unix 套接字传递完整句柄，导入 EGLImage 后在 GLES 帧缓冲逐点回读。只有全部 358400 点一致才缓存，系统指纹、安装更新时间或 Vulkan 结果变化即重测。缓存命中标明 cached。该结果只覆盖宿主同进程传柄。当前来宾经 TCP 发送字节，没有可导入的 DMA-BUF 文件描述符，始终回退到原 SHM 传输。没有仿造厂商句柄或修改驱动。
 
 实验顺序为初始空文档、n、保存、b、重开、放大、两组 F5，每次后接 F2。按 F7 切换，同样两组 F5 和 F2。按 F8、b、F2、F9、F2，切后台再唤回，F4，两个横屏方向分别按 F3，回竖屏按 F2，最后 F6。退出时笔记须为 `n中文`。每张截图前后核对焦点、旋转和同一条提交。按需在实验包启动前放入由 `p3_table.py` 根据本显示器 ICC 生成并核对摘要的 48 MiB 映射表。只改变显示副本。截图以各自 ICC 从原始 sRGB 单向转换，逐点零容差。
 
