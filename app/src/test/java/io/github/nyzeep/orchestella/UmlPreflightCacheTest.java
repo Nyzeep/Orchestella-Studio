@@ -123,6 +123,25 @@ public final class UmlPreflightCacheTest {
     }
 
     @Test
+    public void changedQuotaReplacesTheOldTierAndCapsBothApiVersions() {
+        var high = UmlGpuQuotaPolicy.ofVramMb(256);
+        var low = UmlGpuQuotaPolicy.ofVramMb(128);
+        for (boolean olderLoader : new boolean[]{true, false}) {
+            assertEquals(UmlGpuTier.VULKAN_NATIVE_1_2, cache.probe(GPU, () -> high,
+                    UmlPreflightCacheTest::ok).tier());
+            var limited = cache.probe(GPU, () -> low, q -> new UmlGpuPreflightResult(
+                    true, UmlGpuTier.VULKAN_ZINK_GL43, "fixture", olderLoader ? "1.1" : "1.3",
+                    olderLoader ? "1.3" : "1.1", "INTEGRATED_GPU", q.vramQuotaBytes(), 1, true, List.of(), ""));
+            assertTrue(limited.available());
+            assertEquals(UmlGpuTier.BASIC_3D, limited.tier());
+            assertEquals(low.vramQuotaBytes(), limited.quotaBytes());
+            assertSame(limited, cache.peek(GPU));
+            assertFalse(cache.probe(GPU, () -> high, q -> UmlGpuPreflightResult.unavailable("timeout")).available());
+            assertNull(cache.peek(GPU));
+        }
+    }
+
+    @Test
     public void memoryIsRecheckedAndTransientFailuresAlwaysRetry() {
         var passed = cache.probe(GPU, () -> UmlGpuQuotaPolicy.ofVramMb(128), UmlPreflightCacheTest::ok);
         assertSame(passed, cache.probe(GPU, () -> UmlGpuQuotaPolicy.ofVramMb(128), q -> {

@@ -257,6 +257,21 @@ public final class UmlGpuSessionWiringTest {
     @Test(timeout = 15000)
     public void realGpuSupervisorStagesCredsHostfsPropagatesCrashToCoordinatorAndCleansUp()
             throws Exception {
+        verifyLiveTier("vulkan-zink-gl43", "1.3.275", UmlGpuCapabilityEvaluator.Tier.VULKAN_ZINK);
+    }
+
+    @Test(timeout = 15000)
+    public void liveBasicTierCapsTheSessionEvenAfterStrongGuestReceipts() throws Exception {
+        verifyLiveTier("basic-3d", "1.3.275", UmlGpuCapabilityEvaluator.Tier.BASIC_3D);
+    }
+
+    @Test(timeout = 15000)
+    public void liveApiDowngradeAlsoCapsTheGuestProbeAndSession() throws Exception {
+        verifyLiveTier("vulkan-zink-gl43", "1.1.128", UmlGpuCapabilityEvaluator.Tier.BASIC_3D);
+    }
+
+    private void verifyLiveTier(String reportedTier, String deviceApi, UmlGpuCapabilityEvaluator.Tier expected)
+            throws Exception {
         File nativeDir = tmp.newFolder("native-lib-live-gpu");
         Files.write(new File(nativeDir, "libuml_kernel.so").toPath(), "k".getBytes(StandardCharsets.UTF_8));
         Files.write(new File(nativeDir, "libuml_stub.so").toPath(), "s".getBytes(StandardCharsets.UTF_8));
@@ -284,9 +299,9 @@ public final class UmlGpuSessionWiringTest {
                 Path probeOut = Paths.get(argValue(argv, "--probe-out"));
                 Files.write(
                         probeOut,
-                        ("{\"available\":true,\"tier\":\"vulkan-zink-gl43\","
+                        ("{\"available\":true,\"tier\":\"" + reportedTier + "\","
                                 + "\"deviceName\":\"Adreno 740\",\"instanceApiVersion\":\"1.3.275\","
-                                + "\"deviceApiVersion\":\"1.3.275\",\"deviceType\":\"INTEGRATED_GPU\","
+                                + "\"deviceApiVersion\":\"" + deviceApi + "\",\"deviceType\":\"INTEGRATED_GPU\","
                                 + "\"quotaBytes\":" + argValue(argv, "--quota-bytes") + ",\"renderSmokePassed\":true}\n")
                                 .getBytes(StandardCharsets.UTF_8));
                 return FakeGpuDaemonHandle.exitedImmediately(41001L, 0);
@@ -375,12 +390,20 @@ public final class UmlGpuSessionWiringTest {
         assertEquals(42002L, session.getGpuDaemonPid());
         assertTrue(endpoints.hasActiveEndpointForInstance(id));
 
-        // Promote verdict to ACTIVE, wire DesktopSessionCoordinator, then crash host GPU daemon.
-        session.updateUmlGpuRuntimeReceipt(new UmlGpuRuntimeReceipt(
-                "vulkan-zink", "4.6", "1.3.275", true, "", true, true));
-        assertEquals(
-                UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE,
-                session.umlGpuRuntimeVerdict().state());
+        boolean high = expected == UmlGpuCapabilityEvaluator.Tier.VULKAN_ZINK;
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.PENDING_GUEST_PROBE, session.umlGpuRuntimeVerdict().state());
+        assertEquals(expected, session.umlGpuRuntimeVerdict().tier());
+        assertTrue(probeJson.contains("\"tier\":\"" + (high ? reportedTier : "basic-3d") + "\""));
+        var strong = new UmlGpuRuntimeReceipt("vulkan-zink", "4.6", "1.3.275", true, "", true, true);
+        session.updateUmlGpuRuntimeReceipt(strong);
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.ACTIVE, session.umlGpuRuntimeVerdict().state());
+        assertEquals(expected, session.umlGpuRuntimeVerdict().tier());
+        assertEquals(high, session.umlGpuRuntimeVerdict().productivityGl43OrVk12Ready());
+        session.updateUmlGpuRuntimeReceipt(UmlGpuRuntimeReceipt.softwareFallback("llvmpipe", "test"));
+        assertEquals(UmlGpuCapabilityEvaluator.RuntimeState.FALLBACK, session.umlGpuRuntimeVerdict().state());
+        session.updateUmlGpuRuntimeReceipt(strong);
+        assertEquals(expected, session.umlGpuRuntimeVerdict().tier());
+        assertEquals(high, session.umlGpuRuntimeVerdict().productivityGl43OrVk12Ready());
 
         ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor();
         CountDownLatch fallbackLatch = new CountDownLatch(1);

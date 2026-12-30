@@ -2,10 +2,12 @@ package io.github.nyzeep.orchestella;
 
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandalonePreflightStatus;
 import io.github.nyzeep.orchestella.runtime.capability.ExecutionStrategyAdmissionEvaluator.StandaloneUmlPreflight;
+import io.github.nyzeep.orchestella.runtime.capability.UmlGpuCapabilityEvaluator;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlDistroCapabilityCatalog.KernelProfile;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuCapabilityAdapter;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuPreflightResult;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuQuotaPolicy;
+import io.github.nyzeep.orchestella.runtime.engineuml.UmlGpuTier;
 import io.github.nyzeep.orchestella.runtime.engineuml.UmlReadinessTracker;
 import java.util.Map;
 import java.util.function.Function;
@@ -64,7 +66,15 @@ final class UmlPreflightCache {
             return UmlGpuPreflightResult.unavailable("GPU 预检返回的内存配额与本次请求不符。");
         }
         var hardware = UmlGpuCapabilityAdapter.assessPreLaunch(true, true, true, result);
-        return hardware.available() ? result : UmlGpuPreflightResult.unavailable(hardware.fallbackReason());
+        if (!hardware.available()) return UmlGpuPreflightResult.unavailable(hardware.fallbackReason());
+        // The loader or device API can cap a nominally higher tier. Cache and export the same cap.
+        if (hardware.tier() == UmlGpuCapabilityEvaluator.Tier.BASIC_3D && result.tier() != UmlGpuTier.BASIC_3D) {
+            return new UmlGpuPreflightResult(true, UmlGpuTier.BASIC_3D, result.deviceName(),
+                    result.instanceApiVersion(), result.deviceApiVersion(), result.deviceType(),
+                    result.quotaBytes(), result.probeLatencyMs(), result.renderSmokePassed(),
+                    result.missingCapabilities(), result.diagnosticReason());
+        }
+        return result;
     }
 
     // The isolated subprocess uses a fixed probe directory. Serialize writers, never UI reads.
