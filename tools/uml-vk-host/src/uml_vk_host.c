@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Orchestella Production Host Vulkan Remoting Daemon (libuml_vk_host.so)
  * Independent 16 KB-aligned PIE executable packaged in lib/arm64-v8a/libuml_vk_host.so.
- * Dynamically dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL) ONLY — zero DT_NEEDED libvulkan.so.
+ * Production opens only libvulkan.so. A separate QA executable can bind
+ * one build-pinned sibling ICD. Neither has a DT_NEEDED Vulkan dependency.
  * Strictly anonymized: NEVER exposes or logs raw deviceName, vendorID, deviceID,
  * driverName, driverInfo, pipelineCacheUUID, deviceUUID, or host personal paths. */
 #define _GNU_SOURCE
@@ -526,6 +527,8 @@ typedef struct HostDevice {
     bool                             push_desc_disabled;
     bool                             composite_enabled;
     bool                             has_external_fence_fd;
+    uint32_t                         depth_clip_extensions;
+    bool                             depth_clip_control;
     bool                             trace_sync;
     bool                             diag_serialize_submit;
     bool                             diag_force_full_barrier;
@@ -1497,6 +1500,12 @@ static bool host_legacy_zink_excludes(const HostInstFns *ifn, VkPhysicalDevice p
     return props.apiVersion >= VK_API_VERSION_1_1 && props.apiVersion < VK_API_VERSION_1_2;
 }
 
+static uint32_t host_depth_clip_extension(const char *name) {
+    if (name && !strcmp(name, VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME)) return VKREM_CLIP_RASTER;
+    if (name && !strcmp(name, VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME)) return VKREM_CLIP_VIEWPORT;
+    return 0u;
+}
+
 static bool is_supported_host_device_ext(const char *name) {
     if (!name) return false;
     if (host_diag_disable_push_desc() && strcmp(name, "VK_KHR_push_descriptor") == 0) {
@@ -1776,6 +1785,7 @@ typedef struct HostUpdateTemplate {
 
 typedef struct HostSession {
     pthread_mutex_t  lock;
+    bool             supports_depth_clip;
     VkInstance       inst;
     HostInstFns      ifn;
     UmlVkHandleTable ht;
@@ -2026,7 +2036,17 @@ static void align_non_coherent_range(uint64_t off, uint64_t sz, uint64_t mem_siz
 /* -------------------------------------------------------------------------
  * Host Vulkan dynamic loader (dlopen ONLY)
  * ------------------------------------------------------------------------- */
+#if defined(ORCHESTELLA_QA_TURNIP_SHA256) || defined(UML_VK_HOST_TEST)
+#include "uml_vk_turnip_qa.inc"
+#endif
+
 static bool load_host_vulkan(void) {
+#ifdef ORCHESTELLA_QA_TURNIP_SHA256
+    if (!g_isolated_diagnostics || !qa_load_turnip()) {
+        fprintf(stderr, "uml_vk_host: isolated ICD unavailable\n");
+        return false;
+    }
+#else
     g_vk_lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     if (!g_vk_lib) {
         fprintf(stderr, "uml_vk_host: dlopen(libvulkan.so) failed\n");
@@ -2038,6 +2058,7 @@ static bool load_host_vulkan(void) {
         fprintf(stderr, "uml_vk_host: dlsym(vkGetInstanceProcAddr) failed\n");
         return false;
     }
+#endif
     g_vkEnumerateInstanceVersion =
         (PFN_vkEnumerateInstanceVersion)g_vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
     g_vkCreateInstance =
@@ -2700,6 +2721,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
     *resp_flags = 0u;
     if (retired_mask_out) *retired_mask_out = 0u;
     if (s->quarantined_devs) return VK_ERROR_DEVICE_LOST;
+    const bool clip_wire = s->supports_depth_clip && (req_flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP);
 
     switch (opcode) {
     case OP_BATCH_RPC: {
@@ -3008,6 +3030,10 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         rb_write(resp, &f2.features, sizeof(f2.features));
         rb_u32(resp, built);
         for (uint32_t i = 0u; i < built; ++i) {
+            if (!clip_wire && types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT)
+                ((VkPhysicalDeviceDepthClipEnableFeaturesEXT *)nodes[i])->depthClipEnable = VK_FALSE;
+            if (!clip_wire && types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT)
+                ((VkPhysicalDeviceDepthClipControlFeaturesEXT *)nodes[i])->depthClipControl = VK_FALSE;
             if (types[i] == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT &&
                 host_legacy_zink_excludes(&s->ifn, pd, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
                 ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)nodes[i])->extendedDynamicState = VK_FALSE;
@@ -3134,6 +3160,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             uint32_t kept = 0u;
             for (uint32_t i = 0u; i < cnt; ++i) {
                 if (is_supported_host_device_ext(exts[i].extensionName) &&
+                    (clip_wire || !host_depth_clip_extension(exts[i].extensionName)) &&
                     !host_legacy_zink_excludes(&s->ifn, pd, exts[i].extensionName)) {
                     filtered[kept++] = exts[i];
                 }
@@ -3275,16 +3302,21 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         const char *exts[VKREM_MAX_EXTENSIONS];
         memset(ext_strs, 0, sizeof(ext_strs));
         uint32_t kept = 0u;
+        uint32_t clip_exts = 0u;
+        bool clip_control = false;
         for (uint32_t i = 0u; i < ecnt; ++i) {
             ext_strs[i] = rr_str_dup(&r);
             /* A stale request must fail, never silently drop an extension
              * from the guest's explicit device creation contract. */
-            if (host_legacy_zink_excludes(&s->ifn, pd, ext_strs[i])) {
+            uint32_t clip = host_depth_clip_extension(ext_strs[i]);
+            if ((clip && (!clip_wire || !is_supported_host_device_ext(ext_strs[i]))) ||
+                host_legacy_zink_excludes(&s->ifn, pd, ext_strs[i])) {
                 for (uint32_t j = 0; j <= i; ++j) free(ext_strs[j]);
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             if (ext_strs[i] && is_supported_host_device_ext(ext_strs[i])) {
                 exts[kept++] = ext_strs[i];
+                clip_exts |= clip;
             }
         }
         uint32_t has_feat = rr_u32(&r);
@@ -3323,14 +3355,22 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                 memcpy(mem, raw, sz);
                 ((VkBaseOutStructure *)mem)->sType = st;
                 ((VkBaseOutStructure *)mem)->pNext = NULL;
-                if (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT &&
-                    ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)mem)->extendedDynamicState &&
-                    host_legacy_zink_excludes(&s->ifn, pd, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) {
+                if ((st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT &&
+                     ((VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *)mem)->extendedDynamicState &&
+                     host_legacy_zink_excludes(&s->ifn, pd, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME)) ||
+                    (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT &&
+                     ((VkPhysicalDeviceDepthClipEnableFeaturesEXT *)mem)->depthClipEnable &&
+                     !(clip_exts & VKREM_CLIP_RASTER)) ||
+                    (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT &&
+                     ((VkPhysicalDeviceDepthClipControlFeaturesEXT *)mem)->depthClipControl &&
+                     !(clip_exts & VKREM_CLIP_VIEWPORT))) {
                     free(mem);
                     for (uint32_t j = 0; j < built; ++j) free(pnodes[j]);
                     for (uint32_t j = 0; j < ecnt; ++j) free(ext_strs[j]);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+                if (st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT)
+                    clip_control = ((VkPhysicalDeviceDepthClipControlFeaturesEXT *)mem)->depthClipControl == VK_TRUE;
                 tail->pNext = (VkBaseOutStructure *)mem;
                 tail = (VkBaseOutStructure *)mem;
                 pnodes[built++] = mem;
@@ -3385,6 +3425,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
             hd->non_coherent_atom_size = 1u;
             hd->composite_enabled = comp_ahb_ok;
             hd->has_external_fence_fd = comp_fence_fd_ok;
+            hd->depth_clip_extensions = clip_exts;
+            hd->depth_clip_control = clip_control;
             const char *ts_env = getenv("ORCHESTELLA_VK_TRACE_SYNC");
             hd->trace_sync = (ts_env && strcmp(ts_env, "1") == 0);
             hd->push_desc_disabled = host_diag_disable_push_desc();
@@ -5369,6 +5411,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         return hd->fn.vkMergePipelineCaches(hd->dev, (VkPipelineCache)dst_raw, cnt, cnt ? srcs : NULL);
     }
     case OP_CREATE_GRAPHICS_PIPELINES: {
+        if (!clip_wire && (req_flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP)) return VK_ERROR_FEATURE_NOT_PRESENT;
         HostDevice *hd = lookup_dev(s, rr_u64(&r));
         uint64_t cache_raw = 0u;
         if (!hd || !hd->fn.vkCreateGraphicsPipelines ||
@@ -5379,6 +5422,8 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         if (r.err || cnt == 0u || cnt > VKREM_MAX_PIPELINE_BATCH) return VK_ERROR_OUT_OF_HOST_MEMORY;
         VkGraphicsPipelineCreateInfo gpcis[VKREM_MAX_PIPELINE_BATCH];
         VkPipelineRenderingCreateInfo rendering[VKREM_MAX_PIPELINE_BATCH] = {0};
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT clip_rs[VKREM_MAX_PIPELINE_BATCH] = {0};
+        VkPipelineViewportDepthClipControlCreateInfoEXT clip_vp[VKREM_MAX_PIPELINE_BATCH] = {0};
         VkFormat colors[VKREM_MAX_PIPELINE_BATCH][VKREM_MAX_ATTACHMENTS];
         uint64_t pipe_vs_hash[VKREM_MAX_PIPELINE_BATCH] = {0};
         uint64_t pipe_fs_hash[VKREM_MAX_PIPELINE_BATCH] = {0};
@@ -5394,6 +5439,20 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         for (uint32_t i = 0u; i < cnt && ok; ++i) {
             VkGraphicsPipelineCreateInfo *g = &gpcis[i];
             g->sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+            uint32_t mask = clip_wire ? rr_u32(&r) : 0u;
+            if (r.err || (mask & ~hd->depth_clip_extensions)) { ok = false; break; }
+            if (mask & VKREM_CLIP_RASTER) {
+                clip_rs[i].sType = VKREM_DEPTH_CLIP_ENABLE_STYPE;
+                clip_rs[i].flags = rr_u32(&r);
+                clip_rs[i].depthClipEnable = rr_u32(&r);
+                if (r.err || clip_rs[i].flags || clip_rs[i].depthClipEnable > VK_TRUE) { ok = false; break; }
+            }
+            if (mask & VKREM_CLIP_VIEWPORT) {
+                clip_vp[i].sType = VKREM_DEPTH_CLIP_CONTROL_STYPE;
+                clip_vp[i].negativeOneToOne = rr_u32(&r);
+                if (r.err || clip_vp[i].negativeOneToOne > VK_TRUE ||
+                    (clip_vp[i].negativeOneToOne && !hd->depth_clip_control)) { ok = false; break; }
+            }
             if ((req_flags & VKREM_FLAG_PIPELINE_RENDERING) && rr_u32(&r)) {
                 /* Rebuild from values only. No guest pointers reach the driver. */
                 VkPipelineRenderingCreateInfo *ri = &rendering[i];
@@ -5542,7 +5601,11 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     rr_read(&r, sc2, (size_t)vp->scissorCount * sizeof(*sc2));
                     vp->pScissors = sc2;
                 }
+                if (mask & VKREM_CLIP_VIEWPORT) vp->pNext = &clip_vp[i];
                 g->pViewportState = vp;
+            } else if (mask & VKREM_CLIP_VIEWPORT) {
+                ok = false;
+                break;
             }
             if (rr_u32(&r)) { /* Rasterization */
                 VkPipelineRasterizationStateCreateInfo *rs =
@@ -5571,7 +5634,11 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
                     rtail->pNext = (VkBaseOutStructure *)lr;
                     rtail = (VkBaseOutStructure *)lr;
                 }
+                if (mask & VKREM_CLIP_RASTER) rtail->pNext = (VkBaseOutStructure *)&clip_rs[i];
                 g->pRasterizationState = rs;
+            } else if (mask & VKREM_CLIP_RASTER) {
+                ok = false;
+                break;
             }
             if (rr_u32(&r)) { /* Multisample */
                 VkPipelineMultisampleStateCreateInfo *ms =
@@ -5651,7 +5718,7 @@ static VkResult handle_rpc_ex(HostSession *s, uint32_t opcode, uint32_t req_flag
         }
         VkPipeline pipes[VKREM_MAX_PIPELINE_BATCH];
         memset(pipes, 0, sizeof(pipes));
-        VkResult vr = (ok && !r.err)
+        VkResult vr = (ok && !r.err && r.pos == r.len)
                           ? hd->fn.vkCreateGraphicsPipelines(hd->dev, (VkPipelineCache)cache_raw, cnt, gpcis, NULL, pipes)
                           : VK_ERROR_OUT_OF_HOST_MEMORY;
         ta_free_all(&ta);
@@ -6751,7 +6818,7 @@ static void *client_thread(void *arg) {
     }
     aresp.status = VKREM_AUTH_OK;
     if (areq.version >= 2u) {
-        aresp.flags |= VKREM_FLAG_PIPELINE_RENDERING | VKREM_FLAG_BATCH_RPC;
+        aresp.flags |= VKREM_FLAG_PIPELINE_RENDERING | VKREM_FLAG_BATCH_RPC | VKREM_FLAG_PIPELINE_DEPTH_CLIP;
         pthread_mutex_lock(&g_comp_table.lock);
         if (g_comp_table.connected) {
             aresp.flags |= VKREM_FLAG_HOST_COMPOSITE | VKREM_FLAG_ASYNC_PRESENT;
@@ -6772,6 +6839,7 @@ static void *client_thread(void *arg) {
      * its Qt clients must not share dispatch tables or numeric handles.
      * Allocation and handle quotas stay global across all connections. */
     HostSession session = {0};
+    session.supports_depth_clip = (aresp.flags & VKREM_FLAG_PIPELINE_DEPTH_CLIP) != 0;
     if (!uml_vk_ht_init(&session.ht, g_quota_cfg.max_handles) ||
         pthread_mutex_init(&session.lock, NULL) != 0) {
         uml_vk_ht_destroy(&session.ht);
@@ -6918,6 +6986,9 @@ int main(int argc, char **argv) {
         }
     }
 
+#ifdef ORCHESTELLA_QA_TURNIP_SHA256
+    if (!g_isolated_diagnostics) return 2;
+#endif
     if (g_isolated_diagnostics && (run_probe || composite_sock || g_hostfs_dir[0])) {
         fprintf(stderr, "isolated diagnostics require a standalone readback host\n");
         return 2;

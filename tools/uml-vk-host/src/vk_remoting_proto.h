@@ -30,6 +30,12 @@
 /* CREATE_DEVICE only. When echoed, a u32 host-lifetime diagnostic
  * generation follows the device handle. Never used to address an object. */
 #define VKREM_FLAG_TRACE_DEVICE (1u << 6)
+/* Optional v2 capability. Echo in extension/feature queries, device creation
+ * and OP_CREATE_GRAPHICS_PIPELINES. Only the latter has a per-pipeline
+ * prefix. The mask distinguishes a missing state from an explicit false. */
+#define VKREM_FLAG_PIPELINE_DEPTH_CLIP (1u << 7)
+#define VKREM_CLIP_RASTER (1u << 0) /* u32 flags, u32 depthClipEnable */
+#define VKREM_CLIP_VIEWPORT (1u << 1) /* u32 negativeOneToOne */
 
 #define VKREM_AUTH_OK        0u
 #define VKREM_AUTH_FAILED    1u

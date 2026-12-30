@@ -85,6 +85,15 @@ MINIMAL_VK_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class CodegenVkRemotingTests(unittest.TestCase):
+    def test_depth_clip_cannot_be_generated_for_the_wrong_chain(self) -> None:
+        node = "VkPipelineViewportDepthClipControlCreateInfoEXT"
+        for parent, pod in (("VkPipelineRasterizationStateCreateInfo", True),
+                            ("VkPipelineViewportStateCreateInfo", False)):
+            entry = gen.VkStructEntry(node, "STYPE", (parent,), pod)
+            registry = gen.ParsedVkRegistry({node: entry}, (), ("VK_EXT_depth_clip_control",))
+            with self.assertRaisesRegex(ValueError, "pipeline depth clip"):
+                gen.render_pnext_header(registry, {})
+
     def test_exposed_device_extensions_have_guest_command_dispatch(self) -> None:
         xml = find_real_vk_xml()
         if xml is None:
@@ -204,6 +213,10 @@ class CodegenVkRemotingTests(unittest.TestCase):
             "--check",
         ])
         self.assertEqual(rc, 0, "Checked-in generated headers must match real vk.xml byte-for-byte")
+
+        pnext = (GEN_DIR / "vk_remoting_pnext_gen.h").read_text(encoding="utf-8")
+        self.assertIn("VKREM_DEPTH_CLIP_ENABLE_STYPE VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT", pnext)
+        self.assertIn("VKREM_DEPTH_CLIP_CONTROL_STYPE VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT", pnext)
 
         ext_hdr = (GEN_DIR / "vk_remoting_ext_allowlist_gen.h").read_text(encoding="utf-8")
         for forbidden in (

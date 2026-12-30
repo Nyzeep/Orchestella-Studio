@@ -105,6 +105,9 @@ static const VkRemStructInfo VKREM_MEMORY_PROP_STRUCTS[] = {
 };
 #define VKREM_MEMORY_PROP_STRUCTS_COUNT (1u)
 
+#define VKREM_DEPTH_CLIP_ENABLE_STYPE VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT
+#define VKREM_DEPTH_CLIP_CONTROL_STYPE VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT
+
 static inline size_t vkrem_find_struct_size(const VkRemStructInfo *tbl, size_t n, VkStructureType st) {
     for (size_t i = 0; i < n; ++i) {
         if (tbl[i].sType == st) return tbl[i].size;

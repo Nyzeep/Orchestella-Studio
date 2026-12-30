@@ -6,6 +6,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Physical-device support only. These observations do not enable a feature,
+ * negotiate a wire capability, or change the hardware tier. */
+typedef enum {
+    UML_VK_FEATURE_UNQUERIED = 0,
+    UML_VK_FEATURE_NO_EXTENSION,
+    UML_VK_FEATURE_UNSUPPORTED,
+    UML_VK_FEATURE_SUPPORTED,
+} UmlVkProbeFeature;
+
 typedef struct {
     bool     has_vulkan_loader;
     bool     has_physical_device;
@@ -31,6 +40,9 @@ typedef struct {
     bool     has_independent_blend;
     bool     has_fragment_stores_and_atomics;
     bool     map_memory_smoke_ok;
+    UmlVkProbeFeature depth_clip_enable;
+    UmlVkProbeFeature depth_clip_control;
+    UmlVkProbeFeature shader_tessellation_and_geometry_point_size;
 } UmlVkProbeCaps;
 
 typedef struct {
