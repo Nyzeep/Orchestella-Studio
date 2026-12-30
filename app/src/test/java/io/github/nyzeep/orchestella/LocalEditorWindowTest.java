@@ -26,17 +26,27 @@ import org.robolectric.annotation.Config;
 @Config(sdk = 35, qualifiers = "w640dp-h300dp-land-mdpi")
 public class LocalEditorWindowTest {
     @Test public void pauseWithoutStopRequiresANewForegroundCheckAndIgnoresTheOlderResult() throws Exception {
+        checkPauseAndRetry(false);
+    }
+
+    @Test public void pauseAfterEarlyFailureKeepsTheReasonAndRequiresANewCheck() throws Exception {
+        checkPauseAndRetry(true);
+    }
+
+    private static void checkPauseAndRetry(boolean waitForFailure) throws Exception {
         Intent intent = new Intent(ApplicationProvider.getApplicationContext(), LocalEditorActivity.class)
                 .putExtra("instanceId", UUID.randomUUID().toString())
                 .putExtra("projectToken", "a".repeat(64));
         var scene = Robolectric.buildActivity(LocalEditorActivity.class, intent).setup();
         try {
             View content = scene.get().findViewById(android.R.id.content);
+            if (waitForFailure) awaitStatus(content, "实例未运行");
             scene.pause();
             awaitStatus(content, "窗口已离开前台");
             scene.resume();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             awaitStatus(content, "窗口已离开前台");
+            if (waitForFailure) awaitStatus(content, "实例未运行");
             View retry = find(content, v -> v instanceof TextView label && v.isShown() &&
                     "重新检查".contentEquals(label.getText()));
             assertNotNull(retry);

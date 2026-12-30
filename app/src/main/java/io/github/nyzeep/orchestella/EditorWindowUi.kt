@@ -2,10 +2,10 @@ package io.github.nyzeep.orchestella
 
 /** Main-thread presentation only. Service health and login evidence are checked independently. */
 internal enum class EditorWindowUi {
-    SIGN_IN, WORKBENCH, SIGNING_OUT, SIGNED_OUT, RELEASING, RESULT;
+    SIGN_IN, WORKBENCH, SIGNING_OUT, SIGNED_OUT, RELEASING, CHECK_FAILED, RESULT;
 
     val canSignOut get() = this == WORKBENCH
-    val canDisconnect get() = this != RELEASING && this != RESULT
+    val canDisconnect get() = this != RELEASING && this != CHECK_FAILED && this != RESULT
 
     /** Only called for the selected window's allowed main frame. A redirect alone cannot confirm logout. */
     fun pageFinished(path: String?): EditorWindowUi = when {

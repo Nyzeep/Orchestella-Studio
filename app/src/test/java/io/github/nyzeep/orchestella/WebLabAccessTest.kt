@@ -90,7 +90,11 @@ class WebLabAccessTest {
     fun activeMonitorStillReportsTheOriginalReadFailure() = runBlocking {
         val failure = IOException("unexpected EOF")
         val result = runCatching { monitorWebLabRead { throw failure } }
-        assertTrue(result.exceptionOrNull() === failure)
+        val reported = result.exceptionOrNull()
+        assertTrue(reported is IOException)
+        assertEquals(failure.message, reported?.message)
+        // Coroutine stack-trace recovery can copy the exception and attach the original as its cause.
+        assertTrue(reported === failure || reported?.cause === failure)
     }
 
     @Test(timeout = 5000)

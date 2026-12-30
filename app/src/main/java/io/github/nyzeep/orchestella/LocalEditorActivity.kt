@@ -440,8 +440,13 @@ class LocalEditorActivity : AppCompatActivity() {
         }
     }
 
-    private fun showResult(message: String, revoked: Boolean, detail: String = "未开放本机入口。无需开启局域网协作。") {
-        windowUi = EditorWindowUi.RESULT
+    private fun showResult(
+        message: String,
+        revoked: Boolean,
+        detail: String = "未开放本机入口。无需开启局域网协作。",
+        connectionFailed: Boolean = false,
+    ) {
+        windowUi = if (connectionFailed && revoked) EditorWindowUi.CHECK_FAILED else EditorWindowUi.RESULT
         main.removeCallbacks(health)
         offer = null
         startButton.visibility = View.GONE
@@ -624,7 +629,9 @@ class LocalEditorActivity : AppCompatActivity() {
                     else -> null
                 }
                 recordFirstClose(EditorTelemetry.CloseReason.CONNECT_FAIL, detail = EditorTelemetry.safeClassName(failure))
-                postResult(operation) { showResult(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked) }
+                postResult(operation) {
+                    showResult(message ?: "本地服务连接失败，请确认实例和控制通道可用。", revoked, connectionFailed = true)
+                }
             }
         }
     }
@@ -1132,10 +1139,14 @@ class LocalEditorActivity : AppCompatActivity() {
         visibility.pause()
         main.removeCallbacks(health)
         if (!closed && !stopping && requestedToken != null) {
+            val recheckHint = "窗口已离开前台。请重新检查项目和服务。"
             when {
+                // A fast connection failure may already have released the listener before onPause.
+                // Keep its diagnostic, but require the same foreground recheck as an in-flight check.
+                windowUi == EditorWindowUi.CHECK_FAILED -> explanation.text = recheckHint
                 recheck.pending != null || offer != null || !cookiesReady ->
                     disconnectPrivate(
-                        "窗口已离开前台。请重新检查项目和服务。",
+                        recheckHint,
                         closeReason = EditorTelemetry.CloseReason.ON_PAUSE,
                     )
                 web != null && !paused -> pausePage()
