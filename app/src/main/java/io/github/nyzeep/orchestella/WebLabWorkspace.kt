@@ -307,11 +307,9 @@ internal class WebLabWorkspace(
         val monitor = launch(Dispatchers.IO) {
             while (isActive) {
                 delay(2500)
-                runInterruptible {
-                    if (!forward.isActive) throw ProjectProblem("本机连接已断开，请重新启动预览。")
-                    checkProject(target, selected)
-                    ticket.read(forward.hostPort(), selected.content)
-                }
+                if (!forward.isActive) throw ProjectProblem("本机连接已断开，请重新启动预览。")
+                checkProject(target, selected)
+                monitorWebLabRead { ticket.read(forward.hostPort(), selected.content) }
             }
         }
         try {
@@ -355,7 +353,11 @@ internal class WebLabWorkspace(
             val lease = requireNotNull(guard)
             val child = requireNotNull(port)
             val wire = requireNotNull(guest)
-            withWebLabAccess(current, { child.waitFor() }, lease::disconnect, { requestPreview(selected) }) { live ->
+            withWebLabAccess(
+                current, { child.waitFor() }, lease::disconnect,
+                request = { requestPreview(selected) },
+                checkProject = { checkProject(target, selected) },
+            ) { live ->
                 val waiting = display(OeDialogSpec("正在核对本次预览", "正在确认原进程、项目和网页内容。",
                     positive = OeDialogAction("停止预览") { job?.cancel() }, modal = true, cancelable = false))
                 val (forward, page) = try {

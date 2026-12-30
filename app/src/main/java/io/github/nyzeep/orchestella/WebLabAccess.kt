@@ -1,16 +1,30 @@
 package io.github.nyzeep.orchestella
 
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.BooleanSupplier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** A cancelled HTTP read may fail with a socket error when the listener is withdrawn. */
+internal suspend fun monitorWebLabRead(read: () -> Unit) {
+    try {
+        runInterruptible { read() }
+    } catch (failure: IOException) {
+        currentCoroutineContext().ensureActive()
+        throw failure
+    }
+}
 
 /** One self-tested helper, one foreground prompt and at most one temporary phone listener. */
 internal suspend fun withWebLabAccess(
@@ -18,6 +32,7 @@ internal suspend fun withWebLabAccess(
     waitForExit: () -> Unit,
     disconnect: () -> Unit,
     request: suspend () -> Boolean,
+    checkProject: () -> Unit = {},
     preview: suspend CoroutineScope.(BooleanSupplier) -> Unit,
 ): Boolean = coroutineScope {
     val retired = AtomicBoolean()
@@ -28,6 +43,10 @@ internal suspend fun withWebLabAccess(
         // Losing this launch or transport permanently retires this particular offer.
         if (!retired.get() && (!isActive || !current())) revoke()
         !retired.get()
+    }
+    suspend fun checkOffer() = runInterruptible(Dispatchers.IO) {
+        if (!live.asBoolean) throw ProjectProblem("本次预览授权已失效，请重新启动。")
+        checkProject()
     }
 
     // CLOSE from the PTY mux withdraws even an unanswered prompt. Revoke on the
@@ -41,10 +60,16 @@ internal suspend fun withWebLabAccess(
         }
     }
     try {
-        if (!live.asBoolean) throw ProjectProblem("预览服务已变化，请重新启动。")
-        // Leave a margin inside the helper's 25-second idle timeout.
-        if (withTimeoutOrNull(20_000L) { request() } != true) return@coroutineScope false
-        if (!live.asBoolean) throw ProjectProblem("本次预览授权已失效，请重新启动。")
+        checkOffer()
+        // One prompt, bounded by the helper's 25-second idle timeout. Only recheck
+        // local ownership while it is visible. Never repeat the prompt or probe a port.
+        val granted = withTimeoutOrNull(20_000L) {
+            val prompt = async { request() }
+            while (withTimeoutOrNull(1_000L) { prompt.join() } == null) checkOffer()
+            prompt.await()
+        }
+        if (granted != true) return@coroutineScope false
+        checkOffer()
         preview(live)
         true
     } finally {

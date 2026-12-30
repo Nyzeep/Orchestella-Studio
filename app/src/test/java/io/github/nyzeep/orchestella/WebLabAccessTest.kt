@@ -7,6 +7,7 @@ import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.BooleanSupplier
 import kotlinx.coroutines.CompletableDeferred
@@ -53,18 +54,74 @@ class WebLabAccessTest {
     }
 
     @Test(timeout = 5000)
-    fun windowExitRevokesBeforeWaitingForAnInFlightRead() = runBlocking {
+    fun cancelledReadFailingOnDisconnectStillDrainsStopped() = runBlocking {
         val exit = CountDownLatch(1)
         val closed = CountDownLatch(1)
         val reading = CompletableDeferred<Unit>()
-        withWebLabAccess({ true }, exit::await, closed::countDown, { true }) {
-            launch(Dispatchers.IO) {
-                reading.complete(Unit)
-                assertTrue(closed.await(2, TimeUnit.SECONDS))
+        val failed = AtomicBoolean()
+        Helper().use { helper ->
+            val granted = withWebLabAccess({ true }, exit::await, closed::countDown, { true }) {
+                helper.web.confirm(helper.ticket)
+                val monitor = launch(Dispatchers.IO) {
+                    monitorWebLabRead {
+                        reading.complete(Unit)
+                        // A socket read can ignore the thread interrupt until close.
+                        while (true) {
+                            try {
+                                assertTrue(closed.await(2, TimeUnit.SECONDS))
+                                break
+                            } catch (_: InterruptedException) { /* keep waiting for disconnect */ }
+                        }
+                        failed.set(true)
+                        throw IOException("socket closed")
+                    }
+                }
+                reading.await()
+                monitor.cancel()
             }
-            reading.await()
+            assertTrue(granted)
+            assertTrue(failed.get())
+            helper.web.stop()
+            assertEquals(0, helper.web.pendingPid())
         }
-        assertEquals(0L, closed.count)
+    }
+
+    @Test(timeout = 5000)
+    fun activeMonitorStillReportsTheOriginalReadFailure() = runBlocking {
+        val failure = IOException("unexpected EOF")
+        val result = runCatching { monitorWebLabRead { throw failure } }
+        assertTrue(result.exceptionOrNull() === failure)
+    }
+
+    @Test(timeout = 5000)
+    fun pendingPromptWithdrawsOnceOnRelayOrProjectChangeWhilePtyLives() = runBlocking {
+        for (relayChanged in listOf(true, false)) {
+            val exit = CountDownLatch(1)
+            val shown = AtomicInteger()
+            val dismissed = AtomicInteger()
+            val disconnected = AtomicInteger()
+            val foreground = Thread.currentThread()
+            val result = runCatching {
+                withWebLabAccess(
+                    current = { !relayChanged || shown.get() == 0 },
+                    waitForExit = exit::await,
+                    disconnect = { disconnected.incrementAndGet() },
+                    request = {
+                        shown.incrementAndGet()
+                        try { awaitCancellation() } finally { dismissed.incrementAndGet() }
+                    },
+                    checkProject = {
+                        assertTrue(Thread.currentThread() !== foreground)
+                        if (!relayChanged && shown.get() != 0) throw ProjectProblem("project changed")
+                    },
+                ) { error("stale offer") }
+            }
+            assertTrue(result.exceptionOrNull() is ProjectProblem)
+            assertEquals(1L, exit.count)
+            assertEquals(1, shown.get())
+            assertEquals(1, dismissed.get())
+            assertEquals(1, disconnected.get())
+        }
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
