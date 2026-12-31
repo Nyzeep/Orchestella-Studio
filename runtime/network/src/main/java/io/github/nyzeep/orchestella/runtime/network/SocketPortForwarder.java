@@ -236,6 +236,32 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
     private volatile boolean running = true;
     private volatile boolean summaryEmitted;
 
+    /** Counts only. A diagnostic consumer must return immediately and may run on either relay thread. */
+    @FunctionalInterface
+    interface TransferObserver {
+        void onTransfer(long connection, boolean upload, long flushedBytes, boolean endOfStream);
+    }
+
+    private static final class TransferTrace {
+        final AtomicLong connections = new AtomicLong();
+        volatile TransferObserver observer;
+
+        TransferTrace(TransferObserver observer) {
+            this.observer = Objects.requireNonNull(observer);
+        }
+
+        void report(long connection, boolean upload, long total, boolean eof) {
+            TransferObserver current = observer;
+            if (current == null) return;
+            try {
+                current.onTransfer(connection, upload, total, eof);
+            } catch (RuntimeException ignored) {
+                // The connection must survive a failed diagnostic consumer.
+                observer = null;
+            }
+        }
+    }
+
     private static final class ActiveListener {
         final ServerSocket serverSocket;
         final DatagramSocket datagramSocket;
@@ -247,6 +273,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         long udpGeneration;
         final AtomicBoolean closed = new AtomicBoolean(false);
         volatile PortForwardingRule rule;
+        volatile TransferTrace trace;
         volatile Future<?> acceptFuture;
         volatile Thread acceptThread;
 
@@ -275,9 +302,15 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
 
         synchronized void replaceTarget(PortForwardingRule next) {
+            stopTrace();
             boolean invalidate = datagramSocket != null && rule.guestPort() != next.guestPort();
             rule = next;
             if (invalidate) clearUdpSessions();
+        }
+
+        synchronized void stopTrace() {
+            if (trace != null) trace.observer = null;
+            trace = null;
         }
 
         synchronized void clearUdpSessions() {
@@ -292,6 +325,7 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
 
         void closeSockets() {
             closed.set(true);
+            stopTrace();
             if (serverSocket != null) {
                 closeQuietly(serverSocket);
             }
@@ -638,6 +672,29 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         return running && active != null && !active.isClosed() && active.rule.equals(rule);
     }
 
+    /** Opt in for new connections on this exact private editor listener. No addresses or data escape. */
+    AutoCloseable observeEditorTransfers(PortForwardingRule rule, TransferObserver observer) {
+        if (rule.protocol() != Protocol.TCP || rule.isLanExposed() || rule.guestPort() != 8080
+                || !rule.id().startsWith("private-8080-")) {
+            throw new IllegalArgumentException("private editor rule required");
+        }
+        ActiveListener listener = listeners.get(rule.id());
+        if (listener == null) throw new IllegalStateException("listener unavailable");
+        synchronized (listener) {
+            if (!running || listeners.get(rule.id()) != listener || listener.isClosed()
+                    || listener.rule != rule || listener.trace != null) {
+                throw new IllegalStateException("listener unavailable");
+            }
+            var registration = new TransferTrace(observer);
+            listener.trace = registration;
+            return () -> {
+                synchronized (listener) {
+                    if (listener.trace == registration) listener.stopTrace();
+                }
+            };
+        }
+    }
+
     /** Returns the active UDP NAT session count for a rule (useful for testing/diagnostics). */
     public int activeUdpSessionCount(String ruleId) {
         ActiveListener active = listeners.get(ruleId);
@@ -933,11 +990,14 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 targetSocket.setSoTimeout(idleTimeoutMillis);
                 clientSocket.setTcpNoDelay(true);
                 targetSocket.setTcpNoDelay(true);
+                TransferTrace candidate = listener.trace;
+                TransferTrace trace = listener.rule == rule ? candidate : null;
+                long connection = trace == null ? 0 : trace.connections.incrementAndGet();
                 Thread upload = new Thread(
-                        () -> relay(clientSocket, targetSocket, rule, "c2s", authorized), "forward-c2s");
+                        () -> relay(clientSocket, targetSocket, rule, true, authorized, trace, connection), "forward-c2s");
                 upload.setDaemon(true);
                 upload.start();
-                relay(targetSocket, clientSocket, rule, "s2c", authorized);
+                relay(targetSocket, clientSocket, rule, false, authorized, trace, connection);
                 upload.join();
             }
         } catch (IOException failure) {
@@ -975,13 +1035,14 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
         }
     }
 
-    private void relay(Socket source, Socket dest, PortForwardingRule rule, String direction,
-            BooleanSupplier authorized) {
+    private void relay(Socket source, Socket dest, PortForwardingRule rule, boolean upload,
+            BooleanSupplier authorized, TransferTrace trace, long connection) {
         try {
             InputStream in = source.getInputStream();
             OutputStream out = dest.getOutputStream();
             byte[] buf = new byte[RELAY_BUFFER_BYTES];
             int n;
+            long flushed = 0;
             while ((n = in.read(buf)) != -1) {
                 // Reads may outlive the grant while another rule is waiting for gateway cleanup.
                 if (!authorized.getAsBoolean()) {
@@ -991,10 +1052,16 @@ public final class SocketPortForwarder implements PortForwardingEngine, Closeabl
                 }
                 out.write(buf, 0, n);
                 out.flush();
+                if (trace != null) {
+                    flushed += n;
+                    trace.report(connection, upload, flushed, false);
+                }
             }
             dest.shutdownOutput();
+            if (trace != null) trace.report(connection, upload, flushed, true);
         } catch (IOException failure) {
             if (running && !source.isClosed() && !dest.isClosed()) {
+                String direction = upload ? "c2s" : "s2c";
                 recordFailure(rule.id());
                 if (shouldEmit(rule.id(), "relay-" + direction, failure)) {
                     notify(() -> observer.onRelayFailure(rule.id(), direction, failure));

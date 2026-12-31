@@ -11,6 +11,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -43,7 +44,122 @@ public final class SocketPortForwarderDiagnosticsTest {
         suite.concurrentRemoveAndSamePortReaddAndReentrantObserverDoNotRaceOrDeadlock();
         suite.closeEmitsOneSummaryPerRule();
         suite.revocationClosesAQuietUpstreamEvenAfterClientHalfClose();
+        suite.editorProgressSeparatesConnectionsAndHalfCloses();
+        suite.editorProgressDetachesOnCloseAndRetarget();
+        suite.editorProgressRejectsOtherRulesAndSurvivesObserverFailure();
         System.out.println("SOCKET_FORWARDER_DIAGNOSTICS_TEST_OK");
+    }
+
+    @Test
+    public void editorProgressSeparatesConnectionsAndHalfCloses() throws Exception {
+        var loop = InetAddress.getByName("127.0.0.1");
+        var rule = PortForwardingRule.defaultRule("private-8080-test", Protocol.TCP, freePort(), 8080);
+        var events = new ConcurrentLinkedQueue<String>();
+        try (var server = new ServerSocket(0, 2, loop);
+                var forward = new SocketPortForwarder(r -> new Socket(loop, server.getLocalPort()), 2, 5000)) {
+            server.setSoTimeout(2000);
+            forward.addRule(rule);
+            var trace = forward.observeEditorTransfers(rule, (id, upload, bytes, eof) ->
+                    events.add(id + (upload ? " up " : " down ") + bytes + (eof ? " EOF" : "")));
+            try (trace) {
+                for (int i = 1; i <= 2; i++) {
+                    try (var client = new Socket(loop, rule.hostPort()); var backend = server.accept()) {
+                        client.setSoTimeout(2000);
+                        backend.setSoTimeout(2000);
+                        client.getOutputStream().write(1);
+                        assertEquals(1, backend.getInputStream().read(), "first upload");
+                        backend.getOutputStream().write(new byte[3]);
+                        backend.shutdownOutput();
+                        assertEquals(3, client.getInputStream().readAllBytes().length, "guest FIN reaches client");
+                        client.getOutputStream().write(2);
+                        client.shutdownOutput();
+                        assertEquals(2, backend.getInputStream().read(), "reverse path still open");
+                        assertEquals(-1, backend.getInputStream().read(), "client FIN reaches guest");
+                        String id = Integer.toString(i);
+                        await(() -> events.contains(id + " up 2 EOF") && events.contains(id + " down 3 EOF"),
+                                "each half closes with its own cumulative total");
+                        assertTrue(events.contains(id + " up 1") && events.contains(id + " up 2")
+                                && events.contains(id + " down 3"), "flushed bytes for one connection");
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void editorProgressDetachesOnCloseAndRetarget() throws Exception {
+        var observed = new AtomicInteger();
+        var rule = PortForwardingRule.defaultRule("private-8080-local", Protocol.TCP, freePort(), 8080);
+        try (var guest = startEchoServer(0);
+                var forward = new SocketPortForwarder(r -> new Socket("127.0.0.1", guest.getLocalPort()), 8, 5000)) {
+            forward.addRule(rule);
+            var first = forward.observeEditorTransfers(rule, (id, up, n, fin) -> observed.incrementAndGet());
+            try {
+                forward.observeEditorTransfers(rule, (id, up, n, fin) -> {});
+                throw new AssertionError("only one registration per listener");
+            } catch (IllegalStateException expected) {
+                assertTrue(forward.isApplied(rule), "duplicate observation must not close the listener");
+            }
+            first.close();
+            assertEquals("PONG", readLine(rule.hostPort()), "unobserved connection");
+            var second = forward.observeEditorTransfers(rule, (id, up, n, fin) -> observed.incrementAndGet());
+            try (second) {
+                first.close();
+                assertEquals(0, observed.get(), "closed registration must never resume");
+                assertEquals("PONG", readLine(rule.hostPort()), "new registration");
+                await(() -> observed.get() > 0, "old close does not cancel new registration");
+                var next = PortForwardingRule.builder(rule).description("new lease").build();
+                forward.replaceRule(rule, next);
+                var third = forward.observeEditorTransfers(next, (id, up, n, fin) -> {});
+                try (third) {
+                    forward.removeRule(next);
+                    try {
+                        forward.observeEditorTransfers(next, (id, up, n, fin) -> {});
+                        throw new AssertionError("retired listener must reject observation");
+                    } catch (IllegalStateException expected) {
+                        assertTrue(!forward.isApplied(next), "removed");
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void editorProgressRejectsOtherRulesAndSurvivesObserverFailure() throws Exception {
+        try (var guest = startEchoServer(0);
+                var forward = new SocketPortForwarder(r -> new Socket("127.0.0.1", guest.getLocalPort()), 4, 5000)) {
+            for (var other : new PortForwardingRule[] {
+                    PortForwardingRule.defaultRule("manual", Protocol.TCP, freePort(), 8080),
+                    PortForwardingRule.defaultRule("private-8080-wrong", Protocol.TCP, freePort(), 8000)}) {
+                forward.addRule(other);
+                try {
+                    forward.observeEditorTransfers(other, (id, up, n, fin) -> {});
+                    throw new AssertionError("other services must not opt in");
+                } catch (IllegalArgumentException expected) {
+                    assertEquals("PONG", readLine(other.hostPort()), "other traffic unaffected");
+                }
+                forward.removeRule(other);
+            }
+            var rule = PortForwardingRule.defaultRule("private-8080-test", Protocol.TCP, freePort(), 8080);
+            var lan = PortForwardingRule.builder(rule).bindAddress(PortForwardingRule.LAN_EXPOSED_ADDRESS)
+                    .allowLanExposure(true).build();
+            try {
+                forward.observeEditorTransfers(lan, (id, up, n, fin) -> {});
+                throw new AssertionError("LAN rules are never eligible");
+            } catch (IllegalArgumentException expected) {
+                assertTrue(!forward.isApplied(lan), "no LAN endpoint");
+            }
+            forward.addRule(rule);
+            var called = new CountDownLatch(1);
+            var trace = forward.observeEditorTransfers(rule, (id, up, n, fin) -> {
+                called.countDown();
+                throw new IllegalStateException("counter failed");
+            });
+            try (trace) {
+                assertEquals("PONG", readLine(rule.hostPort()), "observer failure must not interrupt relay");
+                assertTrue(called.await(2, TimeUnit.SECONDS), "observer invoked");
+            }
+        }
     }
 
     @Test
