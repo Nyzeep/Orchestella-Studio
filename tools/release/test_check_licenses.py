@@ -107,6 +107,38 @@ MANIFEST_FILES = [
     "tools/qemu-android/gpl/NOTICE.QEMU",
 ]
 
+# Reviewed independently of the scanner's glob and the current working tree.
+SPDX_SOURCES = (
+    "guest-assets/display/display-relay.py",
+    "guest-assets/initramfs/init",
+    "app/src/main/cpp/uml_shm_jni.cpp",
+    "tools/uml-vk-host/src/uml_vk_handles.c",
+    "tools/uml-vk-host/src/uml_vk_handles.h",
+    "tools/uml-vk-host/src/uml_vk_host.c",
+    "tools/uml-vk-host/src/uml_vk_host_cmd.inc",
+    "tools/uml-vk-host/src/uml_vk_host_composite.inc",
+    "tools/uml-vk-host/src/uml_vk_probe.c",
+    "tools/uml-vk-host/src/uml_vk_probe.h",
+    "tools/uml-vk-host/src/uml_vk_quota.c",
+    "tools/uml-vk-host/src/uml_vk_quota.h",
+    "tools/uml-vk-host/src/uml_vk_spirv.inc",
+    "tools/uml-vk-host/src/uml_vk_turnip_qa.inc",
+    "tools/uml-vk-host/src/vk_remoting_proto.h",
+    "tools/uml-vk-guest-icd/src/uml_desktop_blend.c",
+    "tools/uml-vk-guest-icd/src/uml_vk_config.c",
+    "tools/uml-vk-guest-icd/src/uml_vk_config.h",
+    "tools/uml-vk-guest-icd/src/uml_vk_guest_icd.c",
+    "tools/uml-vk-guest-icd/src/uml_vk_icd_cmd.inc",
+    "tools/uml-vk-guest-icd/src/uml_vk_qa_window.h",
+    "tools/uml-vk-guest-icd/src/uml_vk_shm_pixels.h",
+    "tools/uml-vk-guest-icd/src/uml_vk_wsi_wayland.inc",
+    "tools/uml-shm-capture/src/uml_shm_capture_core.c",
+    "tools/uml-shm-capture/src/uml_shm_capture_core.h",
+    "tools/uml-shm-capture/src/uml_shm_capture_main.c",
+    "tools/uml-shm-capture/src/uml_shm_proto.h",
+)
+SPDX_CHECK = "project source carries GPL-3.0-or-later SPDX: "
+
 
 def write(root: Path, rel: str, text: str) -> None:
     path = root / rel
@@ -167,62 +199,12 @@ class LicenseCheckTests(unittest.TestCase):
         write(self.root, "docs/adr/0014-licensing.md", "# ADR-0014\n")
         write(
             self.root,
-            "guest-assets/display/display-relay.py",
-            "# SPDX-License-Identifier: GPL-3.0-or-later\n",
-        )
-        write(
-            self.root,
-            "guest-assets/initramfs/init",
-            "# SPDX-License-Identifier: GPL-3.0-or-later\n",
-        )
-        write(
-            self.root,
             "tools/uml-vk-host/uml-vk-host.lock.json",
             json.dumps(GPU_BACKEND_LOCK),
         )
-        for src_name in (
-            "uml_vk_host.c",
-            "uml_vk_host_cmd.inc",
-            "uml_vk_handles.h",
-            "uml_vk_handles.c",
-            "uml_vk_quota.h",
-            "uml_vk_quota.c",
-            "uml_vk_probe.h",
-            "uml_vk_probe.c",
-            "vk_remoting_proto.h",
-        ):
-            write(
-                self.root,
-                f"tools/uml-vk-host/src/{src_name}",
-                "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
-            )
-        for icd_src_name in (
-            "uml_vk_config.c",
-            "uml_vk_config.h",
-            "uml_vk_guest_icd.c",
-            "uml_vk_icd_cmd.inc",
-            "uml_vk_wsi_wayland.inc",
-        ):
-            write(
-                self.root,
-                f"tools/uml-vk-guest-icd/src/{icd_src_name}",
-                "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
-            )
-        write(
-            self.root,
-            "app/src/main/cpp/uml_shm_jni.cpp",
-            "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
-        )
-        for shm_src_name in (
-            "uml_shm_capture_core.c",
-            "uml_shm_capture_core.h",
-            "uml_shm_capture_main.c",
-        ):
-            write(
-                self.root,
-                f"tools/uml-shm-capture/src/{shm_src_name}",
-                "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
-            )
+        for rel in SPDX_SOURCES:
+            comment = "#" if rel.startswith("guest-assets/") else "//"
+            write(self.root, rel, f"{comment} SPDX-License-Identifier: GPL-3.0-or-later\n")
         write(
             self.root,
             "tools/release/release_bundle_manifest.json",
@@ -416,17 +398,23 @@ class LicenseCheckTests(unittest.TestCase):
     def test_gpu_backend_auxiliary_src_missing_spdx_fails(self) -> None:
         for rel in (
             "tools/uml-vk-host/src/uml_vk_host_cmd.inc",
+            "tools/uml-vk-host/src/uml_vk_turnip_qa.inc",
             "tools/uml-vk-host/src/vk_remoting_proto.h",
             "tools/uml-vk-host/src/uml_vk_quota.c",
         ):
-            write(self.root, rel, "/* missing spdx */\n")
-            try:
-                self.assert_failure(
-                    self.run_check(),
-                    f"FAIL  project source carries GPL-3.0-or-later SPDX: {rel}",
-                )
-            finally:
-                write(self.root, rel, "/* SPDX-License-Identifier: GPL-3.0-or-later */\n")
+            with self.subTest(source=rel):
+                source = self.root / rel
+                original = source.read_bytes()
+                try:
+                    write(self.root, rel, "/* missing spdx */\n")
+                    result = self.run_check()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        f"FAIL  {SPDX_CHECK}{rel}: expected GPL-3.0-or-later SPDX and no Apache-2.0 SPDX",
+                        result.stdout.splitlines(),
+                    )
+                finally:
+                    source.write_bytes(original)
 
     def test_gpu_guest_icd_source_missing_spdx_fails(self) -> None:
         rel = "tools/uml-vk-guest-icd/src/uml_vk_guest_icd.c"
@@ -497,51 +485,23 @@ class LicenseCheckTests(unittest.TestCase):
 
     def test_real_repo_packaged_and_candidate_receipts_pass(self) -> None:
         repo_root = Path(__file__).resolve().parents[2]
-        res_packaged = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "--root", str(repo_root)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(0, res_packaged.returncode, res_packaged.stdout + res_packaged.stderr)
-        window_check = ("PASS  project source carries GPL-3.0-or-later SPDX: "
-                        "tools/uml-vk-guest-icd/src/uml_vk_qa_window.h")
-        blend_check = ("PASS  project source carries GPL-3.0-or-later SPDX: "
-                       "tools/uml-vk-guest-icd/src/uml_desktop_blend.c")
-        pixels_check = ("PASS  project source carries GPL-3.0-or-later SPDX: "
-                        "tools/uml-vk-guest-icd/src/uml_vk_shm_pixels.h")
-        self.assertIn(window_check, res_packaged.stdout)
-        self.assertIn(blend_check, res_packaged.stdout)
-        self.assertIn(pixels_check, res_packaged.stdout)
-        self.assertIn("SUMMARY: 130 passed, 0 failed", res_packaged.stdout)
-        self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
-                      res_packaged.stdout)
-        self.assertIn("PASS  UML source receipt udp_relay_guest_source matches raw source bytes",
-                      res_packaged.stdout)
-
-        res_cand = subprocess.run(
-            [
-                sys.executable,
-                "-B",
-                str(SCRIPT),
-                "--root",
-                str(repo_root),
-                "--uml-build-inputs",
-                "tools/release/candidate-uml-build-inputs.txt",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(0, res_cand.returncode, res_cand.stdout + res_cand.stderr)
-        self.assertIn(window_check, res_cand.stdout)
-        self.assertIn(blend_check, res_cand.stdout)
-        self.assertIn(pixels_check, res_cand.stdout)
-        self.assertIn("SUMMARY: 130 passed, 0 failed", res_cand.stdout)
-        self.assertIn("PASS  UML source receipt terminal_pty_guest_source matches raw source bytes",
-                      res_cand.stdout)
-        self.assertIn("PASS  UML source receipt udp_relay_guest_source matches raw source bytes",
-                      res_cand.stdout)
+        for receipt in (None, "tools/release/candidate-uml-build-inputs.txt"):
+            with self.subTest(receipt=receipt or "packaged"):
+                cmd = [sys.executable, "-X", "utf8", "-B", str(SCRIPT), "--root", str(repo_root)]
+                if receipt is not None:
+                    cmd.extend(["--uml-build-inputs", receipt])
+                result = subprocess.run(cmd, capture_output=True, encoding="utf-8", check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                lines = result.stdout.splitlines()
+                self.assertEqual(lines[-1], "SUMMARY: 131 passed, 0 failed")
+                self.assertEqual(sum(line.startswith("PASS  ") for line in lines), 131)
+                prefix = f"PASS  {SPDX_CHECK}"
+                self.assertCountEqual(
+                    [line.removeprefix(prefix) for line in lines if line.startswith(prefix)],
+                    SPDX_SOURCES,
+                )
+                for field in ("terminal_pty_guest_source", "udp_relay_guest_source"):
+                    self.assertIn(f"PASS  UML source receipt {field} matches raw source bytes", lines)
 
 
 if __name__ == "__main__":
